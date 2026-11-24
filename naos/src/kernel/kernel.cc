@@ -1,115 +1,63 @@
 #include "kernel/kernel.hpp"
 #include "kernel/arch/arch.hpp"
+#include "kernel/arch/cpu.hpp"
 #include "kernel/arch/klib.hpp"
-#include "kernel/clock.hpp"
-#include "kernel/cmdline.hpp"
+#include "kernel/arch/paging.hpp"
 #include "kernel/common.hpp"
-#include "kernel/cpu.hpp"
-#include "kernel/dev/device.hpp"
-#include "kernel/handle.hpp"
-#include "kernel/io/io_manager.hpp"
-#include "kernel/irq.hpp"
 #include "kernel/log.hpp"
-#include "kernel/mm/memory.hpp"
-#include "kernel/mm/new.hpp"
-#include "kernel/smp.hpp"
-#include "kernel/task.hpp"
-#include "kernel/terminal.hpp"
-#include "kernel/timer.hpp"
+#include "kernel/mm/kasan.hpp"
 
 KLOG_MODULE(kernel);
 kernel_start_args *kernel_args;
 
-ExportC Unpaged_Text_Section void bss_init(void *start, void *end)
-{
-    u64 s = reinterpret_cast<u64>(start);
-    u64 e = reinterpret_cast<u64>(end);
-    if (unlikely(s > e))
-        return;
-
-    const u64 block_size = sizeof(u64);
-    u64 num = (e - s) / block_size;
-    u64 rest = (e - s) % block_size;
-
-    u64 *data = reinterpret_cast<u64 *>(start);
-    while (num--)
-    {
-        *data++ = 0;
-    }
-    char *p = reinterpret_cast<char *>(data);
-    while (rest--)
-    {
-        *p++ = 0;
-    }
-}
-
-ExportC Unpaged_Text_Section void _init_unpaged(const kernel_start_args *args)
-{
-    if (args != 0) // bsp
-    {
-        bss_init((void *)_bss_unpaged_start, (void *)_bss_unpaged_end);
-    }
-    arch::temp_init(args);
-}
-
 u64 build_version_timestamp = BUILD_VERSION_TS;
 
-NoReturn void kstart_bsp(kernel_start_args *args)
+NoReturn __attribute__((noinline)) void kstart_bsp(kernel_start_args *args)
 {
-    memset((void *)((u64)_bss_start), 0, (u64)_bss_end - (u64)_bss_start);
+    auto *bss_begin = const_cast<char *>(__kernel_bss_vma_start);
+    const u64 bss_size = reinterpret_cast<u64>(__kernel_bss_vma_end) - reinterpret_cast<u64>(bss_begin);
+    u64 *bss_words = reinterpret_cast<u64 *>(bss_begin);
+    u64 word_count = bss_size / sizeof(u64);
+    __asm__ __volatile__("rep stosq" : "+D"(bss_words), "+c"(word_count) : "a"(u64{0}) : "memory");
+    auto *bss_tail = reinterpret_cast<u8 *>(bss_words);
+    for (u64 tail = 0; tail < (bss_size & (sizeof(u64) - 1)); ++tail)
+        bss_tail[tail] = 0;
     kernel_args = args;
+#if !defined(NAOS_KASAN_SHADOW)
     static_init();
+#endif
     log::early_init();
 
     arch::early_init(args);
 
     KLOG_INFO("Build version {}", build_version_timestamp);
-    cmdline::init();
 
     arch::init(args);
-    cpu::init();
-    irq::init();
-    memory::listen_page_fault();
-
-    arch::init2();
-
-    timer::init();
-    SMP::init();
-
-    // Filesystem namespaces and boot archive parsing belong to userland
-    // services.  The kernel only keeps the MemoryObject/ELF loading path.
-    term::init();
-
-    io::init();
-    dev::init();
-
-    task::init();
-    arch::init_drivers();
-    KLOG_INFO("Bsp kernel main is running");
-    arch::post_init();
-    //  -----------------------------
-    task::start_task_idle();
-    KLOG_PANIC("Unreachable control flow in _kstart");
+    kernel::bsp_runtime_main();
 }
 
-NoReturn void kstart_ap()
+NoReturn __attribute__((noinline)) void kstart_ap()
 {
     arch::early_init(nullptr);
 
     arch::init(nullptr);
-    cpu::init();
-    irq::init();
-    timer::init();
-    SMP::init();
-    task::init();
-    task::start_task_idle();
-    KLOG_PANIC("Unreachable control flow in _kstart");
+    kernel::ap_runtime_main();
 }
 
-ExportC NoReturn void _kstart(kernel_start_args *args)
+// APs enter with temporary page tables that do not map KASAN shadow. Keep this
+// dispatch shim out of sanitizer instrumentation until init_ap() loads the
+// complete kernel page tables; the called BSP/AP entries own their own frames.
+ExportC NoReturn NAOS_KASAN_NOSAN __attribute__((noinline)) void _kstart(kernel_start_args *args)
 {
     if (args == 0) // ap
     {
+        // APs arrive here on temporary page tables without KASAN shadow. Load
+        // the initialized kernel page tables before entering instrumented C++.
+        arch::paging::init_ap();
+        // The AP has no GS base yet. KASAN callbacks run as soon as kstart_ap
+        // is entered, so point GS at a safe slot until arch::init assigns its
+        // real per-CPU state.
+        arch::cpu::activate_current_data_bootstrap(0);
         kstart_ap();
     }
     else

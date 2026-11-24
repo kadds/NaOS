@@ -34,8 +34,23 @@ struct cpu_t
     cpu_t(const cpu_t &) = delete;
     cpu_t &operator=(const cpu_t &) = delete;
 
-    friend cpuid_t init();
-    friend void init_data(cpuid_t id);
+    friend cpuid_t init_bootstrap();
+    friend cpuid_t init_runtime();
+    friend void init_data_bootstrap(cpuid_t id);
+    friend void init_data_runtime(cpuid_t id);
+
+    void reset()
+    {
+        id = 0;
+        kernel_rsp = nullptr;
+        user_data = nullptr;
+        interrupt_rsp = nullptr;
+        exception_rsp = nullptr;
+        exception_nmi_rsp = nullptr;
+        is_in_soft_irq.store(false, std::memory_order_relaxed);
+        soft_irq_pending = 0;
+        apic_id = 0;
+    }
 
     bool in_soft_irq() { return is_in_soft_irq; }
 
@@ -84,10 +99,22 @@ struct cpu_t
 bool in_exception_depth();
 void exception_context_enter();
 void exception_context_leave();
+bool in_nmi_context();
+void nmi_context_enter();
+void nmi_context_leave();
 extern cpu_t pre_cpu_data[];
 
-cpuid_t init();
-void init_data(cpuid_t id);
+/// Initialize the BSP CPU state before KASAN shadow mapping.
+cpuid_t init_bootstrap();
+/// Initialize an AP CPU after its KASAN shadow mapping is active.
+cpuid_t init_runtime();
+/// Restore the current CPU's GS base after the GDT reloads its selector.
+void activate_current_data(cpuid_t id);
+/// Set up BSP stack state before KASAN shadow mapping.
+void init_data_bootstrap(cpuid_t id);
+/// Set up AP stack state after KASAN shadow mapping.
+void init_data_runtime(cpuid_t id);
+void activate_current_data_bootstrap(cpuid_t id);
 
 cpu_t &get(cpuid_t cpuid);
 cpu_t &current();
@@ -99,6 +126,8 @@ u64 count();
 cpuid_t id();
 
 bool has_init();
+/// Read the current CPU index through the GS base for KASAN and fatal paths.
+cpuid_t current_kasan_id();
 
 void allocate_ap_stack(int num);
 void allocate_bsp_stack();

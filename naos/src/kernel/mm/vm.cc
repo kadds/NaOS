@@ -10,6 +10,7 @@
 #include "kernel/log.hpp"
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/fork_mapping_policy.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/signal.hpp"
@@ -19,6 +20,7 @@
 #include "kernel/ucontext.hpp"
 #include "kernel/usercopy.hpp"
 #include <limits>
+#include <new>
 
 KLOG_MODULE(mm);
 namespace memory::vm
@@ -118,36 +120,46 @@ irq::request_result _ctx_interrupt_ page_fault_present(const irq::interrupt_info
             info = (info_t *)memory::kernel_vm_info;
         }
 
-        // Keep the VMA read lock across the lookup and the fault expansion.
-        // get_vm_area() returns a raw node pointer after releasing its lock;
-        // partial unmap can replace that node while expand() is waiting for
-        // paging_spin_, leaving the page-fault path with a stale VMA.
-        uctx::RawReadLockUninterruptibleContext vma_context(info->vma().get_lock());
-        auto &vma_list = info->vma().get_list();
-        vm_t lookup(extra_data, extra_data, 0);
-        auto vm_it = vma_list.upper_find(lookup);
-        if (vm_it != vma_list.end() && vm_it->start <= extra_data && vm_it->end > extra_data)
+        bool handled = false;
         {
-            // if (vm->flags & flags::cow) {
-            //     return irq::request_result::no_handled;
-            // }
-            u64 alignment_page = memory::align_down(extra_data, page_size);
-            if (!info->expand(vm_it->method, alignment_page, extra_data, &vm_it))
+            // Keep the VMA read lock across the lookup and the fault expansion.
+            // get_vm_area() returns a raw node pointer after releasing its lock;
+            // partial unmap can replace that node while expand() is waiting for
+            // paging_spin_, leaving the page-fault path with a stale VMA.
+            uctx::RawReadLockUninterruptibleContext vma_context(info->vma().get_lock());
+            auto &vma_list = info->vma().get_list();
+            vm_t lookup(extra_data, extra_data, 0);
+            auto vm_it = vma_list.upper_find(lookup);
+            if (vm_it != vma_list.end() && vm_it->start <= extra_data && vm_it->end > extra_data)
             {
-                return irq::request_result::no_handled;
+                // if (vm->flags & flags::cow) {
+                //     return irq::request_result::no_handled;
+                // }
+                u64 alignment_page = memory::align_down(extra_data, page_size);
+                handled = info->expand(vm_it->method, alignment_page, extra_data, &vm_it);
+                if (handled)
+                    arch::paging::page_table_t::reload();
             }
-            arch::paging::page_table_t::reload();
+            else
+            {
+                KLOG_INFO("vm area not found {} at process {} by {}", log::hex(extra_data), thread->process->pid,
+                          log::hex(inter->at));
+                for (auto item : vma_list)
+                {
+                    KLOG_WARN("{}-{} {}", log::hex(item.start), log::hex(item.end), log::hex(item.flags));
+                }
+            }
+        }
+        if (handled)
             return irq::request_result::ok;
-        }
-        else
-        {
-            KLOG_INFO("vm area not found {} at process {} by {}", log::hex(extra_data), thread->process->pid,
-                      log::hex(inter->at));
-            for (auto item : vma_list)
-            {
-                KLOG_WARN("{}-{} {}", log::hex(item.start), log::hex(item.end), log::hex(item.flags));
-            }
-        }
+
+        // Waits interrupted by process teardown return into this fault path.
+        // Exit only after the VMA guard above has been destroyed; exiting from
+        // inside expand() would strand the read lock and deadlock address-space
+        // cleanup when it tries to revoke mappings.
+        if (thread->process != nullptr &&
+            (thread->process->attributes.load(std::memory_order_acquire) & task::process_attributes::exiting) != 0)
+            task::do_exit_thread(0);
     }
     return irq::request_result::no_handled;
 }
@@ -155,6 +167,10 @@ irq::request_result _ctx_interrupt_ page_fault_present(const irq::interrupt_info
 irq::request_result _ctx_interrupt_ page_fault_func(const irq::interrupt_info *inter, u64 extra_data) noexcept
 {
     using flags = arch::paging::page_fault_flags;
+#if defined(NAOS_KASAN_SHADOW)
+    if (inter->kernel_space && memory::kasan::is_shadow_address(extra_data))
+        memory::kasan::report_shadow_fault(extra_data, reinterpret_cast<u64>(inter->at), inter->error_code);
+#endif
     kassert(!(inter->error_code & flags::reserved_write), "{}", inter->error_code);
     if (inter->error_code & flags::user)
     {
@@ -176,7 +192,7 @@ irq::request_result _ctx_interrupt_ page_fault_func(const irq::interrupt_info *i
     {
         const auto result = page_fault_present(inter, extra_data);
         if (result == irq::request_result::no_handled &&
-            naos::usercopy::recover_page_fault(static_cast<regs_t *>(inter->regs)))
+            naos::usercopy::recover_page_fault(static_cast<regs_t *>(inter->regs), extra_data))
             return irq::request_result::ok;
         return result;
     }
@@ -187,9 +203,16 @@ irq::request_result _ctx_interrupt_ page_fault_func(const irq::interrupt_info *i
             KLOG_PANIC("kernel space execute fail at page {}", log::hex(extra_data));
         }
     }
-    if (naos::usercopy::recover_page_fault(static_cast<regs_t *>(inter->regs)))
+    if (naos::usercopy::recover_page_fault(static_cast<regs_t *>(inter->regs), extra_data))
         return irq::request_result::ok;
     return irq::request_result::no_handled;
+}
+
+vm_allocator::vm_allocator(u64 top, u64 bottom)
+    : list(memory::KernelCommonAllocatorV)
+    , range_top(top)
+    , range_bottom(bottom)
+{
 }
 
 void init() {}
@@ -223,9 +246,22 @@ int search_vma(const vm_t &vm, u64 p)
     return 0;
 }
 
-const vm_t *vm_allocator::allocate_map(u64 size, u64 flags, page_fault_method method, u64 user_data)
+const vm_t *vm_allocator::allocate_map(u64 size, u64 flags, page_fault_method method, u64 user_data, u64 alignment)
 {
+    if (alignment == 0)
+        alignment = memory::page_size;
+    if ((alignment & (alignment - 1)) != 0 || size > ~u64{0} - (memory::page_size - 1))
+        return nullptr;
+    alignment = alignment < memory::page_size ? memory::page_size : alignment;
     size = (size + memory::page_size - 1) & ~(memory::page_size - 1);
+
+    const auto fit = [this, size, alignment](u64 low, u64 high, u64 &start) {
+        const u64 alignment_mask = alignment - 1;
+        if (low > ~u64{0} - alignment_mask)
+            return false;
+        start = (low + alignment_mask) & ~alignment_mask;
+        return start <= high && size <= high - start;
+    };
 
     uctx::RawWriteLockUninterruptibleContext ctx(list_lock);
     u64 low_bound = range_bottom;
@@ -236,18 +272,20 @@ const vm_t *vm_allocator::allocate_map(u64 size, u64 flags, page_fault_method me
         for (auto it = list.begin(); it != list.end(); ++it)
         {
             vm_t *vm = &it;
-            if (vm->start - low_bound >= size)
+            u64 start = 0;
+            if (fit(low_bound, vm->start, start))
             {
-                return &list.insert(vm_t(low_bound, low_bound + size, flags, method, user_data));
+                return &list.insert(vm_t(start, start + size, flags, method, user_data));
             }
             low_bound = vm->end;
         }
     }
-    if (range_top < low_bound + size)
+    u64 start = 0;
+    if (!fit(low_bound, range_top, start))
     {
         return nullptr;
     }
-    return &list.insert(vm_t(low_bound, low_bound + size, flags, method, user_data));
+    return &list.insert(vm_t(start, start + size, flags, method, user_data));
 }
 
 void vm_allocator::deallocate_map(const vm_t *vm)
@@ -425,6 +463,12 @@ info_t::info_t(arch::paging::page_table_t paging)
 {
 }
 
+void info_t::initialize_runtime_vma()
+{
+    vma_.~vm_allocator();
+    new (&vma_) vm_allocator(memory::kernel_mmap_top_address, memory::kernel_mmap_bottom_address);
+}
+
 info_t::~info_t()
 {
     // Process address spaces are destroyed only after their threads have
@@ -487,7 +531,7 @@ bool write_back_memory_object(arch::paging::page_table_t &paging, const vm_t &vm
         const u64 amount = end - begin;
         u64 actual = 0;
         if (mapping.memory_object->write(mapping.file_offset + begin,
-                                         reinterpret_cast<const byte *>(memory::pa2va(physical.value())) +
+                                         reinterpret_cast<const byte *>(memory::pa2va(*physical)) +
                                              (begin - page_relative),
                                          amount, actual) != NA_STATUS_OK ||
             actual != amount)
@@ -633,7 +677,7 @@ bool info_t::expand_vm(u64 alignment_page, u64 access_address, vm_t *item)
         auto phy = paging_.get_map(reinterpret_cast<void *>(alignment_page));
         if (!phy.has_value())
             return false;
-        memset(pa2va(phy.value()), 0, memory::page_size);
+        memset(pa2va(*phy), 0, memory::page_size);
     }
     return true;
 }
@@ -649,8 +693,10 @@ bool info_t::expand_bss(u64 alignment_page, u64 access_address, vm_t *item)
     {
         uctx::RawSpinLockUninterruptibleContext icu(paging_spin_);
         paging_.map(reinterpret_cast<void *>(alignment_page), 1, page_flags, arch::paging::action_flags::override);
-        auto phy = paging_.get_map(reinterpret_cast<void *>(alignment_page)).value();
-        memset(pa2va(phy), 0, memory::page_size);
+        auto phy = paging_.get_map(reinterpret_cast<void *>(alignment_page));
+        if (!phy.has_value())
+            return false;
+        memset(pa2va(*phy), 0, memory::page_size);
     }
 
     return true;
@@ -738,7 +784,7 @@ bool info_t::expand_memory_object(u64 alignment_page, u64 access_address, vm_t *
         auto physical_page = paging_.get_map(reinterpret_cast<void *>(alignment_page));
         if (!physical_page.has_value())
             return false;
-        buffer = reinterpret_cast<byte *>(pa2va(physical_page.value()));
+        buffer = reinterpret_cast<byte *>(pa2va(*physical_page));
     }
 
     memset(buffer, 0, memory::page_size);
@@ -1018,7 +1064,6 @@ bool info_t::commit(u64 addr, u64 size)
     return item != vma_.get_list().end() && item->start <= addr && item->end >= end &&
            item->method == page_fault_method::common && (item->flags & flags::memory_object) == 0;
 }
-
 
 bool info_t::share_to(process_id from_id, process_id to_id, info_t *info)
 {

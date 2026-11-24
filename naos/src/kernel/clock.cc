@@ -27,7 +27,7 @@ void time_tick(microsecond_t expires) noexcept
     {
         freelibcxx::string str(memory::KernelCommonAllocatorV);
         str.resize(20);
-        val.value().format(str.span());
+        val->format(str.span());
         // KLOG_INFO("current time {}", str.data());
     }
 }
@@ -44,7 +44,7 @@ void init()
 
     if (auto val = freelibcxx::tm_t::from_posix_seconds(current_time_microseconds / 1000 / 1000); val.has_value())
     {
-        val.value().format(str.span());
+        val->format(str.span());
     }
     else
     {

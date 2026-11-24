@@ -5,6 +5,7 @@
 #include "kernel/arch/mm.hpp"
 #include "kernel/arch/regs.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/slab.hpp"
@@ -91,6 +92,10 @@ u64 enter_userland(::task::thread_t *thd, u64 stack_offset, void *entry, u64 arg
     // write fs
     update_fs(thd);
 
+#if defined(NAOS_KASAN_SHADOW)
+    if (!memory::kasan::reset_kernel_stack_shadow(thd->kernel_stack_top))
+        KLOG_PANIC("KASAN could not reset the user kernel stack shadow");
+#endif
     _call_sys_ret(&regs);
     return 1;
 }
@@ -115,6 +120,10 @@ u64 enter_userland(::task::thread_t *thd, void *entry, u64 arg0, u64 arg1)
     // write fs
     update_fs(thd);
 
+#if defined(NAOS_KASAN_SHADOW)
+    if (!memory::kasan::reset_kernel_stack_shadow(thd->kernel_stack_top))
+        KLOG_PANIC("KASAN could not reset the user kernel stack shadow");
+#endif
     _call_sys_ret(&regs);
     return 1;
 }
@@ -125,6 +134,10 @@ void enter_userland(::task::thread_t *thd, regs_t &regs)
     // write fs
     update_fs(thd);
 
+#if defined(NAOS_KASAN_SHADOW)
+    if (!memory::kasan::reset_kernel_stack_shadow(thd->kernel_stack_top))
+        KLOG_PANIC("KASAN could not reset the user kernel stack shadow");
+#endif
     _call_sys_ret(&regs);
 }
 
@@ -139,7 +152,10 @@ void update_fs(::task::thread_t *thd)
 {
     u64 tcb = reinterpret_cast<u64>(thd->tcb);
     _wrmsr(0xC0000100, tcb);
-    kassert(_rdmsr(0xC0000100) == tcb, "Unreadable fs base {} {}", log::hex(tcb), log::hex(_rdmsr(0xC0000100)));
+#if defined(_DEBUG)
+    const u64 observed_fs_base = _rdmsr(0xC0000100);
+    kassert(observed_fs_base == tcb, "Unreadable fs base {} {}", log::hex(tcb), log::hex(observed_fs_base));
+#endif
 }
 
 bool make_signal_context(void *stack, void *func, userland_code_context *context)

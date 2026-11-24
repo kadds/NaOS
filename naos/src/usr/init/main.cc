@@ -73,7 +73,7 @@ bool start_ttyd()
         return false;
     }
     g_ttyd_pid = ttyd_pid;
-    constexpr int terminal_startup_attempts = 10;
+    constexpr int terminal_startup_attempts = 20;
     for (int attempt = 0; attempt < terminal_startup_attempts; attempt++)
     {
         na_handle_t manager = NA_HANDLE_INVALID;

@@ -81,7 +81,7 @@ u64 write_msg_data(message_pack_t *msg, const byte *buffer, u64 length)
     messsage_seg_t *last_seg = nullptr;
     while (len < length)
     {
-        messsage_seg_t *msgs = (messsage_seg_t *)memory::KernelBuddyAllocatorV->allocate(1, 0);
+        messsage_seg_t *msgs = (messsage_seg_t *)memory::KernelBuddyAllocatorV->allocate(memory::page_size, 0);
         u64 mlen = (plen > length - len) ? length - len : plen;
         memcpy(msgs->buffer, buffer + len, mlen);
         len += mlen;
@@ -128,7 +128,7 @@ i64 write_msg(message_queue_t *queue, msg_type type, const byte *buffer, u64 len
         return 0;
     if (!write_for_write(queue, flags))
         return -1;
-    message_pack_t *msg = (message_pack_t *)memory::KernelBuddyAllocatorV->allocate(1, 0);
+    message_pack_t *msg = (message_pack_t *)memory::KernelBuddyAllocatorV->allocate(memory::page_size, 0);
     msg->type = type;
     write_msg_data(msg, buffer, length);
 
@@ -155,7 +155,7 @@ i64 write_msg(message_queue_t *queue, msg_type type, const byte *buffer, u64 len
                     }
                     else
                     {
-                        list = list_opt.value();
+                        list = *list_opt;
                     }
                     list->push_back(msg);
                     queue->msg_count++;
@@ -187,7 +187,7 @@ bool wait_reader_condition(wait_t *w)
 {
     uctx::RawSpinLockUninterruptibleContext icu(w->queue->spinlock);
     auto list_opt = w->queue->msg_packs.get(w->type);
-    if (!list_opt.has_value() || list_opt.value()->empty())
+    if (!list_opt.has_value() || (*list_opt)->empty())
     {
         if (w->queue->close && w->queue->msg_count == 0)
         {
@@ -246,7 +246,7 @@ i64 read_msg(message_queue_t *queue, msg_type type, byte *buffer, u64 length, fl
         uctx::RawSpinLockUninterruptibleController icu(queue->spinlock);
         icu.begin();
         auto list_opt = queue->msg_packs.get(type);
-        if (!list_opt.has_value() || list_opt.value()->empty())
+        if (!list_opt.has_value() || (*list_opt)->empty())
         {
             icu.end();
             if (flags & msg_flags::no_block)
@@ -267,7 +267,7 @@ i64 read_msg(message_queue_t *queue, msg_type type, byte *buffer, u64 length, fl
         }
         else
         {
-            msg = list_opt.value()->pop_front();
+            msg = (*list_opt)->pop_front();
             queue->msg_count--;
             icu.end();
             break;

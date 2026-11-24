@@ -215,7 +215,7 @@ kernel_log_emergency_serial=on
 已使用真实构建、C++ 测试和 QEMU 启动验证：
 
 ```bash
-cmake --build build -j2
+cmake --build build -j4
 ctest --test-dir build --output-on-failure
 python3 util/run.py --build-dir build-debug q --iso --no-reboot -c 2
 ```

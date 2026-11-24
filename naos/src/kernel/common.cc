@@ -1,40 +1,78 @@
 #include "kernel/common.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include <cstdint>
 #include <sys/types.h>
 
 KLOG_MODULE(kernel);
-extern "C" void *memset(void *dst, int val, u64 size) noexcept
-{
-    const char *s = reinterpret_cast<const char *>(&val);
-    char *d = reinterpret_cast<char *>(dst);
+#if defined(NAOS_KASAN_SHADOW)
+#define NAOS_KASAN_MEMORY_BOUNDARY NAOS_KASAN_NOSAN __attribute__((noinline))
+#else
+#define NAOS_KASAN_MEMORY_BOUNDARY NAOS_KASAN_NOSAN
+#endif
 
-    if ((reinterpret_cast<uintptr_t>(dst) & 0x4) == 0)
+namespace
+{
+using alias_u32 = u32 __attribute__((__may_alias__));
+using alias_u64 = u64 __attribute__((__may_alias__));
+
+NAOS_KASAN_NOSAN NAOS_ALWAYS_INLINE void *raw_memset_impl(void *dst, int val, u64 size) noexcept
+{
+    auto *d = static_cast<u8 *>(dst);
+    const u8 byte = static_cast<u8>(val);
+
+    u64 pattern;
+    if (byte == 0)
+        pattern = 0;
+    else if (byte == 0xFF)
+        pattern = ~u64{0};
+    else
+        pattern = static_cast<u64>(byte) * 0x0101'0101'0101'0101ULL;
+
+    while (size != 0 && (reinterpret_cast<uintptr_t>(d) & (alignof(alias_u64) - 1)) != 0)
     {
-        u32 *d32 = (u32 *)dst;
-        u32 count = size / sizeof(u32);
-        u32 rest = size % sizeof(u32);
-        for (u32 i = 0; i < count; i++)
-        {
-            *d32++ = val;
-        }
-        d = reinterpret_cast<char *>(d32);
-        size = rest;
+        *d++ = byte;
+        --size;
     }
-    size_t n = 0;
-    for (uint64_t i = 0; i < size; i++)
+
+    auto *d64 = reinterpret_cast<alias_u64 *>(d);
+    while (size >= sizeof(*d64))
     {
-        *d++ = *s++;
-        if (n++ >= sizeof(u32))
-        {
-            s = reinterpret_cast<const char *>(&val);
-            n = 0;
-        }
+        *d64++ = pattern;
+        size -= sizeof(*d64);
+    }
+    d = reinterpret_cast<u8 *>(d64);
+
+    if (size >= sizeof(alias_u32))
+    {
+        *reinterpret_cast<alias_u32 *>(d) = static_cast<u32>(pattern);
+        d += sizeof(alias_u32);
+        size -= sizeof(alias_u32);
+    }
+    while (size != 0)
+    {
+        *d++ = byte;
+        --size;
     }
     return dst;
 }
+} // namespace
 
-extern "C" void *memcpy(void *__restrict dst, const void *__restrict src, size_t size) noexcept
+extern "C" NAOS_KASAN_MEMORY_BOUNDARY void *naos_kasan_raw_memset(void *dst, int val, u64 size) noexcept
+{
+    return raw_memset_impl(dst, val, size);
+}
+
+extern "C" NAOS_KASAN_MEMORY_BOUNDARY void *memset(void *dst, int val, u64 size) noexcept
+{
+#if defined(NAOS_KASAN_SHADOW)
+    memory::kasan::check_if_tracked(dst, size, true, reinterpret_cast<u64>(__builtin_return_address(0)));
+#endif
+    return raw_memset_impl(dst, val, size);
+}
+
+extern "C" NAOS_KASAN_MEMORY_BOUNDARY void *naos_kasan_raw_memcpy(void *__restrict dst, const void *__restrict src,
+                                                                  size_t size) noexcept
 {
     const char *s = reinterpret_cast<const char *>(src);
     char *d = reinterpret_cast<char *>(dst);
@@ -71,6 +109,17 @@ extern "C" void *memcpy(void *__restrict dst, const void *__restrict src, size_t
     return dst;
 }
 
+extern "C" NAOS_KASAN_MEMORY_BOUNDARY void *memcpy(void *__restrict dst, const void *__restrict src,
+                                                   size_t size) noexcept
+{
+#if defined(NAOS_KASAN_SHADOW)
+    const u64 access_pc = reinterpret_cast<u64>(__builtin_return_address(0));
+    memory::kasan::check_if_tracked(src, size, false, access_pc);
+    memory::kasan::check_if_tracked(dst, size, true, access_pc);
+#endif
+    return naos_kasan_raw_memcpy(dst, src, size);
+}
+
 extern "C" int memcmp(const void *lhs, const void *rhs, size_t size) noexcept
 {
     if (lhs == rhs)
@@ -89,7 +138,7 @@ extern "C" int memcmp(const void *lhs, const void *rhs, size_t size) noexcept
     return 0;
 }
 
-extern "C" void *memmove(void *dst, const void *src, size_t size) noexcept
+extern "C" NAOS_KASAN_MEMORY_BOUNDARY void *naos_kasan_raw_memmove(void *dst, const void *src, size_t size) noexcept
 {
     if (unlikely(dst == src))
     {
@@ -127,10 +176,22 @@ extern "C" void *memmove(void *dst, const void *src, size_t size) noexcept
     }
     else
     {
-        return memcpy(dst, src, size);
+        return naos_kasan_raw_memcpy(dst, src, size);
     }
     return dst;
 }
+
+extern "C" NAOS_KASAN_MEMORY_BOUNDARY void *memmove(void *dst, const void *src, size_t size) noexcept
+{
+#if defined(NAOS_KASAN_SHADOW)
+    const u64 access_pc = reinterpret_cast<u64>(__builtin_return_address(0));
+    memory::kasan::check_if_tracked(src, size, false, access_pc);
+    memory::kasan::check_if_tracked(dst, size, true, access_pc);
+#endif
+    return naos_kasan_raw_memmove(dst, src, size);
+}
+
+#undef NAOS_KASAN_MEMORY_BOUNDARY
 
 extern "C" size_t strlen(const char *s) noexcept
 {

@@ -388,37 +388,13 @@ set_tests_properties(q35_amd_vi_boot PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 # fallback gate. Keep its compiler and fixture setup independent of MSI tests.
 if(NAOS_PCIED_MSI_ROUTE_SMOKE OR NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK)
     find_program(NAOS_IASL_EXECUTABLE NAMES iasl)
+    if(NOT NAOS_IASL_EXECUTABLE)
+        message(FATAL_ERROR "ACPI fixture targets require the host iasl executable (install ACPICA's compiler)")
+    endif()
+
     set(NAOS_QEMU_EDU_ACPI_DIR "${CMAKE_BINARY_DIR}/acpi-test-fixtures")
     set(NAOS_QEMU_GLOBAL_LOCK_ASL "${PROJECT_SOURCE_DIR}/tests/fixtures/qemu_global_lock_ssdt.asl")
     set(NAOS_QEMU_GLOBAL_LOCK_SSDT "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_global_lock_ssdt.aml")
-    set(NAOS_IASL_TOOL_DEPENDENCY)
-
-    if(NOT NAOS_IASL_EXECUTABLE)
-        find_program(NAOS_MAKE_EXECUTABLE NAMES make REQUIRED)
-        set(NAOS_ACPICA_UNIX_DIR "${PROJECT_SOURCE_DIR}/naos/src/acpica/generate/unix")
-        set(NAOS_IASL_BUILD_DIR "${CMAKE_BINARY_DIR}/acpica-iasl")
-        set(NAOS_IASL_OBJECT_DIR "${NAOS_IASL_BUILD_DIR}/obj")
-        set(NAOS_IASL_BINARY_DIR "${NAOS_IASL_BUILD_DIR}/bin")
-        set(NAOS_IASL_BUILD_OUTPUT "${NAOS_IASL_BINARY_DIR}/iasl")
-        file(RELATIVE_PATH NAOS_IASL_BINDIR
-            "${NAOS_ACPICA_UNIX_DIR}"
-            "${NAOS_IASL_BINARY_DIR}")
-        add_custom_command(
-            OUTPUT "${NAOS_IASL_BUILD_OUTPUT}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory
-                    "${NAOS_IASL_OBJECT_DIR}" "${NAOS_IASL_BINARY_DIR}"
-            COMMAND "${NAOS_MAKE_EXECUTABLE}"
-                    -C "${NAOS_ACPICA_UNIX_DIR}/iasl"
-                    "OBJDIR=${NAOS_IASL_OBJECT_DIR}"
-                    "BINDIR=${NAOS_IASL_BINDIR}"
-                    -j2
-            DEPENDS
-                "${PROJECT_SOURCE_DIR}/naos/src/acpica/generate/unix/iasl/Makefile"
-                "${PROJECT_SOURCE_DIR}/naos/src/acpica/generate/unix/Makefile.config"
-            VERBATIM)
-        set(NAOS_IASL_EXECUTABLE "${NAOS_IASL_BUILD_OUTPUT}")
-        set(NAOS_IASL_TOOL_DEPENDENCY "${NAOS_IASL_BUILD_OUTPUT}")
-    endif()
 
     add_custom_command(
         OUTPUT "${NAOS_QEMU_GLOBAL_LOCK_SSDT}"
@@ -426,7 +402,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE OR NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK)
         COMMAND "${NAOS_IASL_EXECUTABLE}"
                 -p "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_global_lock_ssdt"
                 "${NAOS_QEMU_GLOBAL_LOCK_ASL}"
-        DEPENDS "${NAOS_QEMU_GLOBAL_LOCK_ASL}" ${NAOS_IASL_TOOL_DEPENDENCY}
+        DEPENDS "${NAOS_QEMU_GLOBAL_LOCK_ASL}" "${NAOS_IASL_EXECUTABLE}"
         VERBATIM)
     add_custom_target(naos_qemu_global_lock_ssdt ALL DEPENDS "${NAOS_QEMU_GLOBAL_LOCK_SSDT}")
     add_dependencies(make-root-image naos_qemu_global_lock_ssdt)
@@ -455,7 +431,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
         COMMAND "${NAOS_IASL_EXECUTABLE}"
                 -p "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_edu_ssdt"
                 "${NAOS_QEMU_EDU_ASL}"
-        DEPENDS "${NAOS_QEMU_EDU_ASL}" ${NAOS_IASL_TOOL_DEPENDENCY}
+        DEPENDS "${NAOS_QEMU_EDU_ASL}" "${NAOS_IASL_EXECUTABLE}"
         VERBATIM)
     add_custom_target(naos_qemu_edu_ssdt ALL DEPENDS "${NAOS_QEMU_EDU_SSDT}")
 
@@ -465,7 +441,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
         COMMAND "${NAOS_IASL_EXECUTABLE}"
                 -p "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_edu_multi_ssdt"
                 "${NAOS_QEMU_EDU_MULTI_ASL}"
-        DEPENDS "${NAOS_QEMU_EDU_MULTI_ASL}" ${NAOS_IASL_TOOL_DEPENDENCY}
+        DEPENDS "${NAOS_QEMU_EDU_MULTI_ASL}" "${NAOS_IASL_EXECUTABLE}"
         VERBATIM)
     add_custom_target(naos_qemu_edu_multi_ssdt ALL DEPENDS "${NAOS_QEMU_EDU_MULTI_SSDT}")
 
@@ -475,7 +451,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
         COMMAND "${NAOS_IASL_EXECUTABLE}"
                 -p "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_rocker_ssdt"
                 "${NAOS_QEMU_ROCKER_ASL}"
-        DEPENDS "${NAOS_QEMU_ROCKER_ASL}" ${NAOS_IASL_TOOL_DEPENDENCY}
+        DEPENDS "${NAOS_QEMU_ROCKER_ASL}" "${NAOS_IASL_EXECUTABLE}"
         VERBATIM)
     add_custom_target(naos_qemu_rocker_ssdt ALL DEPENDS "${NAOS_QEMU_ROCKER_SSDT}")
 
@@ -485,7 +461,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
         COMMAND "${NAOS_IASL_EXECUTABLE}"
                 -p "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_virtio_blk_ssdt"
                 "${NAOS_QEMU_VIRTIO_BLK_ASL}"
-        DEPENDS "${NAOS_QEMU_VIRTIO_BLK_ASL}" ${NAOS_IASL_TOOL_DEPENDENCY}
+        DEPENDS "${NAOS_QEMU_VIRTIO_BLK_ASL}" "${NAOS_IASL_EXECUTABLE}"
         VERBATIM)
     add_custom_target(naos_qemu_virtio_blk_ssdt ALL DEPENDS "${NAOS_QEMU_VIRTIO_BLK_SSDT}")
 
@@ -495,7 +471,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
         COMMAND "${NAOS_IASL_EXECUTABLE}"
                 -p "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_gpe_ssdt"
                 "${NAOS_QEMU_GPE_ASL}"
-        DEPENDS "${NAOS_QEMU_GPE_ASL}" ${NAOS_IASL_TOOL_DEPENDENCY}
+        DEPENDS "${NAOS_QEMU_GPE_ASL}" "${NAOS_IASL_EXECUTABLE}"
         VERBATIM)
     add_custom_target(naos_qemu_gpe_ssdt ALL DEPENDS "${NAOS_QEMU_GPE_SSDT}")
 
@@ -505,7 +481,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
         COMMAND "${NAOS_IASL_EXECUTABLE}"
                 -p "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_disabled_pci_root_ssdt"
                 "${NAOS_QEMU_DISABLED_PCI_ROOT_ASL}"
-        DEPENDS "${NAOS_QEMU_DISABLED_PCI_ROOT_ASL}" ${NAOS_IASL_TOOL_DEPENDENCY}
+        DEPENDS "${NAOS_QEMU_DISABLED_PCI_ROOT_ASL}" "${NAOS_IASL_EXECUTABLE}"
         VERBATIM)
     add_custom_target(naos_qemu_disabled_pci_root_ssdt ALL DEPENDS "${NAOS_QEMU_DISABLED_PCI_ROOT_SSDT}")
 

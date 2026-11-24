@@ -47,7 +47,6 @@ struct entry
 
 static_assert(sizeof(entry) == 16);
 
-void init_before_paging();
 void init_after_paging();
 void set_entry(int id, void *func, u16 selector, u8 dpl, u8 present, u8 type, u8 ist);
 void set_exception_entry(int id, void *function, u16 selector, u8 dpl, u8 ist);

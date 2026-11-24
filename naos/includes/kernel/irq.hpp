@@ -7,7 +7,6 @@ namespace irq
 {
 bool in_irq_context();
 
-
 namespace hard_vector
 {
 enum hard_vector

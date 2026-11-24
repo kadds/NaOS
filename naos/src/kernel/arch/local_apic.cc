@@ -11,6 +11,7 @@
 #include "kernel/cpu.hpp"
 #include "kernel/irq.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/vm.hpp"
@@ -75,6 +76,11 @@ const u16 timer_divide_register = 62; // 0x83E
 
 const u16 self_pip = 63;
 
+constexpr u64 icr_destination_all_not_self = 0b11ULL << 18;
+constexpr u64 icr_level_assert = 1ULL << 14;
+constexpr u64 icr_delivery_init = 0b101ULL << 8;
+constexpr u64 icr_delivery_startup = 0b110ULL << 8;
+
 const u16 lvt_index_array[] = {
     lvt_cmci, lvt_timer, lvt_thermal_sensor_register, lvt_performance_register, lvt_lint_0, lvt_lint_1, lvt_error, 0};
 
@@ -98,7 +104,7 @@ u64 read_register_MSR_64(u16 reg)
     return _rdmsr(reg);
 }
 
-void write_register_MSR(u16 reg, u32 v)
+NAOS_KASAN_NOSAN void write_register_MSR(u16 reg, u32 v)
 {
     reg += 0x800;
     _wrmsr(reg, v);
@@ -126,15 +132,14 @@ u64 read_register_mm_64(u16 reg)
     ptrdiff_t offset = reg;
     offset <<= 4;
 
-    u64 v = *(u32 *)((byte *)apic_base_addr + offset);
+    const u64 low = *(u32 *)((byte *)apic_base_addr + offset);
     _mfence();
-    v = v << 32;
-    v |= *(u32 *)((byte *)apic_base_addr + offset + 0x4);
+    const u64 high = *(u32 *)((byte *)apic_base_addr + offset + 0x10);
     _mfence();
-    return v;
+    return (high << 32) | low;
 }
 
-void write_register_mm(u16 reg, u32 v)
+NAOS_KASAN_NOSAN void write_register_mm(u16 reg, u32 v)
 {
     ptrdiff_t offset = reg;
     offset <<= 4;
@@ -142,11 +147,11 @@ void write_register_mm(u16 reg, u32 v)
     _mfence();
 }
 
-void write_register_mm_64(u16 reg, u64 v)
+NAOS_KASAN_NOSAN __attribute__((noinline)) void write_register_mm_64(u16 reg, u64 v)
 {
     ptrdiff_t offset = reg;
     offset <<= 4;
-    *(u32 *)((byte *)apic_base_addr + offset + 0x4) = v >> 32;
+    *(u32 *)((byte *)apic_base_addr + offset + 0x10) = v >> 32;
     *(u32 *)((byte *)apic_base_addr + offset) = v;
     _mfence();
 }
@@ -236,7 +241,11 @@ void local_init()
     }
 
     _wrmsr(0x1B, _rdmsr(0x1B) | v);
-    kassert((_rdmsr(0x1B) & v) == v, "Can't enable (IA32_APIC_BASE) APIC value {}", (void *)_rdmsr(0x1B));
+#if defined(_DEBUG)
+    const u64 observed_apic_base = _rdmsr(0x1B);
+    kassert((observed_apic_base & v) == v, "Can't enable (IA32_APIC_BASE) APIC value {}",
+            reinterpret_cast<void *>(observed_apic_base));
+#endif
 
     u64 version_value = read_register(version_register);
     // timer mask
@@ -267,9 +276,13 @@ void local_init()
 
     disable_all_lvt();
     // enable software Local APIC
-    write_register(spurious_interrupt_vector_register, read_register(spurious_interrupt_vector_register) | v);
-    kassert((read_register(spurious_interrupt_vector_register) & v) == v, "Can't software enable local-APIC value {}",
-            (void *)(u64)read_register(spurious_interrupt_vector_register));
+    const u32 spurious_vector = read_register(spurious_interrupt_vector_register) | v;
+    write_register(spurious_interrupt_vector_register, spurious_vector);
+#if defined(_DEBUG)
+    const u32 observed_spurious_vector = read_register(spurious_interrupt_vector_register);
+    kassert((observed_spurious_vector & v) == v, "Can't software enable local-APIC value {}",
+            reinterpret_cast<void *>(static_cast<uintptr_t>(observed_spurious_vector)));
+#endif
 }
 
 u64 local_ID() { return cpu::current().get_apic_id(); }
@@ -301,13 +314,16 @@ void local_enable(u8 index)
     write_register(lvt_index_array[index], read_register(lvt_index_array[index]) & ~(1 << 16));
 }
 
-void local_post_init_IPI() { write_register64(icr_0, 0xc2500); }
+void local_post_init_IPI()
+{
+    write_register64(icr_0, icr_destination_all_not_self | icr_level_assert | icr_delivery_init);
+}
 
 void local_post_start_up(u64 addr)
 {
     addr &= 0x100000 - 1;
     addr >>= 12;
-    write_register64(icr_0, 0xc2600 | addr);
+    write_register64(icr_0, icr_destination_all_not_self | icr_level_assert | icr_delivery_startup | addr);
 }
 
 void local_post_IPI_all(u64 intr)
@@ -316,7 +332,7 @@ void local_post_IPI_all(u64 intr)
     write_register64(icr_0, intr | (0b01000000u) << 8 | 0b1000u << 16);
 }
 
-void local_post_IPI_all_notself(u64 intr)
+NAOS_KASAN_NOSAN __attribute__((noinline)) void local_post_IPI_all_notself(u64 intr)
 {
     intr &= 0xFF;
     write_register64(icr_0, intr | (0b01000000u) << 8 | 0b1100u << 16);
@@ -343,13 +359,14 @@ bool local_vector_pending_or_in_service(u8 vector)
     return ((in_service | pending) & vector_mask) != 0;
 }
 
-void local_EOI(u8 index) { write_register(eoi_register, 0); }
+NAOS_KASAN_NOSAN __attribute__((noinline)) void local_EOI(u8 index) { write_register(eoi_register, 0); }
 
 namespace
 {
 constexpr u64 default_bus_frequency_hz = 100'000'000;
 constexpr u64 platform_info_msr = 0xCE;
 constexpr u64 calibration_duration_ns = 20'000'000;
+constexpr u32 calibration_poll_iterations = 16'384;
 } // namespace
 
 irq::request_result event_source::on_interrupt(const irq::interrupt_info *info, u64) noexcept
@@ -402,8 +419,13 @@ bool event_source::calibrate_frequency(::timeclock::event_clock &clock) noexcept
         program_counter(0);
         return false;
     }
-    while (clock.now_ns() < deadline)
-        cpu_pause();
+    u64 current_ns = start_ns;
+    while (current_ns < deadline)
+    {
+        for (u32 iteration = 0; iteration < calibration_poll_iterations; ++iteration)
+            cpu_pause();
+        current_ns = clock.now_ns();
+    }
     const u64 elapsed_ns = clock.now_ns() - start_ns;
     const u32 end_count = read_register(timer_current_count_register);
     const u64 elapsed_ticks = static_cast<u32>(start_count - end_count);

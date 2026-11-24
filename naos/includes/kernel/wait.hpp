@@ -81,8 +81,9 @@ struct wait_queue_t
 
     /// Register the current thread without evaluating a predicate or
     /// scheduling from the caller. Used by interrupt-context page faults;
-    /// the eventual wake-up is performed by do_wake_up().
-    bool block_current(freelibcxx::function_ref<bool()> condition = nullptr);
+    /// keyed page waiters are woken by the matching wait-queue operation.
+    bool block_current(freelibcxx::function_ref<bool()> condition = nullptr, const void *key_domain = nullptr,
+                       const void *key_address = nullptr);
 
     ///
     /// \brief try wake up task at queue
@@ -95,6 +96,11 @@ struct wait_queue_t
     /// a hashed futex bucket from letting an unrelated waiter consume a
     /// FUTEX_WAKE(1) notification.
     u64 do_wake_up_matching(const void *key_domain, const void *key_address, u64 count = 0xFFFFFFFFFFFFFFFFUL);
+
+    /// Wake waiters whose key address lies in the half-open range, within the
+    /// selected domain. Used for page-state ranges completed by one pager job.
+    u64 do_wake_up_matching_range(const void *key_domain, const void *key_address_begin, const void *key_address_end,
+                                  u64 count = 0xFFFFFFFFFFFFFFFFUL);
 
     void remove(thread_t *thread);
 

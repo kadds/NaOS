@@ -19,8 +19,11 @@ class page
 
   public:
     page()
-        : ref_count_(0)
+        : flags_(0)
+        , ref_count_(0)
         , ref_slab(nullptr)
+        , buddy_order(0)
+        , mapping_(nullptr)
     {
     }
 
@@ -41,7 +44,7 @@ class page
     void set_flags(u32 flags) { flags_ = flags; }
     void add_flags(u32 flags) { flags_ |= flags; }
     void remove_flags(u32 flags) { flags_ &= ~flags; }
-    bool has_flags(u32 flags) { return flags_ & flags; }
+    bool has_flags(u32 flags) const { return flags_ & flags; }
 
     u32 get_ref_count() const { return ref_count_; }
     void clear_ref_count() { ref_count_ = 0; }

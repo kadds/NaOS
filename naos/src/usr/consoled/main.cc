@@ -811,6 +811,8 @@ struct scrollback_store
     }
 };
 
+scrollback_store console_scrollback;
+
 struct renderer
 {
     int rows = 0;
@@ -982,8 +984,7 @@ int main(int argc, char **argv)
         _s_log("consoled: backbuffer alloc failed\n");
         return 1;
     }
-    scrollback_store scrollback;
-    renderer render_state{rows, cols, pitch_pixels, backbuffer, false, {}, false, {}, &scrollback};
+    renderer render_state{rows, cols, pitch_pixels, backbuffer, false, {}, false, {}, &console_scrollback};
     bool framebuffer_enabled = true;
 
     VTerm *vt = vterm_new(rows, cols);

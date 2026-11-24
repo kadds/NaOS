@@ -1,9 +1,10 @@
 file(GLOB NAOS_IPC_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc)
 
 set_source_files_properties(${NAOS_IPC_CORE_SOURCES}
-    PROPERTIES COMPILE_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS}")
+    PROPERTIES COMPILE_FLAGS "${FREE_CXX_FLAGS}")
 
 add_library(naos_ipc_core STATIC ${NAOS_IPC_CORE_SOURCES})
+target_compile_options(naos_ipc_core PRIVATE -mcmodel=large -m64)
 target_include_directories(naos_ipc_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/naos/include)
@@ -17,7 +18,11 @@ target_include_directories(naos_ipc_core_kernel PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/naos/include)
 target_compile_options(naos_ipc_core_kernel PRIVATE
+    -mcmodel=kernel
+    -m64
     -mno-red-zone
+    -fno-pic
+    -fno-plt
     -fvisibility-inlines-hidden
     -Wframe-larger-than=1024
     -fno-bounds-check
@@ -26,6 +31,9 @@ target_compile_options(naos_ipc_core_kernel PRIVATE
     -mno-avx
     -fno-omit-frame-pointer
     -mno-omit-leaf-frame-pointer)
+if(NAOS_KASAN_SHADOW)
+    target_compile_options(naos_ipc_core_kernel PRIVATE ${NAOS_KASAN_KERNEL_INSTRUMENT_FLAGS})
+endif()
 
 find_package(Threads REQUIRED)
 add_executable(naos_ipc_core_test tests/channel_test.cc)

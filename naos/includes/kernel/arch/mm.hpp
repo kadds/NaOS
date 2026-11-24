@@ -22,6 +22,9 @@ constexpr u64 maximum_user_addr = 0x0000'7FFF'FFFF'FFFFUL;
 constexpr u64 minimum_user_addr = 0UL;
 constexpr u64 minimum_kernel_addr = 0xFFFF'8000'0000'0000UL;
 constexpr u64 maximum_kernel_addr = 0xFFFF'FFFF'FFFF'FFFFUL;
+/// Link-time alias for kernel image text/data. Physical address p is mapped at
+/// kernel_image_base + p; the physical direct map remains fixed_memory_bottom_address + p.
+constexpr u64 kernel_image_base = 0xFFFF'FFFF'8000'0000UL;
 
 constexpr u64 max_memory_support = memory_size_tb(1);
 
@@ -52,6 +55,13 @@ constexpr u64 user_code_bottom_address = 0x20'0000UL;
 constexpr u64 user_head_size = memory_size_gb(4);
 
 // 16 kb stack size in X86_64 arch
+#if defined(NAOS_KASAN_SHADOW)
+constexpr int kernel_stack_page_count = 16;
+// KASAN redzones increase frame sizes; retain room for nested IRQ and exception paths.
+constexpr int interrupt_stack_page_count = 8;
+constexpr int exception_stack_page_count = 4;
+constexpr int exception_nmi_stack_page_count = 4;
+#else
 constexpr int kernel_stack_page_count = 4;
 // 16 kb irq stack size
 constexpr int interrupt_stack_page_count = 4;
@@ -59,6 +69,7 @@ constexpr int interrupt_stack_page_count = 4;
 constexpr int exception_stack_page_count = 2;
 // 16 kb exception nmi stack size
 constexpr int exception_nmi_stack_page_count = 4;
+#endif
 
 constexpr u64 kernel_stack_size = kernel_stack_page_count * page_size;
 constexpr u64 interrupt_stack_size = interrupt_stack_page_count * page_size;

@@ -20,7 +20,7 @@ bool clock::start_cpu() noexcept
 
     const u64 map_start = memory::alloc_io_mmap_address(paging::frame_size::size_4kb, paging::frame_size::size_4kb);
     memory::kernel_vm_info->paging().map_to(
-        reinterpret_cast<void *>(map_start), 1, physical_base.value(),
+        reinterpret_cast<void *>(map_start), 1, *physical_base,
         paging::flags::cache_disable | paging::flags::writable | paging::flags::write_through, 0);
     memory::kernel_vm_info->paging().reload();
     base_ = reinterpret_cast<volatile u64 *>(map_start);

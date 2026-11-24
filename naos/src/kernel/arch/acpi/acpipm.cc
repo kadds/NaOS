@@ -36,21 +36,22 @@ bool clock::start_cpu() noexcept
     if (!info.has_value())
         return false;
 
-    bit32_mode_ = info.value().bit32mode;
+    const auto &base_info = *info;
+    bit32_mode_ = base_info.bit32mode;
     read_register_ = &read_register_io;
-    if (info.value().block_base != 0)
+    if (base_info.block_base != 0)
     {
-        address_ = info.value().block_base;
+        address_ = base_info.block_base;
     }
-    else if (info.value().xblock_base != nullptr && info.value().use_io)
+    else if (base_info.xblock_base != nullptr && base_info.use_io)
     {
-        address_ = reinterpret_cast<u64>(info.value().xblock_base);
+        address_ = reinterpret_cast<u64>(base_info.xblock_base);
     }
-    else if (info.value().xblock_base != nullptr)
+    else if (base_info.xblock_base != nullptr)
     {
         const u64 map = memory::alloc_io_mmap_address(memory::page_size, memory::page_size);
         memory::kernel_vm_info->paging().map_to(
-            reinterpret_cast<void *>(map), 1, phy_addr_t::from(info.value().xblock_base),
+            reinterpret_cast<void *>(map), 1, phy_addr_t::from(base_info.xblock_base),
             paging::flags::writable | paging::flags::write_through | paging::flags::cache_disable, 0);
         memory::kernel_vm_info->paging().reload();
         address_ = map;

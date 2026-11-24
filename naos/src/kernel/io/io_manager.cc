@@ -26,7 +26,7 @@ bool send_io_request(request_t *request)
 
     if (chain_opt.has_value())
     {
-        chain = chain_opt.value();
+        chain = *chain_opt;
         u64 size = chain->size();
         auto stack = memory::NewArray<io_stack_t>(memory::KernelCommonAllocatorV, size);
         request->inner.stack_size = (u32)size;
@@ -104,7 +104,7 @@ bool attach_request_chain_device(u32 source_dev, u32 target_dev, request_chain_n
     auto chain_opt = request_map->get(request_chain);
     if (chain_opt.has_value())
     {
-        auto chain = chain_opt.value();
+        auto chain = *chain_opt;
         if (target_dev == 0)
         {
             chain->push_back(source_dev);

@@ -14,6 +14,9 @@ void early_init(kernel_start_args *args);
 
 void init(const kernel_start_args *args);
 
+/// Continue architecture initialization after the KASAN shadow is active.
+void runtime_init(const kernel_start_args *args);
+
 void init2();
 /// init before task created
 void post_init();

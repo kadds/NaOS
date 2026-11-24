@@ -6,14 +6,21 @@
 extern volatile char base_ap_phy_addr[];
 extern volatile char base_tmp_page_entries[];
 
-extern volatile char base_virtual_addr[];
+extern volatile char direct_map_base[];
+extern volatile char kernel_image_base[];
 extern volatile char base_phy_addr[];
+extern volatile char __kernel_image_start[];
+extern volatile char __kernel_image_end[];
+extern volatile char __kernel_image_lma_start[];
+extern volatile char __kernel_image_lma_end[];
 
 extern volatile char _start_of_kernel_data[];
 extern volatile char _end_kernel_data[];
 
 extern volatile char _bss_start[];
 extern volatile char _bss_end[];
+extern volatile char __kernel_bss_vma_start[];
+extern volatile char __kernel_bss_vma_end[];
 
 extern volatile char _bss_unpaged_start[];
 extern volatile char _bss_unpaged_end[];

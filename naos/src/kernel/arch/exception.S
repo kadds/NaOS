@@ -42,8 +42,7 @@ call_code:
 return_code:
 	testb $3, 0xa8(%rsp)
 	je need_preempt
-    movabs $userland_return, %rdx
-	callq *%rdx
+    callq userland_return
 	jmp endjmp
  need_preempt:
 	# Do not preempt on the way out of an exception that interrupted an
@@ -52,8 +51,7 @@ return_code:
 	# preemptible return.
 	testb $2, 0xb1(%rsp)
 	je endjmp
-	movabs $kernel_return, %rdx
-	callq *%rdx
+	callq kernel_return
 endjmp:
     popq %r15	
 	popq %r14	
@@ -137,19 +135,19 @@ _nmi_wrapper:
     movq %rax, %es
 
     cld
+    callq naos_nmi_context_enter
     movq %rsp, %rdi
 	movq 0x80(%rsp), %rdx
     callq *%rdx
 
 	testb $3, 0xa8(%rsp)
 	je need_preempt2
-    movabs $schedule, %rdx
-	callq *%rdx
+    callq schedule
 	jmp endjmp2
  need_preempt2:
-	movabs $yield_preempt_schedule, %rdx
-	callq *%rdx
+	callq yield_preempt_schedule
 endjmp2:
+	callq naos_nmi_context_leave
 
 	popq %r15	
 	popq %r14	

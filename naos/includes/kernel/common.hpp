@@ -15,6 +15,9 @@
 
 #if defined __GNUC__ || defined __clang__
 #define ExportC extern "C"
+#define NAOS_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define NAOS_ALWAYS_INLINE inline
 #endif
 
 #define NoReturn [[noreturn]]
@@ -52,39 +55,42 @@ typedef u64 flag_t;
 class phy_addr_t
 {
   public:
-    phy_addr_t() {}
-    phy_addr_t(std::nullptr_t)
+    NAOS_ALWAYS_INLINE phy_addr_t() {}
+    NAOS_ALWAYS_INLINE phy_addr_t(std::nullptr_t)
         : ptr(nullptr)
     {
     }
-    template <typename T> static phy_addr_t from(T v) { return phy_addr_t(reinterpret_cast<void *>(v)); }
-    byte *operator()() const { return ptr; }
-    phy_addr_t operator+(ptrdiff_t val) const { return ptr + val; }
-    phy_addr_t operator-(ptrdiff_t val) const { return ptr - val; }
-    phy_addr_t &operator+=(ptrdiff_t val)
+    template <typename T> static NAOS_ALWAYS_INLINE phy_addr_t from(T v)
+    {
+        return phy_addr_t(reinterpret_cast<void *>(v));
+    }
+    NAOS_ALWAYS_INLINE byte *operator()() const { return ptr; }
+    NAOS_ALWAYS_INLINE phy_addr_t operator+(ptrdiff_t val) const { return ptr + val; }
+    NAOS_ALWAYS_INLINE phy_addr_t operator-(ptrdiff_t val) const { return ptr - val; }
+    NAOS_ALWAYS_INLINE phy_addr_t &operator+=(ptrdiff_t val)
     {
         ptr += val;
         return *this;
     }
-    phy_addr_t &operator-=(ptrdiff_t val)
+    NAOS_ALWAYS_INLINE phy_addr_t &operator-=(ptrdiff_t val)
     {
         ptr -= val;
         return *this;
     }
 
-    ptrdiff_t operator-(phy_addr_t rhs) const { return ptr - rhs.ptr; }
+    NAOS_ALWAYS_INLINE ptrdiff_t operator-(phy_addr_t rhs) const { return ptr - rhs.ptr; }
 
-    bool operator>(phy_addr_t rhs) const { return ptr > rhs.ptr; }
-    bool operator<(phy_addr_t rhs) const { return ptr < rhs.ptr; }
-    bool operator>=(phy_addr_t rhs) const { return ptr >= rhs.ptr; }
-    bool operator<=(phy_addr_t rhs) const { return ptr <= rhs.ptr; }
-    bool operator==(phy_addr_t rhs) const { return ptr == rhs.ptr; }
-    bool operator!=(phy_addr_t rhs) const { return ptr != rhs.ptr; }
+    NAOS_ALWAYS_INLINE bool operator>(phy_addr_t rhs) const { return ptr > rhs.ptr; }
+    NAOS_ALWAYS_INLINE bool operator<(phy_addr_t rhs) const { return ptr < rhs.ptr; }
+    NAOS_ALWAYS_INLINE bool operator>=(phy_addr_t rhs) const { return ptr >= rhs.ptr; }
+    NAOS_ALWAYS_INLINE bool operator<=(phy_addr_t rhs) const { return ptr <= rhs.ptr; }
+    NAOS_ALWAYS_INLINE bool operator==(phy_addr_t rhs) const { return ptr == rhs.ptr; }
+    NAOS_ALWAYS_INLINE bool operator!=(phy_addr_t rhs) const { return ptr != rhs.ptr; }
 
-    byte *get() const { return ptr; }
+    NAOS_ALWAYS_INLINE byte *get() const { return ptr; }
 
   private:
-    phy_addr_t(void *ptr)
+    NAOS_ALWAYS_INLINE phy_addr_t(void *ptr)
         : ptr(reinterpret_cast<byte *>(ptr))
     {
     }

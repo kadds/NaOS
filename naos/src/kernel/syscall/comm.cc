@@ -34,30 +34,71 @@ void log(const char *message)
         log::detail::emit_user_message(process_name, __FILE__, __LINE__, true, value, length);
     };
 
+    constexpr u64 max_log_bytes = 4096;
+    constexpr u64 output_chunk_bytes = 127;
     char buffer[128];
+    const u64 user_begin = reinterpret_cast<u64>(message);
+    u64 user_offset = 0;
+    u64 buffered = 0;
     bool ends_with_newline = false;
-    for (u64 index = 0; index < 4096; index++)
+    bool terminated = false;
+    bool invalid = false;
+    while (user_offset < max_log_bytes)
     {
-        char value = 0;
-        if (naos::usercopy::copy_from(&value, reinterpret_cast<u64>(message) + index, sizeof(value)) != NA_STATUS_OK)
+        const u64 source = user_begin + user_offset;
+        // Keep each safe copy within one user page so a bad next page does not
+        // discard the already-copied prefix; KASAN checks the kernel buffer
+        // once per chunk instead of once per character.
+        const u64 page_remaining = memory::page_size - (source & (memory::page_size - 1));
+        u64 chunk_size = output_chunk_bytes - buffered;
+        if (chunk_size > page_remaining)
+            chunk_size = page_remaining;
+        if (chunk_size > max_log_bytes - user_offset)
+            chunk_size = max_log_bytes - user_offset;
+
+        if (naos::usercopy::copy_from(buffer + buffered, source, chunk_size) != NA_STATUS_OK)
         {
             static constexpr char invalid_log[] = "<invalid user log>";
             emit(invalid_log, sizeof(invalid_log) - 1);
+            invalid = true;
             break;
         }
-        buffer[index % (sizeof(buffer) - 1)] = value;
-        if (value == '\0')
+
+        u64 scanned = 0;
+        for (; scanned < chunk_size; ++scanned)
         {
-            buffer[index % (sizeof(buffer) - 1)] = '\0';
-            emit(buffer, index % (sizeof(buffer) - 1));
+            if (buffer[buffered + scanned] == '\0')
+            {
+                buffered += scanned;
+                if (buffered != 0)
+                {
+                    ends_with_newline = buffer[buffered - 1] == '\n';
+                    buffer[buffered] = '\0';
+                    emit(buffer, buffered);
+                }
+                terminated = true;
+                break;
+            }
+        }
+
+        if (terminated)
             break;
-        }
-        ends_with_newline = value == '\n';
-        if (index % (sizeof(buffer) - 1) == sizeof(buffer) - 2)
+
+        ends_with_newline = buffer[buffered + chunk_size - 1] == '\n';
+        buffered += chunk_size;
+        user_offset += chunk_size;
+        if (buffered == output_chunk_bytes)
         {
-            buffer[sizeof(buffer) - 1] = '\0';
-            emit(buffer, sizeof(buffer) - 1);
+            buffer[buffered] = '\0';
+            emit(buffer, buffered);
+            buffered = 0;
         }
+    }
+
+    if (!terminated && !invalid && buffered != 0)
+    {
+        buffer[buffered] = '\0';
+        emit(buffer, buffered);
     }
     if (!ends_with_newline)
     {

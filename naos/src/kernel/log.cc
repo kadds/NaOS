@@ -1,15 +1,18 @@
 #include "kernel/log.hpp"
-#include "kernel/irq.hpp"
 #include "freelibcxx/string.hpp"
 #include "kernel/arch/com.hpp"
 #include "kernel/arch/cpu.hpp"
-#include "kernel/arch/io.hpp"
+#include "kernel/arch/idt.hpp"
 #include "kernel/arch/klib.hpp"
 #include "kernel/cmdline.hpp"
 #include "kernel/cpu.hpp"
+#include "kernel/irq.hpp"
+#include "kernel/log_early.hpp"
 #include "kernel/log_format.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/scheduler.hpp"
+#include "kernel/smp.hpp"
 #include "kernel/task.hpp"
 #include "kernel/terminal.hpp"
 #include "kernel/timer.hpp"
@@ -21,16 +24,8 @@ KLOG_MODULE(kernel);
 
 namespace
 {
-constexpr u64 early_storage_size = 8 * 1024;
 constexpr u64 runtime_storage_size = 1024 * 1024;
 constexpr u64 max_rendered_record = 768;
-
-enum class logger_state : u8
-{
-    early,
-    runtime,
-    panic,
-};
 
 enum class sink_id : u8
 {
@@ -61,17 +56,14 @@ struct worker_state
 };
 
 constexpr u64 record_size = sizeof(record);
-constexpr u64 early_slot_count = early_storage_size / record_size > 0 ? early_storage_size / record_size : 1;
 constexpr u64 runtime_slot_count = runtime_storage_size / record_size > 0 ? runtime_storage_size / record_size : 1;
 constexpr u64 max_cpu_count = arch::cpu::max_cpu_support;
 
-record early_ring[early_slot_count]{};
 record runtime_ring[runtime_slot_count]{};
 configuration current_configuration{};
 filter_entry filters[static_cast<u8>(module::test) + 1]{};
 worker_state workers[static_cast<u8>(sink_id::count)]{};
 char emergency_buffers[arch::cpu::max_cpu_support][max_rendered_record]{};
-char early_console_buffers[max_cpu_count][max_rendered_record + 128]{};
 char nmi_buffers[max_cpu_count][max_rendered_record]{};
 std::atomic<u16> nmi_buffer_lengths[max_cpu_count]{};
 std::atomic<u64> nmi_dropped{0};
@@ -82,19 +74,15 @@ std::atomic<u64> committed_sequence{0};
 std::atomic<u64> emergency_sequence{0};
 std::atomic_bool panic_active{false};
 std::atomic_bool workers_started{false};
-std::atomic<logger_state> state{logger_state::early};
+static_assert(std::atomic_bool::is_always_lock_free);
 u64 next_sequence = 1;
-u64 early_head = 0;
-u64 early_count = 0;
 u64 runtime_head = 0;
 u64 runtime_count = 0;
 u64 runtime_slots = 1;
-u64 early_slots = early_slot_count;
 std::atomic<u64> total_dropped{0};
 u64 invalid_configuration = 0;
 bool serial_ready = false;
 arch::device::com::serial serial_device;
-u64 early_tsc_origin = 0;
 
 char *emergency_buffer()
 {
@@ -105,8 +93,6 @@ char *emergency_buffer()
         cpu_id = 0;
     return emergency_buffers[cpu_id];
 }
-
-u64 early_tsc_timestamp() noexcept { return read_tsc_ordered() - early_tsc_origin; }
 
 u32 current_cpu_id()
 {
@@ -240,7 +226,7 @@ void parse_filters(const char *value, u64 length)
         u64 separator = entry_start;
         while (separator < entry_end && value[separator] != '=')
             separator++;
-        module source{};
+        auto source = module{};
         level minimum{};
         u64 level_start = separator + 1;
         if (separator == entry_end || !parse_module_value(value + entry_start, separator - entry_start, source) ||
@@ -371,14 +357,6 @@ void load_configuration()
 
 bool level_at_least(level value, level minimum) { return static_cast<u8>(value) >= static_cast<u8>(minimum); }
 
-record *active_ring() { return state == logger_state::early ? early_ring : runtime_ring; }
-
-u64 active_slots() { return state == logger_state::early ? early_slots : runtime_slots; }
-
-u64 &active_head() { return state == logger_state::early ? early_head : runtime_head; }
-
-u64 &active_count() { return state == logger_state::early ? early_count : runtime_count; }
-
 void copy_text(char *destination, u64 capacity, const char *source, u64 length, bool &truncated)
 {
     const u64 copied = length < capacity ? length : capacity;
@@ -391,7 +369,7 @@ void copy_text(char *destination, u64 capacity, const char *source, u64 length, 
 void build_record(record &result, level severity, module source, const char *file, u32 line, bool raw,
                   const char *message, u64 length)
 {
-    result = {};
+    memset(&result, 0, sizeof(result));
     result.header.level = static_cast<u8>(severity);
     result.header.module = static_cast<u8>(source);
     result.header.line = line;
@@ -427,13 +405,13 @@ void build_record(record &result, level severity, module source, const char *fil
             // ordering information for the early log instead of discarding
             // the timestamp entirely. These values are raw TSC ticks and
             // must not be interpreted as the runtime clock's microseconds.
-            result.header.timestamp = early_tsc_timestamp();
+            result.header.timestamp = early::timestamp();
             result.header.flags |= early_record;
         }
     }
     else
     {
-        result.header.timestamp = early_tsc_timestamp();
+        result.header.timestamp = early::timestamp();
         result.header.flags |= early_record | unknown_context;
     }
 
@@ -472,7 +450,7 @@ void build_user_record(record &result, const char *process_name, const char *fil
 
 void build_nmi_record(record &result, module source, const char *file, u32 line, const char *message, u64 length)
 {
-    result = {};
+    memset(&result, 0, sizeof(result));
     result.header.level = static_cast<u8>(level::debug);
     result.header.module = static_cast<u8>(source);
     result.header.line = line;
@@ -510,13 +488,11 @@ void append_integer(freelibcxx::format_detail::writer &output, u64 value, size_t
 
 u64 oldest_sequence_locked()
 {
-    record *ring = active_ring();
-    const u64 slots = active_slots();
     u64 oldest = 0;
-    for (u64 index = 0; index < slots; index++)
+    for (u64 index = 0; index < runtime_slots; index++)
     {
-        if (ring[index].header.sequence != 0 && (oldest == 0 || ring[index].header.sequence < oldest))
-            oldest = ring[index].header.sequence;
+        if (runtime_ring[index].header.sequence != 0 && (oldest == 0 || runtime_ring[index].header.sequence < oldest))
+            oldest = runtime_ring[index].header.sequence;
     }
     return oldest;
 }
@@ -524,22 +500,18 @@ u64 oldest_sequence_locked()
 void commit_record_locked(record &result)
 {
     const u64 sequence = next_sequence++;
-    record *ring = active_ring();
-    const u64 slots = active_slots();
-    u64 &head = active_head();
-    u64 &count = active_count();
-    if (count == slots)
+    if (runtime_count == runtime_slots)
         total_dropped.fetch_add(1, std::memory_order_relaxed);
     // Publish the sequence only after the complete slot has been copied. The
     // panic snapshot may read slots without taking core_lock.
-    __atomic_store_n(&ring[head].header.sequence, u64{0}, __ATOMIC_RELAXED);
+    __atomic_store_n(&runtime_ring[runtime_head].header.sequence, u64{0}, __ATOMIC_RELAXED);
     result.header.sequence = 0;
-    ring[head] = result;
-    __atomic_store_n(&ring[head].header.sequence, sequence, __ATOMIC_RELEASE);
+    runtime_ring[runtime_head] = result;
+    __atomic_store_n(&runtime_ring[runtime_head].header.sequence, sequence, __ATOMIC_RELEASE);
     result.header.sequence = sequence;
-    head = (head + 1) % slots;
-    if (count < slots)
-        count++;
+    runtime_head = (runtime_head + 1) % runtime_slots;
+    if (runtime_count < runtime_slots)
+        runtime_count++;
     committed_sequence.store(sequence, std::memory_order_release);
 }
 
@@ -550,34 +522,30 @@ void commit_record(record &result)
     core_lock.unlock();
 }
 
-void write_debugcon(const char *data, u64 length)
+NAOS_KASAN_NOSAN __attribute__((noinline)) void emergency_write(const char *data, u64 length)
 {
-    for (u64 index = 0; index < length; index++)
-        io_out8(0xe9, static_cast<u8>(data[index]));
-}
-
-void emergency_write(const char *data, u64 length)
-{
-    if (!emergency_lock.try_lock())
+    if (!early::runtime_started())
     {
-        write_debugcon(data, length);
+        early::write_serial(data, length);
         return;
     }
 
-    bool serial_failed = false;
+    if (!emergency_lock.try_lock())
+    {
+        if (current_configuration.emergency_serial && serial_ready)
+            for (u64 index = 0; index < length; ++index)
+                (void)serial_device.try_write(static_cast<byte>(data[index]), 1000);
+        return;
+    }
+
     if (current_configuration.emergency_serial && serial_ready)
     {
         for (u64 index = 0; index < length; index++)
         {
             if (!serial_device.try_write(static_cast<byte>(data[index]), 1000))
-            {
-                serial_failed = true;
                 break;
-            }
         }
     }
-    if (!current_configuration.emergency_serial || !serial_ready || serial_failed)
-        write_debugcon(data, length);
     emergency_lock.unlock();
 }
 
@@ -597,6 +565,8 @@ void emergency_write_panic(const char *data, u64 length)
 
 void console_write_panic(const char *data, u64 length)
 {
+    if (!early::runtime_started())
+        return;
     if (term::early_terminal == nullptr)
         return;
 
@@ -884,14 +854,12 @@ next_result next_for_worker(sink_id sink, u64 &cursor, record &item, u64 &gap_fi
             return next_result::gap;
         }
 
-        record *ring = active_ring();
-        const u64 slots = active_slots();
         bool found = false;
-        for (u64 index = 0; index < slots; index++)
+        for (u64 index = 0; index < runtime_slots; index++)
         {
-            if (ring[index].header.sequence == cursor)
+            if (runtime_ring[index].header.sequence == cursor)
             {
-                item = ring[index];
+                item = runtime_ring[index];
                 cursor++;
                 found = true;
                 break;
@@ -1037,7 +1005,7 @@ const char *module_name(module value)
     return index <= static_cast<u8>(module::test) ? module_names[index] : "unknown";
 }
 
-bool enabled(level value, module source)
+bool enabled_runtime(level value, module source)
 {
     if (value == level::panic)
         return true;
@@ -1048,30 +1016,9 @@ bool enabled(level value, module source)
 
 const configuration &config() { return current_configuration; }
 
-void early_init()
-{
-    early_tsc_origin = read_tsc_ordered();
-    load_configuration();
-    char *value = nullptr;
-    u64 length = 0;
-    u64 configured_early_size = early_storage_size;
-    if (read_early("kernel_log_early_buffer_size", value, length) &&
-        !parse_size_value(value, length, 1024, early_storage_size, configured_early_size))
-        configured_early_size = early_storage_size;
-    early_slots = configured_early_size / record_size;
-    if (early_slots == 0)
-        early_slots = 1;
-
-    const bool legacy_serial = cmdline::early_get_bool("kernel_log_serial", false);
-    if (current_configuration.emergency_serial || current_configuration.serial.enabled || legacy_serial)
-    {
-        serial_device.init(arch::device::com::get_control_port(0));
-        serial_ready = true;
-    }
-}
-
 void init()
 {
+    load_configuration();
     u64 configured_size = 32 * 1024;
     char *value = nullptr;
     u64 length = 0;
@@ -1086,20 +1033,24 @@ void init()
 
     core_lock.lock();
     for (auto &slot : runtime_ring)
-        slot = {};
+        memset(&slot, 0, sizeof(slot));
     runtime_head = 0;
     runtime_count = 0;
-    const u64 first = early_count == early_slots ? early_head : 0;
-    for (u64 index = 0; index < early_count; index++)
+    runtime_count = early::copy_records(runtime_ring, runtime_slots);
+    runtime_head = runtime_count % runtime_slots;
+    if (runtime_count != 0)
     {
-        const u64 early_index = (first + index) % early_slots;
-        runtime_ring[runtime_head] = early_ring[early_index];
-        runtime_head = (runtime_head + 1) % runtime_slots;
-        if (runtime_count < runtime_slots)
-            runtime_count++;
+        next_sequence = runtime_ring[runtime_count - 1].header.sequence + 1;
+        committed_sequence.store(next_sequence - 1, std::memory_order_release);
     }
-    state = logger_state::runtime;
     core_lock.unlock();
+
+    if (current_configuration.emergency_serial || current_configuration.serial.enabled)
+    {
+        serial_device.init(arch::device::com::get_control_port(0));
+        serial_ready = true;
+    }
+    early::mark_runtime_started();
 
     if (invalid_configuration != 0)
         record_configuration_warning("using defaults for malformed entries");
@@ -1141,8 +1092,8 @@ void flush_sinks()
     }
 }
 
-void detail::emit_message(level severity, module source, const char *file, u32 line, bool raw, const char *message,
-                          u64 length)
+void detail::emit_runtime_message(level severity, module source, const char *file, u32 line, bool raw,
+                                  const char *message, u64 length)
 {
     if (raw && raw_message_is_blank(message, length))
         return;
@@ -1165,27 +1116,14 @@ void detail::emit_message(level severity, module source, const char *file, u32 l
 
     build_record(item, severity, source, file, line, raw, message, length);
     commit_record(item);
-    if (item.header.flags & early_record)
-    {
-        char *buffer = emergency_buffer();
-        const u64 rendered = render_record(item, buffer, max_rendered_record);
-        emergency_write(buffer, rendered);
-        if (current_configuration.console.enabled)
-        {
-            char *console_buffer = early_console_buffers[current_cpu_id()];
-            const u64 console_rendered =
-                render_record(item, console_buffer, max_rendered_record + 128, current_configuration.console.color);
-            term::write_to_klog(freelibcxx::const_string_view(console_buffer, console_rendered));
-        }
-    }
     // Waking log workers runs the scheduler and list code; never do that from
     // an interrupt-disabled or exception/IRQ context (page fault, IRQ).
     if (arch::idt::interrupts_enabled() && !arch::cpu::in_exception_depth() && !::irq::in_irq_context())
         wake_workers();
 }
 
-void detail::emit_user_message(const char *process_name, const char *file, u32 line, bool raw, const char *message,
-                               u64 length)
+void detail::emit_runtime_user_message(const char *process_name, const char *file, u32 line, bool raw,
+                                       const char *message, u64 length)
 {
     if (raw && raw_message_is_blank(message, length))
         return;
@@ -1208,19 +1146,6 @@ void detail::emit_user_message(const char *process_name, const char *file, u32 l
 
     build_user_record(item, process_name, file, line, raw, message, length);
     commit_record(item);
-    if (item.header.flags & early_record)
-    {
-        char *buffer = emergency_buffer();
-        const u64 rendered = render_record(item, buffer, max_rendered_record);
-        emergency_write(buffer, rendered);
-        if (current_configuration.console.enabled)
-        {
-            char *console_buffer = early_console_buffers[current_cpu_id()];
-            const u64 console_rendered =
-                render_record(item, console_buffer, max_rendered_record + 128, current_configuration.console.color);
-            term::write_to_klog(freelibcxx::const_string_view(console_buffer, console_rendered));
-        }
-    }
     // Waking log workers runs the scheduler and list code; never do that from
     // an interrupt-disabled or exception/IRQ context (page fault, IRQ).
     if (arch::idt::interrupts_enabled() && !arch::cpu::in_exception_depth() && !::irq::in_irq_context())
@@ -1235,7 +1160,6 @@ void detail::emit_nmi_message(module source, const char *file, u32 line, const c
     {
         commit_record_locked(item);
         core_lock.unlock();
-        wake_workers();
         return;
     }
 
@@ -1250,6 +1174,68 @@ void detail::emit_nmi_message(module source, const char *file, u32 line, const c
     emergency_write(buffer, output.written);
 }
 
+namespace detail
+{
+NAOS_KASAN_NOSAN __attribute__((noinline)) void begin_kasan_panic();
+
+namespace
+{
+NoReturn NAOS_KASAN_NOSAN __attribute__((noinline)) void finish_kasan_panic(char *buffer, u64 length)
+{
+    const u64 message_length = length < max_rendered_record - 1 ? length : max_rendered_record - 1;
+    buffer[message_length] = '\n';
+    write_panic(buffer, message_length + 1);
+    // Let the panic console take its locks before freezing sibling CPUs.
+    SMP::panic_stop_other_cpus();
+    for (;;)
+        cpu_pause();
+}
+
+struct static_kasan_message
+{
+    const char *message;
+    u64 length;
+};
+
+NAOS_KASAN_NOSAN u64 format_static_kasan_message(char *buffer, u64 capacity, const void *context) noexcept
+{
+    const auto &message = *static_cast<const static_kasan_message *>(context);
+    const u64 length = message.length < capacity ? message.length : capacity;
+    for (u64 index = 0; index < length; ++index)
+        buffer[index] = message.message[index];
+    return length;
+}
+} // namespace
+
+NAOS_KASAN_NOSAN __attribute__((noinline)) void begin_kasan_panic()
+{
+    arch::idt::disable();
+    if (panic_active.exchange(true, std::memory_order_acq_rel))
+    {
+        static constexpr char reentered[] = "[KASAN] nested fatal report\n";
+        emergency_write(reentered, sizeof(reentered) - 1);
+        SMP::panic_stop_other_cpus();
+        for (;;)
+            cpu_pause();
+    }
+}
+
+NoReturn NAOS_KASAN_NOSAN __attribute__((noinline)) void kasan_panic(kasan_panic_formatter formatter,
+                                                                     const void *context)
+{
+    begin_kasan_panic();
+    char *const buffer = emergency_buffer();
+    const u64 length = formatter(buffer, max_rendered_record - 1, context);
+    finish_kasan_panic(buffer, length);
+}
+
+NoReturn NAOS_KASAN_NOSAN __attribute__((noinline)) void kasan_panic(const char *message, u64 length)
+{
+    const static_kasan_message context{message, length};
+    kasan_panic(format_static_kasan_message, &context);
+}
+} // namespace detail
+
 void detail::emit_panic_message(module source, const char *file, u32 line, bool raw, const char *message, u64 length,
                                 const regs_t *regs)
 {
@@ -1261,7 +1247,6 @@ void detail::emit_panic_message(module source, const char *file, u32 line, bool 
         return;
     }
 
-    state.store(logger_state::panic, std::memory_order_release);
     emergency_sequence.store(committed_sequence.load(std::memory_order_acquire), std::memory_order_relaxed);
 
     record item{};
@@ -1358,6 +1343,7 @@ void keep_panic(const regs_t *regs)
     print_stack(regs, 30);
     static constexpr char message[] = "[panic] kernel halted; connect GDB to inspect the saved state\n";
     write_panic(message, sizeof(message) - 1);
+    SMP::panic_stop_other_cpus();
     for (;;)
         cpu_pause();
 }

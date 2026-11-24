@@ -11,6 +11,7 @@
 #include "kernel/input_event_source.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/lock.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/vm.hpp"
@@ -689,7 +690,7 @@ void release_framebuffer_user_writer() { set_framebuffer_user_writer(false); }
 
 bool framebuffer_user_enabled() { return framebuffer_user_enabled_state.load(std::memory_order_acquire); }
 
-void early_init(kernel_start_args *args)
+NAOS_KASAN_NOSAN void early_init(kernel_start_args *args)
 {
     fb::framebuffer_t fb{
         reinterpret_cast<void *>(args->fb_addr),
@@ -701,7 +702,7 @@ void early_init(kernel_start_args *args)
     };
     early_terminal = arch::device::vga::early_init(fb);
 }
-void reset_early_paging()
+NAOS_KASAN_NOSAN void reset_early_paging()
 {
     if (cmdline::get_bool("debug_early", false))
     {
@@ -771,8 +772,6 @@ void write_to(freelibcxx::const_string_view sv, int index)
     else
     {
         early_terminal->push_string(sv);
-        if (manager == nullptr && !framebuffer_user_writer.load(std::memory_order_acquire))
-            early_terminal->flush_dirty();
     }
 }
 

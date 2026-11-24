@@ -151,7 +151,7 @@ struct signal_mask_t
     /// \param mask set or clear signal mask
     void block(signal_num_t start, signal_num_t count, bool mask)
     {
-        kassert((u16)start + count > max_signal_count, "mask signal number out of range.");
+        kassert(static_cast<u64>(start) + count <= max_signal_count, "mask signal number out of range.");
         if (mask)
             block_bitmap().set_all(start, count);
         else
@@ -160,7 +160,7 @@ struct signal_mask_t
 
     void ignore(signal_num_t start, signal_num_t count, bool mask)
     {
-        kassert((u16)start + count > max_signal_count, "mask signal number out of range.");
+        kassert(static_cast<u64>(start) + count <= max_signal_count, "mask signal number out of range.");
         if (mask)
             ignore_bitmap().set_all(start, count);
         else
@@ -169,7 +169,7 @@ struct signal_mask_t
 
     void valid(signal_num_t start, signal_num_t count, bool mask)
     {
-        kassert((u16)start + count > max_signal_count, "mask signal number out of range.");
+        kassert(static_cast<u64>(start) + count <= max_signal_count, "mask signal number out of range.");
         if (mask)
             def_bitmap().set_all(start, count);
         else

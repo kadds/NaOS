@@ -9,6 +9,7 @@
 #include "kernel/irq/ipi_drain.hpp"
 #include "kernel/lock.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/types.hpp"
 #include "kernel/ucontext.hpp"
@@ -29,6 +30,26 @@ constexpr u32 max_msi_drain_polls = 1'000'000;
 constexpr u32 cache_line_size = 64;
 std::atomic<u64> requested_tlb_flush_generation{0};
 std::atomic<u64> acknowledged_tlb_flush_generation[arch::cpu::max_cpu_support]{};
+std::atomic_bool panic_stop_ready{false};
+std::atomic_bool panic_stop_requested_flag{false};
+static_assert(std::atomic_bool::is_always_lock_free);
+
+struct alignas(cache_line_size) panic_stop_snapshot
+{
+    std::atomic<u64> valid{0};
+    std::atomic<u64> cpu_id{0};
+    std::atomic<u64> vector{0};
+    std::atomic<u64> error_code{0};
+    std::atomic<u64> rip{0};
+    std::atomic<u64> cs{0};
+    std::atomic<u64> rflags{0};
+    std::atomic<u64> rsp{0};
+};
+
+static_assert(sizeof(panic_stop_snapshot) == cache_line_size);
+static_assert(std::atomic<u64>::is_always_lock_free);
+
+panic_stop_snapshot panic_stop_snapshots[arch::cpu::max_cpu_support]{};
 
 /// Keep each target CPU's drain state on its own cache line. Different route
 /// teardowns may drain different CPUs concurrently, so packed per-CPU arrays
@@ -58,6 +79,28 @@ void drain_call_cpu_queue(u64) noexcept
     if (budget_exhausted)
         irq::raise_soft_irq(irq::soft_vector::high_task);
 }
+
+NoReturn NAOS_KASAN_NOSAN __attribute__((noinline)) void stop_cpu_for_fatal_ipi(const regs_t *regs) noexcept
+{
+    arch::idt::disable();
+    const u32 id = arch::cpu::current_kasan_id();
+    if (id < arch::cpu::max_cpu_support && regs != nullptr)
+    {
+        auto &snapshot = panic_stop_snapshots[id];
+        snapshot.valid.store(0, std::memory_order_relaxed);
+        snapshot.cpu_id.store(id, std::memory_order_relaxed);
+        snapshot.vector.store(regs->vector, std::memory_order_relaxed);
+        snapshot.error_code.store(regs->error_code, std::memory_order_relaxed);
+        snapshot.rip.store(regs->rip, std::memory_order_relaxed);
+        snapshot.cs.store(regs->cs, std::memory_order_relaxed);
+        snapshot.rflags.store(regs->rflags, std::memory_order_relaxed);
+        snapshot.rsp.store((regs->cs & 3) == 3 ? regs->rsp : 0, std::memory_order_relaxed);
+        snapshot.valid.store(1, std::memory_order_release);
+    }
+    arch::APIC::local_EOI(static_cast<u8>(regs == nullptr ? 0 : regs->vector));
+    for (;;)
+        cpu_pause();
+}
 } // namespace
 
 irq::request_result flush_tlb_irq(const irq::interrupt_info *, u64) noexcept
@@ -68,8 +111,11 @@ irq::request_result flush_tlb_irq(const irq::interrupt_info *, u64) noexcept
     return irq::request_result::ok;
 }
 
-irq::request_result ipi_call(const irq::interrupt_info *, u64) noexcept
+NAOS_KASAN_NOSAN __attribute__((noinline)) irq::request_result ipi_call(const irq::interrupt_info *info, u64) noexcept
 {
+    if (panic_stop_requested_flag.load(std::memory_order_acquire))
+        stop_cpu_for_fatal_ipi(info == nullptr ? nullptr : static_cast<const regs_t *>(info->regs));
+
     // IPI_call is vector 250, above the timer priority class. Keep this hard
     // handler constant-time so a busy cross-CPU queue cannot starve local
     // timer delivery; bounded queue work runs through high_task after EOI.
@@ -84,6 +130,17 @@ void init()
         KLOG_INFO("SMP init");
     }
     arch::SMP::init();
+    if (!cpu::current().is_bsp())
+    {
+        while (!panic_stop_ready.load(std::memory_order_acquire))
+        {
+            if (panic_stop_requested_flag.load(std::memory_order_acquire))
+                for (;;)
+                    cpu_pause();
+            cpu_pause();
+        }
+    }
+
     if (cpu::current().is_bsp())
     {
         tlb_registration = memory::New<irq::registration>(memory::KernelCommonAllocatorV);
@@ -93,7 +150,27 @@ void init()
         call_soft_registration = memory::New<irq::registration>(memory::KernelCommonAllocatorV);
         *call_soft_registration =
             irq::register_soft_handler(irq::soft_vector::high_task, irq::soft_handler::bind<&drain_call_cpu_queue>());
+        panic_stop_ready.store(true, std::memory_order_release);
+        if (panic_stop_requested_flag.load(std::memory_order_acquire))
+        {
+            arch::APIC::local_post_IPI_all_notself(irq::hard_vector::IPI_call);
+            for (;;)
+                cpu_pause();
+        }
     }
+}
+
+NAOS_KASAN_NOSAN __attribute__((noinline)) void panic_stop_other_cpus() noexcept
+{
+    panic_stop_requested_flag.store(true, std::memory_order_release);
+    if (!panic_stop_ready.load(std::memory_order_acquire))
+        return;
+    arch::APIC::local_post_IPI_all_notself(irq::hard_vector::IPI_call);
+}
+
+NAOS_KASAN_NOSAN bool panic_stop_requested() noexcept
+{
+    return panic_stop_requested_flag.load(std::memory_order_acquire);
 }
 
 void flush_all_tlb()

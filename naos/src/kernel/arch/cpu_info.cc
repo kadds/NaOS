@@ -7,6 +7,7 @@
 #include "kernel/arch/klib.hpp"
 #include "kernel/cmdline.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 
 KLOG_MODULE(arch);
 #define CPUID_VENDOR_AMD "AuthenticAMD"
@@ -41,6 +42,16 @@ u32 max_basic_number;
 u32 max_extend_number;
 bool intel_cpu = false;
 
+bool vendor_matches(const char *expected)
+{
+    for (u32 index = 0; index < sizeof(family_name) - 1; ++index)
+    {
+        if (family_name[index] != expected[index])
+            return false;
+    }
+    return expected[sizeof(family_name) - 1] == '\0';
+}
+
 void trace_debug_info();
 u64 max_basic_cpuid() { return max_basic_number; }
 
@@ -71,7 +82,7 @@ void load_brand_name()
     *((u32 *)brand_name + 11) = d;
 }
 
-void init()
+NAOS_KASAN_NOSAN void init()
 {
     u32 a, b, c, d;
     cpu_id(0, 0, a, b, c, d);
@@ -98,7 +109,7 @@ void init()
             KLOG_PANIC("Unsupported feature {}", (int)feat);
         }
     }
-    intel_cpu = strstr(family_name, CPUID_VENDOR_INTEL) != nullptr;
+    intel_cpu = vendor_matches(CPUID_VENDOR_INTEL);
 }
 
 void trace_debug_info()
@@ -210,6 +221,8 @@ bool has_feature(feature f)
             ret_cpu_feature(0x7, ebx, 18);
         case feature::rdrand:
             ret_cpu_feature(0x1, ecx, 30);
+        case feature::nx:
+            ret_cpu_feature(0x80000001, edx, 20);
         default:
             KLOG_PANIC("Unknown feature");
     }
@@ -408,7 +421,7 @@ void load_cpu_mesh(cpu_mesh &mesh)
             logic_core_id id;
             if (numa_info.has_value())
             {
-                auto &numa = numa_info.value();
+                auto &numa = *numa_info;
                 if (numa.enabled)
                 {
                     // TODO: chip_index should be corrected

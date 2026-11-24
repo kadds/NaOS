@@ -360,6 +360,9 @@ struct thread_t
     // process may have concurrent syscalls touching different user buffers.
     volatile bool usercopy_active = false;
     volatile u64 usercopy_resume = 0;
+    volatile u64 usercopy_instruction = 0;
+    volatile u64 usercopy_user_begin = 0;
+    volatile u64 usercopy_user_end = 0;
 
     void wake_from_sleep(timeclock::microsecond_t) noexcept;
 
@@ -511,7 +514,7 @@ enum : flag_t
 {
     core_dump = 2,
 };
-}
+} // namespace exit_control_flags
 
 void stop_thread(thread_t *thread, flag_t flags);
 void continue_thread(thread_t *thread, flag_t flags);

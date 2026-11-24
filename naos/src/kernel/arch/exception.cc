@@ -5,6 +5,7 @@
 #include "kernel/cpu.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/signal.hpp"
 #include "kernel/task.hpp"
 #include "kernel/ucontext.hpp"
@@ -15,7 +16,9 @@ namespace arch::cpu
 namespace
 {
 u32 exception_depth[64];
-}
+std::atomic<u32> nmi_depth[max_cpu_support]{};
+static_assert(std::atomic<u32>::is_always_lock_free);
+} // namespace
 
 bool in_exception_depth()
 {
@@ -34,6 +37,32 @@ void exception_context_leave()
 {
     if (has_init())
         exception_depth[current().get_id() % 64]--;
+}
+
+bool in_nmi_context()
+{
+    if (!has_init())
+        return false;
+    const u32 id = current().get_id();
+    return id >= max_cpu_support || nmi_depth[id].load(std::memory_order_relaxed) != 0;
+}
+
+void nmi_context_enter()
+{
+    if (!has_init())
+        return;
+    const u32 id = current().get_id();
+    if (id < max_cpu_support)
+        nmi_depth[id].fetch_add(1, std::memory_order_relaxed);
+}
+
+void nmi_context_leave()
+{
+    if (!has_init())
+        return;
+    const u32 id = current().get_id();
+    if (id < max_cpu_support)
+        nmi_depth[id].fetch_sub(1, std::memory_order_relaxed);
 }
 } // namespace arch::cpu
 
@@ -184,6 +213,12 @@ ExportC _ctx_interrupt_ void entry_debug(regs_t *regs) { KLOG_DEBUG("debug trap.
 
 ExportC _ctx_interrupt_ void entry_nmi(regs_t *regs) { KLOG_NMI("nmi interrupt! "); }
 
+// The NMI assembly entry has its own return path instead of __do_exception.
+// Keep allocator-context tracking active across both the C handler and the
+// scheduler work performed before iretq.
+ExportC NAOS_KASAN_NOSAN __attribute__((noinline)) void naos_nmi_context_enter() { arch::cpu::nmi_context_enter(); }
+ExportC NAOS_KASAN_NOSAN __attribute__((noinline)) void naos_nmi_context_leave() { arch::cpu::nmi_context_leave(); }
+
 ExportC _ctx_interrupt_ void entry_int3(regs_t *regs)
 {
     KLOG_DEBUG("int3 trap. ");
@@ -261,9 +296,14 @@ entry_func exceptions[] = {
 ExportC _ctx_interrupt_ void __do_exception(regs_t *regs)
 {
     arch::cpu::exception_context_enter();
+    const bool is_nmi = regs->vector == vector::nmi;
+    if (is_nmi)
+        arch::cpu::nmi_context_enter();
     // call exception handler first
     exceptions[regs->vector](regs);
     dispatch_exception(regs);
+    if (is_nmi)
+        arch::cpu::nmi_context_leave();
     arch::cpu::exception_context_leave();
 }
 

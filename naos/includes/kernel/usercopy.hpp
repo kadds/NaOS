@@ -15,7 +15,7 @@ namespace naos::usercopy
 na_status_t copy_from(void *destination, u64 source, u64 size);
 na_status_t copy_to(u64 destination, const void *source, u64 size);
 
-bool recover_page_fault(regs_t *regs);
+bool recover_page_fault(regs_t *regs, u64 fault_address);
 
 inline bool valid_range(u64 address, u64 size)
 {

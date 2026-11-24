@@ -9,6 +9,7 @@
 #include "kernel/kernel.hpp"
 #include "kernel/lock.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/mm.hpp"
 #include "kernel/mm/new.hpp"
@@ -23,7 +24,7 @@ namespace arch::paging
 namespace
 {
 constexpr u64 deferred_unmap_marker = 1ull << 9;
-}
+} // namespace
 
 static_assert(sizeof(pml4t) == 0x1000 && sizeof(pdpt) == 0x1000 && sizeof(pdt) == 0x1000 && sizeof(pt) == 0x1000,
               "sizeof paging struct is not 4KB.");
@@ -237,145 +238,6 @@ bool split_big_page(pd_entry &entry)
     return true;
 }
 
-Unpaged_Text_Section u64 get_bits_unpaged(u64 addr, u8 start_bit, u8 bit_count)
-{
-    return (addr >> start_bit) & ((1 << (bit_count + 1)) - 1);
-}
-
-Unpaged_Text_Section void set_zero(void *p)
-{
-    u64 *page_entries = (u64 *)p;
-    for (int i = 0; i < 512; i++)
-    {
-        page_entries[i] = 0;
-    }
-}
-
-Unpaged_Data_Section(1) static u64 page_alloc_position;
-
-const u64 tmp_base_flags = flags::present | flags::writable;
-
-Unpaged_Text_Section void fill_stack_page_table(u64 base_virtual_addr, u64 phy_addr)
-{
-    u64 *page_entries = (u64 *)base_tmp_page_entries;
-    u64 pc = memory::kernel_stack_page_count;
-    for (u64 i = 0; i < pc; i++)
-    {
-        u64 pml4e_index = get_bits_unpaged(base_virtual_addr, 39, 8);
-        u64 pdpe_index = get_bits_unpaged(base_virtual_addr, 30, 8);
-        u64 pde_index = get_bits_unpaged(base_virtual_addr, 21, 8);
-        u64 pte_index = get_bits_unpaged(base_virtual_addr, 12, 8);
-
-        u64 *page_pdp_entries = (u64 *)(page_entries[pml4e_index] & 0xF'FFFF'FFFF'F000UL);
-
-        if (page_pdp_entries == 0)
-        {
-            page_alloc_position += 0x1000;
-            page_pdp_entries = (u64 *)page_alloc_position;
-            set_zero(page_pdp_entries);
-            page_entries[pml4e_index] = page_alloc_position | tmp_base_flags;
-        }
-
-        u64 *page_pd_entries = (u64 *)(page_pdp_entries[pdpe_index] & 0xF'FFFF'FFFF'F000UL);
-        if (page_pd_entries == 0)
-        {
-            page_alloc_position += 0x1000;
-            page_pd_entries = (u64 *)page_alloc_position;
-            set_zero(page_pd_entries);
-            page_pdp_entries[pdpe_index] = page_alloc_position | tmp_base_flags;
-        }
-
-        u64 *page_pt_entries = (u64 *)(page_pd_entries[pde_index] & 0xF'FFFF'FFFF'F000UL);
-        if (page_pt_entries == 0)
-        {
-            page_alloc_position += 0x1000;
-            page_pt_entries = (u64 *)page_alloc_position;
-            set_zero(page_pt_entries);
-            page_pd_entries[pde_index] = page_alloc_position | tmp_base_flags;
-        }
-
-        page_pt_entries[pte_index] = phy_addr | tmp_base_flags | flags::big_page;
-
-        base_virtual_addr += memory::page_size;
-        phy_addr += memory::page_size;
-    }
-}
-
-Unpaged_Text_Section void temp_init(bool is_bsp)
-{
-    // map 0x0 -> 4GB
-    // map 0xFFFF800000000000 -> 4GB
-    // also map cpu_stack_bottom_address[0] -> 0x8XFFF-0x90000
-
-    void *temp_pml4_addr = (void *)base_tmp_page_entries;
-    if (is_bsp)
-    {
-        page_alloc_position = reinterpret_cast<u64>(&base_tmp_page_entries);
-        u64 *page_entries = (u64 *)page_alloc_position;
-        set_zero(page_entries);
-        u64 target_phy = tmp_base_flags | flags::big_page;
-
-        page_alloc_position += 0x1000;
-        page_entries[0] = page_alloc_position + 3;
-        page_entries[256] = page_alloc_position + 3;
-        u64 *page_pdp_entries = (u64 *)page_alloc_position;
-        set_zero(page_pdp_entries);
-
-        for (int i = 0; i < 4; i++)
-        {
-            page_alloc_position += 0x1000;
-            page_pdp_entries[i] = page_alloc_position + 3;
-
-            u64 *page_pd_entries = (u64 *)page_alloc_position;
-            for (int k = 0; k < 512; k++)
-            {
-                page_pd_entries[k] = target_phy;
-                target_phy += 0x200000;
-            }
-        }
-
-        __asm__ __volatile__("movq %0, %%cr3	\n\t" : : "r"(temp_pml4_addr) : "memory");
-
-        u64 base = memory::kernel_cpu_stack_bottom_address + memory::page_size;
-        fill_stack_page_table(base, 0x90000 - memory::page_size * memory::kernel_stack_page_count);
-
-        __asm__ __volatile__("movq %0, %%cr3	\n\t" : : "r"(temp_pml4_addr) : "memory");
-    }
-    else
-    {
-        __asm__ __volatile__("movq %0, %%cr3	\n\t" : : "r"(temp_pml4_addr) : "memory");
-        auto phy = arch::SMP::ap_stack_phy;
-        auto base = arch::SMP::ap_stack;
-        fill_stack_page_table((u64)base, (u64)phy);
-        __asm__ __volatile__("movq %0, %%cr3	\n\t" : : "r"(temp_pml4_addr) : "memory");
-    }
-}
-
-void temp_update_uncached(void *virt, u64 pages)
-{
-    u64 base_virtual_addr = (u64)virt;
-    u64 *page_entries = (u64 *)base_tmp_page_entries;
-    for (u64 i = 0; i < pages; i++)
-    {
-        u64 pml4e_index = get_bits_unpaged(base_virtual_addr, 39, 8);
-        u64 pdpe_index = get_bits_unpaged(base_virtual_addr, 30, 8);
-        u64 pde_index = get_bits_unpaged(base_virtual_addr, 21, 8);
-        u64 pte_index = get_bits_unpaged(base_virtual_addr, 12, 8);
-
-        u64 *page_pdp_entries = (u64 *)(page_entries[pml4e_index] & 0xF'FFFF'FFFF'F000UL);
-
-        u64 *page_pd_entries = (u64 *)(page_pdp_entries[pdpe_index] & 0xF'FFFF'FFFF'F000UL);
-
-        u64 *page_pt_entries = (u64 *)(page_pd_entries[pde_index] & 0xF'FFFF'FFFF'F000UL);
-
-        page_pt_entries[pte_index] |= flags::cache_disable | flags::write_through;
-
-        base_virtual_addr += memory::page_size;
-    }
-    void *temp_pml4_addr = (void *)base_tmp_page_entries;
-    __asm__ __volatile__("movq %0, %%cr3	\n\t" : : "r"(temp_pml4_addr) : "memory");
-}
-
 namespace
 {
 bool configure_non_available_physical_aliases_uncacheable(page_table_t &paging, u64 mapped_bytes)
@@ -468,44 +330,11 @@ bool configure_non_available_physical_aliases_uncacheable(page_table_t &paging, 
 
 void flush_caches_for_kernel_mapping_transition() { __asm__ __volatile__("mfence\n\twbinvd\n\tmfence" : : : "memory"); }
 
-void init_ap()
+void initialize_non_available_aliases()
 {
-    auto &kernel_paging = memory::kernel_vm_info->paging();
-    flush_caches_for_kernel_mapping_transition();
-    kernel_paging.load();
-}
-
-void init()
-{
-    auto &kernel_paging = memory::kernel_vm_info->paging();
-    kernel_paging.prepare_kernel_space();
-
-    u64 max_maped_memory = memory::get_max_maped_memory();
-    if (max_maped_memory > memory::max_memory_support)
-        KLOG_PANIC(
-            "Not support such a large memory. Current maximum memory map detected {}. Maximum memory supported {}.",
-            max_maped_memory, memory::max_memory_support);
-    // map all phy address
-    auto virt_start = reinterpret_cast<void *>(memory::minimum_kernel_addr);
-
-    if (cpu_info::has_feature(cpu_info::feature::huge_page_1gb))
-    {
-        max_maped_memory = memory::align_up(max_maped_memory, frame_size::size_1gb);
-        auto pages = max_maped_memory / memory::page_size;
-        kernel_paging.huge_page_map_to(virt_start, pages, phy_addr_t::from(0), arch::paging::flags::writable, 0);
-        KLOG_DEBUG("Paging at 1GB granularity");
-    }
-    else
-    {
-        max_maped_memory = memory::align_up(max_maped_memory, frame_size::size_2mb);
-        auto pages = max_maped_memory / memory::page_size;
-        kernel_paging.big_page_map_to(virt_start, pages, phy_addr_t::from(0), arch::paging::flags::writable, 0);
-        KLOG_DEBUG("Paging at 2MB granularity");
-    }
-    if (!configure_non_available_physical_aliases_uncacheable(kernel_paging, max_maped_memory))
+    const u64 mapped_bytes = memory::align_up(memory::get_max_maped_memory(), frame_size::size_2mb);
+    if (!configure_non_available_physical_aliases_uncacheable(memory::kernel_vm_info->paging(), mapped_bytes))
         KLOG_PANIC("Unable to establish consistent cache types for reserved physical aliases");
-    KLOG_DEBUG("Map address {}-{} -> {}-{}", log::hex(0), log::hex(max_maped_memory), virt_start,
-               log::hex(memory::minimum_kernel_addr + max_maped_memory));
 }
 
 NoReturn void error_map()
@@ -559,7 +388,11 @@ page_table_t::~page_table_t()
     }
 }
 
-void page_table_t::load() { __asm__ __volatile__("movq %0, %%cr3	\n\t" : : "r"(memory::va2pa(base_)()) : "memory"); }
+void page_table_t::load()
+{
+    const u64 physical_base = reinterpret_cast<u64>(base_) - memory::linear_addr_offset;
+    __asm__ __volatile__("movq %0, %%cr3\t\n\t" : : "r"(physical_base) : "memory");
+}
 
 void page_table_t::reload()
 {

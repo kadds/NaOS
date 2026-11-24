@@ -7,7 +7,6 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rfsroot/bin
 
 add_executable(ttyd ${DIR_ALL})
 add_dependencies(ttyd naos_system_idl)
-target_compile_options(ttyd PRIVATE -U_GLIBCXX_ASSERTIONS)
 target_include_directories(ttyd PRIVATE
     ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR}
     ${PROJECT_SOURCE_DIR}/naos/include

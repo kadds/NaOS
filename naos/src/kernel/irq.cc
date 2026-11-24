@@ -8,6 +8,7 @@
 #include "kernel/irq/soft_irq_drain.hpp"
 #include "kernel/irq/vector_pool.hpp"
 #include "kernel/lock.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/list_node_cache.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/tasklet.hpp"
@@ -121,6 +122,12 @@ bool _ctx_interrupt_ do_irq(const regs_t *regs, u64 extra_data)
     inter.regs = (void *)regs;
     inter.at = (void *)regs->rip;
     inter.error_code = regs->error_code;
+#if defined(NAOS_KASAN_SHADOW)
+    // The interrupt entry frame is built by assembly on a reused kernel stack.
+    // Make this C++ handoff record addressable before passing its fields through
+    // the generic delegate layer, which is instrumented independently.
+    (void)memory::kasan::unpoison(&inter, sizeof(inter));
+#endif
     auto &locked_list = irq_info_list[regs->vector].list;
     auto &info = irq_info_list[regs->vector];
     info.counter++;

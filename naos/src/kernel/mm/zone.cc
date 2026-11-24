@@ -1,69 +1,61 @@
 #include "kernel/mm/zone.hpp"
-#include "freelibcxx/buddy.hpp"
 #include "kernel/arch/mm.hpp"
 #include "kernel/clock.hpp"
 #include "kernel/common.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/page.hpp"
 #include "kernel/ucontext.hpp"
+#include "zone_buddy.hpp"
+#include <new>
 
 KLOG_MODULE(mm);
 namespace memory
 {
 
-struct buddy_operator
+using detail::buddy_t;
+
+void zone::initialize_runtime_allocator()
 {
-  public:
-    buddy_operator(page *ptr)
-        : ptr_(ptr)
+    kassert(impl == nullptr, "zone runtime allocator initialized more than once");
+    auto *const allocator = new (impl_ptr_) buddy_t(page_count, detail::buddy_operator(page_array));
+    impl = allocator;
+
+    u64 index = 0;
+    while (index < page_count)
     {
+        while (index < page_count && !page_array[index].has_flags(page::buddy_unavailable))
+            ++index;
+        const u64 first = index;
+        while (index < page_count && page_array[index].has_flags(page::buddy_unavailable))
+            ++index;
+        if (first == index)
+            continue;
+
+        if (!allocator->alloc_at(static_cast<u32>(first), static_cast<u32>(index - first)))
+            KLOG_PANIC("bootstrap page reservation replay failed zone={} first={} pages={}", log::hex(this), first,
+                       index - first);
+        for (u64 reserved = first; reserved < index; ++reserved)
+            page_array[reserved].remove_flags(page::buddy_unavailable);
     }
-    void set(u32 index, u32 prev, u32 next, int order, bool used, bool merged)
-    {
-        ptr_[index].set_buddy_prev(prev);
-        ptr_[index].set_buddy_next(next);
-        ptr_[index].set_buddy_order(order);
-        auto flags = ptr_[index].get_flags();
-        flags &= ~(page::buddy_merged | page::buddy_used);
-        if (used)
-        {
-            flags |= page::buddy_used;
-        }
-        if (merged)
-        {
-            flags |= page::buddy_merged;
-        }
-        ptr_[index].set_flags(flags);
-    }
+}
 
-    void set_next(u32 index, u32 next) { ptr_[index].set_buddy_next(next); }
-    void set_prev(u32 index, u32 prev) { ptr_[index].set_buddy_prev(prev); }
-    void set_order(u32 index, int order) { ptr_[index].set_buddy_order(order); }
-    void set_merged(u32 index) { ptr_[index].add_flags(page::buddy_merged); }
-    void clear_merged(u32 index) { ptr_[index].remove_flags(page::buddy_merged); }
-    void set_used(u32 index) { ptr_[index].add_flags(page::buddy_used); }
-    void clear_used(u32 index) { ptr_[index].remove_flags(page::buddy_used); }
+void zones::initialize_runtime_allocators()
+{
+    for (int index = 0; index < zone_count(); ++index)
+        zone_array_[index].initialize_runtime_allocator();
+}
 
-    u32 get_next(u32 index) const { return ptr_[index].get_buddy_next(); }
-    u32 get_prev(u32 index) const { return ptr_[index].get_buddy_prev(); }
-    int get_order(u32 index) const { return ptr_[index].get_buddy_order(); }
-    bool get_merged(u32 index) const { return ptr_[index].has_flags(page::buddy_merged); }
-    bool get_used(u32 index) const { return ptr_[index].has_flags(page::buddy_used); }
-
-    freelibcxx::tuple<u32, u32, int, bool, bool> get(size_t index) const
-    {
-        auto &p = ptr_[index];
-        return freelibcxx::make_tuple(p.get_buddy_prev(), p.get_buddy_next(), p.get_buddy_order(),
-                                      p.has_flags(page::buddy_used), p.has_flags(page::buddy_merged));
-    }
-
-  private:
-    page *ptr_;
-};
-
-using buddy_t = freelibcxx::buddy<buddy_operator, 11, u32>;
-static_assert(sizeof(buddy_t) == 64);
+#if defined(NAOS_KASAN_SHADOW)
+u64 buddy_block_size(const page *p)
+{
+    const int order = p->get_buddy_order();
+    if (unlikely(order < 0 || order > detail::max_buddy_order))
+        KLOG_PANIC("buddy page has invalid order {}", order);
+    return memory::page_size << order;
+}
+#endif
 
 page *zones::get_page(void *ptr)
 {
@@ -140,18 +132,25 @@ zone *zones::which(phy_addr_t ptr)
 
 void *zones::allocate(size_t size, size_t align) noexcept
 {
+#if defined(NAOS_KASAN_SHADOW)
+    static constexpr char nmi_message[] = "KASAN: buddy allocation from NMI context is unsupported";
+    kasan::reject_nmi_allocator_use(nmi_message, sizeof(nmi_message) - 1);
+#endif
     // ignore align
+    if (size > ~size_t{0} - (memory::page_size - 1))
+        KLOG_PANIC("Kernel allocation size overflows page rounding size={}", size);
+    const u64 requested_bytes = size;
     size = align_up(size, memory::page_size);
     u64 pages = size / memory::page_size;
     // select one zone
     for (int i = 0; i < active_zones(); i++)
     {
-        phy_addr_t p = zone_array_[i].malloc(pages);
+        phy_addr_t p = zone_array_[i].malloc(pages, requested_bytes);
         if (p != nullptr)
         {
             auto ptr = pa2va(p);
 #ifdef _DEBUG
-            memset(ptr, 0xFAFF'FEF0, size);
+            memset(ptr, 0xFAFF'FEF0, requested_bytes);
 #endif
             return ptr;
         }
@@ -163,11 +162,15 @@ void *zones::try_allocate(size_t size, size_t align) noexcept
 {
     if (size == 0 || align == 0 || (align & (align - 1)) != 0 || size > ~size_t{0} - (memory::page_size - 1))
         return nullptr;
+#if defined(NAOS_KASAN_SHADOW)
+    static constexpr char nmi_message[] = "KASAN: buddy allocation from NMI context is unsupported";
+    kasan::reject_nmi_allocator_use(nmi_message, sizeof(nmi_message) - 1);
+#endif
     const size_t rounded_size = align_up(size, memory::page_size);
     const u64 pages = rounded_size / memory::page_size;
     for (int index = 0; index < active_zones(); ++index)
     {
-        const phy_addr_t physical = zone_array_[index].malloc(pages);
+        const phy_addr_t physical = zone_array_[index].malloc(pages, size);
         if (physical == nullptr)
             continue;
         void *const virtual_address = pa2va(physical);
@@ -184,6 +187,13 @@ void *zones::try_allocate(size_t size, size_t align) noexcept
 
 void zones::deallocate(void *ptr) noexcept
 {
+#if defined(NAOS_KASAN_SHADOW)
+    if (ptr != nullptr)
+    {
+        static constexpr char nmi_message[] = "KASAN: buddy free from NMI context is unsupported";
+        kasan::reject_nmi_allocator_use(nmi_message, sizeof(nmi_message) - 1);
+    }
+#endif
     phy_addr_t p = va2pa(ptr);
     zone *z = which(p);
     kassert(z != nullptr, "Not found this zone at {}", log::hex(p()));
@@ -198,52 +208,58 @@ void zones::page_add_reference(void *ptr)
     z->page_add_reference(p);
 }
 
-void zones::tag_alloc(phy_addr_t start, phy_addr_t end)
-{
-    kassert(start <= end, "address check fail");
-
-    for (int i = 0; i < active_zones(); i++)
-    {
-        auto &z = zone_array_[i];
-
-        phy_addr_t s0 = start > z.range_beg() ? start : z.range_beg();
-        phy_addr_t e0 = end < z.range_end() ? end : z.range_end();
-        if (s0 < e0)
-        {
-            z.tag_alloc(s0, e0);
-        }
-    }
-}
-
-void zone::tag_alloc(phy_addr_t start, phy_addr_t end)
-{
-    kassert(start <= end, "address check fail");
-    auto s = address_to_page(start) - page_array;
-    auto e = address_to_page(end) - page_array;
-    auto impl = reinterpret_cast<buddy_t *>(impl_ptr_);
-    const u64 free_before = impl->free_pages();
-    impl->alloc_at(s, e - s);
-    reserved_page_count += free_before - impl->free_pages();
-}
-
 page *zone::page_end() const { return page_beg() + page_count; }
 
-phy_addr_t zone::malloc(u64 pages)
+phy_addr_t zone::malloc(u64 pages, u64 requested_bytes)
 {
-    uctx::RawSpinLockUninterruptibleContext ctx(spin);
-    auto impl = reinterpret_cast<buddy_t *>(impl_ptr_);
-    auto index = impl->alloc(pages);
-    if (likely(index.has_value()))
+#if defined(NAOS_KASAN_SHADOW)
+    static constexpr char nmi_message[] = "KASAN: zone allocation from NMI context is unsupported";
+    kasan::reject_nmi_allocator_use(nmi_message, sizeof(nmi_message) - 1);
+#endif
+#if !defined(NAOS_KASAN_SHADOW)
+    (void)requested_bytes;
+#endif
+    phy_addr_t address = nullptr;
+#if defined(NAOS_KASAN_SHADOW)
+    u64 allocated_bytes = 0;
+#endif
     {
-        page *p = page_array + index.value();
-        if (p->get_ref_count() != 0)
+        uctx::RawSpinLockUninterruptibleContext ctx(spin);
+        auto impl = reinterpret_cast<buddy_t *>(impl_ptr_);
+        auto index = impl->alloc(pages);
+        if (likely(index.has_value()))
         {
-            KLOG_PANIC("ref count == 0 malloc {}", pages);
+            page *p = page_array + *index;
+            if (p->get_ref_count() != 0)
+                KLOG_PANIC("ref count == 0 malloc {}", pages);
+            p->add_ref_count();
+            address = page_to_address(p);
+#if defined(NAOS_KASAN_SHADOW)
+            allocated_bytes = buddy_block_size(p);
+#endif
         }
-        p->add_ref_count();
-        return page_to_address(p);
     }
-    return nullptr;
+#if defined(NAOS_KASAN_SHADOW)
+    // The block is reserved and has a reference, but its pointer has not been
+    // published yet. Set its requested payload and tail redzone outside the
+    // zone spinlock.
+    if (address() != nullptr && kasan::is_ready())
+    {
+        if (requested_bytes > allocated_bytes || !kasan::unpoison(pa2va(address), requested_bytes))
+            KLOG_PANIC("KASAN failed to unpoison buddy allocation address={} requested={} block={}",
+                       log::hex(address.get()), requested_bytes, allocated_bytes);
+
+        if (requested_bytes > ~u64{0} - (1UL << kasan::shadow_scale) + 1)
+            KLOG_PANIC("KASAN buddy request size overflows redzone alignment size={}", requested_bytes);
+        const u64 redzone_offset = memory::align_up(requested_bytes, 1UL << kasan::shadow_scale);
+        if (redzone_offset < allocated_bytes &&
+            !kasan::poison(reinterpret_cast<byte *>(pa2va(address)) + redzone_offset, allocated_bytes - redzone_offset,
+                           kasan::poison_reason::redzone))
+            KLOG_PANIC("KASAN failed to poison buddy allocation tail address={} offset={} size={}",
+                       log::hex(address.get()), redzone_offset, allocated_bytes - redzone_offset);
+    }
+#endif
+    return address;
 }
 
 void zone::page_add_reference(phy_addr_t ptr)
@@ -262,8 +278,14 @@ void zone::page_add_reference(phy_addr_t ptr)
 
 void zone::free(phy_addr_t ptr)
 {
+#if defined(NAOS_KASAN_SHADOW)
+    static constexpr char nmi_message[] = "KASAN: zone free from NMI context is unsupported";
+    kasan::reject_nmi_allocator_use(nmi_message, sizeof(nmi_message) - 1);
+#endif
     page *p = address_to_page(ptr);
+#if defined(NAOS_KASAN_SHADOW)
     bool free = false;
+    u64 released_bytes = 0;
     {
         uctx::RawSpinLockUninterruptibleContext ctx(spin);
         if (p->get_ref_count() > 0)
@@ -280,12 +302,36 @@ void zone::free(phy_addr_t ptr)
         }
 
         if (free)
+            released_bytes = buddy_block_size(p);
+    }
+    if (!free)
+        return;
+
+    // A zero reference count prevents resurrection; the block remains marked
+    // buddy-used until shadow poisoning finishes, so do not hold the zone lock
+    // while clearing a potentially large shadow interval.
+    if (kasan::is_ready() && !kasan::poison(pa2va(ptr), released_bytes, kasan::poison_reason::freed))
+        KLOG_PANIC("KASAN failed to poison buddy release address={} size={}", log::hex(ptr.get()), released_bytes);
+
+    uctx::RawSpinLockUninterruptibleContext ctx(spin);
+    if (p->get_ref_count() != 0)
+        KLOG_PANIC("buddy page reference changed during final release address={}", log::hex(ptr.get()));
+    auto impl = reinterpret_cast<buddy_t *>(impl_ptr_);
+    if (unlikely(!impl->free(p - page_array)))
+        KLOG_PANIC("buddy free failed page_index={}", p - page_array);
+#else
+    uctx::RawSpinLockUninterruptibleContext ctx(spin);
+    if (p->get_ref_count() > 0)
+    {
+        p->remove_ref_count();
+        if (p->get_ref_count() == 0)
         {
             auto impl = reinterpret_cast<buddy_t *>(impl_ptr_);
             [[maybe_unused]] bool ok = impl->free(p - page_array);
             kassert(ok, "fail {}", p - page_array);
         }
     }
+#endif
 }
 
 u64 zone::free_pages() const
@@ -297,10 +343,10 @@ u64 zone::free_pages() const
 page *zone::address_to_page(phy_addr_t ptr) const
 {
     i64 off = ptr - start;
-    kassert(off >= 0, "address is not this zone");
-    kassert(off % memory::page_size == 0, "pointer is not a alignment pointer");
-    i64 page_index = off / memory::page_size;
-    return page_array + page_index;
+    if (unlikely(off < 0 || static_cast<u64>(off) >= page_count * memory::page_size))
+        KLOG_PANIC("physical address is outside zone ptr={} zone_start={} offset={} pages={}", log::hex(ptr.get()),
+                   log::hex(start.get()), off, page_count);
+    return page_array + static_cast<u64>(off) / memory::page_size;
 }
 
 phy_addr_t zone::page_to_address(page *p) const
@@ -314,32 +360,6 @@ phy_addr_t zone::page_to_address(page *p) const
     auto ptr = start + memory::page_size * index;
     kassert(ptr < va2pa(page_array), "invalid offset");
     return ptr;
-}
-
-zone::zone(phy_addr_t start, phy_addr_t end, phy_addr_t danger_beg, phy_addr_t danger_end)
-    : start(start)
-    , end(end)
-{
-    // pages = (end - start - pages * sizeof(pages)) / page_size
-    // pages * page_size + pages * sizeof(pages) = (end - start)
-    // pages = (end - start) / (page_size + sizeof(pages))
-
-    page_count = (end - start) / (page_size + sizeof(page));
-    page_count--;
-
-    u64 page_bytes = sizeof(page) * page_count;
-    phy_addr_t page_addr = align_down(end - page_bytes, page_size);
-
-    page_array = memory::pa2va<page *>(end - page_bytes);
-    memset(page_array, 0, page_bytes);
-
-    if (page_addr >= danger_beg && page_addr < danger_end)
-    {
-        KLOG_PANIC("Zone page/buddy allocate failed at {}-{}, required {}{}", log::hex(start()), log::hex(end()),
-                   page_bytes, '.');
-    }
-
-    impl = new (impl_ptr_) buddy_t(page_count, buddy_operator(page_array));
 }
 
 } // namespace memory

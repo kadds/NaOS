@@ -2,13 +2,12 @@
 #include "kernel/arch/io.hpp"
 #include "kernel/arch/klib.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 
 KLOG_MODULE(arch);
 
 namespace arch::device::com
 {
-const io_port base_control_ports[] = {0x3f8, 0x2f8, 0x3e8, 0x2e8};
-
 void io_write(io_port base_port, byte data)
 {
     while ((io_in8(base_port + 5) & 0x20) == 0)
@@ -52,7 +51,7 @@ void serial::write(const byte *data, u64 len)
     }
 }
 
-bool serial::try_write(byte data, u32 budget)
+NAOS_KASAN_NOSAN __attribute__((noinline)) bool serial::try_write(byte data, u32 budget)
 {
     while (budget-- != 0)
     {

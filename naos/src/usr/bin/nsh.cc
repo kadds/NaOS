@@ -113,8 +113,8 @@ bool parse_args(const_string_view input, vector<string> &args, FILE *&stdout, FI
     for (size_t i = 0; i < args.size();)
     {
         auto str = args[i].const_view();
-        str.trim();
-        if (str.size() == 0)
+        const auto trimmed = str.trim();
+        if (trimmed.size() == 0)
         {
             args.remove_at(i);
             continue;

@@ -16,6 +16,7 @@
 #include "kernel/ipc/channel.hpp"
 #include "kernel/kobject.hpp"
 #include "kernel/mm/data_plane.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/list_node_cache.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
@@ -824,6 +825,12 @@ bool has_init() { return is_init; }
 
 void sync_current_kernel_space()
 {
+    // vmalloc can run during ACPI snapshot setup, before cpu::init() installs
+    // the per-CPU task data used by task::current_process().  There are no
+    // user address spaces to refresh at that point.
+    if (!cpu::current_is_initialized())
+        return;
+
     auto *process = current_process();
     if (process == nullptr || process->mm_info == memory::kernel_vm_info)
         return;
@@ -2316,6 +2323,9 @@ void exit_thread(thread_t *thd, i64 ret)
         [](u64 data) {
             auto *dt = reinterpret_cast<data_t *>(data);
             auto *process = dt->thd->process;
+#if defined(NAOS_KASAN_SHADOW)
+            memory::kasan::release_thread_fake_stack(dt->thd->kernel_stack_top);
+#endif
             retain_process_internal(process);
             if (!(dt->thd->attributes & thread_attributes::main) && process->mm_info != memory::kernel_vm_info &&
                 dt->thd->user_stack_bottom != nullptr && dt->thd->user_stack_top != nullptr &&
@@ -3196,6 +3206,9 @@ void switch_thread(thread_t *old, thread_t *new_task)
         old->attributes &= ~thread_attributes::voluntary_context_switch;
     }
 
+#if defined(NAOS_KASAN_SHADOW)
+    memory::kasan::set_thread_switch_stack_top(old->kernel_stack_top);
+#endif
     cpu::current().set_task(new_task);
 
     if (!install_thread_io_leases(new_task))
@@ -3211,6 +3224,9 @@ void switch_thread(thread_t *old, thread_t *new_task)
 
     arch::task::update_fs(new_task);
     _switch_task(old->register_info, new_task->register_info);
+#if defined(NAOS_KASAN_SHADOW)
+    memory::kasan::set_thread_switch_stack_top(nullptr);
+#endif
 }
 
 u64 direct_io_lease_generation(const thread_t *thread)
@@ -3345,7 +3361,13 @@ ExportC void userland_return()
     const bool address_space_live = !userspace || thd->process->mm_info != nullptr;
     if (thd != nullptr && thd->state == thread_state::running &&
         !(thd->attributes & thread_attributes::block_to_stop) && address_space_live)
+    {
+#if defined(NAOS_KASAN_SHADOW)
+        if (userspace && !memory::kasan::reset_kernel_stack_shadow(thd->kernel_stack_top))
+            KLOG_PANIC("KASAN could not reset the user kernel stack shadow");
+#endif
         return;
+    }
 
     for (;;)
     {

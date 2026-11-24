@@ -14,6 +14,12 @@ u64 none()
 
 void *system_call_table[256];
 
+void initialize()
+{
+    for (auto *entry = __syscall_init_start; entry < __syscall_init_end; ++entry)
+        (*entry)();
+}
+
 BEGIN_SYSCALL
 SYSCALL(NA_SYSCALL_NONE, none)
 END_SYSCALL

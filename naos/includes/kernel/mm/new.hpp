@@ -14,6 +14,13 @@ template <typename T, typename I, int align = alignof(T), typename... Args> T *N
     return ptr;
 }
 
+template <typename T, typename I, int align = alignof(T), typename... Args> T *BootstrapNew(I allocator, Args &&...args)
+{
+    T *ptr = (T *)allocator->allocate(sizeof(T), align);
+    new (ptr) T(std::forward<Args>(args)...);
+    return ptr;
+}
+
 template <typename T, typename I> void Delete(I allocator, T *t)
 {
     t->~T();
@@ -47,7 +54,7 @@ class KernelCommonAllocator : public freelibcxx::Allocator
 {
   private:
   public:
-    KernelCommonAllocator() {};
+    KernelCommonAllocator();
     ~KernelCommonAllocator() {};
     void *allocate(u64 size, u64 align) noexcept override;
     void deallocate(void *p) noexcept override;
@@ -58,7 +65,7 @@ class KernelVirtualAllocator : public freelibcxx::Allocator
 {
   private:
   public:
-    KernelVirtualAllocator() {};
+    KernelVirtualAllocator() = default;
     ~KernelVirtualAllocator() {};
     void *allocate(u64 size, u64 align) noexcept override;
     void deallocate(void *p) noexcept override;
@@ -68,6 +75,7 @@ class KernelVirtualAllocator : public freelibcxx::Allocator
 class MemoryAllocator : public freelibcxx::Allocator
 {
   public:
+    MemoryAllocator() = default;
     void *allocate(u64 size, u64 align) noexcept override;
     void deallocate(void *p) noexcept override;
 };

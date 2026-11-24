@@ -1,7 +1,7 @@
 .section .text
 .globl call_code_interrupt
 call_code_interrupt:
-	movabs $__do_irq, %rax
+	leaq __do_irq(%rip), %rax
 	pushq %rax
 	testb $3, 0x28(%rsp)
 	je not_need_swaps
@@ -34,8 +34,7 @@ call_code_interrupt:
     cld
 	testb $3, 0xa8(%rsp)
 	je no_sse
-	movabs $save_sse_context, %rdx
-	callq *%rdx
+	callq save_sse_context
 no_sse:
     movq %rsp, %rdi
 	movq 0x80(%rsp), %rdx
@@ -44,15 +43,12 @@ no_sse:
 return_code_interrupt:
 	testb $3, 0xa8(%rsp)
 	je need_preempt
-    movabs $userland_return, %rdx
-	callq *%rdx
+    callq userland_return
 
-    movabs $load_sse_context, %rdx
-	callq *%rdx
+	callq load_sse_context
 	jmp endjmp
  need_preempt:
-    movabs $kernel_return, %rdx
-	callq *%rdx
+    callq kernel_return
 endjmp:
     popq %r15
 	popq %r14
@@ -87,7 +83,7 @@ interrupt_code_start:
 	pushq $200 # vector
     pushq %rax # rax
 	movabs $call_code_interrupt, %rax
-    jmp *%rax
+	jmp *%rax
 .globl interrupt_code_end
 interrupt_code_end:
 	nop

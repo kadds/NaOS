@@ -46,6 +46,13 @@ bool just_init = false;
 
 bool has_init() { return just_init; }
 
+bool current_is_initialized()
+{
+    if (!just_init)
+        return false;
+    return arch::cpu::current_user_data() != nullptr;
+}
+
 cpu_data_t &current() { return *(cpu_data_t *)arch::cpu::current_user_data(); }
 
 void init()

@@ -99,7 +99,15 @@ struct alignas(16) tss_storage
 
 static_assert(sizeof(tss_storage) >= sizeof(tss_t) + io_bitmap_bytes + io_bitmap_guard_bytes);
 
-void init(int core_index, phy_addr_t base_addr, void *ist);
+extern tss_storage *tss;
+extern u64 tss_allocation_size;
+
+/// BSP TSS and descriptor setup before KASAN shadow becomes available.
+void init_bootstrap(int core_index, phy_addr_t base_addr, void *ist);
+void set_stacks_bootstrap(int core_index, void *kernel_rsp, void *interrupt_rsp, void *exception_rsp, void *nmi_rsp);
+/// Per-AP TSS setup after the KASAN shadow is active.
+void init_runtime(int core_index, phy_addr_t base_addr, void *ist);
+void initialize_kasan_shadow();
 
 void set_ist(int core_index, int index, void *ist);
 void *get_ist(int core_index, int index);

@@ -16,6 +16,8 @@ class zone
     zone(phy_addr_t start, phy_addr_t end, phy_addr_t danger_beg, phy_addr_t danger_end);
     /// tell buddy system memory needs to be reserved
     void tag_alloc(phy_addr_t start, phy_addr_t end);
+    /// Construct the normal buddy allocator after its shadow is mapped.
+    void initialize_runtime_allocator();
 
     u64 free_pages() const;
     u64 reserved_pages() const { return reserved_page_count; }
@@ -30,12 +32,17 @@ class zone
     page *page_beg() const { return address_to_page(start); }
     page *page_end() const;
 
-    phy_addr_t malloc(u64 pages);
+    phy_addr_t malloc(u64 pages, u64 requested_bytes);
     void page_add_reference(phy_addr_t ptr);
     void free(phy_addr_t ptr);
 
     page *address_to_page(phy_addr_t ptr) const;
     phy_addr_t page_to_address(page *p) const;
+
+    /// Allocator entry points used only before KASAN shadow is published.
+    phy_addr_t bootstrap_malloc(u64 pages, u64 align);
+    void bootstrap_free(phy_addr_t ptr);
+    page *bootstrap_address_to_page(phy_addr_t ptr) const;
 
   private:
     phy_addr_t start;
@@ -44,6 +51,7 @@ class zone
 
     u64 page_count;
     u64 reserved_page_count = 0;
+    u64 bootstrap_next_page = 0;
     page *page_array;
     void *impl;
 
@@ -55,16 +63,11 @@ class zone
 class zones : public freelibcxx::Allocator
 {
   public:
-    zones(int count, int high_memory_index)
-        : high_memory_index_(high_memory_index)
-        , count_(count)
-    {
-    }
+    zones(int count, int high_memory_index);
     zones(const zones &) = delete;
     zones(zones &&) = delete;
     zones &operator=(const zones &) = delete;
     zones &operator=(zones &&) = delete;
-    zones() {}
 
     zone *at(int idx) { return &zone_array_[idx]; }
 
@@ -73,6 +76,7 @@ class zones : public freelibcxx::Allocator
     zone *which(phy_addr_t ptr);
 
     void tag_alloc(phy_addr_t start, phy_addr_t end);
+    void initialize_runtime_allocators();
 
     // virtual address
     void *allocate(size_t size, size_t align) noexcept override;
@@ -81,6 +85,11 @@ class zones : public freelibcxx::Allocator
     void *try_allocate(size_t size, size_t align) noexcept;
     // virtual address
     void deallocate(void *ptr) noexcept override;
+
+    /// Bootstrap allocations avoid instrumented runtime allocator entry points.
+    void *bootstrap_allocate(size_t size, size_t align) noexcept;
+    void *bootstrap_try_allocate(size_t size, size_t align) noexcept;
+    page *bootstrap_get_page(void *ptr);
 
     void page_add_reference(void *ptr);
 

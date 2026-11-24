@@ -15,8 +15,6 @@ ptr_t idt_after_ptr = {0, 0};
 const u8 interrupt_type = 0b1110;
 const u8 exception_type = 0b1111;
 
-Unpaged_Text_Section void init_before_paging() {}
-
 void init_after_paging()
 {
     if (cpu::current().is_bsp())

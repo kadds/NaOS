@@ -183,7 +183,7 @@ shared ring 适合已经被测量证明的高吞吐数据面，但会增加映�
 
 验证记录：
 
-- `cmake --build build --target naos_unit_tests consoled init -j2` 通过；
+- `cmake --build build --target naos_unit_tests consoled init -j4` 通过；
 - `ctest --test-dir build --output-on-failure` 通过，4 个测试全部通过；
-- `ninja -C naos/libc/mlibc/build -j2` 通过；
+- `ninja -C naos/libc/mlibc/build -j4` 通过；
 - QEMU ISO 启动达到 `init: user shell started`，未观察到 kernel fault。

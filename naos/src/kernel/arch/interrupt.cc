@@ -6,9 +6,11 @@
 #include "kernel/arch/idt.hpp"
 #include "kernel/arch/io.hpp"
 #include "kernel/arch/klib.hpp"
+#include "kernel/arch/local_apic.hpp"
 #include "kernel/irq.hpp"
 #include "kernel/irq/soft_irq_drain.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/list_node_cache.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/zone.hpp"
@@ -90,7 +92,7 @@ void init()
 
 ExportC void on_intr_exit(const regs_t *regs) {}
 
-ExportC _ctx_interrupt_ void do_irq(const regs_t *regs)
+ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void do_irq(const regs_t *regs)
 {
     irq::irq_context_guard irq_depth_guard;
     ::task::disable_preempt();
@@ -135,7 +137,7 @@ ExportC _ctx_interrupt_ void do_irq(const regs_t *regs)
     ::task::enable_preempt();
 }
 
-ExportC _ctx_interrupt_ void __do_irq(const regs_t *regs)
+ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void __do_irq(const regs_t *regs)
 {
     irq::irq_context_guard irq_depth_guard;
     kassert(!idt::is_enable(), "Should never enable interrupt");

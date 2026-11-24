@@ -145,7 +145,7 @@ bool resource_table_t::lookup_native(na_handle_t handle, capability::entry &entr
     auto found = native_handle_map.get(handle);
     if (!found.has_value() || found->state != capability::entry_state::active)
         return false;
-    entry = std::move(found.value());
+    entry = std::move(*found);
     return true;
 }
 
@@ -226,7 +226,7 @@ na_status_t resource_table_t::duplicate_native(na_handle_t source, na_meta_right
         // `get()` returns a snapshot. Keep the source entry in the table: a
         // duplicate creates a second capability with attenuated rights, while a
         // move is expressed explicitly through a MOVE disposition.
-        auto duplicated = found.value();
+        auto duplicated = *found;
         duplicated.meta.meta_rights = rights;
         duplicated.generation = handle;
         callback_object = duplicated.object;
@@ -289,7 +289,7 @@ na_status_t resource_table_t::restrict_native(na_handle_t source, const na_handl
     const na_handle_t handle = allocate_native_handle_locked();
     if (handle == NA_HANDLE_INVALID)
         return NA_STATUS_RESOURCE_EXHAUSTED;
-    source_backup = found.value();
+    source_backup = *found;
     auto restricted = source_backup;
     restricted.state = capability::entry_state::reserved;
     restricted.object.reset();
@@ -484,7 +484,7 @@ na_status_t resource_table_t::take_native_batch(const na_resource_disposition_t 
             // Both dispositions carry the requested attenuation in transit.
             // For DUPLICATE the source remains unchanged; MOVE removes it
             // below after the transfer record has captured this snapshot.
-            auto snapshot = found.value();
+            auto snapshot = *found;
             snapshot.meta.meta_rights = rights;
             if (disposition.scope != 0)
                 snapshot.meta.scope = disposition.scope;

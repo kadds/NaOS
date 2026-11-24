@@ -14,7 +14,6 @@ NaOS is a freestanding 64-bit x86-64 operating system. GRUB loads the kernel usi
 - `naos/src/usr/` contains userland programs: `init` starts the user environment, `busybox/` is the pinned BusyBox source, and `bin/nanobox` remains as a legacy command binary.
 - `naos/freelibcxx/` provides freestanding C++ containers and utilities used by the kernel.
 - `naos/libc/mlibc/` provides the C library and startup objects used by userland programs.
-- `naos/src/acpica/` supplies ACPICA integration for firmware and ACPI support.
 - `run/` holds emulator configuration and the fake root filesystem; `util/` contains image, disk, symbol, and emulator helpers.
 
 ## Build and Image Flow

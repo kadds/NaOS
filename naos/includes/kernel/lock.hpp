@@ -19,7 +19,7 @@ struct spinlock_t
     u64 pid = 0;
 #endif
   public:
-    spinlock_t()
+    NAOS_ALWAYS_INLINE spinlock_t()
         : lock_m(false)
     {
     }
@@ -66,7 +66,7 @@ struct rw_lock_t
 #endif
 
   public:
-    rw_lock_t() = default;
+    NAOS_ALWAYS_INLINE rw_lock_t() = default;
     rw_lock_t(const rw_lock_t &) = delete;
     rw_lock_t &operator=(const rw_lock_t &) = delete;
 

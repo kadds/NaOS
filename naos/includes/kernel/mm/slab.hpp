@@ -13,6 +13,8 @@
 
 namespace memory
 {
+class page;
+
 struct slab
 {
     using bitmap_t = freelibcxx::bit_set_inplace<512>;
@@ -41,12 +43,21 @@ class slab_group
 {
   private:
     lock::rw_lock_t slab_lock;
+#if defined(NAOS_KASAN_SHADOW)
+    const u64 slot_alignment;
+#endif
     const u64 obj_align_size;
+#if defined(NAOS_KASAN_SHADOW)
+    const u64 payload_offset;
+    const u64 slot_stride;
+#endif
     const u64 size;
     freelibcxx::string name;
     u32 color_offset;
     u64 flags;
-    u64 align;
+#if !defined(NAOS_KASAN_SHADOW)
+    const u64 align;
+#endif
     u32 node_pre_slab;
     u32 page_pre_slab;
     u64 all_obj_count;
@@ -56,16 +67,47 @@ class slab_group
   private:
     slab *new_memory_node();
     void delete_memory_node(slab *s);
+    void free_impl(void *ptr, page *owner_page);
+    u64 slot_alignment_value() const
+    {
+#if defined(NAOS_KASAN_SHADOW)
+        return slot_alignment;
+#else
+        return align;
+#endif
+    }
+    u64 payload_offset_value() const
+    {
+#if defined(NAOS_KASAN_SHADOW)
+        return payload_offset;
+#else
+        return 0;
+#endif
+    }
+    u64 slot_stride_value() const
+    {
+#if defined(NAOS_KASAN_SHADOW)
+        return slot_stride;
+#else
+        return obj_align_size;
+#endif
+    }
 
   public:
-    slab_group(u64 size, const char *name, u64 align, u64 flags);
+    slab_group(u64 size, const char *name, u64 align, u64 flags, bool static_name = false);
 
     const freelibcxx::string &get_name() const { return name; }
     u64 get_size() const { return size; }
     void *alloc();
     void free(void *ptr);
+#if defined(NAOS_KASAN_SHADOW)
+    void free_with_owner_page(void *ptr, page *owner_page);
+    void release_quarantined(slab *owner, u64 index);
+#endif
+    /// Initialize shadow state for slabs created before KASAN shadow setup.
+    void initialize_shadow_tracking();
     int shrink();
-    static slab_group *get_group_from(void *ptr);
+    static slab_group *get_group_from(void *ptr, page **owner_page = nullptr);
 };
 
 /// The slab_group collection of the specified domain

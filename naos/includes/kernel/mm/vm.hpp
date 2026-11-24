@@ -43,7 +43,7 @@ enum flags : u64
     memory_object = 1ul << 20,
     user_stack = 1ul << 21,
 };
-}
+} // namespace flags
 
 void init();
 void listen_page_fault();
@@ -97,12 +97,8 @@ class vm_allocator
     u64 range_top, range_bottom;
 
   public:
-    vm_allocator(u64 top, u64 bottom)
-        : list(memory::KernelCommonAllocatorV)
-        , range_top(top)
-        , range_bottom(bottom)
-    {
-    }
+    vm_allocator(u64 top, u64 bottom);
+    vm_allocator(u64 top, u64 bottom, arch::paging::bootstrap_tag_t);
 
     ~vm_allocator();
 
@@ -112,7 +108,8 @@ class vm_allocator
         range_bottom = bottom;
     }
 
-    const vm_t *allocate_map(u64 size, u64 flags, page_fault_method method, u64 user_data);
+    const vm_t *allocate_map(u64 size, u64 flags, page_fault_method method, u64 user_data,
+                             u64 alignment = memory::page_size);
     void deallocate_map(const vm_t *vm);
     bool deallocate_map(u64 p);
 
@@ -144,6 +141,7 @@ class info_t
 {
   public:
     info_t();
+    explicit info_t(arch::paging::bootstrap_tag_t);
     info_t(arch::paging::page_table_t paging);
 
     ~info_t();
@@ -182,6 +180,8 @@ class info_t
 
     void load() { paging_.load(); }
 
+    /// Replace the boot-only VMA list with one backed by the runtime allocator.
+    void initialize_runtime_vma();
     arch::paging::page_table_t &paging() { return paging_; }
     vm_allocator &vma() { return vma_; }
 

@@ -3,6 +3,8 @@
 
 namespace arch::device::com
 {
+inline constexpr u16 base_control_ports[] = {0x3f8, 0x2f8, 0x3e8, 0x2e8};
+
 class serial
 {
     /// base serial port
@@ -10,6 +12,8 @@ class serial
 
   public:
     void init(u16 control_port);
+    /// COM setup used by the pre-shadow early logger.
+    void bootstrap_init(u16 control_port);
 
     void write(byte data);
     void write(const byte *data, u64 len);

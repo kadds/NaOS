@@ -375,7 +375,7 @@ void init()
     {
         auto selection = arch::kvm_pvclock::policy::auto_select;
         if (auto configured = cmdline::get("kvmclock"); configured.has_value())
-            selection = arch::kvm_pvclock::parse_policy(configured.value().data());
+            selection = arch::kvm_pvclock::parse_policy(configured->data());
         clock = select_bsp_clock(selection);
     }
     else

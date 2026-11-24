@@ -134,6 +134,7 @@ class cpu_data_t
 };
 cpu_data_t &current();
 bool has_init();
+bool current_is_initialized();
 void init();
 /// get cpu count
 u64 count();

@@ -8,6 +8,12 @@
 
 namespace arch::paging
 {
+struct bootstrap_tag_t
+{
+    explicit constexpr bootstrap_tag_t() = default;
+};
+inline constexpr bootstrap_tag_t bootstrap_tag{};
+
 struct flags
 {
     enum : u64
@@ -23,6 +29,7 @@ struct flags
         big_page = 128,
         huge_page = 128,
         global = 256,
+        no_execute = 0x8000'0000'0000'0000UL,
     };
 };
 
@@ -55,7 +62,12 @@ struct page_fault_flags
 struct base_entry
 {
     u64 data;
-    void set_flags(u64 flags) { data = (data & 0xFFFF'FFFF'FFFF'F000UL) | (flags & 0xFFUL); }
+    void set_flags(u64 flags)
+    {
+        constexpr u64 address_mask = 0x000F'FFFF'FFFF'F000UL;
+        constexpr u64 flag_mask = 0x8000'0000'0000'01FFUL;
+        data = (data & address_mask) | (flags & flag_mask);
+    }
     bool is_present() { return data & flags::present; }
     bool is_writable() { return data & flags::writable; }
     bool is_user_mode() { return data & flags::user_mode; }
@@ -99,7 +111,7 @@ struct base_entry
     void set_addr(void *ptr);
     void set_phy_addr(void *ptr);
 
-    u64 flags() const { return data & 0xFFU; }
+    u64 flags() const { return data & 0x8000'0000'0000'01FFUL; }
 };
 
 struct pt_entry : base_entry
@@ -115,6 +127,7 @@ struct pt
 
   public:
     pt() { memset(entries, 0, sizeof(entries)); }
+    explicit pt(bootstrap_tag_t) {}
     pt_entry &operator[](size_t index) { return entries[index]; }
     constexpr bool is_page_table() { return true; }
 };
@@ -136,6 +149,7 @@ struct pdt
 
   public:
     pdt() { memset(entries, 0, sizeof(entries)); }
+    explicit pdt(bootstrap_tag_t) {}
     pd_entry &operator[](size_t index) { return entries[index]; }
     constexpr bool is_page_table() { return true; }
 };
@@ -163,6 +177,7 @@ struct pdpt
 
   public:
     pdpt() { memset(entries, 0, sizeof(entries)); }
+    explicit pdpt(bootstrap_tag_t) {}
     pdpt_entry &operator[](size_t index) { return entries[index]; }
     constexpr bool is_page_table() { return true; }
 };
@@ -183,6 +198,7 @@ struct pml4t
 
   public:
     pml4t() { memset(entries, 0, sizeof(entries)); }
+    explicit pml4t(bootstrap_tag_t) {}
     pml4_entry &operator[](size_t index) { return entries[index]; }
     constexpr bool is_page_table() { return true; }
 };
@@ -199,11 +215,20 @@ enum frame_size : u64
 constexpr inline u64 big_pages = frame_size::size_2mb / frame_size::size_4kb;
 constexpr inline u64 huge_pages = frame_size::size_1gb / frame_size::size_4kb;
 
+class page_table_t;
 void init();
 void init_ap();
+/// Enable EFER.NXE when supported; safe before shadow initialization.
+bool enable_nx();
+void initialize_non_available_aliases();
 void enable_new_paging();
 void flush_caches_for_kernel_mapping_transition();
 void temp_init(bool is_bsp);
+#if defined(NAOS_KASAN_SHADOW)
+u64 early_kasan_stack_shadow_page_address();
+u64 early_kasan_stack_shadow_page_count();
+void map_early_kasan_stack_shadow(page_table_t &paging);
+#endif
 void temp_update_uncached(void *virt, u64 pages);
 
 namespace action_flags
@@ -215,7 +240,7 @@ enum
     copy_all = 4,
     shared_kernel = 8,
 };
-}
+} // namespace action_flags
 
 struct user_mapping_statistics
 {
@@ -271,6 +296,7 @@ class page_table_t
 
   public:
     page_table_t();
+    explicit page_table_t(bootstrap_tag_t);
     page_table_t(pml4t *base)
         : base_(base)
         , self_(false)
@@ -289,6 +315,8 @@ class page_table_t
     ~page_table_t();
 
     void load();
+    /// Load the kernel page tables before the KASAN shadow is available.
+    void load_bootstrap();
     static void reload();
 
     /// Set cache flags on the kernel's fixed physical linear mapping. Large
@@ -310,6 +338,13 @@ class page_table_t
 
     void big_page_map_to(void *virt_start, size_t pages, phy_addr_t phy_start, u64 flags, u64 actions);
     void huge_page_map_to(void *virt_start, size_t pages, phy_addr_t phy_start, u64 flags, u64 actions);
+
+    /// Uninstrumented page-table operations for the pre-shadow bootstrap path.
+    void bootstrap_prepare_kernel_space();
+    void bootstrap_map_to(void *virt_start, size_t pages, phy_addr_t phy_start, u64 flags, u64 actions);
+    void bootstrap_big_page_map_to(void *virt_start, size_t pages, phy_addr_t phy_start, u64 flags, u64 actions);
+    void bootstrap_huge_page_map_to(void *virt_start, size_t pages, phy_addr_t phy_start, u64 flags, u64 actions);
+    bool bootstrap_has_flags(void *virt_start, u64 flags = flags::present);
 
     void prepare_kernel_space();
 

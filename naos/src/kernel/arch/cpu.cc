@@ -1,11 +1,15 @@
 #include "kernel/arch/cpu.hpp"
+#include "cpu_internal.hpp"
+#include "kernel/arch/cpu_info.hpp"
 #include "kernel/arch/klib.hpp"
 #include "kernel/arch/mm.hpp"
 #include "kernel/arch/paging.hpp"
 #include "kernel/arch/task.hpp"
 #include "kernel/arch/tss.hpp"
 #include "kernel/common.hpp"
+#include "kernel/early_memory.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/mm.hpp"
 #include "kernel/mm/vm.hpp"
@@ -17,6 +21,9 @@ KLOG_MODULE(arch);
 namespace arch::cpu
 {
 cpu_t per_cpu_data[max_cpu_support];
+// Reserve unique logical IDs independently from last_cpuid, which reports the
+// number of CPUs whose per-CPU state is fully initialized.
+std::atomic_int next_cpuid = 0;
 std::atomic_int last_cpuid = 0;
 
 void *get_rsp()
@@ -66,29 +73,55 @@ bool cpu_t::is_in_kernel_context(void *rsp)
     return s_rsp <= t_rsp && s_rsp >= b_rsp;
 }
 
-cpuid_t init()
+cpuid_t init_runtime()
 {
-    u64 cpuid = last_cpuid;
+    (void)paging::enable_nx();
+    const int reserved_cpuid = next_cpuid.fetch_add(1, std::memory_order_relaxed);
+    if (reserved_cpuid < 0 || reserved_cpuid >= static_cast<int>(max_cpu_support))
+        KLOG_PANIC("CPU startup exceeds supported count {}", max_cpu_support);
+    const auto cpuid = static_cast<cpuid_t>(reserved_cpuid);
     auto &cur_data = per_cpu_data[cpuid];
     /// gs kernel base
     _wrmsr(0xC0000102, (u64)&per_cpu_data[cpuid]);
-    kassert(_rdmsr(0xC0000102) == ((u64)&per_cpu_data[cpuid]), "Unable to write kernel gs_base");
+#if defined(_DEBUG)
+    const u64 observed_kernel_gs_base = _rdmsr(0xC0000102);
+    kassert(observed_kernel_gs_base == reinterpret_cast<u64>(&per_cpu_data[cpuid]), "Unable to write kernel gs_base");
+#endif
     /// gs user base
     _wrmsr(0xC0000101, 0);
     /// fs base
     _wrmsr(0xC0000100, 0);
     __asm__("swapgs \n\t" ::: "memory");
-    kassert(_rdmsr(0xC0000101) == ((u64)&per_cpu_data[cpuid]), "Unable to swap kernel gs register");
-    memset(per_cpu_data + cpuid, 0, sizeof(cpu_t));
-    last_cpuid++;
+#if defined(_DEBUG)
+    const u64 observed_gs_base = _rdmsr(0xC0000101);
+    kassert(observed_gs_base == reinterpret_cast<u64>(&per_cpu_data[cpuid]), "Unable to swap kernel gs register");
+#endif
+    cur_data.reset();
     cur_data.id = cpuid;
+    last_cpuid.fetch_add(1, std::memory_order_release);
 
     return cpuid;
 }
 
 bool has_init() { return last_cpuid >= 1; }
 
-void init_data(cpuid_t cpuid)
+NAOS_KASAN_NOSAN __attribute__((noinline)) cpuid_t current_kasan_id()
+{
+    if (last_cpuid.load(std::memory_order_relaxed) < 1)
+        return 0;
+
+    u64 id = 0;
+    __asm__ __volatile__("movq %%gs:0, %0" : "=r"(id) : : "memory");
+    return id < max_cpu_support ? static_cast<cpuid_t>(id) : 0;
+}
+
+void activate_current_data(cpuid_t cpuid)
+{
+    if (cpuid < max_cpu_support)
+        _wrmsr(0xC0000101, reinterpret_cast<u64>(&per_cpu_data[cpuid]));
+}
+
+void init_data_runtime(cpuid_t cpuid)
 {
     _wrmsr(0xC0000101, (u64)&per_cpu_data[cpuid]);
 
@@ -145,27 +178,23 @@ u64 count() { return last_cpuid; }
 
 cpuid_t id() { return current().get_id(); }
 
-void map(u64 &base, u64 pg, bool is_bsp = false)
+void map(u64 &base, u64 pg, bool preserve_boot_stack = false)
 {
     u64 size = pg * memory::page_size;
     base += memory::page_size;
-    phy_addr_t ks;
-    if (is_bsp)
+    void *const backing = memory::KernelBuddyAllocatorV->allocate(size, 0);
+    if (preserve_boot_stack)
     {
-        ks = phy_addr_t::from(0x90000 - size);
+        const phy_addr_t old_stack = phy_addr_t::from(0x90000 - size);
+        memory::bootstrap::copy(backing, memory::pa2va(old_stack), size);
     }
-    else
-    {
-        ks = memory::va2pa(memory::KernelBuddyAllocatorV->allocate(size, 0));
-    }
+    const phy_addr_t ks = memory::va2pa(backing);
     auto &paging = memory::kernel_vm_info->paging();
 
     paging.map_to(reinterpret_cast<void *>(base), pg, ks, paging::flags::writable, 0);
 
     base += size;
 }
-
-u64 allocate_base = memory::kernel_cpu_stack_bottom_address;
 
 void allocate_ap_stack(int num)
 {
@@ -178,44 +207,40 @@ void allocate_ap_stack(int num)
     }
 }
 
-void allocate_bsp_stack()
-{
-    map(allocate_base, memory::kernel_stack_page_count, true);
-    map(allocate_base, memory::exception_stack_page_count);
-    map(allocate_base, memory::interrupt_stack_page_count);
-    map(allocate_base, memory::exception_nmi_stack_page_count);
-}
-
 phy_addr_t get_kernel_stack_bottom_phy(cpuid_t id)
 {
     void *vir = get_kernel_stack_bottom(id);
     auto addr = memory::kernel_vm_info->paging().get_map(vir);
-    kassert(addr.has_value(), "{} at {}", id, vir);
-    return addr.value();
+    if (!addr.has_value())
+        KLOG_PANIC("kernel stack mapping missing cpu={} address={}", id, log::hex(vir));
+    return *addr;
 }
 
 phy_addr_t get_exception_stack_bottom_phy(cpuid_t id)
 {
     void *vir = get_exception_stack_bottom(id);
     auto addr = memory::kernel_vm_info->paging().get_map(vir);
-    kassert(addr.has_value(), "{} at {}", id, vir);
-    return addr.value();
+    if (!addr.has_value())
+        KLOG_PANIC("exception stack mapping missing cpu={} address={}", id, log::hex(vir));
+    return *addr;
 }
 
 phy_addr_t get_interrupt_stack_bottom_phy(cpuid_t id)
 {
     void *vir = get_interrupt_stack_bottom(id);
     auto addr = memory::kernel_vm_info->paging().get_map(vir);
-    kassert(addr.has_value(), "{} at {}", id, vir);
-    return addr.value();
+    if (!addr.has_value())
+        KLOG_PANIC("interrupt stack mapping missing cpu={} address={}", id, log::hex(vir));
+    return *addr;
 }
 
 phy_addr_t get_exception_nmi_stack_bottom_phy(cpuid_t id)
 {
     void *vir = get_exception_nmi_stack_bottom(id);
     auto addr = memory::kernel_vm_info->paging().get_map(vir);
-    kassert(addr.has_value(), "{} at {}", id, vir);
-    return addr.value();
+    if (!addr.has_value())
+        KLOG_PANIC("exception NMI stack mapping missing cpu={} address={}", id, log::hex(vir));
+    return *addr;
 }
 
 byte *get_kernel_stack_bottom(cpuid_t id)

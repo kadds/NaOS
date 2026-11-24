@@ -154,8 +154,7 @@ _sys_call:
 	pushq %r15
 
 
-    movabs $save_sse_context, %rdx
-    callq *%rdx
+    callq save_sse_context
 
 	movq 0x88(%rsp), %rax
     movq 0x60(%rsp), %rdi
@@ -184,12 +183,10 @@ sys_call_label2:
 	callq *(%rbx,%rax,8)
     movq %rax, 0x88(%rsp) # return value
 
-    movabs $userland_return, %rdx
-	callq *%rdx
+    callq userland_return
 
     cli
-    movabs $load_sse_context, %rdx
-    callq *%rdx
+	callq load_sse_context
 
 .globl _sys_ret
 _sys_ret:

@@ -7,9 +7,8 @@ namespace arch::multiboot
 
 /// Append one Multiboot module's physical extent and optional service token.
 /// `command_line_size` is the byte count available in the validated tag.
-__attribute__((always_inline)) inline bool append_boot_module(boot_module *modules, u64 capacity, u64 &count, u64 start,
-                                                              u64 end, const char *command_line,
-                                                              u64 command_line_size) noexcept
+NAOS_ALWAYS_INLINE bool append_boot_module(boot_module *modules, u64 capacity, u64 &count, u64 start, u64 end,
+                                           const char *command_line, u64 command_line_size) noexcept
 {
     if (modules == nullptr || count >= capacity || end < start || command_line == nullptr || command_line_size == 0)
         return false;

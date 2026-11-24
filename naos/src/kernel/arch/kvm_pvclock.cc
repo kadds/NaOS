@@ -10,6 +10,7 @@ namespace arch::kvm_pvclock
 namespace
 {
 constexpr u64 retry_warning_interval = 1'024;
+constexpr u32 progress_probe_iterations = 16'384;
 
 void compiler_barrier() noexcept { __asm__ __volatile__("" : : : "memory"); }
 
@@ -109,7 +110,9 @@ bool clock::start_cpu() noexcept
 
     pvclock_sample sample;
     u32 retries = 0;
-    if (!read_sample(info_, sample, retries) || !valid_sample(sample))
+    u64 sample_tsc = 0;
+    u64 initial_time_ns = 0;
+    if (!read_sample(info_, sample, retries, &sample_tsc) || !try_compute_time(sample, sample_tsc, initial_time_ns))
     {
         increment_saturated(invalid_samples_);
         stop_cpu();
@@ -118,6 +121,21 @@ bool clock::start_cpu() noexcept
     for (u32 i = 0; i < retries; i++)
         increment_saturated(seqlock_retries_);
     cached_sample_ = sample;
+    last_returned_ns_ = initial_time_ns;
+
+    const u64 probe_start_tsc = read_tsc_ordered();
+    for (u32 iteration = 0; iteration < progress_probe_iterations; ++iteration)
+        cpu_pause();
+    const u64 probe_end_tsc = read_tsc_ordered();
+    u64 probe_expected_ns = 0;
+    if (probe_end_tsc <= probe_start_tsc || !try_compute_time(sample, probe_end_tsc, probe_expected_ns) ||
+        probe_expected_ns <= initial_time_ns || now_ns() <= initial_time_ns)
+    {
+        increment_saturated(invalid_samples_);
+        stop_cpu();
+        return false;
+    }
+
     cross_cpu_monotonic_ = features.cross_cpu_monotonic && (sample.flags & 1u) != 0;
     increment_saturated(stable_samples_);
     if ((sample.flags & 2u) != 0)

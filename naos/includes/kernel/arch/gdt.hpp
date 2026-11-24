@@ -44,6 +44,10 @@ u16 constexpr gen_selector(selector_type index, int dpl) { return (u16)index << 
 
 void init_before_paging(bool is_bsp);
 void init_after_paging();
+void init_after_paging_bootstrap();
+
+extern u64 gdt_after_init[];
+extern ptr_t gdt_after_ptr;
 
 descriptor &get_gdt_descriptor(int index);
 ::arch::tss::descriptor &get_tss_descriptor(int index);

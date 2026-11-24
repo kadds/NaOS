@@ -38,6 +38,7 @@ enum class feature
     fsrm,
     rdseed,
     rdrand,
+    nx,
 
     crystal_frequency,
     tsc_frequency,

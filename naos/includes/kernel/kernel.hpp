@@ -1,6 +1,14 @@
 #pragma once
 #include "kernel/common.hpp"
+#if defined(NAOS_KASAN_SHADOW)
+#if defined(__clang__)
+#define Unpaged_Text_Section Section(".unpaged.text") __attribute__((no_sanitize("address")))
+#else
+#define Unpaged_Text_Section Section(".unpaged.text") __attribute__((no_sanitize_address))
+#endif
+#else
 #define Unpaged_Text_Section Section(".unpaged.text")
+#endif
 #define Unpaged_Data_Section(i) Section(".unpaged.data." #i)
 #define Unpaged_Bss_Section Section(".unpaged.bss")
 #define Trace_Section
@@ -84,6 +92,12 @@ struct kernel_file_head_t
 
 #define _ctx_interrupt_
 ExportC NoReturn void _kstart(kernel_start_args *args);
+
+namespace kernel
+{
+NoReturn void bsp_runtime_main();
+NoReturn void ap_runtime_main();
+} // namespace kernel
 
 ExportC Unpaged_Text_Section void _init_unpaged(const kernel_start_args *args);
 

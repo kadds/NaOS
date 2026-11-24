@@ -38,6 +38,23 @@ option(NAOS_TEST_ACPI_GLOBAL_LOCK_RELEASE_FAILURE
 option(NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK
     "Force local software Global Lock arbitration for its opt-in QEMU boot test"
     OFF)
+option(NAOS_KASAN_SHADOW
+    "Enable full-kernel KASAN instrumentation, shadow memory, allocator tracking, stack/global redzones, and supported lifetime checks"
+    OFF)
+set(NAOS_KASAN_QUARANTINE_BYTES "auto" CACHE STRING
+    "KASAN slab quarantine byte ceiling: auto for min(RAM/64, 16 MiB), 0 disables")
+set(NAOS_KASAN_SHADOW_OFFSET "0xdfffe00000000000")
+if(NOT NAOS_KASAN_QUARANTINE_BYTES STREQUAL "auto")
+    if(NOT NAOS_KASAN_QUARANTINE_BYTES MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "NAOS_KASAN_QUARANTINE_BYTES must be auto or an integer from 0 to 16777216")
+    endif()
+    if(NAOS_KASAN_QUARANTINE_BYTES GREATER 16777216)
+        message(FATAL_ERROR "NAOS_KASAN_QUARANTINE_BYTES must not exceed 16 MiB")
+    endif()
+    if(NOT NAOS_KASAN_SHADOW)
+        message(FATAL_ERROR "NAOS_KASAN_QUARANTINE_BYTES requires NAOS_KASAN_SHADOW=ON")
+    endif()
+endif()
 
 if(NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE AND NOT NAOS_PCIED_MSI_ROUTE_SMOKE)
     message(FATAL_ERROR "NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE requires NAOS_PCIED_MSI_ROUTE_SMOKE")
@@ -70,7 +87,9 @@ set(ASM_X64 "-mcmodel=large -Wa,--64")
 if (NOT CMAKE_COMPILER_IS_GNUCXX)
     # clang
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-unused-command-line-argument -Wno-unknown-warning-option -Wno-unused-const-variable")
-    set(ASM_X64 "-mcmodel=large -m64")
+endif()
+if (CMAKE_ASM_COMPILER_ID STREQUAL "Clang")
+    set(ASM_X64 "-mcmodel=large -m64 -fno-integrated-as")
 endif()
 
 set(LINKER_X86 "-Wl,-n -Wl,-melf_i386 -Wl,--no-relax -Wl,--build-id=none")
@@ -80,6 +99,7 @@ set(CXX_X86 "-m32")
 set(LINKER_X64 "-Wl,-n -Wl,-melf_x86_64 -Wl,--no-relax -Wl,--build-id=none")
 
 set(CXX_X64 "-mcmodel=large -m64")
+set(KERNEL_CXX_X64 "-mcmodel=kernel -m64")
 
 set(CMAKE_CXX_FLAGS_DEBUG "-g ")
 set(CMAKE_ASM_FLAGS_DEBUG "-g -Og")
@@ -126,6 +146,33 @@ else()
     # set (FREE_CXX_FLAGS "${FREE_CXX_FLAGS} -flto -fno-align-jumps -fno-align-functions \
     # -fno-align-labels  -fno-align-loops -freorder-blocks-algorithm=simple -fno-prefetch-loop-arrays")
 endif ()
+
+set(NAOS_KASAN_KERNEL_INSTRUMENT_FLAGS)
+if(NAOS_KASAN_SHADOW)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(NAOS_KASAN_KERNEL_INSTRUMENT_FLAGS
+            -fsanitize=kernel-address
+            -fasan-shadow-offset=${NAOS_KASAN_SHADOW_OFFSET}
+            --param=asan-globals=1
+            --param=asan-stack=1
+            --param=asan-use-after-return=1
+            --param=asan-instrumentation-with-call-threshold=0
+            -fsanitize-address-use-after-scope)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Clang's kernel-address instrumentation currently ignores the
+        # use-after-return mode. Keep its stack/global checks enabled without
+        # claiming fake-stack coverage.
+        set(NAOS_KASAN_KERNEL_INSTRUMENT_FLAGS
+            -fsanitize=kernel-address
+            -mllvm=-asan-instrumentation-with-call-threshold=0
+            -mllvm=-asan-globals=1
+            -mllvm=-asan-stack=1
+            -mllvm=-asan-mapping-offset=${NAOS_KASAN_SHADOW_OFFSET}
+            -fsanitize-address-use-after-scope)
+    else()
+        message(FATAL_ERROR "Full KASAN instrumentation requires GCC or Clang")
+    endif()
+endif()
 
 string(TIMESTAMP BUILD_VERSION_TS "%s")
 add_definitions(-DBUILD_VERSION_TS=${BUILD_VERSION_TS})

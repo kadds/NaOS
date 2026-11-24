@@ -13,20 +13,17 @@ _start:
     movabsq $_init_unpaged, %rax
     call *%rax
     pop %rdi
-    # rax is _kstart addr
-    # jmp to _kstart
+    # The kernel body is linked in the top 2 GiB; enter through its image
+    # mapping. The bootstrap stack and Multiboot arguments still use direct map.
+    movabsq $_kstart, %rax
     sub $16, %rsp
     movq %cs, %rdx
     movq %rdx, 8(%rsp)
-    movabs $base_virtual_addr, %rdx
-    movq %rax, jmp_kernel_ptr_x(%rip)
-    movq jmp_kernel_ptr_x(%rip), %rax
+    movabs $direct_map_base, %rdx
     movq %rax, (%rsp)
     addq %rdx, %rsp
     addq %rdx, %rdi
     retfq
-jmp_kernel_ptr_x:
-    .quad loop
 loop:
     pause
     jmp loop

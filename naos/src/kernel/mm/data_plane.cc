@@ -562,7 +562,8 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
                     self->page_states_[page_index] = page_failed;
             }
         }
-        self->pager_wait_queue_.do_wake_up();
+        const auto *key_begin = self->page_states_.data() + first_page;
+        self->pager_wait_queue_.do_wake_up_matching_range(self, key_begin, key_begin + requested_page_count);
     };
 
     freelibcxx::vector<byte *> pages(memory::MemoryAllocatorV);
@@ -657,24 +658,26 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
                     {
                         invocation.reset();
                         buffer.reset();
-                        task::do_exit_thread(0);
                     }
-                    na_result_frame_t result{};
-                    result.struct_size = sizeof(result);
-                    result.byte_capacity = 64;
-                    result.resource_capacity = 0;
-                    freelibcxx::vector<byte> response(memory::MemoryAllocatorV);
-                    capability::transfer_record_list response_resources(memory::KernelCommonAllocatorV);
-                    const auto claim = invocation->claim_result(result, response, response_resources);
-                    if (claim == NA_STATUS_OK)
+                    else
                     {
-                        naos::system::File::pread_response decoded{};
-                        const bool decoded_ok = naos::system::File::decode_pread_response(
-                            reinterpret_cast<const std::uint8_t *>(response.data()), response.size(), decoded);
-                        chunk_loaded = result.protocol_error == 0 && result.actual_resources == 0 && decoded_ok &&
-                                       decoded.count == chunk_bytes;
-                        response_resources.clear();
-                        (void)invocation->commit_result();
+                        na_result_frame_t result{};
+                        result.struct_size = sizeof(result);
+                        result.byte_capacity = 64;
+                        result.resource_capacity = 0;
+                        freelibcxx::vector<byte> response(memory::MemoryAllocatorV);
+                        capability::transfer_record_list response_resources(memory::KernelCommonAllocatorV);
+                        const auto claim = invocation->claim_result(result, response, response_resources);
+                        if (claim == NA_STATUS_OK)
+                        {
+                            naos::system::File::pread_response decoded{};
+                            const bool decoded_ok = naos::system::File::decode_pread_response(
+                                reinterpret_cast<const std::uint8_t *>(response.data()), response.size(), decoded);
+                            chunk_loaded = result.protocol_error == 0 && result.actual_resources == 0 && decoded_ok &&
+                                           decoded.count == chunk_bytes;
+                            response_resources.clear();
+                            (void)invocation->commit_result();
+                        }
                     }
                 }
             }
@@ -713,7 +716,8 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
     {
         free_pages(pages);
     }
-    self->pager_wait_queue_.do_wake_up();
+    const auto *key_begin = self->page_states_.data() + first_page;
+    self->pager_wait_queue_.do_wake_up_matching_range(self, key_begin, key_begin + requested_page_count);
     return loaded;
 }
 
@@ -721,6 +725,9 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
                                             memory::vm::fault_history_t *history) const
 {
     auto *self = const_cast<memory_object *>(this);
+    if (arch::cpu::in_nmi_context())
+        return page_fault_result::failed;
+
     const u64 page_index = object_offset / memory::page_size;
     for (;;)
     {
@@ -789,22 +796,30 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
                     history->last_offset = (request_first_page + request_page_count) * memory::page_size;
             }
         }
+        const auto *const wait_key = self->page_states_.data() + page_index;
+        auto wake_request_waiters = [&] {
+            const auto *key_begin = self->page_states_.data() + request_first_page;
+            self->pager_wait_queue_.do_wake_up_matching_range(self, key_begin, key_begin + request_page_count);
+        };
 
-        const bool fault_context =
-            arch::cpu::current().is_in_interrupt_context() || arch::cpu::current().is_in_exception_context();
+        auto &current_cpu = arch::cpu::current();
+        const bool fault_context = current_cpu.is_in_interrupt_context() || current_cpu.is_in_exception_context() ||
+                                   arch::cpu::in_exception_depth();
         if (!fault_context)
         {
             if (loading)
             {
-                self->pager_wait_queue_.do_wait([self, page_index] {
-                    uctx::RawSpinLockUninterruptibleContext context(self->lock_);
-                    // The pager installs the final frame before issuing the
-                    // IPC so the transferred MemoryObject can alias it.  A
-                    // non-null page therefore means "loading", not that a
-                    // fault waiter may resume yet.
-                    return self->page_states_[page_index] == page_ready ||
-                           self->page_states_[page_index] == page_failed;
-                });
+                self->pager_wait_queue_.do_wait(
+                    [self, page_index] {
+                        uctx::RawSpinLockUninterruptibleContext context(self->lock_);
+                        // The pager installs the final frame before issuing the
+                        // IPC so the transferred MemoryObject can alias it.  A
+                        // non-null page therefore means "loading", not that a
+                        // fault waiter may resume yet.
+                        return self->page_states_[page_index] == page_ready ||
+                               self->page_states_[page_index] == page_failed;
+                    },
+                    self, wait_key);
                 continue;
             }
             return self->service_fault_pages(request_first_page, request_page_count, task::current_process())
@@ -814,10 +829,13 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
 
         if (loading)
         {
-            const bool blocked = self->pager_wait_queue_.block_current([self, page_index] {
-                uctx::RawSpinLockUninterruptibleContext context(self->lock_);
-                return self->page_states_[page_index] == page_ready || self->page_states_[page_index] == page_failed;
-            });
+            const bool blocked = self->pager_wait_queue_.block_current(
+                [self, page_index] {
+                    uctx::RawSpinLockUninterruptibleContext context(self->lock_);
+                    return self->page_states_[page_index] == page_ready ||
+                           self->page_states_[page_index] == page_failed;
+                },
+                self, wait_key);
             if (blocked)
                 return page_fault_result::blocked;
             continue;
@@ -825,17 +843,23 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
 
         if (pager_queue == nullptr)
         {
-            uctx::RawSpinLockUninterruptibleContext context(self->lock_);
-            for (u64 index = 0; index < request_page_count; index++)
-                self->page_states_[request_first_page + index] = page_failed;
+            {
+                uctx::RawSpinLockUninterruptibleContext context(self->lock_);
+                for (u64 index = 0; index < request_page_count; index++)
+                    self->page_states_[request_first_page + index] = page_failed;
+            }
+            wake_request_waiters();
             KLOG_WARN("pager queue unavailable object {} page {}", self->object_id(), page_index);
             return page_fault_result::failed;
         }
         if (!backing)
         {
-            uctx::RawSpinLockUninterruptibleContext context(self->lock_);
-            for (u64 index = 0; index < request_page_count; index++)
-                self->page_states_[request_first_page + index] = page_failed;
+            {
+                uctx::RawSpinLockUninterruptibleContext context(self->lock_);
+                for (u64 index = 0; index < request_page_count; index++)
+                    self->page_states_[request_first_page + index] = page_failed;
+            }
+            wake_request_waiters();
             KLOG_WARN("pager backing unavailable object {} page {}", self->object_id(), page_index);
             return page_fault_result::failed;
         }
@@ -844,16 +868,21 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
             handle_t<task::process_object>::make(task::current_process()), request_first_page, request_page_count);
         if (job == nullptr)
         {
-            uctx::RawSpinLockUninterruptibleContext context(self->lock_);
-            for (u64 index = 0; index < request_page_count; index++)
-                self->page_states_[request_first_page + index] = page_failed;
+            {
+                uctx::RawSpinLockUninterruptibleContext context(self->lock_);
+                for (u64 index = 0; index < request_page_count; index++)
+                    self->page_states_[request_first_page + index] = page_failed;
+            }
+            wake_request_waiters();
             KLOG_WARN("pager job allocation failed object {} page {}", self->object_id(), page_index);
             return page_fault_result::failed;
         }
-        const bool blocked = self->pager_wait_queue_.block_current([self, page_index] {
-            uctx::RawSpinLockUninterruptibleContext context(self->lock_);
-            return self->page_states_[page_index] == page_ready || self->page_states_[page_index] == page_failed;
-        });
+        const bool blocked = self->pager_wait_queue_.block_current(
+            [self, page_index] {
+                uctx::RawSpinLockUninterruptibleContext context(self->lock_);
+                return self->page_states_[page_index] == page_ready || self->page_states_[page_index] == page_failed;
+            },
+            self, wait_key);
         if (!blocked)
         {
             memory::Delete<>(memory::KernelCommonAllocatorV, job);

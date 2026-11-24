@@ -4,8 +4,9 @@
 #include "kernel/arch/klib.hpp"
 #include "kernel/arch/tss_bitmap.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
-#include "kernel/mm/new.hpp"
+#include "kernel/mm/page.hpp"
 
 KLOG_MODULE(arch);
 
@@ -14,22 +15,8 @@ namespace arch::tss
 const u8 tss_type = 0b1001;
 const u8 tss_type_using = 0b1011;
 
-tss_storage *tss;
-
-void init(int core_index, phy_addr_t base_addr, void *ist)
+void init_runtime(int core_index, phy_addr_t base_addr, void *ist)
 {
-    if (core_index == 0) // bsp
-    {
-        // The bitmap makes the per-CPU TSS larger than kmalloc's slab size.
-        // Use page-backed kernel memory so the allocation is contiguous and
-        // remains addressable by the TSS descriptor.
-        auto *storage = static_cast<tss_storage *>(
-            memory::KernelBuddyAllocatorV->allocate(sizeof(tss_storage) * cpu::max_cpu_support, alignof(tss_storage)));
-        tss = storage;
-        for (u32 index = 0; index < cpu::max_cpu_support; index++)
-            new (&tss[index]) tss_storage{};
-    }
-
     descriptor &tss_descriptor = gdt::get_tss_descriptor(core_index);
 
     tss_descriptor.set_offset((u64)(&tss[core_index].tss));

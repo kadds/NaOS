@@ -5,11 +5,12 @@
 #include "kernel/common/font/font.hpp"
 #include "kernel/common/font/font_16X8.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/kasan.hpp"
 
 KLOG_MODULE(kernel);
 namespace fb
 {
-void framebuffer_backend::commit(u32 row, u32 col, cell_t cell)
+NAOS_KASAN_NOSAN void framebuffer_backend::commit(u32 row, u32 col, cell_t cell)
 {
     u32 *dst = reinterpret_cast<u32 *>(fb_.ptr);
     auto glyph = font_->get_glyph(cell.codepoint);
@@ -26,34 +27,31 @@ void framebuffer_backend::commit(u32 row, u32 col, cell_t cell)
     {
         for (u32 i = 0; i < font_height_; i++)
         {
-            for (u32 j = 0; j < font_width_; j++)
-            {
-                *(dst + j) = cell.fg;
-            }
+            for (u32 j = 0; j < font_width_; ++j)
+                dst[j] = cell.fg;
             dst += fb_.pitch / sizeof(u32);
         }
     }
     else
     {
+#if defined(NAOS_KASAN_SHADOW)
+        const u64 glyph_bytes =
+            glyph.line_bytes == 0 || font_height_ == 0 ? 0 : static_cast<u64>(font_height_ - 1) * glyph.line_bytes + 1;
+        if (glyph_bytes != 0)
+            memory::kasan::check_if_tracked(glyph.bytes.get(), glyph_bytes, false);
+#endif
         for (u32 i = 0; i < font_height_; i++)
         {
             for (u32 j = 0; j < font_width_; j++)
             {
-                if (glyph.hit(j, i))
-                {
-                    *(dst + j) = cell.fg;
-                }
-                else
-                {
-                    *(dst + j) = cell.bg;
-                }
+                dst[j] = glyph.hit(j, i) ? cell.fg : cell.bg;
             }
             dst += fb_.pitch / sizeof(u32);
         }
     }
 }
 
-void framebuffer_backend::commit_placeholder(u32 row, u32 col, bool show)
+NAOS_KASAN_NOSAN void framebuffer_backend::commit_placeholder(u32 row, u32 col, bool show)
 {
     u32 *dst = reinterpret_cast<u32 *>(fb_.ptr);
 
@@ -67,10 +65,8 @@ void framebuffer_backend::commit_placeholder(u32 row, u32 col, bool show)
 
     for (u32 i = 0; i < font_height_; i++)
     {
-        for (u32 j = 0; j < font_width_; j++)
-        {
-            *(dst + j) = show ? 0xA0A0A0 : 0x0;
-        }
+        for (u32 j = 0; j < font_width_; ++j)
+            dst[j] = show ? 0xA0A0A0 : 0x0;
         dst += fb_.pitch / sizeof(u32);
     }
 }

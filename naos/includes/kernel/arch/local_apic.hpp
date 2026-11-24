@@ -19,7 +19,7 @@ enum lvt_index : u8
     lint1,
     error,
 };
-}
+} // namespace lvt_index
 
 void local_init();
 void local_software_enable();

@@ -331,7 +331,7 @@ void init()
         }
     }
     if (const auto hpet = get_hpet_base();
-        hpet.has_value() && !reserve_kernel_mmio(reinterpret_cast<u64>(hpet.value()()), memory::page_size,
+        hpet.has_value() && !reserve_kernel_mmio(reinterpret_cast<u64>((*hpet)()), memory::page_size,
                                                  physical_resource::kind::acpi_fixed_hardware))
     {
         KLOG_WARN("ACPI: unable to ledger HPET fixed hardware");

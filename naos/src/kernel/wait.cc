@@ -164,7 +164,8 @@ bool wait_queue_t::do_wait(freelibcxx::function_ref<bool()> condition, const voi
     return result == wait_result::condition_met;
 }
 
-bool wait_queue_t::block_current(freelibcxx::function_ref<bool()> condition)
+bool wait_queue_t::block_current(freelibcxx::function_ref<bool()> condition, const void *key_domain,
+                                 const void *key_address)
 {
     auto *thd = current();
     if (thd == nullptr || thd->do_wait_queue_now != nullptr)
@@ -173,8 +174,8 @@ bool wait_queue_t::block_current(freelibcxx::function_ref<bool()> condition)
     auto &context = thd->async_wait_context;
     context.thd = thd;
     context.condition = nullptr;
-    context.key_domain = nullptr;
-    context.key_address = nullptr;
+    context.key_domain = key_domain;
+    context.key_address = key_address;
     context.wake_sequence = nullptr;
     context.wake_requested = false;
     context.queued = false;
@@ -187,15 +188,24 @@ bool wait_queue_t::block_current(freelibcxx::function_ref<bool()> condition)
         uctx::RawSpinLockUninterruptibleContext ctx(lock);
         enqueue_locked(&context);
         thd->do_wait_queue_now = this;
-        if (condition != nullptr && condition())
-        {
-            unlink_locked(&context);
-            thd->do_wait_queue_now = nullptr;
-            return false;
-        }
         thd->attributes |= thread_attributes::voluntary_context_switch;
         thd->attributes |= thread_attributes::need_schedule;
         scheduler::update_state(thd, thread_state::stop);
+    }
+
+    // Register and publish the blocked state before evaluating the predicate
+    // to prevent a lost wake-up.  Run it after dropping the queue lock because
+    // a predicate may take another object's lock.
+    if (condition != nullptr && condition())
+    {
+        {
+            uctx::RawSpinLockUninterruptibleContext ctx(lock);
+            unlink_locked(&context);
+            if (thd->do_wait_queue_now == this)
+                thd->do_wait_queue_now = nullptr;
+        }
+        scheduler::update_state(thd, thread_state::ready);
+        return false;
     }
     return true;
 }
@@ -239,12 +249,28 @@ u64 wait_queue_t::do_wake_up(u64 count)
 
 u64 wait_queue_t::do_wake_up_matching(const void *key_domain, const void *key_address, u64 count)
 {
+    const u64 begin = reinterpret_cast<u64>(key_address);
+    if (begin == ~u64{0})
+        return 0;
+    return do_wake_up_matching_range(key_domain, reinterpret_cast<const void *>(begin),
+                                     reinterpret_cast<const void *>(begin + 1), count);
+}
+
+u64 wait_queue_t::do_wake_up_matching_range(const void *key_domain, const void *key_address_begin,
+                                            const void *key_address_end, u64 count)
+{
+    const u64 begin = reinterpret_cast<u64>(key_address_begin);
+    const u64 end = reinterpret_cast<u64>(key_address_end);
+    if (begin >= end)
+        return 0;
+
     const u64 requested = count;
     {
         uctx::RawSpinLockUninterruptibleContext ctx(lock);
         for (auto *context = head; context != nullptr && count != 0; context = context->next)
         {
-            if (context->key_domain != key_domain || context->key_address != key_address || context->wake_requested)
+            const u64 address = reinterpret_cast<u64>(context->key_address);
+            if (context->key_domain != key_domain || address < begin || address >= end || context->wake_requested)
                 continue;
             context->wake_requested = true;
             if (context->wake_sequence != nullptr)

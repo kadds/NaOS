@@ -30,7 +30,7 @@ enum
     FRAME = 32,
     NEW_LINE = 64,
 };
-}
+} // namespace term_flags
 
 enum class ascii_state
 {
@@ -613,7 +613,7 @@ void terminal<CHILD, CHAR>::push_string_nolock(freelibcxx::const_string_view str
 
             if (ret.has_value())
             {
-                str = ret.value();
+                str = *ret;
                 child->pop_escape_string();
                 apply_escape_command();
                 continue;
@@ -674,14 +674,14 @@ void terminal<CHILD, CHAR>::push_string_nolock(freelibcxx::const_string_view str
                 continue;
             }
             str = span;
-            auto codepoint = freelibcxx::utf8_to_unicode(slice.value());
+            auto codepoint = freelibcxx::utf8_to_unicode(*slice);
             if (!codepoint.has_value())
             {
                 push_char(0xFE);
             }
             else
             {
-                push_char(codepoint.value());
+                push_char(*codepoint);
             }
             dirty_ += rectangle(col_, col_ + 1, row_, row_ + 1);
             col_++;

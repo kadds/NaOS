@@ -31,9 +31,13 @@ u64 get_current_clock()
 {
     u16 century;
     freelibcxx::tm_t startup;
+    u8 seconds_before;
     do
     {
-        startup.seconds = get_data(0x0);
+        while (has_update())
+            cpu_pause();
+
+        seconds_before = get_data(0x0);
 
         startup.minutes = get_data(0x2);
 
@@ -47,7 +51,8 @@ u64 get_current_clock()
 
         century = get_data(0x32);
 
-    } while (!has_update());
+        startup.seconds = get_data(0x0);
+    } while (startup.seconds != seconds_before);
     start_tsc = _rdtsc();
 
     u8 flag = get_data(0xB);

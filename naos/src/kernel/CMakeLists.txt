@@ -2,6 +2,13 @@
 file(GLOB_RECURSE DIR_SRCS CONFIGURE_DEPENDS *.cc *.cpp *.CC *.CPP)
 file(GLOB_RECURSE DIR_SRCS_S CONFIGURE_DEPENDS *.S)
 
+# The disabled configuration must not build the KASAN runtime: it depends on
+# shadow-only paging support and allocator metadata, while ordinary call sites
+# are already compiled out at their target boundaries.
+if(NOT NAOS_KASAN_SHADOW)
+    list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/mm/kasan.cc")
+endif()
+
 if(NAOS_TEST_ACPI_FACS_RESERVATION_COLLISION)
     # Swap the production no-op provider for the boot-test fault fixture.
     list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/arch/acpi/facs_reservation_boot_test_hook_noop.cc")
@@ -17,7 +24,60 @@ set(KERNEL_CXX_FLAGS "-mno-red-zone -fvisibility-inlines-hidden \
 
 set_source_files_properties(${DIR_SRCS_S} PROPERTIES COMPILE_FLAGS "${ASM_X64}")
 set_source_files_properties(${DIR_SRCS} PROPERTIES COMPILE_FLAGS 
-  "${CXX_X64} ${FREE_CXX_FLAGS} ${KERNEL_CXX_FLAGS}")
+  "${KERNEL_CXX_X64} ${FREE_CXX_FLAGS} ${KERNEL_CXX_FLAGS}")
+
+if(NAOS_KASAN_SHADOW)
+    # Runtime internals stay uninstrumented to avoid recursive checks on shadow metadata.
+    set_source_files_properties(${DIR_SRCS} PROPERTIES COMPILE_OPTIONS "${NAOS_KASAN_KERNEL_INSTRUMENT_FLAGS}")
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/mm/kasan.cc
+        PROPERTIES COMPILE_OPTIONS "-fno-sanitize=kernel-address")
+endif()
+
+# These translation units execute before the kernel image alias is installed,
+# or keep references to physical AP trampoline symbols. Keep their code model
+# independent from the high-linked kernel body and prevent LTO from importing
+# their low-address references into kernel-model functions.
+set(NAOS_KERNEL_LARGE_MODEL_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/boot.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/gdt_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/paging_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/smp_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/multiboot/multiboot2.cc)
+set_source_files_properties(${NAOS_KERNEL_LARGE_MODEL_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "-mcmodel=large;-fno-lto")
+
+# Keep startup-only code out of GCC's KASAN pass. Runtime allocator and page-table
+# entry points stay in their instrumented translation units.
+set(NAOS_KASAN_EARLY_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmdline_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/early_memory.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/boot.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/com_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/cpu_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/gdt_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/paging_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/paging_bootstrap_ops.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/smp_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/tss_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/multiboot/multiboot2.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch/arch.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/mm/memory_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/mm/zone_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/log_early.cc)
+if(NAOS_KASAN_SHADOW)
+    foreach(source IN LISTS NAOS_KASAN_EARLY_SOURCES)
+        list(FIND NAOS_KERNEL_LARGE_MODEL_SOURCES ${source} large_model_index)
+        if(NOT large_model_index EQUAL -1)
+            set(source_options "-mcmodel=large;-fno-lto;-fno-sanitize=kernel-address")
+        else()
+            set(source_options "-fno-lto;-fno-sanitize=kernel-address")
+        endif()
+        set_source_files_properties(${source} PROPERTIES COMPILE_OPTIONS "${source_options}")
+    endforeach()
+endif()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system)
 add_definitions(-DOS_KERNEL)
@@ -27,8 +87,19 @@ target_include_directories(kernel PRIVATE
     ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR}
     ${PROJECT_SOURCE_DIR}/naos/include
 )
-target_link_libraries(kernel freelibcxx)
+target_link_libraries(kernel freelibcxx_kernel)
 target_link_libraries(kernel naos_ipc_core_kernel)
+set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/mm/kasan.cc
+    PROPERTIES COMPILE_DEFINITIONS "NAOS_KASAN_SHADOW_OFFSET=${NAOS_KASAN_SHADOW_OFFSET}")
+if(NAOS_KASAN_SHADOW)
+    target_compile_definitions(kernel PRIVATE NAOS_KASAN_SHADOW=1)
+    if(NAOS_KASAN_QUARANTINE_BYTES STREQUAL "auto")
+        target_compile_definitions(kernel PRIVATE NAOS_KASAN_QUARANTINE_AUTO=1)
+    else()
+        target_compile_definitions(kernel PRIVATE NAOS_KASAN_QUARANTINE_BYTES=${NAOS_KASAN_QUARANTINE_BYTES})
+    endif()
+endif()
 if(NAOS_TEST_ACPI_INIT_CAPABILITY_ROLLBACK)
     target_compile_definitions(kernel PRIVATE NAOS_TEST_ACPI_INIT_CAPABILITY_ROLLBACK=1)
 endif()
@@ -46,8 +117,15 @@ if(NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK)
 endif()
 
 set(KERNEL_LINK_TAG "-Wl,-T ${CMAKE_CURRENT_SOURCE_DIR}/arch/kernel.ld")
+set(NAOS_KASAN_KERNEL_LINK_FLAGS "")
+if(NAOS_KASAN_SHADOW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC defers its address-instrumentation pass for LTO objects until link.
+    # nodefaultlibs in FREE_LINKER_FLAGS keeps the freestanding runtime local.
+    set(NAOS_KASAN_KERNEL_LINK_FLAGS
+        "-fsanitize=kernel-address -fasan-shadow-offset=${NAOS_KASAN_SHADOW_OFFSET} --param=asan-globals=1 --param=asan-stack=1 --param=asan-use-after-return=1 --param=asan-instrumentation-with-call-threshold=0 -fsanitize-address-use-after-scope")
+endif()
 
-set_target_properties(kernel PROPERTIES LINK_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS}  ${KERNEL_CXX_FLAGS} ${LINKER_X64} \
+set_target_properties(kernel PROPERTIES LINK_FLAGS "${KERNEL_CXX_X64} ${FREE_CXX_FLAGS} ${NAOS_KASAN_KERNEL_LINK_FLAGS} ${KERNEL_CXX_FLAGS} ${LINKER_X64} \
   ${KERNEL_LINK_TAG} ${FREE_LINKER_FLAGS} -Bsymbolic")
 
 Set(Target ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernel)

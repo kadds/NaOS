@@ -12,13 +12,12 @@ void assert_fail(const char *expr, const char *file, int line, const char *msg)
 
 namespace std
 {
-[[noreturn]] void __glibcxx_assert_fail(const char *file, int line, const char *function,
-                                        const char *condition) noexcept
+void __glibcxx_assert_fail(const char *file, int line, const char *function, const char *condition) noexcept
 {
     freelibcxx::assert_fail(condition, file, line, function);
 
-    // The kernel implementation panics, but keep this function noreturn even
-    // if a different freelibcxx assertion handler is linked in.
+    // Keep this implementation non-returning without changing the declaration
+    // supplied by the selected standard library headers.
     while (true)
     {
     }

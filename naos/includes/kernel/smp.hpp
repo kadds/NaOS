@@ -1,6 +1,7 @@
 #pragma once
 #include "cpu.hpp"
 #include "kernel/common.hpp"
+struct regs_t;
 namespace SMP
 {
 
@@ -13,6 +14,12 @@ void reschedule_cpu(u32 cpuid);
 
 /// call per cpu function
 void call_cpu(u32 cpuid, cpu::call_cpu_func_t, u64 user_data);
+
+/// Request other initialized CPUs to save a minimal stop snapshot and halt.
+/// This is a fatal-path broadcast and deliberately does not wait for replies.
+void panic_stop_other_cpus() noexcept;
+/// Read the fatal latch while a CPU is still in the AP startup barrier.
+bool panic_stop_requested() noexcept;
 
 /// Synchronize with the LAPIC that owns an MSI vector. The drain IPI has a
 /// lower priority class than every allocatable MSI vector, and its handler

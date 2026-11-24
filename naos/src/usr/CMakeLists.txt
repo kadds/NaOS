@@ -1,3 +1,8 @@
+# GCC 15+ libstdc++ enables _GLIBCXX_ASSERTIONS for -g builds and emits a
+# hosted __glibcxx_assert_fail reference. NaOS userland is freestanding and
+# links without libstdc++, so suppress that header default in this subtree.
+add_definitions(-D_GLIBCXX_NO_ASSERTIONS)
+
 add_subdirectory(init)
 add_subdirectory(ttyd)
 add_subdirectory(consoled)
