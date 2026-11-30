@@ -11,6 +11,7 @@ bench = false
 
 [features]
 default = []
+kernel-log-test-mirror = []
 
 [dependencies]
 naos-sys = { path = "../naos-sys" }

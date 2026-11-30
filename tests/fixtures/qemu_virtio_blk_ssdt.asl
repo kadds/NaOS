@@ -1,6 +1,7 @@
 DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
 {
     External (\_SB.PCI0.S18_, DeviceObj)
+    External (\_SB.PCI0.S20_, DeviceObj)
 
     Scope (\_SB.PCI0.S18_)
     {
@@ -23,6 +24,30 @@ DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
                 0x0000000000000000,
                 0x00000000FEBD5000,
                 0x00000000FEBD5FFF,
+                0x0000000000000000,
+                0x0000000000001000)
+        })
+    }
+
+    Scope (\_SB.PCI0.S20_)
+    {
+        // util/run.py adds the FAT32 system disk after the opt-in data disk,
+        // placing the root virtio-blk function at 00:04.0. Keep its BAR windows
+        // attested as well so the root filesystem provider can start.
+        Name (_CRS, ResourceTemplate ()
+        {
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0x0000000000000000,
+                0x00000000FE004000,
+                0x00000000FE007FFF,
+                0x0000000000000000,
+                0x0000000000004000)
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0x0000000000000000,
+                0x00000000FEBD6000,
+                0x00000000FEBD6FFF,
                 0x0000000000000000,
                 0x0000000000001000)
         })

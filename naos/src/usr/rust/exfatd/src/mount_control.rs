@@ -142,7 +142,7 @@ fn call_failure(error: CallError) -> FailInvocation {
 /// Resolve an absolute path through the vfsd NamespaceBinding held alongside
 /// a worker Directory. Relative paths remain local to the FAT root; absolute
 /// paths must re-enter the system namespace so `/etc` cannot accidentally mean
-/// `<mount-root>/etc` for an application using the `/data` endpoint.
+/// `<mount-root>/etc` for an application using this system-root endpoint.
 fn resolve_absolute(
     namespace: &ProtocolClientEndpoint,
     path: &[u8],

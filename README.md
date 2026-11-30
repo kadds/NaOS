@@ -22,6 +22,7 @@ View [Features](./FEATURES.MD) .
 * **CMake 3.3+**
 * **ninja** and **meson** are required to build libc   
 * **Python 3** *(For running utilities and the NaoIDL compiler)*
+* **iasl** *(For compiling the QEMU Q35 root-disk firmware table)*
 * **Lark 1.3.1** (`python3 -m pip install -r idl/requirements.txt`)
 * An emulator or virtual machine such as **Bochs**, **QEMU**, **Virtual Box**, **hyper-v** and **VMware Workstation** *(For running OS)*
 * **Grub2**, **fdisk / gdisk**, **qemu-img**, **fstool** *(For creating and editing raw disk images without host mount privileges)*
@@ -114,169 +115,56 @@ make -j
 
 ### Linux host service smoke (no QEMU)
 
-The Linux `std` versions of `ramdiskd`, `exfatd`, and `vfsd` can be tested as
-three independent processes over the fixed local service directory and UDS:
+The standalone Linux host-service harness is retained for isolated transport
+and filesystem development, but it is not the production boot flow. Production
+boot uses the VirtIO block driver and the FAT32 system disk described below.
+
+### 3. Creating and running boot artifacts
+
+NaOS uses GRUB's Multiboot2 loader. The runner stages the system tree and fixed
+boot modules, creates a new FAT32 disk when needed, and installs BIOS GRUB:
 
 ```bash
-python3 util/host_services.py --cargo cargo
+python3 util/run.py --build-dir build-debug q
 ```
 
-The runner uses the in-memory `ramdiskd` backend and validates the generated
-IDL round trip, URI prefix discovery, block lease/resource checks, bulk I/O,
-and the `/data` filesystem path. It does not alter the NaOS boot image.
-
-### 3. Creating artifact
-
-> NaOS requires multiboot2 loader, which is supported by GRUB. [multiboot2 (spec)](https://www.gnu.org/software/grub/manual/multiboot2/multiboot.html).   
-#### A. ISO image target
-To get kernel iso image:
-```sh
-python3 util/run.py --build-dir build-debug q --iso -n --no-reboot
-```
-
-#### B. Disk target
-```bash 
-python3 util/disk.py --build-dir build-debug create
-```
-
-For WSL or any environment without loop/mount privileges, use the rootless
-image path instead of the historical host-mounted flow below:
+An ISO boot can be selected explicitly. The same build-local FAT32 disk is
+attached as a VirtIO block device. The ISO carries the kernel and the five
+early services. Init and ordinary commands load from the disk.
 
 ```bash
-python3 util/disk.py --build-dir build-debug create
-python3 util/disk.py --build-dir build-debug mkfat       # or mkexfat
-python3 util/disk.py --build-dir build-debug add host-file.txt /guest-file.txt
-python3 util/disk.py --build-dir build-debug cat /guest-file.txt
-```
-
-This path uses `fstool` directly on `build-debug/image/disk.img:1`; it never creates a
-loop device. Install it with
-`cargo install --git https://github.com/KarpelesLab/fstool --locked --force fstool`.
-
-The current `util/disk.py` uses only regular-file I/O through `fstool`; it does
-not require a host mount service. The GRUB install examples below are
-historical native-Linux references and are separate from the supported
-rootless image workflow.
-
-##### Option1. **Legacy mode**
-Make partitions by `gdisk ./build-debug/image/disk.img`.
-Example of disk partition (MBR):    
-| Partition number | Type  | (Gdisk) Code |  FS   |  Content  |  Size  |
-| :--------------: | :---: | :----------: | :---: | :-------: | :----: |
-|        1         | Grub  |     8300     | FAT32 | Grub data | 70MiB  |
-|        2         | Root  |     8300     | FAT32 | NaOS data | 70MiB |
-
-The partitioned GRUB layout above is a historical native-Linux workflow. It
-requires a separate host mount and privileged `grub-install`; it is not used
-by the rootless `fstool` example above.
-
-Install (MBR):
-```bash
-sudo grub-install --boot-directory=/run/media/user/xxx --targe=i386-pc build-debug/image/disk.img
-```
-
-vim *grub.cfg* (MBR):
-```
-root=(hd0,msdos1)
-set default=0
-set timeout=1
-menuentry "NaOS multiboot2" {
-    insmod all_video
-    insmod part_msdos
-    insmod fat
-    multiboot2 /boot/kernel
-    module2 /boot/vfsd vfsd
-    module2 /boot/ramdiskd blockd
-    module2 /boot/rootfsd rootfsd
-    module2 /boot/init init
-    module2 /boot/root.img rootimage
-    boot
-}
-```
-
-##### Option2. **UEFI mode**
-Install [OVMF](https://sourceforge.net/projects/tianocore/) and configure `OVMF_CODE.fd` in *util/run.py*.  
-
-```bash 
-python3 util/disk.py --build-dir build-debug create
-```
-
-Make partitions by `gdisk ./build-debug/image/disk.img`.
-Example of disk partitions (UEFI):  
-| Partition number | Type  | (Gdisk) Code |  FS   |      Content       |  Size  |
-| :--------------: | :---: | :----------: | :---: | :----------------: | :----: |
-|        1         |  ESP  |     EF00     | FAT32 |  Grub EFI loader   | 70MiB  |
-|        2         | Root  |     8300     | FAT32 | Grub and NaOS data | 70MiB |
-
-
-The UEFI partitioned layout is likewise a historical native-Linux workflow;
-the rootless WSL path edits p1 directly with `fstool` and does not install
-GRUB into a host-mounted directory.
-
-Install (UEFI):
-```bash
-sudo grub-install --boot-directory=/run/media/user/root_xxx  --efi-directory=/run/media/user/esp_xxx  --targe=x86_64-efi build-debug/image/disk.img
-```
-
-vim */run/media/user/root_xxx/grub/grub.cfg* (UEFI):
-```
-root=(hd0,gpt2)
-set default=0
-set timeout=1
-menuentry "NaOS multiboot2" {
-    insmod all_video
-    insmod part_gpt
-    insmod part_msdos
-    insmod fat
-    insmod ext2
-    multiboot2 /boot/kernel
-    module2 /boot/vfsd vfsd
-    module2 /boot/ramdiskd blockd
-    module2 /boot/rootfsd rootfsd
-    module2 /boot/init init
-    module2 /boot/root.img rootimage
-    boot
-}
-```
-
----
-
-The raw disk file is stored in *<build-dir>/image/disk.img*.
-  
-References:  
-> [Make a disk](https://wiki.archlinux.org/index.php/Fdisk)  
-> [Install the grub](https://wiki.archlinux.org/index.php/GRUB). (archlinux wiki)  
-> [OSDev](https://wiki.osdev.org/Bootable_Disk)  
-
-### 4. Run
-After ```make``` success, the following files will be generated
-```
-build-debug
-├── bin # Binary executable files without debug info
-│   ├── rfsroot # root file system image files (the root folder when kernel loading)
-│   └── system
-│       ├── root.img # prepared FAT16 root image (4 KiB clusters)
-│       └── kernel # kernel binary file
-└── debug # Binary executable files with debug info which can be used by debugger like gdb/lldb ...
-```
-
-The disk emulator flow refreshes `/boot` directly inside the selected build-local image
-with `fstool`; no host mount or loop device is used. `run.py q` also installs a
-rootless BIOS GRUB layout into the build-local image and creates a missing image
-as an exFAT disk. For the normal ISO flow use `--iso`:
-```Bash
-# Run emulator
-python3 util/run.py --build-dir build-debug q --iso
-# or uefi
+python3 util/run.py --build-dir build-debug q --iso -n
 python3 util/run.py --build-dir build-debug q --iso --uefi
 ```
 
-The kernel log will be generated in *build-debug/kernel_out.log*.
+The standard Q35 profile uses 512 MiB of guest RAM, VT-d interrupt remapping,
+and a firmware resource table for its single modern VirtIO root disk. Use
+`--no-root-virtio-profile` for a hardware test that supplies its own topology.
+Custom topologies need their own firmware BAR descriptions and DMA isolation
+to boot from VirtIO. Use `--read-only-system-disk` to attach the prepared
+system volume read-only.
 
-```Bash
-tail -f build-debug/kernel_out.log
+The system volume is p1 in `<build-dir>/image/disk.img`. New images are
+formatted as FAT32; existing images are never reformatted, repaired, or
+silently converted. An existing volume must already be FAT32. Formatting is an
+explicit offline action:
+
+```bash
+python3 util/disk.py create --build-dir build-debug
+python3 util/disk.py mkfat --build-dir build-debug
+python3 util/disk.py mount --build-dir build-debug
 ```
 
+The disk helper edits image files through `fstool` without a host mount or loop
+device. Install it with
+`cargo install --git https://github.com/KarpelesLab/fstool --locked --force fstool`.
+
+CMake emits the kernel under `build-debug/bin/system/kernel` and the userland
+root tree under `build-debug/bin/rfsroot`. The real disk contains ordinary
+commands in `/bin`, system components in `/bin/sys`, and the VirtIO driver in
+`/bin/drive`; there is no production `root.img`.
+
+Boot serial output is written to `build-debug/kernel_out.log`.
 ### 5. Debug
 The command ```python util/gen_debug_asm.py kernel``` will generate kernel disassembly if needed. (e.g. Debug in bochs)
 

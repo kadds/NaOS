@@ -816,7 +816,9 @@ enum class next_result : u8
 
 bool direct_emergency_record(sink_id sink, const record &item)
 {
-    if ((item.header.flags & early_record) == 0)
+    // Runtime logging can start before the event clock. Those records have
+    // TSC timestamps, but the bootstrap logger never sent them to a sink.
+    if ((item.header.flags & bootstrap_record) == 0)
         return false;
     if (sink == sink_id::console)
         return current_configuration.console.enabled;

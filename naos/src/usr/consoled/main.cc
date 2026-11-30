@@ -37,12 +37,38 @@ extern "C" int ioctl(int fd, unsigned long request, ...);
 
 namespace
 {
-std::uint64_t monotonic_millis()
+void log_to_stdout(const char *message)
+{
+    std::printf("%s", message);
+    std::fflush(stdout);
+#if defined(NAOS_TEST_KERNEL_LOG_MIRROR)
+    _s_log(message);
+#endif
+}
+
+std::uint64_t monotonic_micros()
 {
     struct timespec now{};
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
         return 0;
-    return static_cast<std::uint64_t>(now.tv_sec) * 1000 + static_cast<std::uint64_t>(now.tv_nsec) / 1'000'000;
+    return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000 + static_cast<std::uint64_t>(now.tv_nsec) / 1'000;
+}
+
+std::uint64_t monotonic_millis() { return monotonic_micros() / 1'000; }
+
+void log_startup_duration(const char *phase, std::uint64_t started)
+{
+    char message[128]{};
+    const auto elapsed = monotonic_micros() - started;
+    std::snprintf(message, sizeof(message), "consoled: startup phase=%s elapsed_us=%llu\n", phase,
+                  static_cast<unsigned long long>(elapsed));
+    log_to_stdout(message);
+}
+
+bool notify_init_ready()
+{
+    constexpr char readiness = 'R';
+    return write(STDIN_FILENO, &readiness, sizeof(readiness)) == sizeof(readiness);
 }
 
 na_handle_t input_event_source = NA_HANDLE_INVALID;
@@ -393,19 +419,19 @@ int submit_master_write(na_handle_t master, master_async_request &request, const
         switch (status)
         {
             case NA_STATUS_ACCESS_DENIED:
-                _s_log("consoled: master write access denied\n");
+                log_to_stdout("consoled: master write access denied\n");
                 break;
             case NA_STATUS_INVALID_MESSAGE:
-                _s_log("consoled: master write invalid message\n");
+                log_to_stdout("consoled: master write invalid message\n");
                 break;
             case NA_STATUS_INVALID_HANDLE:
-                _s_log("consoled: master write invalid handle\n");
+                log_to_stdout("consoled: master write invalid handle\n");
                 break;
             default: {
                 char message[96]{};
                 snprintf(message, sizeof(message), "consoled: master write submit status=%d\n",
                          static_cast<int>(status));
-                _s_log(message);
+                log_to_stdout(message);
                 break;
             }
         }
@@ -956,41 +982,47 @@ int scrollback_clear(void *user)
 
 int main(int argc, char **argv)
 {
-    _s_log("consoled: starting\n");
+    const auto startup_started = monotonic_micros();
+    log_to_stdout("consoled: starting\n");
     nao::event_loop loop;
     int master_fd = -1;
-    if (argc > 1)
+    const bool readiness_channel = argc > 1 && std::strcmp(argv[1], "--ready-stdin") == 0;
+    if (argc > 1 && !readiness_channel)
         master_fd = atoi(argv[1]);
     framebuffer_state framebuffer;
+    auto phase_started = monotonic_micros();
     const int framebuffer_error = acquire_framebuffer(framebuffer);
+    log_startup_duration("framebuffer_acquire_and_map", phase_started);
     if (framebuffer_error != 0)
     {
         char message[128]{};
         snprintf(message, sizeof(message), "consoled: framebuffer service unavailable (%d)\n", framebuffer_error);
-        std::printf("%s", message);
-        _s_log(message);
+        log_to_stdout(message);
         return 1;
     }
     auto *scanout = static_cast<std::uint32_t *>(framebuffer.mapping.data());
     auto info = framebuffer.info;
-    _s_log("consoled: framebuffer service connected\n");
+    log_to_stdout("consoled: framebuffer service connected\n");
     int rows = static_cast<int>(info.height / 16);
     int cols = static_cast<int>(info.width / 8);
     int pitch_pixels = static_cast<int>(info.pitch / sizeof(std::uint32_t));
+    phase_started = monotonic_micros();
     auto *backbuffer =
         static_cast<std::uint32_t *>(calloc(static_cast<std::size_t>(rows * 16) * pitch_pixels, sizeof(std::uint32_t)));
+    log_startup_duration("backbuffer_allocate_and_zero", phase_started);
     if (backbuffer == nullptr)
     {
-        _s_log("consoled: backbuffer alloc failed\n");
+        log_to_stdout("consoled: backbuffer alloc failed\n");
         return 1;
     }
     renderer render_state{rows, cols, pitch_pixels, backbuffer, false, {}, false, {}, &console_scrollback};
     bool framebuffer_enabled = true;
 
+    phase_started = monotonic_micros();
     VTerm *vt = vterm_new(rows, cols);
     if (vt == nullptr)
     {
-        _s_log("consoled: vterm_new failed\n");
+        log_to_stdout("consoled: vterm_new failed\n");
         return 1;
     }
     VTermScreen *screen = vterm_obtain_screen(vt);
@@ -1007,12 +1039,14 @@ int main(int argc, char **argv)
     vterm_set_utf8(vt, 1);
     add_damage(render_state, {0, rows, 0, cols});
     render_damage(screen, render_state, scanout);
+    log_startup_duration("vterm_init_and_first_full_render", phase_started);
 
     const auto render_terminal = [&]() {
         if (framebuffer_enabled)
             render_damage(screen, render_state, scanout);
     };
 
+    phase_started = monotonic_micros();
     na_handle_t master = NA_HANDLE_INVALID;
     if (master_fd < 0)
     {
@@ -1027,8 +1061,7 @@ int main(int argc, char **argv)
         {
             char message[96]{};
             snprintf(message, sizeof(message), "consoled: cannot connect ttyd (%d)\n", connect_error);
-            std::printf("%s", message);
-            _s_log(message);
+            log_to_stdout(message);
             return 1;
         }
     }
@@ -1036,10 +1069,10 @@ int main(int argc, char **argv)
     {
         char message[96]{};
         snprintf(message, sizeof(message), "consoled: cannot set nonblock errno=%d\n", errno);
-        _s_log(message);
-        std::printf("consoled: cannot set nonblock errno=%d\n", errno);
+        log_to_stdout(message);
         return 1;
     }
+    log_startup_duration("terminal_master_connect", phase_started);
 
     struct winsize ws{};
     ws.ws_row = static_cast<unsigned short>(rows);
@@ -1051,6 +1084,12 @@ int main(int argc, char **argv)
     else
         (void)master_set_winsize(master, rows, cols, info.width, info.height);
 
+    if (readiness_channel && notify_init_ready())
+        log_to_stdout("consoled: readiness sent to init\n");
+    else if (readiness_channel)
+        log_to_stdout("consoled: readiness write to init failed\n");
+
+    phase_started = monotonic_micros();
     na_handle_t input_receiver = NA_HANDLE_INVALID;
     std::uint64_t input_retry_after = 0;
     std::uint64_t input_retry_delay = 100;
@@ -1061,12 +1100,14 @@ int main(int argc, char **argv)
     {
         char message[96]{};
         snprintf(message, sizeof(message), "consoled: input subscribe failed (%d)\n", input_error);
-        _s_log(message);
+        log_to_stdout(message);
     }
     else
     {
-        _s_log("consoled: input subscribed\n");
+        log_to_stdout("consoled: input subscribed\n");
     }
+    log_startup_duration("input_subscription", phase_started);
+    log_startup_duration("entry_to_input_subscription", startup_started);
 
     master_async_request master_read_request{};
     master_async_request master_write_request{};
@@ -1079,7 +1120,7 @@ int main(int argc, char **argv)
         framebuffer.reset();
         scanout = nullptr;
         framebuffer_enabled = false;
-        _s_log("consoled: framebuffer disabled\n");
+        log_to_stdout("consoled: framebuffer disabled\n");
     };
 
     auto enable_framebuffer = [&]() -> bool {
@@ -1088,7 +1129,7 @@ int main(int argc, char **argv)
         framebuffer_state replacement;
         if (acquire_framebuffer(replacement) != 0)
         {
-            _s_log("consoled: framebuffer service enable failed\n");
+            log_to_stdout("consoled: framebuffer service enable failed\n");
             return false;
         }
         const auto new_info = replacement.info;
@@ -1105,7 +1146,7 @@ int main(int argc, char **argv)
             if (new_backbuffer == nullptr)
             {
                 replacement.reset();
-                _s_log("consoled: framebuffer enable backbuffer failed\n");
+                log_to_stdout("consoled: framebuffer enable backbuffer failed\n");
                 return false;
             }
         }
@@ -1141,7 +1182,7 @@ int main(int argc, char **argv)
         add_damage(render_state, {0, rows, 0, cols});
         vterm_screen_flush_damage(screen);
         render_damage(screen, render_state, scanout);
-        _s_log("consoled: framebuffer enabled\n");
+        log_to_stdout("consoled: framebuffer enabled\n");
         return true;
     };
 
@@ -1158,14 +1199,14 @@ int main(int argc, char **argv)
                 input_retry_delay = 100;
                 input_retry_after = 0;
                 input_retry_failures = 0;
-                _s_log("consoled: input receiver resubscribed\n");
+                log_to_stdout("consoled: input receiver resubscribed\n");
             }
             else
             {
                 input_retry_failures++;
                 if (input_retry_failures >= 8)
                 {
-                    _s_log("consoled: input receiver unavailable; shutting down\n");
+                    log_to_stdout("consoled: input receiver unavailable; shutting down\n");
                     goto shutdown;
                 }
                 input_retry_after = retry_now + input_retry_delay;
@@ -1177,7 +1218,7 @@ int main(int argc, char **argv)
             if (master_read_request.kind == master_async_kind::none &&
                 submit_master_watch(master, master_read_request, terminal_readable | terminal_hangup) != 0)
             {
-                _s_log("consoled: cannot submit master read watch\n");
+                log_to_stdout("consoled: cannot submit master read watch\n");
                 goto shutdown;
             }
             if (master_write_request.kind == master_async_kind::none && pending_master_output_size != 0)
@@ -1189,7 +1230,7 @@ int main(int argc, char **argv)
                     submit_master_write(master, master_write_request, pending_master_output, write_size);
                 if (submit_error != 0 && submit_error != EAGAIN)
                 {
-                    _s_log("consoled: cannot submit master write\n");
+                    log_to_stdout("consoled: cannot submit master write\n");
                     goto shutdown;
                 }
             }
@@ -1237,14 +1278,14 @@ int main(int argc, char **argv)
             (void)append_wait(input_receiver, NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP);
         if (wait_count == 0)
         {
-            _s_log("consoled: no wait handles\n");
+            log_to_stdout("consoled: no wait handles\n");
             break;
         }
 
         struct timespec deadline{};
         if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
         {
-            _s_log("consoled: clock_gettime failed\n");
+            log_to_stdout("consoled: clock_gettime failed\n");
             break;
         }
         const auto retry_deadline = input_receiver == NA_HANDLE_INVALID ? input_retry_after : 0;
@@ -1287,7 +1328,7 @@ int main(int argc, char **argv)
         {
             char message[96]{};
             snprintf(message, sizeof(message), "consoled: wait failed status=%d\n", static_cast<int>(wait_status));
-            _s_log(message);
+            log_to_stdout(message);
             break;
         }
         uint64_t observed[4]{};
@@ -1299,7 +1340,7 @@ int main(int argc, char **argv)
         if (master_write_retry_index != invalid_wait_index &&
             (observed[master_write_retry_index] & NA_EPOLL_EVENT_HANGUP) != 0)
         {
-            _s_log("consoled: master endpoint closed\n");
+            log_to_stdout("consoled: master endpoint closed\n");
             goto shutdown;
         }
 
@@ -1317,7 +1358,7 @@ int main(int argc, char **argv)
             {
                 if (!readable && hangup)
                 {
-                    _s_log("consoled: master hangup\n");
+                    log_to_stdout("consoled: master hangup\n");
                     goto shutdown;
                 }
                 read_error = submit_master_read(master, master_read_request);
@@ -1326,7 +1367,7 @@ int main(int argc, char **argv)
             {
                 char message[96]{};
                 snprintf(message, sizeof(message), "consoled: master read failed errno=%d\n", read_error);
-                _s_log(message);
+                log_to_stdout(message);
                 goto shutdown;
             }
             if (kind == master_async_kind::read && read_size != 0)
@@ -1342,7 +1383,7 @@ int main(int argc, char **argv)
                 // transient protocol race and re-arm the readiness watch;
                 // tearing down the frontend here hangs up the foreground
                 // shell and turns the display black.
-                _s_log("consoled: empty master read; retrying\n");
+                log_to_stdout("consoled: empty master read; retrying\n");
                 continue;
             }
         }
@@ -1358,14 +1399,14 @@ int main(int argc, char **argv)
             {
                 char message[96]{};
                 snprintf(message, sizeof(message), "consoled: master write failed errno=%d\n", write_error);
-                _s_log(message);
+                log_to_stdout(message);
                 goto shutdown;
             }
             if (kind == master_async_kind::write)
             {
                 if (written > pending_master_output_size)
                 {
-                    _s_log("consoled: invalid master write count\n");
+                    log_to_stdout("consoled: invalid master write count\n");
                     goto shutdown;
                 }
                 if (written != 0)
@@ -1376,7 +1417,7 @@ int main(int argc, char **argv)
                 if (would_block && pending_master_output_size != 0 &&
                     submit_master_watch(master, master_write_request, terminal_writable) != 0)
                 {
-                    _s_log("consoled: cannot submit master write watch\n");
+                    log_to_stdout("consoled: cannot submit master write watch\n");
                     goto shutdown;
                 }
             }
@@ -1420,7 +1461,7 @@ int main(int argc, char **argv)
             console_compose_pending = false;
             console_modifier_state = 0;
             std::memset(console_pressed, 0, sizeof(console_pressed));
-            _s_log("consoled: input receiver closed\n");
+            log_to_stdout("consoled: input receiver closed\n");
             continue;
         }
 
@@ -1458,7 +1499,7 @@ int main(int argc, char **argv)
                 console_compose_pending = false;
                 console_modifier_state = 0;
                 std::memset(console_pressed, 0, sizeof(console_pressed));
-                _s_log("consoled: input overrun; keyboard state reset\n");
+                log_to_stdout("consoled: input overrun; keyboard state reset\n");
                 continue;
             }
             const unsigned key_index = static_cast<unsigned>(event.key_code) & 0xff;
@@ -1494,7 +1535,7 @@ int main(int argc, char **argv)
                 {
                     if (mapped_size > sizeof(pending_master_output) - pending_master_output_size)
                     {
-                        _s_log("consoled: master output queue full\n");
+                        log_to_stdout("consoled: master output queue full\n");
                         goto shutdown;
                     }
                     std::memcpy(pending_master_output + pending_master_output_size, mapped, mapped_size);
@@ -1518,7 +1559,6 @@ shutdown:
         (void)naos_handle_close(input_receiver);
     if (input_event_source != NA_HANDLE_INVALID)
         (void)naos_handle_close(input_event_source);
-    std::printf("consoled: rendered\n");
-    _s_log("consoled: rendered\n");
+    log_to_stdout("consoled: rendered\n");
     return shutdown_status;
 }

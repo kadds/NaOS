@@ -18,24 +18,23 @@ NaOS is a freestanding 64-bit x86-64 operating system. GRUB loads the kernel usi
 
 ## Build and Image Flow
 
-The build has two stages. Meson first cross-compiles static mlibc for the `naos` target. CMake then builds the kernel, `init`, and legacy `nanobox`, while an independent out-of-tree Make invocation builds pinned BusyBox 1.37.0 with `CONFIG_STATIC=y`, NaOS mlibc, and NaOS `crt1.o`. The stripped BusyBox binary is installed as `/bin/busybox`; the rootfs linker step creates `/bin/sh`, `/bin/ls`, `/bin/cat`, and the other configured applet links. CMake generates `data/ksybs` as a userland/debug artifact, copies `run/fakeroot` into `<build-dir>/bin/rfsroot`, and builds the prepared FAT16 root image (8 KiB clusters) at `<build-dir>/bin/system/root.img`. The kernel is emitted as `<build-dir>/bin/system/kernel` and does not load `ksybs` at runtime.
+The build first cross-compiles static mlibc for the `naos` target, then CMake builds the kernel and userland. An independent out-of-tree Make invocation builds pinned BusyBox 1.37.0 with `CONFIG_STATIC=y`, NaOS mlibc, and NaOS `crt1.o`. The stripped BusyBox binary is installed as `/bin/busybox`; the rootfs linker step creates `/bin/sh`, `/bin/ls`, `/bin/cat`, and other configured applet links. CMake copies `run/fakeroot` into `<build-dir>/bin/rfsroot` and stages system services under `/bin/sys`, the VirtIO root driver under `/bin/drive`, and ordinary commands under `/bin`. It does not build a production `root.img`; the kernel is emitted as `<build-dir>/bin/system/kernel` and does not load `ksybs` at runtime.
 
-For an ISO boot, `python3 util/run.py --build-dir build-debug q --iso -n` copies `kernel`, `root.img`, and the early-service modules into `build-debug/iso` and invokes `grub-mkrescue`, writing the ISO to `build-debug/image/naos.iso`. When `/dev/kvm` is available, the launcher enables KVM acceleration automatically; otherwise QEMU falls back to its default TCG accelerator. For disk boot, the utility writes the system files directly into `build-debug/image/disk.img:/boot` through `fstool` and installs the rootless BIOS GRUB MBR/core image; no host mount or loop device is involved. `-n` is the supported CI/development mode: QEMU remains headless and agents inspect `build-debug/kernel_out.log` directly.
+For an ISO boot, `python3 util/run.py --build-dir build-debug q --iso -n` stages GRUB, the kernel and the early-service modules into `build-debug/iso` and writes `build-debug/image/naos.iso` with `grub-mkrescue`. The ISO attaches the same build-local FAT32 VirtIO disk used for BIOS disk boots. The disk holds init, ordinary commands and the rest of the system tree. Disk boots load the early files from the FAT32 partition through the BIOS GRUB loader installed by `fstool`. Existing images keep their filesystem. The launcher uses KVM when `/dev/kvm` is available and TCG otherwise. Headless runs use `-n` and write serial output to `build-debug/kernel_out.log`.
 
 ### Multiboot root and early-service modules
 
 Service Multiboot modules declare their authority token in the module command
 line. The kernel preserves every module's physical range in
 `kernel_start_args::boot_modules`; an empty or unknown token grants no service
-authority but remains reserved from the allocator and firmware mappings.
-`idle_task` publishes the one-shot `rootfsd`, `init`, and `rootimage` resources,
-then starts `vfsd` and `blockd`. `vfsd` resolves the prepared FAT16 image (8 KiB
-clusters) through the published MemoryObject, while ramdiskd allocates its
-memory-backed disk and publishes the userland block factory under the shared
-service namespace.
-Filesystem workers are ordinary userland services: they resolve the factory and
-VFS mount authority through ServiceDirectory. The early services are Rust
-implementations, as assigned by the VFS/BlockDevice ADR r7.
+authority but remains reserved from the allocator and firmware mappings. The
+production early set contains `platformd`, `pcied`, `vfsd`, `rootfsd` (the
+FAT-backed worker), and the `pdrv-vblk` VirtIO block driver. It does not contain
+`init`, `ramdiskd`, `blockd`, or a root-image module. `rootfsd` mounts the real
+FAT32 system volume; after that mount commits, `vfsd` opens `/bin/sys/init` from
+the disk and starts the ordinary system manager. Filesystem workers resolve
+the block factory and VFS mount authority through ServiceDirectory. The early
+services are Rust implementations, as assigned by the VFS/BlockDevice ADR r7.
 
 ServiceDirectory URIs are hierarchical and shared by NaOS and Linux. `kernel/...`
 names kernel-published typed endpoints, `system/...` names stable machine-wide
@@ -46,27 +45,24 @@ Protocol revisions are negotiated through the interface contract, not encoded
 as `/0`; dynamic objects travel as capabilities instead of per-object global
 names.
 
-The current vertical slice publishes `naos://service/fs/vfs`,
-`naos://service/fs/exfat`, and `naos://service/block/ramdiskd`.
-`ServiceDirectory.list_prefix`/`ServiceLocator::list` enumerate all matching
-service names below a URI prefix.
+The current production vertical slice publishes `naos://service/fs/vfs`,
+`naos://service/fs/exfat`, and the PCI block-device factory at
+`naos://service/pci/block-device-factory`. `ServiceDirectory.list_prefix` and
+`ServiceLocator::list` enumerate matching names below a URI prefix. The
+in-memory `ramdiskd` URI remains available to Linux/unit-test flows but is not
+the production root-disk backend.
 
-On Linux these names are concrete fixed-root UDS paths, so exfatd resolves
-the block factory through the shared locator. On NaOS the factory is also a
-ramdiskd-owned userland endpoint and the worker acquires a lease through that
-same ServiceDirectory; no block lease or mount-control capability is embedded
-in its bootstrap.
-
-The named-module early-service handoff is now mandatory: `idle_task` starts
-`vfsd` and `blockd`. After publishing its namespace listener, `vfsd` starts
-the boot-module-provided `rootfsd` implementation (`exfatd`) with only the common
-ServiceDirectory/stdio bootstrap; the worker must discover block and mount
-authorities through services. `vfsd` then starts init with its mounted-root
-and cwd endpoints. init owns only ttyd, consoled, the shell, and ordinary
-service supervision; it does not spawn filesystem workers or receive block
-capabilities. A boot without the `vfsd` module stops with an explicit
-configuration error; it never opens `/bin/init` through the kernel root
-filesystem.
+In production, `pcied` loads the early `virtioblkd` module and makes the
+physical block factory discoverable to `rootfsd` (`exfatd`). The filesystem
+worker acquires its block lease and mount authority through ServiceDirectory;
+no block lease or mount-control capability is embedded in bootstrap. The
+`vfsd` listener is published only after the system-volume mount commits, then
+vfsd reads `/bin/sys/init` from that mounted filesystem and starts it with the
+mounted-root and cwd endpoints. init owns ttyd, consoled, the shell, and
+ordinary service supervision; it does not spawn filesystem workers or receive
+block capabilities. A boot without required early modules or a valid mounted
+volume stops with an explicit configuration error; it never opens `/bin/init`
+through a kernel root filesystem.
 
 ## Kernel Logging and QEMU Debugging
 
@@ -107,6 +103,11 @@ assembled identically for ISO, disk, and UEFI boots:
 python3 util/run.py --build-dir build-debug q --iso -n --wait-gdb --gdb-port 12345 --no-reboot
 python3 util/run.py --build-dir build-debug q --iso -n --qemu-debug --monitor /tmp/naos-qemu.monitor
 ```
+
+The standard Q35 launch supplies the root VirtIO device's BAR windows through
+an SSDT compiled in the selected build directory. Its BIOS and OVMF layouts use
+VT-d interrupt remapping and the same per-function grant path as physical
+hardware. Custom QEMU topology runs can supply their own SSDT and IOMMU options.
 
 An opt-in run (`--init-script`, used by the gated boot smokes) ends the boot from
 inside the guest: the injected `/etc/init.sh` runs its smoke, records the status, and

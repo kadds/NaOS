@@ -3,8 +3,8 @@
 //!
 //! The FAT library issues unaligned, byte-granular reads/writes/seeks. The
 //! real `BlockDevice` client only accepts sector-aligned ranges. This
-//! adapter closes that gap with a single-sector scratch buffer and
-//! read-modify-write on partial edge sectors.
+//! adapter closes that gap with bounded read-ahead and a single-sector
+//! scratch buffer for read-modify-write on partial edge sectors.
 //!
 //! Mapping decisions recorded here (ADR appendix A "fsync 持久化" row):
 //! - filesystem-level flush (`Write::flush`, i.e. FAT metadata sync) maps
@@ -28,6 +28,10 @@ pub struct VolumeAdapter<D: BlockClient> {
     cached_sectors: [Option<u64>; 2],
     cached_buffers: [alloc::vec::Vec<u8>; 2],
     cached_dirty: [bool; 2],
+    read_cache_offsets: [Option<u64>; 2],
+    read_cache_lengths: [usize; 2],
+    read_cache_next: usize,
+    read_caches: [alloc::vec::Vec<u8>; 2],
     write_back: bool,
     max_transfer_bytes: usize,
 }
@@ -35,6 +39,7 @@ pub struct VolumeAdapter<D: BlockClient> {
 /// Keep the transport request within the block protocol's advertised limit
 /// and the MemoryObject implementation's bounded transfer size.
 const MEMORY_OBJECT_TRANSFER_LIMIT: usize = 127 * 512;
+const READ_AHEAD_WINDOW_BYTES: usize = 16 * 1024;
 
 impl<D: BlockClient> VolumeAdapter<D> {
     pub fn new(client: D) -> Result<Self, BlockError> {
@@ -68,6 +73,13 @@ impl<D: BlockClient> VolumeAdapter<D> {
             cached_sectors: [None; 2],
             cached_buffers: [alloc::vec![0u8; ss as usize], alloc::vec![0u8; ss as usize]],
             cached_dirty: [false; 2],
+            read_cache_offsets: [None; 2],
+            read_cache_lengths: [0; 2],
+            read_cache_next: 0,
+            read_caches: [
+                alloc::vec![0u8; max_transfer_bytes],
+                alloc::vec![0u8; max_transfer_bytes],
+            ],
             write_back: false,
             max_transfer_bytes,
         })
@@ -98,6 +110,7 @@ impl<D: BlockClient> VolumeAdapter<D> {
             self.pending = pending;
             return Err(error);
         }
+        self.invalidate_read_cache();
         Ok(())
     }
 
@@ -107,6 +120,52 @@ impl<D: BlockClient> VolumeAdapter<D> {
             .position(|sector| *sector == Some(offset))
     }
 
+    fn invalidate_read_cache(&mut self) {
+        self.read_cache_offsets = [None; 2];
+        self.read_cache_lengths = [0; 2];
+        self.read_cache_next = 0;
+    }
+
+    fn read_cache_slot(&self, offset: u64, length: usize) -> Option<usize> {
+        self.read_cache_offsets
+            .iter()
+            .zip(self.read_cache_lengths.iter())
+            .enumerate()
+            .find_map(|(slot, (start, cached_length))| {
+                let start = (*start)?;
+                let end = start.checked_add(*cached_length as u64)?;
+                (offset >= start && offset.checked_add(length as u64)? <= end).then_some(slot)
+            })
+    }
+
+    fn read_ahead(&mut self, offset: u64) -> Result<usize, BlockError> {
+        if let Some(slot) = self.read_cache_slot(offset, self.scratch.len()) {
+            return Ok(slot);
+        }
+        let sector_size = u64::from(self.info.sector_size);
+        let medium_bytes = sector_size
+            .checked_mul(self.info.block_count)
+            .ok_or(BlockError::OutOfRange)?;
+        let remaining = medium_bytes
+            .checked_sub(offset)
+            .ok_or(BlockError::OutOfRange)?;
+        let window = self
+            .max_transfer_bytes
+            .min(READ_AHEAD_WINDOW_BYTES)
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let length = window / self.scratch.len() * self.scratch.len();
+        if length == 0 {
+            return Err(BlockError::OutOfRange);
+        }
+        let slot = self.read_cache_next;
+        self.client
+            .read(offset, &mut self.read_caches[slot][..length])?;
+        self.read_cache_offsets[slot] = Some(offset);
+        self.read_cache_lengths[slot] = length;
+        self.read_cache_next = (slot + 1) % self.read_caches.len();
+        Ok(slot)
+    }
+
     fn flush_cached_slot(&mut self, slot: usize) -> Result<(), BlockError> {
         if !self.cached_dirty[slot] {
             return Ok(());
@@ -114,6 +173,7 @@ impl<D: BlockClient> VolumeAdapter<D> {
         let offset = self.cached_sectors[slot].expect("dirty sector has an offset");
         self.client.write(offset, &self.cached_buffers[slot])?;
         self.cached_dirty[slot] = false;
+        self.invalidate_read_cache();
         Ok(())
     }
 
@@ -188,7 +248,8 @@ impl<D: BlockClient> VolumeAdapter<D> {
             if !self.write_back && in_sector == 0 {
                 let full_bytes = (buf.len() / self.scratch.len() * self.scratch.len())
                     .min(self.max_transfer_bytes);
-                if full_bytes != 0 {
+                if full_bytes >= self.max_transfer_bytes {
+                    self.invalidate_read_cache();
                     self.client.read(offset, &mut buf[..full_bytes])?;
                     offset += full_bytes as u64;
                     buf = &mut buf[full_bytes..];
@@ -202,8 +263,16 @@ impl<D: BlockClient> VolumeAdapter<D> {
                 buf[..take]
                     .copy_from_slice(&self.cached_buffers[slot][in_sector..in_sector + take]);
             } else {
-                self.client.read(sector_base, &mut self.scratch)?;
-                buf[..take].copy_from_slice(&self.scratch[in_sector..in_sector + take]);
+                let slot = match self.read_cache_slot(sector_base, take) {
+                    Some(slot) => slot,
+                    None => self.read_ahead(sector_base)?,
+                };
+                let cache_start =
+                    self.read_cache_offsets[slot].expect("read-ahead sets cache offset");
+                let cache_offset =
+                    usize::try_from(offset - cache_start).map_err(|_| BlockError::OutOfRange)?;
+                buf[..take]
+                    .copy_from_slice(&self.read_caches[slot][cache_offset..cache_offset + take]);
             }
             offset += take as u64;
             buf = &mut buf[take..];
@@ -218,6 +287,7 @@ impl<D: BlockClient> VolumeAdapter<D> {
         if self.info.read_only {
             return Err(BlockError::ReadOnly);
         }
+        self.invalidate_read_cache();
         let ss = self.scratch.len();
         while !buf.is_empty() {
             let in_sector = (offset % ss as u64) as usize;
@@ -382,6 +452,39 @@ mod tests {
         let mut buf = [0u8; 3];
         assert_eq!(Read::read(&mut ad, &mut buf).unwrap(), 3);
         assert_eq!(&buf, &[1, 2, 2]);
+    }
+
+    #[test]
+    fn read_ahead_keeps_interleaved_ranges_cached() {
+        let dev = RamBlockDevice::new(vec![0u8; 64 * 1024], 512);
+        let mut ad = VolumeAdapter::new(dev).unwrap();
+        assert_eq!(ad.read_ahead(0).unwrap(), 0);
+        assert_eq!(ad.read_ahead(READ_AHEAD_WINDOW_BYTES as u64).unwrap(), 1);
+        assert_eq!(ad.read_ahead(512).unwrap(), 0);
+        assert_eq!(
+            ad.read_ahead(READ_AHEAD_WINDOW_BYTES as u64 + 512).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn read_ahead_cache_is_invalidated_after_write() {
+        let dev = device();
+        crate::block::BlockClient::write(&dev, 0, &[1u8; 512]).unwrap();
+        crate::block::BlockClient::write(&dev, 512, &[2u8; 512]).unwrap();
+
+        let mut ad = VolumeAdapter::new(dev).unwrap();
+        Seek::seek(&mut ad, SeekFrom::Start(0)).unwrap();
+        let mut first = [0u8; 1];
+        Read::read_exact(&mut ad, &mut first).unwrap();
+        assert_eq!(first, [1]);
+
+        Seek::seek(&mut ad, SeekFrom::Start(512)).unwrap();
+        Write::write_all(&mut ad, &[9u8; 512]).unwrap();
+        Seek::seek(&mut ad, SeekFrom::Start(512)).unwrap();
+        let mut updated = [0u8; 1];
+        Read::read_exact(&mut ad, &mut updated).unwrap();
+        assert_eq!(updated, [9]);
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub enum Errno {
     EIsDir = 21,
     /// Invalid argument.
     EInval = 22,
+    /// Operation not supported by this filesystem.
+    EOpNotSupp = 95,
     /// Too many open files (open-description table exhausted).
     EMfile = 24,
     /// File too large.

@@ -11,6 +11,7 @@
 #include <naos/libnao.hpp>
 #include <naos/service_directory.hpp>
 #include <naos/syscall.h>
+#include <naos/system_status.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -65,6 +66,94 @@ void smoke_printf(const char *format, ...)
 
 namespace
 {
+int root_peer_exit_smoke(const char *peer)
+{
+    if (strcmp(peer, "exfatd") != 0 && strcmp(peer, "virtioblkd") != 0)
+    {
+        smoke_log("root fault injection: unsupported peer\n");
+        return 1;
+    }
+    na_handle_t system = NA_HANDLE_INVALID;
+    if (naos_system_status_open(&system) != 0)
+    {
+        smoke_log("root fault injection: system status unavailable\n");
+        return 1;
+    }
+    na_handle_t buffer = NA_HANDLE_INVALID;
+    constexpr uint64_t buffer_size = 4096;
+    na_memory_map_frame_t mapping{};
+    mapping.struct_size = sizeof(mapping);
+    mapping.flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_SHARED;
+    mapping.length = buffer_size;
+    if (_na_memory_create(buffer_size, 0, &buffer) == NA_STATUS_OK)
+        mapping.object = buffer;
+    if (buffer == NA_HANDLE_INVALID || _na_memory_map(&mapping) != NA_STATUS_OK || mapping.address == 0)
+    {
+        if (buffer != NA_HANDLE_INVALID)
+            (void)naos_handle_close(buffer);
+        (void)naos_handle_close(system);
+        smoke_log("root fault injection: process name buffer unavailable\n");
+        return 1;
+    }
+
+    uint64_t cursor = 0;
+    uint64_t target = 0;
+    bool complete = true;
+    do
+    {
+        na_system_process_list_t list{};
+        list.struct_size = sizeof(list);
+        list.version = NA_SYSTEM_PROCESS_LIST_API_VERSION;
+        list.after_pid = cursor;
+        if (naos_system_status_list_processes(system, &list) != 0)
+        {
+            naos_system_process_list_close(&list);
+            complete = false;
+            break;
+        }
+        for (uint32_t index = 0; index < list.count; index++)
+        {
+            na_process_status_t status{};
+            status.struct_size = sizeof(status);
+            status.version = NA_PROCESS_STATUS_API_VERSION;
+            if (naos_process_status_get(list.entries[index].handle, &status, buffer,
+                                        reinterpret_cast<void *>(mapping.address + mapping.data_offset),
+                                        buffer_size) == 0 &&
+                status.name != nullptr && strcmp(status.name, peer) == 0)
+            {
+                if (target != 0)
+                    complete = false;
+                target = status.pid;
+            }
+        }
+        const uint64_t next = list.next_after_pid;
+        naos_system_process_list_close(&list);
+        if (next != 0 && next <= cursor)
+            complete = false;
+        cursor = next;
+    } while (complete && cursor != 0);
+
+    na_memory_unmap_frame_t unmap{};
+    unmap.struct_size = sizeof(unmap);
+    unmap.address = mapping.address;
+    unmap.length = buffer_size;
+    (void)_na_memory_unmap(&unmap);
+    (void)naos_handle_close(buffer);
+    (void)naos_handle_close(system);
+    if (!complete || target == 0 || target > INT32_MAX)
+    {
+        smoke_printf("root fault injection: unable to identify one %s process\n", peer);
+        return 1;
+    }
+    smoke_printf("root fault injection stopping %s\n", peer);
+    if (kill(static_cast<pid_t>(target), SIGKILL) != 0)
+    {
+        smoke_printf("root fault injection: kill failed errno=%d\n", errno);
+        return 1;
+    }
+    return 0;
+}
+
 naoidl::native_transport make_native_transport()
 {
     naoidl::native_transport_api api{};
@@ -1687,6 +1776,8 @@ extern "C" int main(int argc, char **argv)
         return vfs_data_plane_smoke();
     if (argc == 2 && strcmp(argv[1], "--service-directory-scope") == 0)
         return service_directory_scope_smoke();
+    if (argc == 3 && strcmp(argv[1], "--root-peer-exit") == 0)
+        return root_peer_exit_smoke(argv[2]);
     if (argc == 2 && strcmp(argv[1], "--mobj-share") == 0)
         return mobj_share_smoke();
     if (argc == 2 && strcmp(argv[1], "--mobj-protect") == 0)

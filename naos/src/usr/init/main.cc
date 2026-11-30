@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 [[gnu::weak]] void *__dso_handle;
@@ -39,6 +40,24 @@ namespace
 {
 int g_ttyd_pid = -1;
 
+uint64_t monotonic_micros()
+{
+    struct timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 0;
+    return static_cast<uint64_t>(now.tv_sec) * 1'000'000 + static_cast<uint64_t>(now.tv_nsec) / 1'000;
+}
+
+void log_ttyd_startup_phase(const char *phase, uint64_t started)
+{
+    const uint64_t now = monotonic_micros();
+    const uint64_t elapsed = now >= started ? now - started : 0;
+    char message[128]{};
+    snprintf(message, sizeof(message), "init: ttyd startup phase=%s elapsed_us=%llu\n", phase,
+             static_cast<unsigned long long>(elapsed));
+    printf("%s", message);
+}
+
 bool spawn_ttyd_process(int *pid)
 {
     if (pid == nullptr)
@@ -46,7 +65,7 @@ bool spawn_ttyd_process(int *pid)
 
     char *ttyd_argv[] = {const_cast<char *>("ttyd"), nullptr};
     printf("init: spawning ttyd\n");
-    const int spawn_error = naos_native_spawn_stdio_with_service_manager(pid, "/bin/ttyd", ttyd_argv, environ);
+    const int spawn_error = naos_native_spawn_stdio_with_service_manager(pid, "/bin/sys/ttyd", ttyd_argv, environ);
     {
         char message[96]{};
         snprintf(message, sizeof(message), "init: ttyd spawn returned error=%d pid=%d errno=%d\n", spawn_error, *pid,
@@ -66,6 +85,7 @@ bool spawn_ttyd_process(int *pid)
 
 bool start_ttyd()
 {
+    const uint64_t startup_started = monotonic_micros();
     int ttyd_pid = -1;
     if (!spawn_ttyd_process(&ttyd_pid))
     {
@@ -73,26 +93,34 @@ bool start_ttyd()
         return false;
     }
     g_ttyd_pid = ttyd_pid;
-    constexpr int terminal_startup_attempts = 20;
+    log_ttyd_startup_phase("spawn_return", startup_started);
+    printf("init: waiting for terminal service publication\n");
+    constexpr int terminal_startup_attempts = 12000;
     for (int attempt = 0; attempt < terminal_startup_attempts; attempt++)
     {
+        int child_status = 0;
+        const pid_t waited = waitpid(ttyd_pid, &child_status, WNOHANG);
+        if (waited == ttyd_pid)
+        {
+            g_ttyd_pid = -1;
+            printf("init: ttyd exited before service publication status=%d\n", child_status);
+            return false;
+        }
+        if (waited < 0 && errno != EINTR)
+        {
+            printf("init: ttyd child monitor failed errno=%d\n", errno);
+            return false;
+        }
+        if (attempt == 0)
+            printf("init: ttyd service lookup started\n");
         na_handle_t manager = NA_HANDLE_INVALID;
-        const int error = naos_service_connect_versioned(
+        const int error = naos_service_connect_versioned_timeout(
             "naos://system/terminal", &naos::system::TerminalManager::protocol_uuid, NA_PROTOCOL_RIGHT_INVOKE,
-            naos::system::TerminalManager::revision, naos::system::TerminalManager::features, &manager);
+            naos::system::TerminalManager::revision, naos::system::TerminalManager::features, 10, &manager);
         if (error == 0)
         {
+            log_ttyd_startup_phase("service_registered", startup_started);
             (void)naos_handle_close(manager);
-            // Manager registration alone does not guarantee that the first
-            // `/dev/console` open has been materialized by ttyd.  Probe the
-            // terminal endpoint through the normal libc path before handing
-            // it to the shell, otherwise the process bootstrap can race the
-            // manager's first PTY creation and observe EPIPE.
-            // ttyd publishes its listener before its terminal factory answers,
-            // so this is a readiness probe, not a fixed wait.  Poll it on a
-            // short interval: a 1s step costs up to a full second of boot for
-            // nothing once the factory is up, and the probe itself is a cheap
-            // open plus tcgetattr.
             for (int console_attempt = 0; console_attempt < 400; console_attempt++)
             {
                 const int console = open("/dev/console", O_RDWR);
@@ -103,6 +131,7 @@ bool start_ttyd()
                     close(console);
                     if (ready)
                     {
+                        log_ttyd_startup_phase("console_ready", startup_started);
                         printf("init: ttyd console ready\n");
                         printf("init: ttyd ready\n");
                         return true;
@@ -113,8 +142,15 @@ bool start_ttyd()
             printf("init: ttyd console readiness timed out\n");
             return false;
         }
-        sleep(1);
+        if (error != ETIMEDOUT && error != EAGAIN && error != EWOULDBLOCK && attempt == 0)
+        {
+            char message[104]{};
+            snprintf(message, sizeof(message), "init: ttyd service lookup returned error=%d\n", error);
+            printf("%s", message);
+        }
+        usleep(10'000);
     }
+    log_ttyd_startup_phase("service_registration_timeout", startup_started);
     (void)kill(ttyd_pid, SIGTERM);
     int status = 0;
     (void)waitpid(ttyd_pid, &status, 0);
@@ -123,23 +159,82 @@ bool start_ttyd()
     return false;
 }
 
-bool spawn_consoled_process(pid_t *pid)
+bool spawn_consoled_process(pid_t *pid, int *readiness_fd)
 {
-    if (pid == nullptr)
+    if (pid == nullptr || readiness_fd == nullptr)
         return false;
 
-    char *console_argv[] = {const_cast<char *>("consoled"), nullptr};
     *pid = -1;
-    const int spawn_error = naos_native_spawn_stdio(pid, "/bin/consoled", console_argv, environ, STDIN_FILENO,
+    *readiness_fd = -1;
+    int readiness_pipe[2] = {-1, -1};
+    if (pipe(readiness_pipe) != 0)
+    {
+        printf("init: consoled readiness pipe unavailable errno=%d; spawning without handshake\n", errno);
+        char *console_argv[] = {const_cast<char *>("consoled"), nullptr};
+        const int spawn_error = naos_native_spawn_stdio(pid, "/bin/sys/consoled", console_argv, environ, STDIN_FILENO,
+                                                        STDOUT_FILENO, STDERR_FILENO);
+        if (spawn_error != 0 || *pid <= 0)
+        {
+            printf("init: consoled spawn failed error=%d\n", spawn_error);
+            *pid = -1;
+            return false;
+        }
+        printf("init: consoled started without readiness handshake\n");
+        return true;
+    }
+    const int read_flags = fcntl(readiness_pipe[0], F_GETFL);
+    if (read_flags < 0 || fcntl(readiness_pipe[0], F_SETFL, read_flags | O_NONBLOCK) != 0)
+    {
+        printf("init: consoled readiness pipe setup failed errno=%d\n", errno);
+        close(readiness_pipe[0]);
+        close(readiness_pipe[1]);
+        return false;
+    }
+
+    char *console_argv[] = {const_cast<char *>("consoled"), const_cast<char *>("--ready-stdin"), nullptr};
+    const int spawn_error = naos_native_spawn_stdio(pid, "/bin/sys/consoled", console_argv, environ, readiness_pipe[1],
                                                     STDOUT_FILENO, STDERR_FILENO);
+    close(readiness_pipe[1]);
     if (spawn_error != 0 || *pid <= 0)
     {
-        printf("init: consoled spawn failed\n");
+        printf("init: consoled spawn failed error=%d\n", spawn_error);
+        close(readiness_pipe[0]);
         *pid = -1;
         return false;
     }
+    *readiness_fd = readiness_pipe[0];
     printf("init: consoled started\n");
     return true;
+}
+
+bool wait_consoled_ready(pid_t pid, int readiness_fd, bool &child_exited)
+{
+    child_exited = false;
+    constexpr int readiness_attempts = 6000;
+    for (int attempt = 0; attempt < readiness_attempts; attempt++)
+    {
+        char ready = 0;
+        const ssize_t received = read(readiness_fd, &ready, sizeof(ready));
+        if (received == 1)
+            return ready == 'R';
+        if (received < 0 && errno != EAGAIN && errno != EINTR)
+            return false;
+
+        int status = 0;
+        const pid_t waited = waitpid(pid, &status, WNOHANG);
+        if (waited == pid)
+        {
+            child_exited = true;
+            return false;
+        }
+        if (waited < 0 && errno != EINTR)
+        {
+            child_exited = true;
+            return false;
+        }
+        usleep(5'000);
+    }
+    return false;
 }
 
 bool framebuffer_available()
@@ -483,12 +578,15 @@ bool run_startup_barrier()
     return false;
 }
 
-void run_user_shell(pid_t initial_console)
+void run_user_shell(pid_t initial_console, int initial_readiness_fd)
 {
     pid_t console = initial_console;
+    int readiness_fd = initial_readiness_fd;
+    bool console_ready = false;
     pid_t shell = -1;
     int slave = -1;
     bool framebuffer_notice_logged = false;
+    bool framebuffer_disabled = false;
 
     printf("init: frontend supervision started\n");
     for (;;)
@@ -501,6 +599,12 @@ void run_user_shell(pid_t initial_console)
                 (void)kill(console, SIGTERM);
                 (void)waitpid(console, nullptr, 0);
                 console = -1;
+                console_ready = false;
+            }
+            if (readiness_fd >= 0)
+            {
+                close(readiness_fd);
+                readiness_fd = -1;
             }
             if (shell > 0)
             {
@@ -528,6 +632,12 @@ void run_user_shell(pid_t initial_console)
         }
         if (reap_process(&console, "consoled"))
         {
+            console_ready = false;
+            if (readiness_fd >= 0)
+            {
+                close(readiness_fd);
+                readiness_fd = -1;
+            }
             // The shell's console fd points into consoled's frontend. Drop
             // that fd and restart the shell together with the frontend.
             if (shell > 0)
@@ -549,8 +659,39 @@ void run_user_shell(pid_t initial_console)
             slave = -1;
             printf("init: user shell restart scheduled\n");
         }
+        if (console > 0 && shell <= 0 && !console_ready)
+        {
+            printf("init: waiting for consoled readiness\n");
+            bool console_exited = false;
+            if (readiness_fd >= 0 && wait_consoled_ready(console, readiness_fd, console_exited))
+            {
+                console_ready = true;
+                printf("init: consoled readiness confirmed\n");
+            }
+            else
+            {
+                printf("init: consoled readiness failed; using ttyd-only shell\n");
+                if (readiness_fd >= 0)
+                {
+                    close(readiness_fd);
+                    readiness_fd = -1;
+                }
+                if (!console_exited)
+                {
+                    (void)kill(console, SIGTERM);
+                    (void)waitpid(console, nullptr, 0);
+                }
+                console = -1;
+                framebuffer_disabled = true;
+            }
+            if (readiness_fd >= 0)
+            {
+                close(readiness_fd);
+                readiness_fd = -1;
+            }
+        }
         bool framebuffer_ready = false;
-        if (console <= 0)
+        if (console <= 0 && !framebuffer_disabled)
         {
             framebuffer_ready = framebuffer_available();
             if (!framebuffer_ready)
@@ -564,24 +705,17 @@ void run_user_shell(pid_t initial_console)
                     framebuffer_notice_logged = true;
                 }
             }
-            else if (!spawn_consoled_process(&console))
+            else if (!spawn_consoled_process(&console, &readiness_fd))
             {
                 sleep(5);
                 continue;
             }
         }
         if (console > 0 && shell <= 0)
-        {
-            // A newly spawned frontend needs to claim the console master
-            // before the first slave reader starts, otherwise ash sees an
-            // initial EOF and exits cleanly.
-            sleep(2);
-        }
-
-        if (console > 0 && shell <= 0)
             printf("init: spawning user shell\n");
 
-        if (shell <= 0 && (console > 0 || !framebuffer_ready) && !spawn_user_shell(&shell, &slave))
+        if (shell <= 0 && (console > 0 || !framebuffer_ready || framebuffer_disabled) &&
+            !spawn_user_shell(&shell, &slave))
         {
             sleep(5);
             continue;
@@ -632,12 +766,13 @@ extern "C" void main(int argc, char **argv)
     // usable so the kernel VGA console can hand the scanout to consoled
     // without waiting for another large executable materialization.
     pid_t initial_console = -1;
-    if (framebuffer_available() && !spawn_consoled_process(&initial_console))
+    int initial_readiness_fd = -1;
+    if (framebuffer_available() && !spawn_consoled_process(&initial_console, &initial_readiness_fd))
         printf("init: pre-barrier consoled spawn failed; will retry later\n");
     (void)run_optional_init_script();
     printf("init: running startup barrier\n");
     if (!run_startup_barrier())
         printf("init: startup barrier failed; continuing with shell supervision\n");
     printf("init: startup barrier returned\n");
-    run_user_shell(initial_console);
+    run_user_shell(initial_console, initial_readiness_fd);
 }

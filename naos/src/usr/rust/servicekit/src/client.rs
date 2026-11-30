@@ -312,7 +312,9 @@ mod platform {
     use core::cell::RefCell;
     use core::time::Duration;
     use naos_idl::transport::{BulkBuffer, BulkDirection, ResourceDescriptor};
-    use naos_idl::{CallError, OwnedHandle, ProtocolClientEndpoint, ResourceSlot, ResourceTransferBuilder};
+    use naos_idl::{
+        CallError, OwnedHandle, ProtocolClientEndpoint, ResourceSlot, ResourceTransferBuilder,
+    };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum ClientError {
@@ -412,6 +414,18 @@ mod platform {
                 response_bytes: response_bytes(descriptor),
                 wire: alloc::rc::Rc::new(RefCell::new(Vec::new())),
             })
+        }
+
+        /// Wait for the server end of this capability to close or be revoked.
+        pub async fn wait_peer_closed(&self) -> Result<(), ClientError> {
+            let ready = naos::wait_ready_async(&[self.endpoint.get()], None)
+                .await
+                .map_err(ClientError::Status)?;
+            if ready.read_closed || ready.write_closed || ready.error {
+                Ok(())
+            } else {
+                Err(ClientError::Protocol)
+            }
         }
 
         pub fn from_resource(

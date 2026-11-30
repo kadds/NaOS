@@ -197,6 +197,14 @@ def add_file(
     run([fstool_command(), "add", image_target(image_file), str(source), guest_path])
 
 
+def remove_file(image_file: str | Path, guest_path: str) -> None:
+    """Remove a file from an image partition when it exists."""
+    if not guest_path.startswith("/"):
+        raise DiskError(f"guest path must be absolute: {guest_path}")
+    if entry_exists(image_file, guest_path):
+        run([fstool_command(), "rm", image_target(image_file), guest_path])
+
+
 def read_file(image_file: str | Path, guest_path: str) -> bytes:
     """Read a file from an image partition without mounting it."""
     if not guest_path.startswith("/"):

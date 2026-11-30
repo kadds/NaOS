@@ -30,5 +30,6 @@ pub mod core;
 pub mod errno;
 pub mod mount_control;
 pub(crate) mod namespace_binding;
+pub mod partition;
 pub mod volume;
 pub mod worker;

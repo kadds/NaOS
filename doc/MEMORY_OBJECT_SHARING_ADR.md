@@ -156,7 +156,6 @@ VMA 的 COW 标记。只读映射不参与（它们不会触发写 fault）。�
 
 ```bash
 cmake --build build-debug -j
-cmake --build build-debug --target make-root-image -j
 ctest --test-dir build-debug -R "kernel_mobj_exec_test|naos_ipc_core" --output-on-failure
 ctest --test-dir build-debug -R "boot_smoke_archive|boot_smoke_userland_services" --output-on-failure
 ```

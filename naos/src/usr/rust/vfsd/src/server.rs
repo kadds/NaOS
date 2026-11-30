@@ -30,7 +30,8 @@ use naos_idl::directory::{self, DirectoryHandler};
 use naos_idl::file::{self, FileHandler};
 use naos_idl::{
     CallError, DispatchOutcome, FailInvocation, Invocation, MethodReply, OwnedHandle,
-    ProtocolClientEndpoint, ProtocolServerEndpoint, ReceivedResources, ResourceSlot, ResourceTransferBuilder,
+    ProtocolClientEndpoint, ProtocolServerEndpoint, ReceivedResources, ResourceSlot,
+    ResourceTransferBuilder,
 };
 use naos_sys as sys;
 
@@ -303,15 +304,11 @@ impl VfsServer {
     /// installed its anchor.  Keeping this gate in vfsd prevents a Directory
     /// listener from exposing the placeholder root to init.
     pub fn root_route_ready(&self) -> bool {
+        let mount = crate::mount::ROOT_MOUNT_ID;
+        let root = node_key(&self.topology, mount, self.fs.root());
         self.topology
-            .children_of(crate::mount::ROOT_MOUNT_ID)
-            .into_iter()
-            .any(|mount| {
-                self.topology
-                    .mount(mount)
-                    .is_some_and(|record| record.state == crate::mount::MountState::Active)
-                    && self.root_anchors.contains_key(&mount)
-            })
+            .child_at(mount, root)
+            .is_some_and(|child| self.root_anchors.contains_key(&child))
     }
 
     /// Register a Directory server endpoint rooted at `(root, current)` and
@@ -1375,15 +1372,137 @@ fn worker_rename(
         .map_err(worker_call_failure)
 }
 
+fn namespace_path(components: &[&[u8]]) -> Vec<u8> {
+    let mut path = Vec::from(b"/" as &[u8]);
+    for (index, component) in components.iter().enumerate() {
+        if index != 0 {
+            path.push(b'/');
+        }
+        path.extend_from_slice(component);
+    }
+    path
+}
+
+fn resolve_dot_components<F>(
+    path: &[u8],
+    mut ensure_directory: F,
+) -> Result<Vec<u8>, FailInvocation>
+where
+    F: FnMut(&[u8]) -> Result<(), FailInvocation>,
+{
+    if !path.starts_with(b"/") {
+        return Err(fail(Errno::EInval));
+    }
+    let components: Vec<&[u8]> = path
+        .split(|byte| *byte == b'/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    let terminal_directory = path.ends_with(b"/")
+        || components
+            .last()
+            .is_some_and(|component| *component == b"." || *component == b"..");
+    let mut resolved: Vec<&[u8]> = Vec::new();
+    for (index, component) in components.iter().enumerate() {
+        match *component {
+            b"." => {}
+            b".." => {
+                resolved.pop();
+            }
+            _ => {
+                resolved.push(component);
+                if index + 1 < components.len() {
+                    ensure_directory(&namespace_path(&resolved))?;
+                }
+            }
+        }
+    }
+    let resolved = namespace_path(&resolved);
+    if terminal_directory {
+        ensure_directory(&resolved)?;
+    }
+    Ok(resolved)
+}
+
 impl<'a> DirectoryContext<'a> {
-    /// Return an external mount and the path relative to its worker root when
-    /// this directory is the system root. The first component is resolved in
-    /// the root RAM backend, where vfsd stores the mountpoint node.
-    fn external_mount_path(&self, path: &[u8]) -> Result<Option<(u64, Vec<u8>)>, Errno> {
+    fn mounted_system_root(&self) -> Option<u64> {
+        if self.mount != crate::mount::ROOT_MOUNT_ID {
+            return None;
+        }
+        let generation = self
+            .topology
+            .mount(crate::mount::ROOT_MOUNT_ID)?
+            .backend_generation;
+        self.topology.child_at(
+            crate::mount::ROOT_MOUNT_ID,
+            crate::internal::NodeKey {
+                node_id: self.root,
+                generation,
+            },
+        )
+    }
+
+    fn ensure_external_directory(
+        &self,
+        root_mount: u64,
+        path: &[u8],
+    ) -> Result<(), FailInvocation> {
+        let Some((mount, relative)) = self.topology.resolve_active_mount_path(root_mount, path)
+        else {
+            return Err(fail(Errno::ENoent));
+        };
+        let anchor = self
+            .root_anchors
+            .get(&mount)
+            .ok_or_else(|| fail(Errno::ENodev))?;
+        let endpoint = worker_endpoint(anchor);
+        if relative.is_empty() {
+            worker_stat_directory(&endpoint)?;
+        } else {
+            let _directory = worker_open_directory(&endpoint, &relative, 0, walk_flags::DIRECTORY)?;
+        }
+        Ok(())
+    }
+
+    /// Return an external mount and its mount-relative path when this binding
+    /// addresses the system root. Relative paths remain anchored at the binding's
+    /// current directory. Dot components are resolved one at a time; every prefix
+    /// traversed before `.` or `..` must exist as a directory, not be erased lexically.
+    fn external_mount_path(&self, path: &[u8]) -> Result<Option<(u64, Vec<u8>)>, FailInvocation> {
         if self.mount != crate::mount::ROOT_MOUNT_ID {
             return Ok(None);
         }
         let path = strip_nul(path);
+        if let Some(root_mount) = self.mounted_system_root() {
+            if path.is_empty() {
+                return Err(fail(Errno::ENoent));
+            }
+            let mut absolute = if path.starts_with(b"/") {
+                Vec::from(path)
+            } else {
+                let mut current_path = self
+                    .fs
+                    .path_of(self.root, self.current)
+                    .ok_or_else(|| fail(Errno::ENoent))?;
+                if current_path != b"/" {
+                    current_path.push(b'/');
+                }
+                current_path.extend_from_slice(path);
+                current_path
+            };
+            let has_dot_components = absolute
+                .split(|byte| *byte == b'/')
+                .any(|component| component == b"." || component == b"..");
+            if has_dot_components || absolute.ends_with(b"/") {
+                absolute = resolve_dot_components(&absolute, |prefix| {
+                    self.ensure_external_directory(root_mount, prefix)
+                })?;
+            }
+            return self
+                .topology
+                .resolve_active_mount_path(root_mount, &absolute)
+                .map(Some)
+                .ok_or_else(|| fail(Errno::ENoent));
+        }
         let mut components = path
             .split(|byte| *byte == b'/')
             .filter(|part| !part.is_empty());
@@ -1396,7 +1515,7 @@ impl<'a> DirectoryContext<'a> {
             // the caller's normal backend operation will produce the proper
             // POSIX error (or create the final component) below.
             Err(Errno::ENoent) => return Ok(None),
-            Err(errno) => return Err(errno),
+            Err(errno) => return Err(fail(errno)),
         };
         let generation = self
             .topology
@@ -1536,7 +1655,7 @@ impl DirectoryHandler for DirectoryContext<'_> {
         let path = strip_nul(request.path);
         let flags = request.flags;
         let mode = request.mode;
-        if let Some((mount, relative)) = self.external_mount_path(path).map_err(fail)? {
+        if let Some((mount, relative)) = self.external_mount_path(path)? {
             return self.open_external(mount, &relative, flags, mode);
         }
         let follow_final = flags & walk_flags::NOFOLLOW_FINAL == 0;
@@ -1649,7 +1768,7 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::create_request<'_>,
     ) -> Result<MethodReply<'s, directory::create_response>, FailInvocation> {
         let path = strip_nul(request.path);
-        if let Some((mount, relative)) = self.external_mount_path(path).map_err(fail)? {
+        if let Some((mount, relative)) = self.external_mount_path(path)? {
             if relative.is_empty() {
                 return Err(fail(Errno::EExist));
             }
@@ -1679,7 +1798,7 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::remove_request<'_>,
     ) -> Result<MethodReply<'s, directory::remove_response>, FailInvocation> {
         let path = strip_nul(request.path);
-        if let Some((mount, relative)) = self.external_mount_path(path).map_err(fail)? {
+        if let Some((mount, relative)) = self.external_mount_path(path)? {
             if relative.is_empty() {
                 return Err(fail(Errno::EBusy));
             }
@@ -1723,7 +1842,7 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::access_request<'_>,
     ) -> Result<MethodReply<'s, directory::access_response>, FailInvocation> {
         let path = strip_nul(request.path);
-        if let Some((mount, relative)) = self.external_mount_path(path).map_err(fail)? {
+        if let Some((mount, relative)) = self.external_mount_path(path)? {
             let anchor = self
                 .root_anchors
                 .get(&mount)
@@ -1747,8 +1866,8 @@ impl DirectoryHandler for DirectoryContext<'_> {
     ) -> Result<MethodReply<'s, directory::rename_response>, FailInvocation> {
         let first = strip_nul(request.first);
         let second = strip_nul(request.second);
-        let first_external = self.external_mount_path(first).map_err(fail)?;
-        let second_external = self.external_mount_path(second).map_err(fail)?;
+        let first_external = self.external_mount_path(first)?;
+        let second_external = self.external_mount_path(second)?;
         if first_external.is_some() || second_external.is_some() {
             let Some((first_mount, first_relative)) = first_external else {
                 return Err(fail(Errno::EXdev));
@@ -1788,6 +1907,9 @@ impl DirectoryHandler for DirectoryContext<'_> {
         &'s mut self,
         request: directory::link_request<'_>,
     ) -> Result<MethodReply<'s, directory::link_response>, FailInvocation> {
+        if self.mounted_system_root().is_some() {
+            return Err(fail(Errno::EOpNotSupp));
+        }
         let first = strip_nul(request.first);
         let second = strip_nul(request.second);
         self.fs
@@ -1807,6 +1929,9 @@ impl DirectoryHandler for DirectoryContext<'_> {
         &'s mut self,
         request: directory::symlink_request<'_>,
     ) -> Result<MethodReply<'s, directory::symlink_response>, FailInvocation> {
+        if self.mounted_system_root().is_some() {
+            return Err(fail(Errno::EOpNotSupp));
+        }
         // Wire order pinned by the kernel adapter: first = link content,
         // second = path of the new link.
         let target = strip_nul(request.first);
@@ -1821,6 +1946,9 @@ impl DirectoryHandler for DirectoryContext<'_> {
         &'s mut self,
         request: directory::readlink_request<'_>,
     ) -> Result<MethodReply<'s, directory::readlink_response<'s>>, FailInvocation> {
+        if self.mounted_system_root().is_some() {
+            return Err(fail(Errno::EOpNotSupp));
+        }
         let path = strip_nul(request.path);
         let node = self
             .fs
@@ -1873,7 +2001,7 @@ impl DirectoryHandler for DirectoryContext<'_> {
             return Err(fail(Errno::EInval));
         }
         let path = strip_nul(request.path);
-        if let Some((mount, relative)) = self.external_mount_path(path).map_err(fail)? {
+        if let Some((mount, relative)) = self.external_mount_path(path)? {
             let anchor = self
                 .root_anchors
                 .get(&mount)
@@ -2352,6 +2480,240 @@ mod tests {
         fs
     }
 
+    fn topology_with_mounted_root(root: NodeId) -> crate::mount::Topology {
+        let mut topology = crate::mount::Topology::new(1);
+        let ticket = topology
+            .prepare(
+                crate::mount::TargetResolution {
+                    owner_mount: crate::mount::ROOT_MOUNT_ID,
+                    parent_dir: crate::internal::NodeKey {
+                        node_id: root,
+                        generation: 1,
+                    },
+                    node: crate::internal::NodeKey {
+                        node_id: root,
+                        generation: 1,
+                    },
+                    name: Vec::new(),
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        topology
+            .commit_mount(
+                ticket,
+                crate::internal::NodeKey {
+                    node_id: 99,
+                    generation: 2,
+                },
+                2,
+            )
+            .unwrap();
+        topology
+    }
+
+    #[test]
+    fn dotdot_routing_validates_each_prefix_before_collapsing() {
+        let mut checked = Vec::new();
+        let result = resolve_dot_components(b"/var/../etc/hostname", |prefix| {
+            checked.push(prefix.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(result, b"/etc/hostname");
+        assert_eq!(checked, [b"/var".to_vec(), b"/etc".to_vec()]);
+    }
+
+    #[test]
+    fn dotdot_routing_preserves_missing_and_non_directory_errors() {
+        let mut observed = None;
+        let missing = resolve_dot_components(b"/missing/../etc/hostname", |prefix| {
+            if prefix == b"/missing" {
+                observed = Some(Errno::ENoent);
+                Err(fail(Errno::ENoent))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(missing.is_err());
+        assert_eq!(observed, Some(Errno::ENoent));
+
+        observed = None;
+        let not_directory = resolve_dot_components(b"/regular-file/../etc", |prefix| {
+            if prefix == b"/regular-file" {
+                observed = Some(Errno::ENotDir);
+                Err(fail(Errno::ENotDir))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(not_directory.is_err());
+        assert_eq!(observed, Some(Errno::ENotDir));
+    }
+
+    #[test]
+    fn relative_external_root_paths_use_the_directory_binding_current() {
+        let mut fs = seeded_fs();
+        let root = fs.root();
+        let current = fs
+            .lookup_scoped(root, root, b"/sub", true)
+            .expect("seeded current directory");
+        let mut topology = topology_with_mounted_root(root);
+        let root_anchors = BTreeMap::new();
+        let mut pending = Vec::new();
+        let entries = BTreeMap::new();
+        let clients = BTreeMap::new();
+        let context = DirectoryContext {
+            fs: &mut fs,
+            topology: &mut topology,
+            root_anchors: &root_anchors,
+            pending: &mut pending,
+            entries: &entries,
+            clients: &clients,
+            mount: crate::mount::ROOT_MOUNT_ID,
+            root,
+            current,
+            region: None,
+            scratch: Vec::new(),
+        };
+
+        let (_, relative) = context
+            .external_mount_path(b"child")
+            .unwrap()
+            .expect("route to mounted system root");
+        assert_eq!(relative, b"sub/child");
+    }
+
+    #[test]
+    fn external_root_rejects_empty_and_nul_only_paths() {
+        let mut fs = seeded_fs();
+        let root = fs.root();
+        let mut topology = topology_with_mounted_root(root);
+        let root_anchors = BTreeMap::new();
+        let mut pending = Vec::new();
+        let entries = BTreeMap::new();
+        let clients = BTreeMap::new();
+        let context = DirectoryContext {
+            fs: &mut fs,
+            topology: &mut topology,
+            root_anchors: &root_anchors,
+            pending: &mut pending,
+            entries: &entries,
+            clients: &clients,
+            mount: crate::mount::ROOT_MOUNT_ID,
+            root,
+            current: root,
+            region: None,
+            scratch: Vec::new(),
+        };
+
+        assert_eq!(
+            context.external_mount_path(b"").unwrap_err(),
+            fail(Errno::ENoent)
+        );
+        assert_eq!(
+            context.external_mount_path(b"\0").unwrap_err(),
+            fail(Errno::ENoent)
+        );
+    }
+
+    #[test]
+    fn symlink_and_link_operations_do_not_mutate_a_hidden_root_backend() {
+        let mut fs = seeded_fs();
+        let root = fs.root();
+        let mut topology = crate::mount::Topology::new(1);
+        let ticket = topology
+            .prepare(
+                crate::mount::TargetResolution {
+                    owner_mount: crate::mount::ROOT_MOUNT_ID,
+                    parent_dir: crate::internal::NodeKey {
+                        node_id: root,
+                        generation: 1,
+                    },
+                    node: crate::internal::NodeKey {
+                        node_id: root,
+                        generation: 1,
+                    },
+                    name: Vec::new(),
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        topology
+            .commit_mount(
+                ticket,
+                crate::internal::NodeKey {
+                    node_id: 99,
+                    generation: 2,
+                },
+                2,
+            )
+            .unwrap();
+
+        let root_anchors = BTreeMap::new();
+        let mut pending = Vec::new();
+        let entries = BTreeMap::new();
+        let clients = BTreeMap::new();
+        let mut context = DirectoryContext {
+            fs: &mut fs,
+            topology: &mut topology,
+            root_anchors: &root_anchors,
+            pending: &mut pending,
+            entries: &entries,
+            clients: &clients,
+            mount: crate::mount::ROOT_MOUNT_ID,
+            root,
+            current: root,
+            region: None,
+            scratch: Vec::new(),
+        };
+        assert!(
+            DirectoryHandler::symlink(
+                &mut context,
+                directory::symlink_request {
+                    first_size: 6,
+                    second_size: 2,
+                    first: b"target",
+                    second: b"/x",
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            DirectoryHandler::link(
+                &mut context,
+                directory::link_request {
+                    first_size: 6,
+                    second_size: 7,
+                    first: b"/hello",
+                    second: b"/linked",
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            DirectoryHandler::readlink(
+                &mut context,
+                directory::readlink_request {
+                    size: 2,
+                    path: b"/x"
+                },
+            )
+            .is_err()
+        );
+        drop(context);
+        assert_eq!(
+            fs.lookup_scoped(root, root, b"/x", false),
+            Err(Errno::ENoent)
+        );
+        assert_eq!(
+            fs.lookup_scoped(root, root, b"/linked", false),
+            Err(Errno::ENoent)
+        );
+    }
+
     /// Bind a fresh Directory endpoint pair directly (no wire transfer);
     /// returns the client end plus the registered server-end pump key.
     fn bind(
@@ -2567,7 +2929,8 @@ mod tests {
             second: b"/link",
         };
         let mut invocation =
-            directory::submit_symlink(&dir, &link, ResourceTransferBuilder::new(), &mut wire, 1024).unwrap();
+            directory::submit_symlink(&dir, &link, ResourceTransferBuilder::new(), &mut wire, 1024)
+                .unwrap();
         pump(&mut server, key, &mut wire, &mut reply_wire);
         directory::take_symlink(&mut invocation, &mut result_wire).unwrap();
 
@@ -2577,9 +2940,14 @@ mod tests {
             path_size: 5,
             path: b"/link",
         };
-        let mut invocation =
-            directory::submit_stat_node(&dir, &request, ResourceTransferBuilder::new(), &mut wire, 1024)
-                .unwrap();
+        let mut invocation = directory::submit_stat_node(
+            &dir,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut wire,
+            1024,
+        )
+        .unwrap();
         pump(&mut server, key, &mut wire, &mut reply_wire);
         let response = directory::take_stat_node(&mut invocation, &mut result_wire).unwrap();
         assert_eq!(response.value.mode & 0o170000, 0o120000);
@@ -2590,9 +2958,14 @@ mod tests {
             path_size: 5,
             path: b"/link",
         };
-        let mut invocation =
-            directory::submit_stat_node(&dir, &request, ResourceTransferBuilder::new(), &mut wire, 1024)
-                .unwrap();
+        let mut invocation = directory::submit_stat_node(
+            &dir,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut wire,
+            1024,
+        )
+        .unwrap();
         pump(&mut server, key, &mut wire, &mut reply_wire);
         let response = directory::take_stat_node(&mut invocation, &mut result_wire).unwrap();
         assert_eq!(response.value.mode & 0o170000, 0o100000);
@@ -2604,9 +2977,14 @@ mod tests {
             path_size: 7,
             path: b"/absent",
         };
-        let invocation =
-            directory::submit_stat_node(&dir, &absent, ResourceTransferBuilder::new(), &mut wire, 1024)
-                .unwrap();
+        let invocation = directory::submit_stat_node(
+            &dir,
+            &absent,
+            ResourceTransferBuilder::new(),
+            &mut wire,
+            1024,
+        )
+        .unwrap();
         pump(&mut server, key, &mut wire, &mut reply_wire);
         assert_eq!(raw_error(&invocation), -(Errno::ENoent.to_i32() as i64));
     }
@@ -2626,9 +3004,14 @@ mod tests {
             flags: 0,
             path: b"/hello",
         };
-        let mut invocation =
-            directory::submit_remove(&dir, &request, ResourceTransferBuilder::new(), &mut wire, 1024)
-                .unwrap();
+        let mut invocation = directory::submit_remove(
+            &dir,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut wire,
+            1024,
+        )
+        .unwrap();
         pump(&mut server, key, &mut wire, &mut reply_wire);
         directory::take_remove(&mut invocation, &mut result_wire).unwrap();
 
@@ -2637,9 +3020,14 @@ mod tests {
             path_size: 6,
             path: b"/hello",
         };
-        let invocation =
-            directory::submit_stat_node(&dir, &gone, ResourceTransferBuilder::new(), &mut wire, 1024)
-                .unwrap();
+        let invocation = directory::submit_stat_node(
+            &dir,
+            &gone,
+            ResourceTransferBuilder::new(),
+            &mut wire,
+            1024,
+        )
+        .unwrap();
         pump(&mut server, key, &mut wire, &mut reply_wire);
         assert_eq!(raw_error(&invocation), -(Errno::ENoent.to_i32() as i64));
     }
@@ -2677,9 +3065,14 @@ mod tests {
             path_size: 6,
             path: b"/hello",
         };
-        let mut invocation =
-            directory::submit_stat_node(&clone, &request, ResourceTransferBuilder::new(), &mut wire, 1024)
-                .unwrap();
+        let mut invocation = directory::submit_stat_node(
+            &clone,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut wire,
+            1024,
+        )
+        .unwrap();
         let clone_key = newest_key(&server, &before);
         pump(&mut server, clone_key, &mut wire, &mut reply_wire);
         let response = directory::take_stat_node(&mut invocation, &mut result_wire).unwrap();
@@ -2735,7 +3128,8 @@ mod tests {
         };
         let before: Vec<sys::Handle> = server.entries.keys().copied().collect();
         let mut invocation =
-            directory::submit_open(&dir, &open, ResourceTransferBuilder::new(), &mut wire, 1024).unwrap();
+            directory::submit_open(&dir, &open, ResourceTransferBuilder::new(), &mut wire, 1024)
+                .unwrap();
         pump(&mut server, key, &mut wire, &mut reply_wire);
         let (response, mut resources) =
             directory::take_open(&mut invocation, &mut result_wire).unwrap();

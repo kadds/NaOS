@@ -131,19 +131,26 @@ void Unpaged_Text_Section set_args_boot(kernel_start_args *args, multiboot_tag *
 
 void Unpaged_Text_Section set_args_rsdp(kernel_start_args *args, multiboot_tag *tags)
 {
-    multiboot_tag_new_acpi *acpi = (multiboot_tag_new_acpi *)tags;
-    if (acpi->size - sizeof(multiboot_tag_new_acpi) > 0)
-    {
-        args->rsdp = (u64)&acpi->rsdp;
-    }
+    constexpr u32 minimum_size = 36;
+    const auto *acpi = reinterpret_cast<const multiboot_tag_new_acpi *>(tags);
+    if (acpi->size < sizeof(*acpi) + minimum_size)
+        return;
+    const u32 size = acpi->size - sizeof(*acpi);
+    // GRUB can place its tags in low memory that the kernel reuses during
+    // bootstrap. The ACPI snapshot needs the RSDP after that reuse.
+    void *copy = alloca_data(size, 8);
+    memcpy_2(copy, acpi->rsdp, size);
+    args->rsdp = reinterpret_cast<u64>(copy);
 }
 void Unpaged_Text_Section set_args_rsdp_old(kernel_start_args *args, multiboot_tag *tags)
 {
-    multiboot_tag_old_acpi *acpi = (multiboot_tag_old_acpi *)tags;
-    if (acpi->size - sizeof(multiboot_tag_old_acpi) > 0)
-    {
-        args->rsdp_old = (u64)&acpi->rsdp;
-    }
+    constexpr u32 size = 20;
+    const auto *acpi = reinterpret_cast<const multiboot_tag_old_acpi *>(tags);
+    if (acpi->size < sizeof(*acpi) + size)
+        return;
+    void *copy = alloca_data(size, 8);
+    memcpy_2(copy, acpi->rsdp, size);
+    args->rsdp_old = reinterpret_cast<u64>(copy);
 }
 void Unpaged_Text_Section set_args_efi(kernel_start_args *args, multiboot_tag *tags)
 {

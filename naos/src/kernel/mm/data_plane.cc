@@ -25,7 +25,7 @@ constexpr u8 page_loading = 1;
 constexpr u8 page_ready = 2;
 constexpr u8 page_failed = 3;
 constexpr u64 maximum_fault_window_pages = (1 * 1024 * 1024) / memory::page_size;
-constexpr u64 pager_io_window_pages = 4;
+constexpr u64 pager_io_window_pages = 15;
 static_assert(maximum_fault_window_pages <= 0xffff);
 
 struct pager_fault_job
@@ -753,7 +753,7 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
             loading = self->page_states_[page_index] == page_loading;
             if (!loading)
             {
-                constexpr u64 first_fault_window_pages = 4;
+                constexpr u64 first_fault_window_pages = 15;
                 const u64 current_offset = page_index * memory::page_size;
                 u64 window_pages = first_fault_window_pages;
                 if (history != nullptr)
@@ -838,6 +838,11 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
                 self, wait_key);
             if (blocked)
                 return page_fault_result::blocked;
+            {
+                uctx::RawSpinLockUninterruptibleContext context(self->lock_);
+                if (self->page_states_[page_index] == page_loading)
+                    return page_fault_result::failed;
+            }
             continue;
         }
 
@@ -883,13 +888,16 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
                 return self->page_states_[page_index] == page_ready || self->page_states_[page_index] == page_failed;
             },
             self, wait_key);
-        if (!blocked)
-        {
-            memory::Delete<>(memory::KernelCommonAllocatorV, job);
-            continue;
-        }
+        // The job owns the transition out of page_loading regardless of
+        // whether the faulting thread was able to park on this page.
         pager_queue->enqueue(job);
-        return page_fault_result::blocked;
+        if (blocked)
+            return page_fault_result::blocked;
+        {
+            uctx::RawSpinLockUninterruptibleContext context(self->lock_);
+            if (self->page_states_[page_index] == page_loading)
+                return page_fault_result::failed;
+        }
     }
 }
 

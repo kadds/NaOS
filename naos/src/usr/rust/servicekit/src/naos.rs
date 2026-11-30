@@ -307,7 +307,11 @@ impl Channel {
     }
 
     /// Send one byte payload and its capability resources.
-    pub fn send(&self, bytes: &[u8], resources: ResourceTransferBuilder<'_>) -> Result<(), sys::Status> {
+    pub fn send(
+        &self,
+        bytes: &[u8],
+        resources: ResourceTransferBuilder<'_>,
+    ) -> Result<(), sys::Status> {
         let frame = sys::ChannelSendFrame {
             struct_size: core::mem::size_of::<sys::ChannelSendFrame>() as u32,
             flags: 0,
@@ -584,6 +588,27 @@ pub fn resolve_resource(
     service_directory: sys::Handle,
     uri: &str,
 ) -> Result<OwnedHandle, CallError> {
+    resolve_resource_with_meta_rights(service_directory, uri, sys::RIGHT_WAIT | sys::RIGHT_INSPECT)
+}
+
+/// Resolve a resource that the kernel must consume as a child-process image.
+/// It retains TRANSFER (but not DUPLICATE) so process_spawn can take ownership.
+pub(crate) fn resolve_resource_for_process_spawn(
+    service_directory: sys::Handle,
+    uri: &str,
+) -> Result<OwnedHandle, CallError> {
+    resolve_resource_with_meta_rights(
+        service_directory,
+        uri,
+        sys::RIGHT_WAIT | sys::RIGHT_INSPECT | sys::RIGHT_TRANSFER,
+    )
+}
+
+fn resolve_resource_with_meta_rights(
+    service_directory: sys::Handle,
+    uri: &str,
+    meta_rights: u64,
+) -> Result<OwnedHandle, CallError> {
     let mut duplicate = sys::HANDLE_INVALID;
     let status = unsafe { sys::_na_handle_duplicate(service_directory, 0, &mut duplicate) };
     if status != sys::STATUS_OK || duplicate == sys::HANDLE_INVALID {
@@ -617,7 +642,7 @@ pub fn resolve_resource(
                 let service = resources
                     .take(response.service)
                     .ok_or(CallError::Resource(ResourceError::InvalidHandle))?;
-                return attenuate_resolved_resource(service);
+                return attenuate_resolved_resource(service, meta_rights);
             }
             Err(CallError::Outcome { protocol_error, .. })
                 if protocol_error == -2 || protocol_error == 2 =>
@@ -633,6 +658,7 @@ pub fn resolve_resource(
 fn resolve_resource_once(
     endpoint: &ProtocolClientEndpoint,
     uri: &str,
+    meta_rights: u64,
 ) -> Result<OwnedHandle, CallError> {
     let request = service_directory::resolve_request { uri };
     let mut request_wire = [0_u8; 512];
@@ -662,18 +688,21 @@ fn resolve_resource_once(
     let service = resources
         .take(response.service)
         .ok_or(CallError::Resource(ResourceError::InvalidHandle))?;
-    attenuate_resolved_resource(service)
+    attenuate_resolved_resource(service, meta_rights)
 }
 
 /// ServiceDirectory resolution is a capability handoff, not a new authority
 /// root. The transport disposition needs TRANSFER while the response is in
 /// flight, but the resolved process-local handle must not retain the ability
 /// to duplicate or re-export a scoped kernel service.
-fn attenuate_resolved_resource(service: OwnedHandle) -> Result<OwnedHandle, CallError> {
+fn attenuate_resolved_resource(
+    service: OwnedHandle,
+    meta_rights: u64,
+) -> Result<OwnedHandle, CallError> {
     let restriction = sys::HandleRestriction {
         struct_size: core::mem::size_of::<sys::HandleRestriction>() as u32,
         flags: sys::RESTRICTION_META_RIGHTS,
-        meta_rights: sys::RIGHT_WAIT | sys::RIGHT_INSPECT,
+        meta_rights,
         ..sys::HandleRestriction::default()
     };
     service.restrict(&restriction).map_err(CallError::Status)
@@ -859,7 +888,7 @@ pub async fn resolve_until(
         if Instant::now() >= deadline {
             return Err(CallError::Status(sys::STATUS_WAIT_TIMED_OUT));
         }
-        match resolve_resource_once(&endpoint, uri) {
+        match resolve_resource_once(&endpoint, uri, sys::RIGHT_WAIT | sys::RIGHT_INSPECT) {
             Ok(resource) => {
                 return Ok(unsafe { ProtocolClientEndpoint::from_raw(resource.into_raw()) });
             }

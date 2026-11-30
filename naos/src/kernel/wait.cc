@@ -394,7 +394,16 @@ thread_t *wait_queue_t::pop_pending_locked()
     context->pending_wake = false;
     context->pending_prev = nullptr;
     context->pending_next = nullptr;
-    return context->thd;
+    auto *thread = context->thd;
+    if (context == &thread->async_wait_context)
+    {
+        // An instruction spanning pages can fault on a different page after
+        // it is woken. Retire its old registration before it runs again.
+        unlink_locked(context);
+        if (thread->do_wait_queue_now == this)
+            thread->do_wait_queue_now = nullptr;
+    }
+    return thread;
 }
 
 } // namespace task

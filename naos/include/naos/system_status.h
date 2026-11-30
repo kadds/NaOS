@@ -129,6 +129,7 @@ typedef struct na_system_process_list {
     na_system_process_entry_t entries[NA_SYSTEM_PROCESS_LIST_CAPACITY];
 } na_system_process_list_t;
 
+/* SystemStatus convenience calls resolve through ServiceDirectory and return errno-style int values. */
 int naos_system_status_open(na_handle_t *handle);
 int naos_system_status_get(na_handle_t handle, na_system_status_t *status);
 int naos_system_status_list_processes(na_handle_t handle, na_system_process_list_t *list);

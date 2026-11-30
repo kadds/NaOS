@@ -574,6 +574,18 @@ impl VfsAdminService<'_> {
         if path.is_empty() || path[0] != b'/' {
             return Err(fail(Errno::EInval));
         }
+        // The system filesystem may cover the namespace root itself. Its
+        // reservation is anchored at the placeholder backend root and uses an
+        // empty mountpoint name; topology still publishes it transactionally.
+        if path.iter().all(|byte| *byte == b'/') {
+            let root = self.root_fs.root();
+            return Ok(ResolvedTarget {
+                mount: ROOT_MOUNT_ID,
+                parent: root,
+                name: Vec::new(),
+                node: root,
+            });
+        }
         let mut budget = DEFAULT_SYMLINK_BUDGET;
         resolve_route(
             self.topology,
@@ -2132,9 +2144,14 @@ mod tests {
             target: b"/mnt",
             flags: 0,
         };
-        let mut invocation =
-            vfs::submit_prepare_mount(&admin, &request, ResourceTransferBuilder::new(), &mut bufs.wire, 1024)
-                .unwrap();
+        let mut invocation = vfs::submit_prepare_mount(
+            &admin,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut bufs.wire,
+            1024,
+        )
+        .unwrap();
         pump_admin(&mut rig, admin_key, &mut bufs);
         let outcome = loopback::raw_take_result(invocation.get()).unwrap();
         override_mints_with_loopback();
@@ -2211,9 +2228,14 @@ mod tests {
             target: b"/mnt",
             flags: 0,
         };
-        let mut invocation =
-            vfs::submit_prepare_mount(&admin, &request, ResourceTransferBuilder::new(), &mut bufs.wire, 1024)
-                .unwrap();
+        let mut invocation = vfs::submit_prepare_mount(
+            &admin,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut bufs.wire,
+            1024,
+        )
+        .unwrap();
         pump_admin(rig, admin_key, bufs);
         let (response, mut resources) =
             vfs::take_prepare_mount(&mut invocation, &mut bufs.result_wire).unwrap();
@@ -2511,9 +2533,14 @@ mod tests {
             target: b"/mnt",
             flags: 0,
         };
-        let mut invocation =
-            vfs::submit_unmount(&admin, &request, ResourceTransferBuilder::new(), &mut bufs.wire, 1024)
-                .unwrap();
+        let mut invocation = vfs::submit_unmount(
+            &admin,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut bufs.wire,
+            1024,
+        )
+        .unwrap();
         pump_admin(&mut rig, admin_key, &mut bufs);
         assert_eq!(
             loopback::raw_take_result(invocation.get())
@@ -2533,9 +2560,14 @@ mod tests {
             _ => false,
         });
         drop(rig.entries.remove(&busy_key).expect("busy endpoint"));
-        let mut retry =
-            vfs::submit_unmount(&admin, &request, ResourceTransferBuilder::new(), &mut bufs.wire, 1024)
-                .unwrap();
+        let mut retry = vfs::submit_unmount(
+            &admin,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut bufs.wire,
+            1024,
+        )
+        .unwrap();
         pump_admin(&mut rig, admin_key, &mut bufs);
         ok_raw(&mut retry);
         assert!(rig.topology.mount(mount_id).is_none());

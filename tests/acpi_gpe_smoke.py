@@ -153,6 +153,8 @@ def main() -> int:
         "3",
         "--acpi-ssdt",
         str(args.acpi_ssdt.resolve()),
+        "--root-virtio-layout",
+        "single",
         "q",
         "--machine",
         "q35",

@@ -11,8 +11,7 @@ async fn virtio_block_smoke(context: servicekit::Context) -> i64 {
     match run_smoke(context).await {
         Ok(()) => 0,
         Err(error) => {
-            log::error!("Virtio block smoke failed: {error}");
-            println!("Virtio block smoke failed: {error}");
+            report(&format!("Virtio block smoke failed: {error}"));
             1
         }
     }
@@ -39,6 +38,7 @@ async fn run_smoke(context: servicekit::Context) -> Result<(), String> {
     const TEST_BYTES: usize = (TEST_BLOCKS * 512) as usize;
     const TEST_CAPACITY_SECTORS: u64 = 65_536;
 
+    report("Virtio block smoke started");
     let catalog_endpoint = servicekit::connect_until(
         context.service_directory_handle(),
         CATALOG_URI,
@@ -483,6 +483,9 @@ async fn wait_for_call(handle: naos_sys::Handle, operation: &str) -> Result<(), 
 
 #[cfg(target_os = "naos")]
 fn report(message: &str) {
-    log::info!("{message}");
+    let mut native_message = message.as_bytes().to_vec();
+    native_message.push(0);
+    // SAFETY: the byte vector is NUL-terminated and remains alive for the syscall.
+    unsafe { naos_sys::_s_log(native_message.as_ptr()) };
     println!("{message}");
 }

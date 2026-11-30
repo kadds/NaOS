@@ -53,12 +53,18 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, required=True)
     parser.add_argument("--gdb-port")
     parser.add_argument("--no-gdb", action="store_true")
+    parser.add_argument("--uefi", action="store_true")
     parser.add_argument("--intel-iommu", action="store_true")
     parser.add_argument("--intel-iommu-ir", action="store_true")
+    parser.add_argument("--no-root-virtio-profile", action="store_true")
+    parser.add_argument("--no-system-disk", action="store_true")
+    parser.add_argument("--root-virtio-layout")
+    parser.add_argument("--boot-edu-driver", action="store_true")
+    parser.add_argument("--read-only-system-disk", action="store_true")
     parser.add_argument("--qemu-device", action="append", default=[])
     parser.add_argument("--qemu-drive", action="append", default=[])
     parser.add_argument("--qemu-trace-event", action="append", default=[])
-    parser.add_argument("--acpi-ssdt", type=Path)
+    parser.add_argument("--acpi-ssdt", type=Path, action="append", default=[])
     parser.add_argument("--init-script", type=Path)
     parser.add_argument("--expect-qemu-exit", action="store_true")
     parser.add_argument("--check-boot", action="store_true")
@@ -96,18 +102,30 @@ def main() -> int:
         command.extend(["--gdb-port", args.gdb_port])
     if args.no_gdb:
         command.append("--no-gdb")
+    if args.uefi:
+        command.append("--uefi")
     if args.intel_iommu:
         command.append("--intel-iommu")
     if args.intel_iommu_ir:
         command.append("--intel-iommu-ir")
+    if args.no_root_virtio_profile:
+        command.append("--no-root-virtio-profile")
+    if args.no_system_disk:
+        command.append("--no-system-disk")
+    if args.root_virtio_layout is not None:
+        command.extend(["--root-virtio-layout", args.root_virtio_layout])
+    if args.boot_edu_driver:
+        command.append("--boot-edu-driver")
+    if args.read_only_system_disk:
+        command.append("--read-only-system-disk")
     for device in args.qemu_device:
         command.extend(["--qemu-device", device])
     for drive in args.qemu_drive:
         command.extend(["--qemu-drive", drive])
     for event in args.qemu_trace_event:
         command.extend(["--qemu-trace-event", event])
-    if args.acpi_ssdt is not None:
-        command.extend(["--acpi-ssdt", str(args.acpi_ssdt)])
+    for ssdt in args.acpi_ssdt:
+        command.extend(["--acpi-ssdt", str(ssdt)])
     if args.require_absent:
         command.extend(["--allow-missing-artifact", args.require_absent])
     if args.init_script is not None:

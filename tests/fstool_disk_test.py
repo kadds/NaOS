@@ -30,6 +30,9 @@ def check_filesystem(filesystem: str, temporary_root: Path) -> None:
     source.write_text(f"NaOS direct-image replacement {filesystem}\n", encoding="utf-8")
     disk.add_file(image, source, destination, replace=True)
     assert disk.read_file(image, destination) == source.read_bytes()
+    disk.remove_file(image, destination)
+    assert not disk.entry_exists(image, destination)
+    disk.remove_file(image, destination)
     disk.umount(image)
 
 

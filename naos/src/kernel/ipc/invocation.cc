@@ -14,6 +14,7 @@
 #include "kernel/task.hpp"
 #include "kernel/ucontext.hpp"
 #include "kernel/usercopy.hpp"
+#include "naos/generated/system/Process.hpp"
 #include <limits>
 
 KLOG_MODULE(ipc);
@@ -68,11 +69,18 @@ struct kernel_dispatch_queue
     kernel_dispatch_request *head = nullptr;
     kernel_dispatch_request *tail = nullptr;
     std::atomic_uint64_t pending{0};
+    std::atomic_uint64_t active{0};
 
-    void enqueue(kernel_dispatch_request *request)
+    bool enqueue(kernel_dispatch_request *request, u64 active_limit)
     {
         {
             uctx::RawSpinLockUninterruptibleContext guard(lock);
+            if (active_limit != 0)
+            {
+                if (active.load(std::memory_order_acquire) >= active_limit)
+                    return false;
+                active.fetch_add(1, std::memory_order_relaxed);
+            }
             request->prev = tail;
             request->next = nullptr;
             if (tail != nullptr)
@@ -83,6 +91,7 @@ struct kernel_dispatch_queue
             pending.fetch_add(1, std::memory_order_release);
         }
         wait.do_wake_up(1);
+        return true;
     }
 
     kernel_dispatch_request *pop()
@@ -104,6 +113,30 @@ struct kernel_dispatch_queue
 };
 
 kernel_dispatch_queue *kernel_dispatcher = nullptr;
+kernel_dispatch_queue *process_wait_dispatcher = nullptr;
+constexpr u64 process_wait_worker_count = 8;
+
+bool is_blocking_process_wait(const kernel_dispatch_request &request)
+{
+    if (request.target.meta.scope != NA_SCOPE_PROCESS ||
+        request.target.object->get_ktype() != task::process_object::type_of())
+        return false;
+
+    const auto *wire = reinterpret_cast<const u8 *>(request.bytes.data());
+    if (request.method_id == NA_METHOD_PROCESS_WAIT)
+    {
+        naos::system::Process::wait_request value{};
+        return naos::system::Process::decode_wait_request(wire, request.bytes.size(), value) &&
+               (value.flags & NA_PROCESS_WAIT_FLAG_NOHANG) == 0;
+    }
+    if (request.method_id == NA_METHOD_PROCESS_WAIT_CHILDREN)
+    {
+        naos::system::Process::wait_children_request value{};
+        return naos::system::Process::decode_wait_children_request(wire, request.bytes.size(), value) &&
+               (value.flags & NA_PROCESS_WAIT_FLAG_NOHANG) == 0;
+    }
+    return false;
+}
 
 void kernel_dispatch_worker(task::thread_start_info_t *info);
 
@@ -281,16 +314,19 @@ void execute_kernel_dispatch(kernel_dispatch_request &request)
     }
 }
 
-void kernel_dispatch_worker(task::thread_start_info_t *)
+void kernel_dispatch_worker(task::thread_start_info_t *arg)
 {
+    auto &dispatcher = *reinterpret_cast<kernel_dispatch_queue *>(arg);
     for (;;)
     {
-        kernel_dispatcher->wait.do_wait([] { return kernel_dispatcher->pending.load(std::memory_order_acquire) != 0; });
-        auto *request = kernel_dispatcher->pop();
+        dispatcher.wait.do_wait([&] { return dispatcher.pending.load(std::memory_order_acquire) != 0; });
+        auto *request = dispatcher.pop();
         if (request == nullptr)
             continue;
         execute_kernel_dispatch(*request);
         memory::Delete<>(memory::KernelCommonAllocatorV, request);
+        if (&dispatcher == process_wait_dispatcher)
+            dispatcher.active.fetch_sub(1, std::memory_order_release);
     }
 }
 
@@ -361,13 +397,19 @@ void init_kernel_dispatch_worker()
     if (kernel_dispatcher != nullptr)
         return;
     kernel_dispatcher = memory::New<kernel_dispatch_queue>(memory::KernelCommonAllocatorV);
-    if (kernel_dispatcher == nullptr)
+    process_wait_dispatcher = memory::New<kernel_dispatch_queue>(memory::KernelCommonAllocatorV);
+    if (kernel_dispatcher == nullptr || process_wait_dispatcher == nullptr)
         KLOG_PANIC("Unable to allocate kernel invocation dispatcher");
     constexpr u64 worker_count = 4;
     for (u64 worker = 0; worker < worker_count; worker++)
     {
-        if (task::create_kernel_process(kernel_dispatch_worker, nullptr, 0) == nullptr)
+        if (task::create_kernel_process(kernel_dispatch_worker, kernel_dispatcher, 0) == nullptr)
             KLOG_PANIC("Unable to create kernel invocation dispatcher");
+    }
+    for (u64 worker = 0; worker < process_wait_worker_count; worker++)
+    {
+        if (task::create_kernel_process(kernel_dispatch_worker, process_wait_dispatcher, 0) == nullptr)
+            KLOG_PANIC("Unable to create process wait dispatcher");
     }
 }
 
@@ -1254,7 +1296,18 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
     }
     request->bytes = std::move(bytes);
     request->resources = std::move(records);
-    kernel_dispatcher->enqueue(request);
+    // A parent can wait for a child that needs kernel RPCs before it can
+    // exit. Reserve a separate worker for each admitted blocking wait.
+    const bool blocking_wait = is_blocking_process_wait(*request);
+    auto *dispatcher = blocking_wait ? process_wait_dispatcher : kernel_dispatcher;
+    if (!dispatcher->enqueue(request, blocking_wait ? process_wait_worker_count : 0))
+    {
+        const auto restore_status = resources.restore_native_batch(request->resources);
+        memory::Delete<>(memory::KernelCommonAllocatorV, request);
+        if (!oneway)
+            resources.close_native(invocation_handle);
+        return restore_status == NA_STATUS_OK ? NA_STATUS_RESOURCE_EXHAUSTED : restore_status;
+    }
 
     if (!oneway)
     {

@@ -260,6 +260,75 @@ impl Topology {
             .collect()
     }
 
+    /// Resolve an absolute namespace path to the most-specific active mount
+    /// beneath `root_mount`, returning its path relative to that mount root.
+    pub fn resolve_active_mount_path(
+        &self,
+        root_mount: u64,
+        path: &[u8],
+    ) -> Option<(u64, Vec<u8>)> {
+        if !path.is_empty() && !path.starts_with(b"/") {
+            return None;
+        }
+        // This pure topology resolver cannot validate filesystem components.
+        // The endpoint router resolves dot components (including their actual
+        // directory lookups) before calling this method.
+        if path
+            .split(|byte| *byte == b'/')
+            .any(|component| component == b"." || component == b"..")
+        {
+            return None;
+        }
+        let mut absolute = Vec::from(path);
+        if absolute.is_empty() {
+            absolute.push(b'/');
+        }
+        while absolute.len() > 1 && absolute.last() == Some(&b'/') {
+            absolute.pop();
+        }
+
+        let mut mounts = Vec::new();
+        let mut pending = Vec::from([root_mount]);
+        while let Some(mount_id) = pending.pop() {
+            let Some(record) = self.mount(mount_id) else {
+                continue;
+            };
+            if record.state != MountState::Active {
+                continue;
+            }
+            mounts.push(mount_id);
+            pending.extend(self.children_of(mount_id));
+        }
+
+        let mut best: Option<(u64, Vec<u8>)> = None;
+        let mut best_path_length = 0usize;
+        for mount_id in mounts {
+            let Some(mount_path) = self.reconstruct_host_path(mount_id, b"") else {
+                continue;
+            };
+            let root = if mount_path.is_empty() {
+                b"/".as_slice()
+            } else {
+                mount_path.as_slice()
+            };
+            let relative_start = if root == b"/" {
+                1
+            } else if absolute == root {
+                root.len()
+            } else if absolute.starts_with(root) && absolute.get(root.len()) == Some(&b'/') {
+                root.len() + 1
+            } else {
+                continue;
+            };
+            if best.is_some() && best_path_length >= root.len() {
+                continue;
+            }
+            best_path_length = root.len();
+            best = Some((mount_id, Vec::from(&absolute[relative_start..])));
+        }
+        best
+    }
+
     fn alloc_ticket(&mut self) -> u64 {
         let id = self.next_ticket_id;
         self.next_ticket_id += 1;
@@ -985,6 +1054,80 @@ mod tests {
         );
         assert_eq!(record.root_node.generation, 2);
         assert_eq!(t.mount_status(ticket), Ok(TicketState::Committed));
+    }
+
+    #[test]
+    fn resolve_path_uses_the_most_specific_active_mount() {
+        let mut topology = Topology::new(1);
+        let root_ticket = topology
+            .prepare(
+                TargetResolution {
+                    owner_mount: ROOT_MOUNT_ID,
+                    parent_dir: NodeKey::ZERO,
+                    node: NodeKey::ZERO,
+                    name: Vec::new(),
+                },
+                0,
+                0,
+            )
+            .expect("prepare system root");
+        let system = topology
+            .commit_mount(
+                root_ticket,
+                NodeKey {
+                    node_id: 500,
+                    generation: 2,
+                },
+                2,
+            )
+            .expect("commit system root");
+
+        let nested_ticket = topology
+            .prepare(
+                TargetResolution {
+                    owner_mount: system.mount_id,
+                    parent_dir: NodeKey {
+                        node_id: 500,
+                        generation: 2,
+                    },
+                    node: NodeKey {
+                        node_id: 501,
+                        generation: 2,
+                    },
+                    name: Vec::from(&b"var"[..]),
+                },
+                0,
+                1,
+            )
+            .expect("prepare submount");
+        let nested = topology
+            .commit_mount(
+                nested_ticket,
+                NodeKey {
+                    node_id: 600,
+                    generation: 3,
+                },
+                3,
+            )
+            .expect("commit submount");
+
+        assert_eq!(
+            topology.resolve_active_mount_path(system.mount_id, b"/var/log"),
+            Some((nested.mount_id, Vec::from(&b"log"[..])))
+        );
+        assert_eq!(
+            topology.resolve_active_mount_path(system.mount_id, b"/etc/init"),
+            Some((system.mount_id, Vec::from(&b"etc/init"[..])))
+        );
+        assert_eq!(
+            topology.resolve_active_mount_path(system.mount_id, b"/various"),
+            Some((system.mount_id, Vec::from(&b"various"[..])))
+        );
+        assert_eq!(
+            topology.resolve_active_mount_path(system.mount_id, b"/var/../etc/hostname"),
+            None,
+            "path components require filesystem-aware routing before mount selection"
+        );
     }
 
     #[test]

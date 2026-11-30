@@ -13,7 +13,7 @@
 
 use crate::memory::MemoryObject;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use alloc::format;
 use alloc::string::String;
@@ -40,43 +40,6 @@ pub fn stream_chunks(message: &[u8]) -> impl Iterator<Item = &[u8]> {
         EitherChunks::Single(core::iter::once(&[][..]))
     } else {
         EitherChunks::Chunked(message.chunks(STREAM_WRITE_MAX_PAYLOAD))
-    }
-}
-
-/// `_s_log` accepts a NUL-terminated C string and the kernel reads at most
-/// 4096 bytes including that terminator.  Keep this framing beside the
-/// logger instead of duplicating a service-local `native_log` module.
-pub const NATIVE_LOG_MAX_PAYLOAD: usize = 4095;
-pub const NATIVE_LOG_BUFFER_BYTES: usize = NATIVE_LOG_MAX_PAYLOAD + 1;
-
-pub fn native_log_frame(message: &[u8], buffer: &mut [u8; NATIVE_LOG_BUFFER_BYTES]) -> usize {
-    let length = message.len().min(NATIVE_LOG_MAX_PAYLOAD);
-    buffer[..length].copy_from_slice(&message[..length]);
-    buffer[length] = 0;
-    length
-}
-
-pub fn native_log_chunks(message: &[u8]) -> impl Iterator<Item = &[u8]> {
-    if message.is_empty() {
-        NativeLogChunks::Empty(core::iter::once(&[][..]))
-    } else {
-        NativeLogChunks::Message(message.chunks(NATIVE_LOG_MAX_PAYLOAD))
-    }
-}
-
-enum NativeLogChunks<'a> {
-    Empty(core::iter::Once<&'a [u8]>),
-    Message(core::slice::Chunks<'a, u8>),
-}
-
-impl<'a> Iterator for NativeLogChunks<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Empty(iter) => iter.next(),
-            Self::Message(iter) => iter.next(),
-        }
     }
 }
 
@@ -377,17 +340,9 @@ impl log::Log for Logger {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            let stream_line = format!("{}: {}: {}\n", self.tag(), record.level(), record.args());
-            // `_s_log` already prepends the current process name. Do not put
-            // the service tag into that channel a second time: the serial
-            // line should be `exfatd: INFO: ...`, not
-            // `exfatd: exfatd: INFO: ...`.
-            let native_line = format!("{}: {}\n", record.level(), record.args());
-            self.emit_with_kernel(
-                &NativeStreamOps,
-                stream_line.as_bytes(),
-                native_line.as_bytes(),
-            );
+            #[cfg(feature = "kernel-log-test-mirror")]
+            kernel_log_bytes(format!("{}: {}\n", record.level(), record.args()).as_bytes());
+            self.write_line(record.level(), *record.args());
         }
     }
 
@@ -401,7 +356,6 @@ pub(crate) struct Logger {
     tag: AtomicUsize,
     tag_length: AtomicUsize,
     stdout: AtomicU64,
-    kernel_mirror: AtomicBool,
 }
 
 static GLOBAL_LOGGER: Logger = Logger::new();
@@ -413,7 +367,6 @@ impl Logger {
             tag: AtomicUsize::new(0),
             tag_length: AtomicUsize::new(0),
             stdout: AtomicU64::new(sys::HANDLE_INVALID),
-            kernel_mirror: AtomicBool::new(false),
         }
     }
 
@@ -448,7 +401,6 @@ impl Logger {
     fn configure(&self, tag: &'static str, stdout_handle: sys::Handle) {
         self.set_tag(tag);
         self.stdout.store(stdout_handle, Ordering::Relaxed);
-        self.kernel_mirror.store(true, Ordering::Relaxed);
     }
 
     /// Install the bootstrap stdout stream handle for a test logger.
@@ -465,61 +417,38 @@ impl Logger {
         log::set_max_level(log::LevelFilter::Info);
     }
 
-    /// Kernel-log mirror hook (dual-channel rule escape hatch): when
-    /// enabled, every emitted line is additionally copied into the native
-    /// `_s_log` diagnostic channel so boot markers survive in the serial
-    /// capture even when stdout is not the serial device. OFF by default.
-    #[cfg(test)]
-    fn set_kernel_log_mirror(&self, enabled: bool) {
-        self.kernel_mirror.store(enabled, Ordering::Relaxed);
-    }
-
-    /// Emit raw bytes via the production stream ops.
+    /// Emit raw bytes through the process's bootstrap stdout stream.
     fn log_bytes(&self, bytes: &[u8]) {
-        let native_bytes = self.strip_tag_prefix(bytes);
-        self.emit_with_kernel(&NativeStreamOps, bytes, native_bytes);
+        #[cfg(feature = "kernel-log-test-mirror")]
+        {
+            let tag = self.tag().as_bytes();
+            let native_bytes = bytes
+                .strip_prefix(tag)
+                .and_then(|rest| rest.strip_prefix(b": "))
+                .unwrap_or(bytes);
+            kernel_log_bytes(native_bytes);
+        }
+        self.emit(&NativeStreamOps, bytes);
     }
 
-    fn strip_tag_prefix<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
-        let tag = self.tag().as_bytes();
-        bytes
-            .strip_prefix(tag)
-            .and_then(|rest| rest.strip_prefix(b": "))
-            .unwrap_or(bytes)
+    fn write_line(&self, level: log::Level, message: core::fmt::Arguments<'_>) {
+        let line = format!("{}: {}: {}\n", self.tag(), level, message);
+        self.emit(&NativeStreamOps, line.as_bytes());
     }
 
-    /// Emit `{tag}: {message}\n`.
-    /// Emit the standard boot-failure line, then exit nonzero. Never silent:
-    /// every early-service failure path funnels here.
+    /// Emit the standard boot-failure line to stdout, then exit nonzero.
     fn fatal(&self, context: &str) -> ! {
         self.log_bytes(format_fatal(self.tag(), context).as_bytes());
         unsafe { sys::_s_exit(1) }
     }
 
-    /// Core emit pipeline: optional kernel mirror, duplicate the cached
-    /// stdout handle, write the message in payload-capped chunks, release
+    /// Duplicate the cached stdout handle, write the message in payload-capped chunks, release
     /// the duplicate. Best-effort: individual chunk failures are ignored so
     /// a wedged console cannot wedge boot.
     ///
     /// Generic over [`StreamOps`] so tests run this unmodified against a
     /// fake sink.
-    #[cfg(test)]
     fn emit<S: StreamOps>(&self, stream_ops: &S, message: &[u8]) {
-        self.emit_with_kernel(stream_ops, message, message);
-    }
-
-    /// Emit one representation to the service stream and another to
-    /// `_s_log`. The kernel representation intentionally omits the service
-    /// tag because the kernel adds the process name itself.
-    fn emit_with_kernel<S: StreamOps>(
-        &self,
-        stream_ops: &S,
-        message: &[u8],
-        kernel_message: &[u8],
-    ) {
-        if self.kernel_mirror.load(Ordering::Relaxed) {
-            kernel_log_bytes(kernel_message);
-        }
         let handle = self.stdout.load(Ordering::Relaxed);
         if handle == sys::HANDLE_INVALID {
             return;
@@ -542,6 +471,15 @@ pub fn init(tag: &'static str, stdout_handle: sys::Handle) {
     GLOBAL_LOGGER.install();
 }
 
+/// Write a smoke-test record through stdout without applying the optional
+/// whole-process kernel-log mirror. Smoke diagnostics choose their own native
+/// `_s_log` write so the two test channels each receive exactly one copy.
+pub fn log_stdout(level: log::Level, message: core::fmt::Arguments<'_>) {
+    if level <= log::Level::Info {
+        GLOBAL_LOGGER.write_line(level, message);
+    }
+}
+
 /// Emit bytes through the process-global logger, primarily for panic/abort
 /// paths that cannot construct a formatted `log::Record`.
 pub fn log_bytes(bytes: &[u8]) {
@@ -555,26 +493,20 @@ pub fn fatal(context: &str) -> ! {
     GLOBAL_LOGGER.fatal(context)
 }
 
-/// Copy `message` NUL-padded into the fixed native kernel-log buffer
-/// (`_s_log` takes a C string).
-pub fn kernel_log(message: &str) {
-    kernel_log_bytes(message.as_bytes());
-}
-
-/// Host test builds replace the native `_s_log` side channel with a no-op:
-/// the raw syscall trap must never fire under the std test harness.
-#[cfg(not(test))]
-fn kernel_log_bytes(bytes: &[u8]) {
-    let mut buffer = [0_u8; NATIVE_LOG_BUFFER_BYTES];
-    for chunk in native_log_chunks(bytes) {
-        native_log_frame(chunk, &mut buffer);
-        // SAFETY: `native_log_frame` wrote the terminating NUL.
+#[cfg(all(feature = "kernel-log-test-mirror", not(test)))]
+fn kernel_log_bytes(message: &[u8]) {
+    const MAX_PAYLOAD: usize = 4095;
+    for chunk in message.chunks(MAX_PAYLOAD) {
+        let mut buffer = [0_u8; MAX_PAYLOAD + 1];
+        buffer[..chunk.len()].copy_from_slice(chunk);
+        buffer[chunk.len()] = 0;
+        // SAFETY: the buffer is NUL-terminated and stays live for the syscall.
         unsafe { sys::_s_log(buffer.as_ptr()) };
     }
 }
 
-#[cfg(test)]
-fn kernel_log_bytes(_bytes: &[u8]) {}
+#[cfg(any(not(feature = "kernel-log-test-mirror"), test))]
+fn kernel_log_bytes(_message: &[u8]) {}
 
 #[cfg(test)]
 mod tests {
@@ -626,29 +558,6 @@ mod tests {
         fn close(&self, handle: sys::Handle) {
             self.closes.borrow_mut().push(handle);
         }
-    }
-
-    #[test]
-    fn native_log_framing_reserves_the_terminator() {
-        let mut buffer = [0_u8; NATIVE_LOG_BUFFER_BYTES];
-        let length = native_log_frame(b"ramdiskd: PASS\n", &mut buffer);
-        assert_eq!(&buffer[..length], b"ramdiskd: PASS\n");
-        assert_eq!(buffer[length], 0);
-    }
-
-    #[test]
-    fn native_log_chunks_reassemble_without_truncation() {
-        let message = vec![b'x'; NATIVE_LOG_MAX_PAYLOAD * 2 + 1];
-        let chunks: Vec<&[u8]> = native_log_chunks(&message).collect();
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(
-            chunks.iter().map(|chunk| chunk.len()).sum::<usize>(),
-            message.len()
-        );
-        assert_eq!(
-            chunks.into_iter().flatten().copied().collect::<Vec<u8>>(),
-            message
-        );
     }
 
     #[test]
@@ -717,19 +626,6 @@ mod tests {
     }
 
     #[test]
-    fn native_mirror_drops_the_service_tag() {
-        let logger = Logger::with_tag("exfatd");
-        assert_eq!(
-            logger.strip_tag_prefix(b"exfatd: fatal: mount failed\n"),
-            b"fatal: mount failed\n"
-        );
-        assert_eq!(
-            logger.strip_tag_prefix(b"other: message\n"),
-            b"other: message\n"
-        );
-    }
-
-    #[test]
     fn emit_without_init_touches_nothing() {
         let logger = Logger::with_tag("testd");
         let fake = FakeStreamOps::new();
@@ -763,17 +659,6 @@ mod tests {
         assert_eq!(fake.writes.borrow().len(), 1);
         assert_eq!(fake.writes.borrow()[0].len(), STREAM_WRITE_MAX_PAYLOAD);
         assert_eq!(fake.closes.borrow().as_slice(), &[0x5150]);
-    }
-
-    #[test]
-    fn kernel_mirror_off_by_default_and_toggles() {
-        let logger = Logger::with_tag("mirror");
-        logger.init(3);
-        let fake = FakeStreamOps::new();
-        logger.emit(&fake, b"line\n"); // must not panic either way on host
-        logger.set_kernel_log_mirror(true);
-        logger.emit(&fake, b"line2\n");
-        assert_eq!(fake.writes.borrow().len(), 2);
     }
 
     #[test]

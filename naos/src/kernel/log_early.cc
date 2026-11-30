@@ -49,7 +49,7 @@ void record_message(record &item, level severity, module source, const char *fil
     item.header.line = line;
     item.header.level = static_cast<u8>(severity);
     item.header.module = static_cast<u8>(source);
-    item.header.flags = early_record | unknown_context | (raw ? raw_record : 0);
+    item.header.flags = bootstrap_record | early_record | unknown_context | (raw ? raw_record : 0);
 
     bool truncated = false;
     const u64 file_length = bounded_length(file, max_file_length + 1);

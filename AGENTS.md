@@ -22,11 +22,10 @@ Incremental-build note: `naos/libc/mlibc` is an external submodule exposed to
 CMake as an imported static library, so changes there require rebuilding it
 explicitly with `ninja -C naos/libc/mlibc/build` before relinking userland.
 Building only individual targets such as `init` or `kernel` updates their
-direct binaries but does not refresh `<build-dir>/bin/system/root.img`; build
-the `make-root-image` target (or the complete default target) before boot
-testing. `python3 util/run.py --build-dir build-debug q --iso` only packages
-the already-built kernel and root image into an ISO; it does not compile or
-repack userland.
+direct binaries but does not rebuild the disk system tree. Build the complete
+default target before boot testing. `python3 util/run.py --build-dir
+build-debug q --iso` packages the built kernel and userland tree into an ISO;
+it does not compile userland.
 
 ### Rust userland toolchain
 
@@ -116,11 +115,11 @@ registrations to Tokio's generic readiness set and must not create, wrap, or
 re-export an epoll object. POSIX `poll`/`select` compatibility belongs in the
 user-space mlibc adapter.
 
-Use `-DCMAKE_BUILD_TYPE=Release` for an optimized kernel. Run the ISO in QEMU with `python3 util/run.py --build-dir build-debug q --iso`; for a prepared disk image, use `python3 util/disk.py --build-dir build-debug mount` to validate p1 and then `python3 util/run.py --build-dir build-debug q` (the latter refreshes `/boot` through `fstool`, without host mounts). Use `--uefi` when testing UEFI. Kernel serial output is written to `build-debug/kernel_out.log`. Agents must launch QEMU detached from the foreground and inspect the build-local log instead of occupying the terminal with the emulator.
+Use `-DCMAKE_BUILD_TYPE=Release` for an optimized kernel. Run the ISO in QEMU with `python3 util/run.py --build-dir build-debug q --iso`; it also attaches the prepared FAT32 system disk as a VirtIO block device. For a prepared disk image, use `python3 util/disk.py --build-dir build-debug mount` to validate p1, then `python3 util/run.py --build-dir build-debug q`. Use `--uefi` when testing UEFI. Kernel serial output is written to `build-debug/kernel_out.log`. Agents must launch QEMU detached from the foreground and inspect the build-local log instead of occupying the terminal with the emulator.
 
 When launching graphical QEMU from an agent, detach the launcher session itself (for example, `setsid -f python3 util/run.py ... >build-debug/qemu-window-launch.log 2>&1`); a plain `nohup ... &` can be reaped with the shell and make a successful boot look like a QEMU startup failure. For windowed runs, pass a build-local `--monitor` socket and verify `info status` reports `VM status: running`; an empty launcher log is not evidence that QEMU failed. A stale monitor socket is only removable after verifying it belongs to the selected build directory and no matching QEMU process is running.
 
-`python3 util/run.py ... q` refreshes `/boot` through `fstool` and installs the rootless BIOS GRUB loader into the build-local `image/disk.img`; if that build-local image is missing, it creates and formats a new exFAT image first. Existing images are not reformatted. A manually created image from `disk.py create` must be formatted before it can be used. Validate p1 with `python3 util/disk.py mount --build-dir build-debug`; use `q --iso` when an ISO boot is specifically required. The separately generated `bin/system/root.img` is formatted by `make_root_image.py` as the prepared FAT root image. Normal service startup must never format either medium.
+`python3 util/run.py ... q` stages the built system tree onto the build-local `image/disk.img` and installs the BIOS GRUB loader. It creates and formats a new image as FAT32, but never reformats an existing image. Existing images must already contain a valid FAT32 system partition; unsupported or unformatted media is refused without repair. Validate p1 with `python3 util/disk.py mount --build-dir build-debug`; use `q --iso` when an ISO boot is specifically required. ISO boots attach the same disk image through VirtIO. Normal service startup must never format or repair media.
 
 ## Coding Style & Naming Conventions
 

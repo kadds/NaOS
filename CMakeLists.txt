@@ -14,8 +14,19 @@ option(NAOS_PCIED_MSI_ROUTE_SMOKE
     "Build pcied with the QEMU EDU MSI route-prepare/teardown smoke"
     ${NAOS_PCIED_MSI_ROUTE_SMOKE_DEFAULT})
 unset(NAOS_PCIED_MSI_ROUTE_SMOKE_DEFAULT)
+set(NAOS_TEST_KERNEL_LOG_MIRROR_DEFAULT OFF)
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(NAOS_TEST_KERNEL_LOG_MIRROR_DEFAULT ON)
+endif()
+option(NAOS_TEST_KERNEL_LOG_MIRROR
+    "Mirror service stdout logs into the kernel log for QEMU smoke capture in test builds"
+    ${NAOS_TEST_KERNEL_LOG_MIRROR_DEFAULT})
+unset(NAOS_TEST_KERNEL_LOG_MIRROR_DEFAULT)
 option(NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE
     "Inject one unmapped DMA access in virtioblkd for its opt-in terminal-cleanup smoke"
+    OFF)
+option(NAOS_BOOT_MEMORY_PROFILE
+    "Record the physical buddy allocator high-water mark for boot measurement"
     OFF)
 option(NAOS_TEST_AMDVI_MEMORY_IOPF
     "Expect an AMD-spec-conforming QEMU to deliver a memory I/O page fault in the EDU smoke"

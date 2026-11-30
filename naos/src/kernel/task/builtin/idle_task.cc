@@ -169,23 +169,15 @@ void start_early_module(task::process_t *process)
 /// instead of falling back to kernel VFS.
 task::process_t *launch_vfsd(const boot_module &module)
 {
-    auto *vfsd_process = create_early_module(module, "/vfsd", builtin::vfsd::main);
+    auto *vfsd_process = create_early_module(module, "/bin/sys/vfsd", builtin::vfsd::main);
     return vfsd_process;
-}
-
-/// Launch the optional ramdiskd block-backend boot module (VFS ADR §7.1).
-/// ramdiskd owns its ramdisk storage, LBA policy, and public IDL endpoints.
-void launch_blockd(const boot_module &module)
-{
-    auto *ramdiskd_process = create_early_module(module, "/ramdiskd", builtin::ramdiskd::main);
-    start_early_module(ramdiskd_process);
 }
 
 void launch_platform_service(const boot_module &module, const char *path, task::thread_start_func entry)
 {
     auto *process = create_early_module(module, path, entry);
-    const bool is_platformd = strcmp(path, "/platformd") == 0;
-    const bool is_pcied = strcmp(path, "/pcied") == 0;
+    const bool is_platformd = strcmp(module.name, "platformd") == 0;
+    const bool is_pcied = strcmp(module.name, "pcied") == 0;
     const char *allowed_uris[] = {service::firmware_root_uri, service::acpi_fixed_hardware_uri,
                                   service::acpi_resource_authority_uri, service::platform_pci_topology_uri};
     const char *pci_uris[max_boot_modules + 2] = {service::pci_discovery_uri, service::platform_pci_topology_uri};
@@ -271,13 +263,14 @@ void main(void *arg)
             for (u64 i = 0; i < boot_args->boot_module_count; i++)
             {
                 auto &module = boot_args->boot_modules[i];
-                if (strcmp(module.name, "vfsd") != 0 && strcmp(module.name, "blockd") != 0 &&
-                    strcmp(module.name, "rootfsd") != 0 && strcmp(module.name, "init") != 0 &&
-                    strcmp(module.name, "rootimage") != 0 && strcmp(module.name, "platformd") != 0 &&
-                    strcmp(module.name, "pcied") != 0 && !is_pci_driver_boot_module(module))
+                if (strcmp(module.name, "vfsd") != 0 && strcmp(module.name, "rootfsd") != 0 &&
+                    strcmp(module.name, "platformd") != 0 && strcmp(module.name, "pcied") != 0 &&
+                    !is_pci_driver_boot_module(module))
                     KLOG_DEBUG("ignoring unknown boot module '{}'", module.name);
             }
         }
+        u64 total_module_bytes = 0;
+        u64 reserved_module_bytes = 0;
         for (u64 i = 0; i < boot_args->boot_module_count; i++)
         {
             auto &entry = boot_args->boot_modules[i];
@@ -286,25 +279,35 @@ void main(void *arg)
                 KLOG_WARN("ignoring empty boot module token='{}'", static_cast<const char *>(entry.name));
                 continue;
             }
-            const byte *entry_bytes = memory::pa2va<byte *>(phy_addr_t::from(entry.start));
-            KLOG_INFO("mod-table[{}] name={} start={:x} size={:x} head={:x}{:x}{:x}{:x}", i,
-                      static_cast<const char *>(entry.name), static_cast<u64>(entry.start),
-                      static_cast<u64>(entry.size), static_cast<u64>(entry_bytes[0]), static_cast<u64>(entry_bytes[1]),
-                      static_cast<u64>(entry_bytes[2]), static_cast<u64>(entry_bytes[3]));
+            const u64 start = entry.start;
+            const u64 size = entry.size;
+            total_module_bytes += size;
+            reserved_module_bytes +=
+                memory::align_up(start + size, memory::page_size) - memory::align_down(start, memory::page_size);
+            KLOG_INFO("mod-table[{}] name={} start={:x} size={:x}", i, static_cast<const char *>(entry.name), start,
+                      size);
         }
+        KLOG_INFO("boot modules count={} image_bytes={} reserved_bytes={}",
+                  static_cast<u64>(boot_args->boot_module_count), total_module_bytes, reserved_module_bytes);
         const boot_module *vfsd_module = find_boot_module(boot_args, "vfsd");
         if (vfsd_module == nullptr)
             KLOG_PANIC("vfsd boot module missing; kernel VFS fallback disabled");
-        KLOG_INFO("starting vfsd early module");
         const boot_module *platformd_module = find_boot_module(boot_args, "platformd");
         const boot_module *pcied_module = find_boot_module(boot_args, "pcied");
-        if (platformd_module != nullptr)
-            launch_platform_service(*platformd_module, "/platformd", builtin::vfsd::main);
-        if (pcied_module != nullptr)
-        {
-            publish_pci_driver_boot_modules(boot_args);
-            launch_platform_service(*pcied_module, "/pcied", builtin::vfsd::main);
-        }
+        const boot_module *rootfsd_module = find_boot_module(boot_args, "rootfsd");
+        if (platformd_module == nullptr || pcied_module == nullptr || rootfsd_module == nullptr)
+            KLOG_PANIC("system-root boot module missing: {}", platformd_module == nullptr ? "platformd"
+                                                              : pcied_module == nullptr   ? "pcied"
+                                                                                          : "rootfsd");
+        if (find_boot_module(boot_args, "pdrv-vblk") == nullptr)
+            KLOG_PANIC("system-root boot module missing: pdrv-vblk");
+
+        publish_pci_driver_boot_modules(boot_args);
+        publish_boot_module(*rootfsd_module, service::boot_module_rootfsd_uri,
+                            sizeof(service::boot_module_rootfsd_uri) - 1);
+        launch_platform_service(*platformd_module, "/bin/sys/platformd", builtin::vfsd::main);
+        launch_platform_service(*pcied_module, "/bin/sys/pcied", builtin::vfsd::main);
+        KLOG_INFO("starting vfsd early module");
         auto *vfsd_process = launch_vfsd(*vfsd_module);
         // vfsd is the trusted userland boot manager in both modes.  It owns
         // the decision to create the filesystem worker and the eventual init;
@@ -312,23 +315,6 @@ void main(void *arg)
         // lifecycle handling.
         set_init_process(vfsd_process);
 
-        // Publish every one-shot image before starting vfsd. Otherwise
-        // scheduler timing can let vfsd consume the rootfsd URI before the
-        // later init/root-image registrations.
-        const boot_module *blockd_module = find_boot_module(boot_args, "blockd");
-        const boot_module *rootfsd_module = find_boot_module(boot_args, "rootfsd");
-        const boot_module *init_module = find_boot_module(boot_args, "init");
-        const boot_module *root_image_module = find_boot_module(boot_args, "rootimage");
-        if (blockd_module == nullptr || rootfsd_module == nullptr || init_module == nullptr ||
-            root_image_module == nullptr)
-            KLOG_PANIC("mounted-root boot requires blockd, rootfsd, init, and rootimage modules");
-        publish_boot_module(*rootfsd_module, service::boot_module_rootfsd_uri,
-                            sizeof(service::boot_module_rootfsd_uri) - 1);
-        publish_boot_module(*init_module, service::boot_module_init_uri, sizeof(service::boot_module_init_uri) - 1);
-        publish_boot_module(*root_image_module, service::boot_root_image_uri, sizeof(service::boot_root_image_uri) - 1);
-        launch_blockd(*blockd_module);
-        // All boot resources are now visible in ServiceDirectory, so the
-        // userland manager cannot observe a partially published bootstrap.
         start_early_module(vfsd_process);
     }
     else

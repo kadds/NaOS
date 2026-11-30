@@ -48,6 +48,9 @@ int naos_service_connect(const char *uri, const na_uuid_t *expected_uuid, uint64
                          na_handle_t *client);
 int naos_service_connect_versioned(const char *uri, const na_uuid_t *expected_uuid, uint64_t requested_rights,
                                    uint64_t requested_revision, uint64_t requested_features, na_handle_t *client);
+int naos_service_connect_versioned_timeout(const char *uri, const na_uuid_t *expected_uuid, uint64_t requested_rights,
+                                           uint64_t requested_revision, uint64_t requested_features,
+                                           uint64_t timeout_millis, na_handle_t *client);
 int naos_service_unregister(const char *uri);
 int naos_handle_close(na_handle_t handle);
 

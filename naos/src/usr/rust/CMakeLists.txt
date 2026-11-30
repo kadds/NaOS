@@ -56,6 +56,10 @@ if(NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE)
     list(APPEND NAOS_PCIED_CARGO_FEATURE_ARGS --features pcied/pci-virtio-block-fault-smoke)
 endif()
 set(NAOS_PLATFORMD_CARGO_FEATURE_ARGS)
+set(NAOS_SERVICEKIT_CARGO_FEATURE_ARGS)
+if(NAOS_TEST_KERNEL_LOG_MIRROR)
+    list(APPEND NAOS_SERVICEKIT_CARGO_FEATURE_ARGS --features servicekit/kernel-log-test-mirror)
+endif()
 if(NAOS_TEST_ACPI_GLOBAL_LOCK_WAKE)
     list(APPEND NAOS_PLATFORMD_CARGO_FEATURE_ARGS --features platformd/acpi-global-lock-wake-smoke)
 endif()
@@ -69,7 +73,6 @@ endif()
 # dependency to rebuild and restage binaries when a build tree is reconfigured.
 set(NAOS_RUST_BUILD_CONFIG ${CMAKE_CURRENT_BINARY_DIR}/rust-build-config.txt)
 configure_file(rust-build-config.in ${NAOS_RUST_BUILD_CONFIG} @ONLY)
-set(NAOS_ROOTFSD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/rootfsd)
 set(NAOS_RUST_FORK_DIR ${PROJECT_SOURCE_DIR}/naos/third_party/rust-naos)
 set(NAOS_MIMALLOC_DIR ${PROJECT_SOURCE_DIR}/naos/third_party/mimalloc)
 set(NAOS_MIMALLOC_ARCHIVE ${CMAKE_ARCHIVE_OUTPUT_DIRECTORY}/libnaos_mimalloc.a)
@@ -252,6 +255,7 @@ add_custom_command(
             --package pcied
             ${NAOS_PLATFORMD_CARGO_FEATURE_ARGS}
             ${NAOS_PCIED_CARGO_FEATURE_ARGS}
+            ${NAOS_SERVICEKIT_CARGO_FEATURE_ARGS}
             --target ${NAOS_RUST_TARGET_JSON}
             --target-dir ${NAOS_RUST_TARGET_DIR}
             -Z build-std=std,panic_abort,proc_macro
@@ -331,14 +335,6 @@ else()
         VERBATIM)
 endif()
 
-add_custom_command(
-    OUTPUT ${NAOS_ROOTFSD_INSTALL}
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system
-    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_EXFATD_BINARY} ${NAOS_ROOTFSD_INSTALL}
-    DEPENDS naos_rust_build ${NAOS_EXFATD_BINARY} ${NAOS_RUST_BUILD_CONFIG}
-    VERBATIM)
-
-
 # The early-service file daemon ships on the boot media as its own Multiboot
 # module (USERSPACE_FILESYSTEM_ADR §5.1); run.py picks it up from here.
 add_custom_target(vfsd ALL DEPENDS ${NAOS_VFS_INSTALL})
@@ -348,11 +344,8 @@ add_custom_target(vfsd ALL DEPENDS ${NAOS_VFS_INSTALL})
 # here when present.
 add_custom_target(ramdiskd ALL DEPENDS ${NAOS_RAMDISKD_INSTALL})
 
-# `exfatd` is the concrete implementation binary.  `rootfsd` is the fixed
-# Multiboot authority token and is staged as a separately named image so the
-# kernel/userland handoff does not depend on an archive path.
+# Both boot variants load exfatd from the canonical path under the rootfsd token.
 add_custom_target(exfatd ALL DEPENDS ${NAOS_EXFATD_INSTALL})
-add_custom_target(rootfsd ALL DEPENDS ${NAOS_ROOTFSD_INSTALL})
 add_custom_target(platformd ALL DEPENDS ${NAOS_PLATFORMD_INSTALL})
 add_custom_target(pcied ALL DEPENDS ${NAOS_PCIED_INSTALL})
 

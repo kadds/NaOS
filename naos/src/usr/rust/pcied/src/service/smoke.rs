@@ -1,5 +1,23 @@
 use super::*;
 
+pub(super) fn report(level: log::Level, arguments: core::fmt::Arguments<'_>) {
+    if !log::log_enabled!(level) {
+        return;
+    }
+    let message = alloc::format!("{arguments}");
+    servicekit::tidy_log::log_stdout(level, format_args!("{message}"));
+    let mut native_message = alloc::format!("{level}: {message}\n").into_bytes();
+    native_message.push(0);
+    // SAFETY: the message buffer is NUL-terminated and lives through the syscall.
+    unsafe { naos_sys::_s_log(native_message.as_ptr()) };
+}
+
+macro_rules! smoke_log {
+    ($level:expr, $($arguments:tt)*) => {
+        report($level, format_args!($($arguments)*))
+    };
+}
+
 #[cfg(feature = "pci-msi-route-smoke")]
 const PCI_DRIVER_IMAGE_URI: &str = "naos://service/boot/module/pdrv-edud";
 
@@ -317,7 +335,10 @@ async fn publish_private_driver_probe(
             directory_info.protocol_rights
         )
     })?;
-    log::info!("QEMU EDU child published private data resource address={address}");
+    smoke_log!(
+        log::Level::Info,
+        "QEMU EDU child published private data resource address={address}"
+    );
     Ok(())
 }
 
@@ -370,13 +391,19 @@ async fn run_granted_pci_driver(context: Context, capability: OwnedHandle) -> Re
             return Err("driver-scoped ServiceDirectory exposed its boot image locator".into());
         }
     }
-    log::info!("child ServiceDirectory cannot resolve driver image locator");
+    smoke_log!(
+        log::Level::Info,
+        "child ServiceDirectory cannot resolve driver image locator"
+    );
 
     // Publish before the deliberately slower hardware smoke so the manager can
     // verify private-directory isolation while the child keeps exercising DMA.
     publish_private_driver_probe(&context, address).await?;
     exercise_qemu_edu_function(&endpoint, address, &lineage).await?;
-    log::info!("QEMU EDU child owns DMA/IRQ; BAR1 denied address={address}");
+    smoke_log!(
+        log::Level::Info,
+        "QEMU EDU child owns DMA/IRQ; BAR1 denied address={address}"
+    );
     Ok(())
 }
 
@@ -431,7 +458,10 @@ async fn verify_private_driver_service(
         Err(error) => return Err(format!("global PCI service lookup {uri}: {error:?}")),
     }
 
-    log::info!("PCI driver child data resource stayed private address={address} pid={pid}");
+    smoke_log!(
+        log::Level::Info,
+        "PCI driver child data resource stayed private address={address} pid={pid}"
+    );
     Ok(())
 }
 
@@ -464,7 +494,10 @@ async fn wait_for_pci_driver(context: Context, driver: StartedPciDriver) -> Resu
             response.status
         ));
     }
-    log::info!("QEMU EDU granted driver process exited address={address} pid={pid} status=0");
+    smoke_log!(
+        log::Level::Info,
+        "QEMU EDU granted driver process exited address={address} pid={pid} status=0"
+    );
     Ok(())
 }
 
@@ -855,10 +888,14 @@ pub(super) async fn exercise_qemu_edu_route(
     let plan = plan_driver_bindings_for_functions(&identifiers, &catalog)
         .map_err(|error| format!("PCI driver catalog preflight rejected its policy: {error:?}"))?;
     if plan.is_empty() {
-        log::info!("QEMU EDU driver smoke skipped: no compatible test function on this PCI fabric");
+        smoke_log!(
+            log::Level::Info,
+            "QEMU EDU driver smoke skipped: no compatible test function on this PCI fabric"
+        );
         return Ok(());
     }
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "PCI driver manager preflight complete matches={} functions={}",
         plan.len(),
         functions.len()
@@ -881,7 +918,8 @@ pub(super) async fn exercise_qemu_edu_route(
     // per-function grants have succeeded. A later image or grant failure then
     // drops only unstarted children and cannot leave an earlier driver
     // operating with an incomplete device assignment plan.
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "PCI driver grants staged before child start count={}",
         prepared_drivers.len()
     );
@@ -891,7 +929,7 @@ pub(super) async fn exercise_qemu_edu_route(
         match start_pci_driver(context, prepared).await {
             Ok(driver) => started_drivers.push(driver),
             Err(error) => {
-                log::error!("PCI driver child start failed: {error}");
+                smoke_log!(log::Level::Error, "PCI driver child start failed: {error}");
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -902,7 +940,8 @@ pub(super) async fn exercise_qemu_edu_route(
     // Confirm every prepared child has started before awaiting exits so one
     // driver cannot block the independent startup of the remaining plan.
     let started_count = started_drivers.len();
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "PCI driver start phase complete started={} awaiting child exits",
         started_count
     );
@@ -914,14 +953,17 @@ pub(super) async fn exercise_qemu_edu_route(
         match waiter.await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                log::error!("PCI driver child outcome failed: {error}");
+                smoke_log!(
+                    log::Level::Error,
+                    "PCI driver child outcome failed: {error}"
+                );
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
             }
             Err(error) => {
                 let error = format!("PCI driver wait task failed: {error}");
-                log::error!("{error}");
+                smoke_log!(log::Level::Error, "{error}");
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -953,7 +995,10 @@ pub(super) async fn exercise_qemu_rocker_msix_route(
             })
             .map(|function| (root, function))
     }) else {
-        log::info!("QEMU Rocker MSI-X smoke skipped: no Rocker test function on this PCI fabric");
+        smoke_log!(
+            log::Level::Info,
+            "QEMU Rocker MSI-X smoke skipped: no Rocker test function on this PCI fabric"
+        );
         return Ok(());
     };
     let function_capability = super::open_bound_function(topology_endpoint, root, function).await?;
@@ -976,7 +1021,8 @@ pub(super) async fn exercise_qemu_rocker_msix_route(
             layout.pba_offset
         ));
     }
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU Rocker MSI-X capability verified address={} vectors={} table=BAR{} pba=BAR{}",
         function.address,
         layout.table_size,
@@ -1006,28 +1052,37 @@ pub(super) async fn exercise_qemu_rocker_msix_route(
             "QEMU Rocker BAR0 liveness check failed: observed={observed_test_reg:08x}"
         ));
     }
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU Rocker BAR0 liveness verified bytes={bar_length} value={observed_test_reg:08x}"
     );
 
     let source = route_interrupt(&function_capability).await?;
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU Rocker MSI-X route prepared address={}",
         function.address
     );
     bind_interrupt_source(&source).await?;
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU Rocker MSI-X source bound address={}",
         function.address
     );
     let (dma_domain, _dma_faults) = create_dma_domain(&function_capability).await?;
     set_dma_bus_master(&dma_domain, true).await?;
-    log::info!("QEMU Rocker MSI-X test ready bus_master=enabled mappings=0");
+    smoke_log!(
+        log::Level::Info,
+        "QEMU Rocker MSI-X test ready bus_master=enabled mappings=0"
+    );
 
     // QEMU Rocker uses TEST_IRQ to generate an MSI-X for the selected vector.
     // Vector zero is the single route owned by this InterruptSource.
     rocker_mmio_write_u32(&mut bar_mapping, bar_length, ROCKER_TEST_IRQ_OFFSET, 0)?;
-    log::info!("QEMU Rocker TEST_IRQ requested MSI-X vector=0");
+    smoke_log!(
+        log::Level::Info,
+        "QEMU Rocker TEST_IRQ requested MSI-X vector=0"
+    );
 
     let event = wait_interrupt_source(&source, &lineage).await?;
     if event.sequence != 1 || event.flags & 1 == 0 || event.flags & (1 << 2) != 0 {
@@ -1036,22 +1091,28 @@ pub(super) async fn exercise_qemu_rocker_msix_route(
             event.sequence, event.flags
         ));
     }
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU Rocker MSI-X interrupt delivered sequence={}",
         event.sequence
     );
     ack_interrupt_source(&source, event.sequence, &lineage).await?;
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU Rocker MSI-X event acknowledged sequence={}",
         event.sequence
     );
 
     set_dma_bus_master(&dma_domain, false).await?;
     close_dma_domain(&dma_domain).await?;
-    log::info!("QEMU Rocker MSI-X test domain closed bus_master=disabled");
+    smoke_log!(
+        log::Level::Info,
+        "QEMU Rocker MSI-X test domain closed bus_master=disabled"
+    );
     drop(source);
     drop(bar_object);
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU Rocker MSI-X route source closed address={}",
         function.address
     );
@@ -1079,7 +1140,8 @@ async fn exercise_qemu_edu_function(
         ));
     }
     expect_misaligned_config_read_rejected(endpoint).await?;
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU EDU PCI config read verified vendor={config_vendor:04x} device={config_device:04x} widths=1,2,4 bounds=checked"
     );
 
@@ -1137,21 +1199,29 @@ async fn exercise_qemu_edu_function(
             "QEMU EDU BAR0 liveness check failed: {liveness:08x}"
         ));
     }
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU EDU BAR0 mapped id={device_id:08x} bytes={bar_length} liveness={liveness:08x}"
     );
 
     let source = route_interrupt(endpoint).await?;
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU EDU MSI route prepared address={} vendor={:04x} device={:04x}",
         address,
         config_vendor,
         config_device
     );
     bind_interrupt_source(&source).await?;
-    log::info!("QEMU EDU MSI source bound address={address}");
+    smoke_log!(
+        log::Level::Info,
+        "QEMU EDU MSI source bound address={address}"
+    );
     set_dma_bus_master(&dma_domain, true).await?;
-    log::info!("QEMU EDU default-deny DMA domain ready bus_master=enabled mappings=1");
+    smoke_log!(
+        log::Level::Info,
+        "QEMU EDU default-deny DMA domain ready bus_master=enabled mappings=1"
+    );
 
     // EDU's internal 4 KiB DMA buffer is zero-initialized. Program a device-
     // write transfer into the single authorized IOVA page; completion raises
@@ -1186,14 +1256,19 @@ async fn exercise_qemu_edu_function(
     {
         return Err("QEMU EDU DMA write did not update exactly the authorized IOVA range".into());
     }
-    log::info!("QEMU EDU DMA transfer verified bytes={DMA_TRANSFER_BYTES} iova={DMA_IOVA:08x}");
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
+        "QEMU EDU DMA transfer verified bytes={DMA_TRANSFER_BYTES} iova={DMA_IOVA:08x}"
+    );
+    smoke_log!(
+        log::Level::Info,
         "QEMU EDU MSI delivered sequence={} status={device_status:08x}",
         event.sequence
     );
     edu_mmio_write_u32(&mut bar_mapping, bar_length, 0x64, device_status)?;
     ack_interrupt_source(&source, event.sequence, lineage).await?;
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU EDU MSI device ack completed sequence={}",
         event.sequence
     );
@@ -1244,7 +1319,8 @@ async fn exercise_qemu_edu_function(
         return Err("QEMU EDU denied write modified its device-read-only DMA page".into());
     }
 
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU EDU DMA read-only IOVA write rejected iova={DMA_FAULT_IOVA:08x} sequence={}",
         denied_event.sequence
     );
@@ -1281,22 +1357,29 @@ async fn exercise_qemu_edu_function(
         ));
     }
     if let Some(fault_delivery_issue) = fault_delivery_issue {
-        log::warn!(
+        smoke_log!(
+            log::Level::Warn,
             "QEMU EDU DMA fault not reported ({}); validating owner teardown",
             fault_delivery_issue
         );
         set_dma_bus_master(&dma_domain, false).await?;
-        log::info!("QEMU EDU DMA domain bus_master=disabled");
+        smoke_log!(log::Level::Info, "QEMU EDU DMA domain bus_master=disabled");
         drop(dma_mapping);
         drop(fault_dma_mapping);
         unmap_dma_page(&dma_domain, DMA_FAULT_IOVA).await?;
         drop(fault_dma_object);
         unmap_dma_page(&dma_domain, DMA_IOVA).await?;
         close_dma_domain(&dma_domain).await?;
-        log::info!("QEMU EDU DMA page unmapped");
-        log::info!("QEMU EDU DMA domain closed after missing fault report");
+        smoke_log!(log::Level::Info, "QEMU EDU DMA page unmapped");
+        smoke_log!(
+            log::Level::Info,
+            "QEMU EDU DMA domain closed after missing fault report"
+        );
         drop(source);
-        log::info!("QEMU EDU MSI route source closed after missing fault report");
+        smoke_log!(
+            log::Level::Info,
+            "QEMU EDU MSI route source closed after missing fault report"
+        );
         return Err(format!(
             "QEMU EDU IOMMU fault was not delivered ({fault_delivery_issue}); owner teardown completed"
         ));
@@ -1327,7 +1410,8 @@ async fn exercise_qemu_edu_function(
             fault_batch.unit_overflow
         ));
     }
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU EDU IOMMU fault delivered bus_master=enabled sequence={} records={} first_backend_reason={:02x} iova_range={DMA_FAULT_IOVA:08x}..{:08x}",
         fault_batch.sequence,
         fault_batch.count,
@@ -1335,7 +1419,7 @@ async fn exercise_qemu_edu_function(
         DMA_FAULT_IOVA + DMA_TRANSFER_BYTES as u64
     );
     set_dma_bus_master(&dma_domain, false).await?;
-    log::info!("QEMU EDU DMA domain bus_master=disabled");
+    smoke_log!(log::Level::Info, "QEMU EDU DMA domain bus_master=disabled");
     let post_disable_fault_batch = take_dma_faults(&dma_faults, 16, lineage).await?;
     if post_disable_fault_batch.count != 0
         || post_disable_fault_batch.dropped_records != 0
@@ -1396,7 +1480,8 @@ async fn exercise_qemu_edu_function(
             close_readiness.error
         ));
     }
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU EDU IOMMU fault queued before source close iova={DMA_FAULT_IOVA_AFTER_CLOSE:08x}"
     );
     set_dma_bus_master(&dma_domain, false).await?;
@@ -1430,7 +1515,8 @@ async fn exercise_qemu_edu_function(
             closed_source_batch.unit_overflow
         ));
     }
-    log::info!(
+    smoke_log!(
+        log::Level::Info,
         "QEMU EDU IOMMU fault drained after source close sequence={} records={} first_backend_reason={:02x} iova_range={DMA_FAULT_IOVA_AFTER_CLOSE:08x}..{:08x}",
         closed_source_batch.sequence,
         closed_source_batch.count,
@@ -1442,14 +1528,17 @@ async fn exercise_qemu_edu_function(
     );
 
     drop(source);
-    log::info!("QEMU EDU DMA page unmapped");
-    log::info!("QEMU EDU DMA domain closed");
+    smoke_log!(log::Level::Info, "QEMU EDU DMA page unmapped");
+    smoke_log!(log::Level::Info, "QEMU EDU DMA domain closed");
     drop(dma_faults);
     drop(dma_domain);
     drop(dma_object);
     drop(bar_mapping);
     drop(bar_object);
-    log::info!("QEMU EDU MSI route source closed address={address}");
+    smoke_log!(
+        log::Level::Info,
+        "QEMU EDU MSI route source closed address={address}"
+    );
     Ok(())
 }
 
@@ -1461,14 +1550,20 @@ pub(super) async fn run_driver(context: Context) -> i64 {
     ) {
         Ok(capability) => capability,
         Err(error) => {
-            log::error!("resolve granted PciFunction capability failed: {error:?}");
+            smoke_log!(
+                log::Level::Error,
+                "resolve granted PciFunction capability failed: {error:?}"
+            );
             return 1;
         }
     };
     match run_granted_pci_driver(context, capability).await {
         Ok(()) => 0,
         Err(error) => {
-            log::error!("QEMU EDU process-scoped driver failed: {error}");
+            smoke_log!(
+                log::Level::Error,
+                "QEMU EDU process-scoped driver failed: {error}"
+            );
             1
         }
     }

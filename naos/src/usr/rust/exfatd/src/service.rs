@@ -18,6 +18,7 @@ use naos_idl::directory;
 use naos_idl::file;
 #[cfg(target_os = "naos")]
 use naos_idl::mount_ticket;
+use naos_idl::pci_block_device_catalog as catalog_idl;
 use naos_idl::transport::{RpcMethodReply, RpcOutcome};
 #[cfg(target_os = "naos")]
 use naos_idl::vfs;
@@ -60,8 +61,17 @@ fn encoded(encode: impl Fn(&mut [u8]) -> Result<usize, CodecError>) -> Vec<u8> {
     }
 }
 
-fn map_client_error(_: ClientError) -> BlockError {
+fn map_client_error(error: ClientError) -> BlockError {
+    log::error!("block client transport failure: {error:?}");
     BlockError::Io
+}
+
+fn log_acquire_error(stage: &str, error: BlockError) -> BlockError {
+    log::error!(
+        "block medium acquisition stage failed stage={} error={error:?}",
+        stage
+    );
+    error
 }
 
 fn check_client_response(response: &Response) -> Result<(), BlockError> {
@@ -94,56 +104,151 @@ struct RemoteBlockIo {
 
 impl RemoteBlockIo {
     async fn acquire(directory: &servicekit::server::ServiceDirectory) -> Result<Self, BlockError> {
-        let factory_descriptor = factory_idl::protocol_descriptor();
-        let factory = Client::connect(
-            directory,
-            servicekit::uri::BLOCK_RAMDISK,
-            &factory_descriptor,
+        const CATALOG_URI: &str = "naos://system/pci/block-device-catalog";
+        let catalog_descriptor = catalog_idl::protocol_descriptor();
+        let catalog = Client::connect(directory, CATALOG_URI, &catalog_descriptor)
+            .await
+            .map_err(map_client_error)
+            .map_err(|error| log_acquire_error("catalog connect", error))?;
+
+        // Snapshot the authoritative PCI catalog and identify the unique
+        // physical medium with a supported FAT primary partition. Selecting
+        // the first factory is unsafe because discovery order is not a root
+        // device identity; unrelated raw data disks are not root candidates.
+        let mut firmware_version = String::new();
+        let mut fabric_generation = 0;
+        let mut cursor = 0;
+        let mut factories = Vec::new();
+        loop {
+            let request = catalog_idl::list_request {
+                firmware_version: firmware_version.as_str(),
+                pci_fabric_generation: fabric_generation,
+                cursor,
+            };
+            let payload = encoded(|wire| catalog_idl::encode_list_request(&request, wire));
+            let response = catalog
+                .invoke_blocking(catalog_idl::METHOD_LIST, &payload, &[], &[])
+                .map_err(map_client_error)
+                .map_err(|error| log_acquire_error("catalog list invocation", error))?;
+            check_client_response(&response)
+                .map_err(|error| log_acquire_error("catalog list response", error))?;
+            let page = catalog_idl::decode_list_response(&response.payload)
+                .map_err(|_| log_acquire_error("catalog list decode", BlockError::Io))?;
+            if firmware_version.is_empty() {
+                firmware_version = page.firmware_version.to_owned();
+                fabric_generation = page.value.pci_fabric_generation;
+            }
+            if page.firmware_version != firmware_version
+                || page.value.pci_fabric_generation != fabric_generation
+                || page.value.count as usize > page.value.factories.len()
+            {
+                return Err(log_acquire_error(
+                    "catalog snapshot validation",
+                    BlockError::Io,
+                ));
+            }
+            factories.extend_from_slice(&page.value.factories[..page.value.count as usize]);
+            if page.value.next_cursor == 0 {
+                break;
+            }
+            cursor = page.value.next_cursor;
+        }
+        if factories.is_empty() || firmware_version.is_empty() || fabric_generation == 0 {
+            return Err(BlockError::OutOfRange);
+        }
+
+        let mut root = None;
+        for entry in factories {
+            let open = catalog_idl::open_factory_request {
+                firmware_version: firmware_version.as_str(),
+                pci_fabric_generation: fabric_generation,
+                factory_id: entry.factory_id,
+            };
+            let payload = encoded(|wire| catalog_idl::encode_open_factory_request(&open, wire));
+            let mut response = catalog
+                .invoke_blocking(catalog_idl::METHOD_OPEN_FACTORY, &payload, &[], &[])
+                .map_err(map_client_error)
+                .map_err(|error| log_acquire_error("factory open invocation", error))?;
+            check_client_response(&response)
+                .map_err(|error| log_acquire_error("factory open response", error))?;
+            let opened = catalog_idl::decode_open_factory_response(&response.payload)
+                .map_err(|_| log_acquire_error("factory open decode", BlockError::Io))?;
+            let factory_resource = response
+                .take_resource(opened.factory)
+                .ok_or_else(|| log_acquire_error("factory open resource", BlockError::Io))?;
+            let factory_descriptor = factory_idl::protocol_descriptor();
+            let factory = Client::from_resource(factory_resource, &factory_descriptor)
+                .map_err(map_client_error)
+                .map_err(|error| log_acquire_error("factory client", error))?;
+
+            let request = factory_idl::get_info_request {};
+            let payload = encoded(|wire| factory_idl::encode_get_info_request(&request, wire));
+            let response = factory
+                .invoke_blocking(factory_idl::METHOD_GET_INFO, &payload, &[], &[])
+                .map_err(map_client_error)
+                .map_err(|error| log_acquire_error("factory get_info invocation", error))?;
+            check_client_response(&response)
+                .map_err(|error| log_acquire_error("factory get_info response", error))?;
+            let medium = factory_idl::decode_get_info_response(&response.payload)
+                .map_err(|_| log_acquire_error("factory get_info decode", BlockError::Io))?
+                .value;
+            let mut probe_info = block_info(&medium, 1)
+                .map_err(|error| log_acquire_error("medium metadata validation", error))?;
+            probe_info.read_only = true;
+            let probe_device = acquire_device(&factory, 0, 1, true)
+                .map_err(|error| log_acquire_error("MBR probe lease", error))?;
+            let probe = Self::with_device(probe_device, probe_info)
+                .map_err(|error| log_acquire_error("MBR probe memory setup", error))?;
+            let mut sector = [0_u8; 512];
+            probe
+                .read(0, &mut sector)
+                .map_err(|error| log_acquire_error("MBR read", error))?;
+            drop(probe);
+            let partition =
+                match exfatd::partition::parse_mbr_partition(&sector, medium.total_block_count) {
+                    Ok(partition) => partition,
+                    Err(exfatd::partition::PartitionError::MultipleSupportedPartitions) => {
+                        log::error!("ambiguous root partition factory_id={}", entry.factory_id);
+                        return Err(BlockError::OutOfRange);
+                    }
+                    Err(_) => continue,
+                };
+
+            if root.is_some() {
+                log::error!("multiple block devices match the system root profile");
+                return Err(BlockError::OutOfRange);
+            }
+            let info = block_info(&medium, partition.sector_count)?;
+            root = Some((entry, factory, partition, info));
+        }
+
+        let Some((entry, factory, partition, info)) = root else {
+            log::error!("no block device matches the FAT32 system root profile");
+            return Err(BlockError::OutOfRange);
+        };
+        let device = acquire_device(
+            &factory,
+            partition.start_lba,
+            partition.sector_count,
+            info.read_only,
         )
-        .await
-        .map_err(map_client_error)?;
+        .map_err(|error| log_acquire_error("root partition lease", error))?;
+        log::info!(
+            "system partition selected pci={:04x}:{:02x}:{:02x}.{} start_lba={} sectors={} read_only={}",
+            entry.segment,
+            entry.bus,
+            entry.device,
+            entry.function,
+            partition.start_lba,
+            partition.sector_count,
+            info.read_only,
+        );
+        Self::with_device(device, info)
+            .map_err(|error| log_acquire_error("root partition memory setup", error))
+    }
 
-        let get_info = factory_idl::get_info_request {};
-        let request = encoded(|wire| factory_idl::encode_get_info_request(&get_info, wire));
-        let response = factory
-            .invoke_blocking(factory_idl::METHOD_GET_INFO, &request, &[], &[])
-            .map_err(map_client_error)?;
-        check_client_response(&response)?;
-        let medium = factory_idl::decode_get_info_response(&response.payload)
-            .map_err(|_| BlockError::Io)?
-            .value;
-
-        let acquire = factory_idl::acquire_request {
-            start_lba: 0,
-            block_count: medium.total_block_count,
-            flags: 0,
-        };
-        let request = encoded(|wire| factory_idl::encode_acquire_request(&acquire, wire));
-        let mut response = factory
-            .invoke_blocking(factory_idl::METHOD_ACQUIRE, &request, &[], &[])
-            .map_err(map_client_error)?;
-        check_client_response(&response)?;
-        let acquired =
-            factory_idl::decode_acquire_response(&response.payload).map_err(|_| BlockError::Io)?;
-        let lease = response
-            .take_resource(acquired.device)
-            .ok_or(BlockError::Io)?;
-        let device_descriptor = block_idl::protocol_descriptor();
-        let device = Client::from_resource(lease, &device_descriptor).map_err(map_client_error)?;
-        let info = BlockInfo {
-            sector_size: u32::try_from(medium.logical_block_bytes).map_err(|_| BlockError::Io)?,
-            physical_sector_size: u32::try_from(medium.physical_block_bytes)
-                .map_err(|_| BlockError::Io)?,
-            block_count: medium.total_block_count,
-            max_transfer_blocks: medium.max_transfer_blocks,
-            max_transfer_bytes: medium.max_transfer_bytes,
-            max_in_flight: medium.max_in_flight,
-            features: medium.features,
-            media_generation: medium.media_generation,
-            medium_id: medium.medium_id,
-            read_only: medium.features & FEATURE_READ_ONLY != 0,
-        };
-        if info.sector_size == 0 || info.block_count == 0 {
+    fn with_device(device: Client, info: BlockInfo) -> Result<Self, BlockError> {
+        if info.sector_size != 512 || info.block_count == 0 {
             return Err(BlockError::OutOfRange);
         }
         if info.physical_sector_size < info.sector_size
@@ -154,8 +259,6 @@ impl RemoteBlockIo {
         {
             return Err(BlockError::OutOfRange);
         }
-        // The transfer window is bounded by the device's advertised limits, so
-        // one region sized to them serves every I/O.
         let window =
             usize::try_from(info.max_transfer_bytes).map_err(|_| BlockError::OutOfRange)?;
         let window =
@@ -163,10 +266,14 @@ impl RemoteBlockIo {
         if window == 0 {
             return Err(BlockError::OutOfRange);
         }
-        let region = MemoryObject::new(window).map_err(|_| BlockError::Io)?;
-        region
-            .map_persistent(window, true)
-            .map_err(|_| BlockError::Io)?;
+        let region = MemoryObject::new(window).map_err(|error| {
+            log::error!("block MemoryObject allocation failed: {error:?}");
+            BlockError::Io
+        })?;
+        region.map_persistent(window, true).map_err(|error| {
+            log::error!("block MemoryObject mapping failed: {error:?}");
+            BlockError::Io
+        })?;
         Ok(Self {
             device,
             info,
@@ -230,22 +337,48 @@ impl BlockClient for RemoteBlockIo {
             flags: 0,
         };
         let payload = encoded(|wire| block_idl::encode_read_request(&request, wire));
-        let response = self.invoke_buffer(
-            block_idl::METHOD_READ,
-            &payload,
-            buffer.len(),
-            servicekit::memory::MemoryDirection::Out,
-            sys::MEMORY_RIGHT_WRITE | sys::MEMORY_RIGHT_MAP | sys::RIGHT_TRANSFER,
-        )?;
-        check_client_response(&response)?;
+        let response = self
+            .invoke_buffer(
+                block_idl::METHOD_READ,
+                &payload,
+                buffer.len(),
+                servicekit::memory::MemoryDirection::Out,
+                sys::MEMORY_RIGHT_WRITE | sys::MEMORY_RIGHT_MAP | sys::RIGHT_TRANSFER,
+            )
+            .map_err(|error| {
+                log::error!(
+                    "BlockDevice.read invocation failed lba={} blocks={} error={error:?}",
+                    request.lba,
+                    request.block_count
+                );
+                error
+            })?;
+        check_client_response(&response).map_err(|error| {
+            log::error!(
+                "BlockDevice.read response failed lba={} blocks={} protocol_error={}",
+                request.lba,
+                request.block_count,
+                response.protocol_error
+            );
+            error
+        })?;
         if !response.payload.is_empty() || !response.resources.is_empty() {
+            log::error!(
+                "BlockDevice.read returned unexpected response data lba={} blocks={} payload_bytes={} resources={}",
+                request.lba,
+                request.block_count,
+                response.payload.len(),
+                response.resources.len()
+            );
             return Err(BlockError::Io);
         }
         // The service wrote into the shared region, so this copies out of the
         // mapping the client already holds.
-        self.region
-            .read_region(0, buffer)
-            .map_err(|_| BlockError::Io)
+        self.region.read_region(0, buffer).map_err(|error| {
+            log::error!("BlockDevice.read shared-memory access failed: {error:?}");
+            BlockError::Io
+        })?;
+        Ok(())
     }
 
     fn write(&self, offset: u64, buffer: &[u8]) -> Result<(), BlockError> {
@@ -274,6 +407,9 @@ impl BlockClient for RemoteBlockIo {
     }
 
     fn flush(&self, _: bool) -> Result<(), BlockError> {
+        if self.info.read_only {
+            return Ok(());
+        }
         if self.info.features & FEATURE_FLUSH == 0 {
             return Err(BlockError::Io);
         }
@@ -285,6 +421,74 @@ impl BlockClient for RemoteBlockIo {
             .map_err(map_client_error)?;
         check_client_response(&response)
     }
+}
+
+fn block_info(
+    medium: &factory_idl::BlockMediumInfo,
+    block_count: u64,
+) -> Result<BlockInfo, BlockError> {
+    let info = BlockInfo {
+        sector_size: u32::try_from(medium.logical_block_bytes).map_err(|_| BlockError::Io)?,
+        physical_sector_size: u32::try_from(medium.physical_block_bytes)
+            .map_err(|_| BlockError::Io)?,
+        block_count,
+        max_transfer_blocks: medium.max_transfer_blocks,
+        max_transfer_bytes: medium.max_transfer_bytes,
+        max_in_flight: medium.max_in_flight,
+        features: medium.features,
+        media_generation: medium.media_generation,
+        medium_id: medium.medium_id,
+        read_only: medium.features & FEATURE_READ_ONLY != 0,
+    };
+    if info.sector_size != 512
+        || info.block_count == 0
+        || info.physical_sector_size < info.sector_size
+        || info.max_transfer_blocks == 0
+        || info.max_transfer_bytes < u64::from(info.sector_size)
+        || info.max_in_flight == 0
+        || info.media_generation == 0
+    {
+        return Err(BlockError::OutOfRange);
+    }
+    Ok(info)
+}
+
+fn acquire_device(
+    factory: &Client,
+    start_lba: u64,
+    block_count: u64,
+    read_only: bool,
+) -> Result<Client, BlockError> {
+    if block_count == 0 || start_lba.checked_add(block_count).is_none() {
+        return Err(BlockError::OutOfRange);
+    }
+    let acquire = factory_idl::acquire_request {
+        start_lba,
+        block_count,
+        flags: u64::from(read_only),
+    };
+    let payload = encoded(|wire| factory_idl::encode_acquire_request(&acquire, wire));
+    let mut response = factory
+        .invoke_blocking(factory_idl::METHOD_ACQUIRE, &payload, &[], &[])
+        .map_err(map_client_error)?;
+    if let Err(error) = check_client_response(&response) {
+        log::error!(
+            "BlockDeviceFactory.acquire rejected start_lba={} block_count={} protocol_error={}",
+            start_lba,
+            block_count,
+            response.protocol_error
+        );
+        return Err(error);
+    }
+    let acquired = factory_idl::decode_acquire_response(&response.payload).map_err(|error| {
+        log::error!("BlockDeviceFactory.acquire response decode failed: {error:?}");
+        BlockError::Io
+    })?;
+    let lease = response.take_resource(acquired.device).ok_or_else(|| {
+        log::error!("BlockDeviceFactory.acquire response omitted device resource");
+        BlockError::Io
+    })?;
+    Client::from_resource(lease, &block_idl::protocol_descriptor()).map_err(map_client_error)
 }
 
 struct State {
@@ -914,6 +1118,10 @@ async fn service(context: Context) -> i64 {
             return 1;
         }
     };
+    if !worker.is_fat32() {
+        log::error!("system root must be FAT32; refusing non-FAT32 media");
+        return 1;
+    }
     if format_requested {
         log::info!("FAT volume formatted and mounted device={}", worker.dev());
     } else {
@@ -1007,11 +1215,92 @@ async fn native_service(context: Context) -> i64 {
             return 1;
         }
     };
+    if !worker.is_fat32() {
+        log::error!("system root must be FAT32; refusing non-FAT32 media");
+        return 1;
+    }
 
-    // The worker itself is the mount manager client. It acquires the LBD
-    // first, reserves /data through vfsd, and only then asks the ticket to
-    // publish the worker root. No root route is advertised before this
-    // transaction reaches its commit point.
+    // Load the boot executable from the mounted system volume. The init image
+    // is exposed as a read-only MemoryObject so vfsd can start it only after
+    // the root mount transaction commits; it is not an early boot module.
+    const INIT_PATH: &str = "bin/sys/init";
+    const INIT_MAX_BYTES: u64 = 64 << 20;
+    let mut init_file = match worker.open_file(INIT_PATH) {
+        Ok(file) => file,
+        Err(error) => {
+            log::error!("system init is absent at /{INIT_PATH}: {error:?}");
+            return 1;
+        }
+    };
+    let init_size = match init_file.size() {
+        Ok(size) if size != 0 && size <= INIT_MAX_BYTES => size,
+        Ok(size) => {
+            log::error!("system init has invalid size: {size}");
+            return 1;
+        }
+        Err(error) => {
+            log::error!("system init size lookup failed: {error:?}");
+            return 1;
+        }
+    };
+    let init_size = match usize::try_from(init_size) {
+        Ok(size) => size,
+        Err(_) => {
+            log::error!("system init size does not fit address space");
+            return 1;
+        }
+    };
+    let init_object = match MemoryObject::new(init_size) {
+        Ok(object) => object,
+        Err(error) => {
+            log::error!("system init MemoryObject creation failed: {error:?}");
+            return 1;
+        }
+    };
+    let mut init_mapping = match init_object
+        .map_all(sys::MEMORY_MAP_READ | sys::MEMORY_MAP_WRITE | sys::MEMORY_MAP_SHARED)
+    {
+        Ok(mapping) => mapping,
+        Err(error) => {
+            log::error!("system init MemoryObject mapping failed: {error:?}");
+            return 1;
+        }
+    };
+    match init_file.read_at(0, init_mapping.as_mut_slice()) {
+        Ok(read) if read == init_size => {}
+        Ok(read) => {
+            log::error!("short system init read: {read}/{init_size}");
+            return 1;
+        }
+        Err(error) => {
+            log::error!("system init read failed: {error:?}");
+            return 1;
+        }
+    }
+    drop(init_mapping);
+    drop(init_file);
+    let init_image = match init_object.into_read_only() {
+        Ok(image) => image,
+        Err(error) => {
+            log::error!("system init MemoryObject restriction failed: {error:?}");
+            return 1;
+        }
+    };
+    if let Err(error) = servicekit::register_service_async(
+        context.service_directory_handle(),
+        servicekit::uri::SYSTEM_INIT_IMAGE,
+        init_image,
+    )
+    .await
+    {
+        log::error!("system init image publication failed: {error:?}");
+        return 1;
+    }
+
+    // The worker itself is the mount manager client. It acquires an
+    // authorized PCI block lease, reserves the namespace root through vfsd,
+    // and only then asks the ticket to publish the worker root. No root route
+    // is advertised before this transaction reaches its commit point.
     let admin = match Client::connect(
         &directory,
         servicekit::uri::FS_VFS_ADMIN,
@@ -1026,9 +1315,9 @@ async fn native_service(context: Context) -> i64 {
         }
     };
     let request = vfs::prepare_mount_request {
-        target_size: 5,
-        target: b"/data",
-        flags: 0,
+        target_size: 1,
+        target: b"/",
+        flags: u64::from(worker.is_read_only()),
     };
     let mut request_wire = vec![0_u8; 256];
     let request_bytes = match vfs::encode_prepare_mount_request(&request, &mut request_wire) {
@@ -1133,6 +1422,8 @@ async fn native_service(context: Context) -> i64 {
         &[],
         &[],
     ));
+    let block_closed = block.device.wait_peer_closed();
+    tokio::pin!(block_closed);
     let mut readiness = servicekit::ReadinessSet::new();
     let mount_info = loop {
         let handles = mount_server.wait_handles();
@@ -1141,6 +1432,11 @@ async fn native_service(context: Context) -> i64 {
             return 1;
         }
         let outcome = tokio::select! {
+            biased;
+            closed = &mut block_closed => {
+                log::error!("system block lease lost before mount commit: {closed:?}");
+                return 1;
+            }
             response = &mut commit => Some(response),
             ready = readiness.wait(None) => {
                 match ready {
@@ -1210,7 +1506,15 @@ async fn native_service(context: Context) -> i64 {
             log::error!("exfat service readiness registration failed: {status}");
             return 1;
         }
-        let event = match readiness.wait(None).await {
+        let ready = tokio::select! {
+            biased;
+            closed = &mut block_closed => {
+                log::error!("system block lease lost with an active mount: {closed:?}");
+                return 1;
+            }
+            event = readiness.wait(None) => event,
+        };
+        let event = match ready {
             Ok(event) => event,
             Err(status) => {
                 log::error!("exfat service readiness failed: {status}");

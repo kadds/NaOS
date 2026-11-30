@@ -9,8 +9,8 @@
 //!   with a seam trait ([`tidy_log::StreamOps`]) so host tests fake the kernel.
 //! - [`park`]: yield-based terminal park loop.
 //!
-//! `tidy_log::init` installs the process-global `log` facade and, for NaOS
-//! services, mirrors records through both bootstrap stdout and `_s_log`.
+//! `tidy_log::init` installs the process-global `log` facade and sends NaOS
+//! service records through bootstrap stdout.
 //!
 //! Host-runnable pieces (`cargo test -p servicekit`): log formatting/chunking
 //! and hex debug rendering.

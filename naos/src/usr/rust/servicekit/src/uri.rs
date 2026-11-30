@@ -10,8 +10,8 @@ pub const SERVICE_ROOT: &str = "naos://service";
 pub const SERVICE_PREFIX: &str = "naos://service/";
 /// Kernel-published one-shot executable image consumed by the boot manager.
 pub const BOOT_MODULE_ROOTFSD: &str = "naos://service/boot/module/rootfsd";
-/// Kernel-published one-shot executable image consumed after root commit.
-pub const BOOT_MODULE_INIT: &str = "naos://service/boot/module/init";
+/// Disk-root executable copied by rootfsd for the boot manager.
+pub const SYSTEM_INIT_IMAGE: &str = "naos://service/system/boot/init-image";
 /// Kernel-published one-shot prepared block image consumed by blockd.
 pub const BOOT_ROOT_IMAGE: &str = "naos://service/boot/root-image";
 pub const SYSTEM_STATUS: &str = "naos://service/system/status";

@@ -1674,10 +1674,12 @@ mod platform {
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(());
                 }
-                if let Some(request) = self.pending_requests.pop_front() {
-                    return Ok(request);
-                }
-                if self.preflight_pending {
+                // A queued request can arrive on the factory endpoint at the
+                // same time that a caller closes a dynamic lease endpoint.
+                // Reap closed endpoints before dispatching buffered work so
+                // resource owners do not observe a stale lease (for example,
+                // an overlapping acquire incorrectly returning EBUSY).
+                if self.preflight_pending || !self.pending_requests.is_empty() {
                     self.preflight_pending = false;
                     self.drain_listener()?;
                     let mut index = 0;
@@ -1692,9 +1694,12 @@ mod platform {
                     // Accepting a listener peer installs a new endpoint. Go
                     // through refresh + preflight again so its first request
                     // cannot fall into the registration-to-wait gap.
-                    if self.readiness_dirty || !self.pending_requests.is_empty() {
+                    if self.readiness_dirty {
                         continue;
                     }
+                }
+                if let Some(request) = self.pending_requests.pop_front() {
+                    return Ok(request);
                 }
                 let (event_index, event) = {
                     let mut sources = Vec::with_capacity(self.endpoints.len() + 1);

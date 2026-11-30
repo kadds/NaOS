@@ -32,6 +32,7 @@ const ERR_EINVAL: i64 = -22;
 const ERR_EBUSY: i64 = -16;
 const ERR_EOVERFLOW: i64 = -75;
 const ERR_EOPNOTSUPP: i64 = -95;
+const ERR_EALREADY: i64 = -114;
 
 const BLOCK_FEATURE_READ_ONLY: u64 = 1;
 const BLOCK_FEATURE_FLUSH: u64 = 1 << 1;
@@ -63,11 +64,25 @@ const READ_DATA_IOVA: u64 = 0x1000_4000;
 const WRITE_DATA_IOVA: u64 = 0x1001_4000;
 #[cfg(feature = "pci-virtio-block-fault-smoke")]
 const FAULT_TEST_IOVA: u64 = 0x2000_0000;
+#[cfg(feature = "pci-virtio-block-fault-smoke")]
+const FAULT_TEST_DISK_SECTORS: u64 = 65_536;
+#[cfg(feature = "pci-virtio-block-fault-smoke")]
+const FAULT_TEST_WRITE_LBA: u64 = 8;
 const DMA_PAGE_BYTES: usize = MEMORY_PAGE_SIZE;
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(10);
 const INTERRUPT_FLAG_PENDING: u32 = 1;
 const INTERRUPT_FLAG_MASKED: u32 = 1 << 1;
 const INTERRUPT_FLAG_UNCERTAIN: u32 = 1 << 2;
+
+#[cfg(feature = "pci-virtio-block-fault-smoke")]
+fn report_fault_smoke(level: log::Level, arguments: core::fmt::Arguments<'_>) {
+    let message = alloc::format!("{arguments}");
+    servicekit::tidy_log::log_stdout(level, format_args!("{message}"));
+    let mut native_message = alloc::format!("{level}: {message}\n").into_bytes();
+    native_message.push(0);
+    // SAFETY: the message buffer is NUL-terminated and lives through the syscall.
+    unsafe { naos_sys::_s_log(native_message.as_ptr()) };
+}
 
 enum CompletionWake {
     DmaFault(Result<servicekit::ReadyEvent, sys::Status>),
@@ -319,7 +334,7 @@ impl VirtioBlock {
             flush_supported,
             offline: false,
             #[cfg(feature = "pci-virtio-block-fault-smoke")]
-            fault_injection_pending: true,
+            fault_injection_pending: capacity_sectors == FAULT_TEST_DISK_SECTORS,
         })
     }
 
@@ -405,9 +420,15 @@ impl VirtioBlock {
         if data_bytes != 0 {
             let device_writes = request_type == VIRTIO_BLK_T_IN;
             #[cfg(feature = "pci-virtio-block-fault-smoke")]
-            let data_iova = if self.fault_injection_pending {
+            let data_iova = if self.fault_injection_pending
+                && request_type == VIRTIO_BLK_T_OUT
+                && sector == FAULT_TEST_WRITE_LBA
+            {
                 self.fault_injection_pending = false;
-                log::info!("Virtio test injected unmapped DMA IOVA={FAULT_TEST_IOVA:#x}");
+                report_fault_smoke(
+                    log::Level::Info,
+                    format_args!("Virtio test injected unmapped DMA IOVA={FAULT_TEST_IOVA:#x}"),
+                );
                 FAULT_TEST_IOVA
             } else if device_writes {
                 READ_DATA_IOVA
@@ -521,9 +542,26 @@ impl VirtioBlock {
                     .map_err(|_| ERR_EIO)?;
                 return match status {
                     VIRTIO_BLK_S_OK => Ok(()),
-                    VIRTIO_BLK_S_IOERR => Err(ERR_EIO),
+                    VIRTIO_BLK_S_IOERR => {
+                        log::error!(
+                            "Virtio block device returned IOERR request_type={} sector={} bytes={}",
+                            request_type,
+                            sector,
+                            data_bytes
+                        );
+                        Err(ERR_EIO)
+                    }
                     VIRTIO_BLK_S_UNSUPP => Err(ERR_EOPNOTSUPP),
-                    _ => Err(ERR_EIO),
+                    status => {
+                        log::error!(
+                            "Virtio block device returned unknown status={} request_type={} sector={} bytes={}",
+                            status,
+                            request_type,
+                            sector,
+                            data_bytes
+                        );
+                        Err(ERR_EIO)
+                    }
                 };
             }
             if tokio::time::Instant::now() >= deadline {
@@ -636,6 +674,15 @@ impl VirtioBlock {
         let faulted = batch.count != 0 || batch.dropped_records != 0 || batch.unit_overflow != 0;
         if faulted {
             for record in &batch.records {
+                #[cfg(feature = "pci-virtio-block-fault-smoke")]
+                report_fault_smoke(
+                    log::Level::Error,
+                    format_args!(
+                        "Virtio DMA fault iova={:#x} requester={:#x} reason={} direction={}",
+                        record.iova, record.requester_id, record.reason, record.direction
+                    ),
+                );
+                #[cfg(not(feature = "pci-virtio-block-fault-smoke"))]
                 log::error!(
                     "Virtio DMA fault iova={:#x} requester={:#x} reason={} direction={}",
                     record.iova,
@@ -644,6 +691,15 @@ impl VirtioBlock {
                     record.direction
                 );
             }
+            #[cfg(feature = "pci-virtio-block-fault-smoke")]
+            report_fault_smoke(
+                log::Level::Error,
+                format_args!(
+                    "Virtio DMA fault batch sequence={} count={} dropped={} unit_overflow={}",
+                    batch.sequence, batch.count, batch.dropped_records, batch.unit_overflow
+                ),
+            );
+            #[cfg(not(feature = "pci-virtio-block-fault-smoke"))]
             log::error!(
                 "Virtio DMA fault batch sequence={} count={} dropped={} unit_overflow={}",
                 batch.sequence,
@@ -673,65 +729,80 @@ impl VirtioBlock {
             return Ok(());
         }
 
-        let mut request_wire = [];
-        let mut invocation = interrupt_source::submit_wait(
-            interrupt_source,
-            &interrupt_source::wait_request {},
-            ResourceTransferBuilder::new(),
-            &mut request_wire,
-            0,
-        )
-        .map_err(|error| format!("submit InterruptSource.wait: {error:?}"))?;
-        wait_for_call(invocation.get(), "InterruptSource.wait").await?;
-        let mut response_wire = [0_u8; interrupt_source::WAIT_RESPONSE_HEADER_BYTES + 32];
-        let response = interrupt_source::take_wait(&mut invocation, &mut response_wire)
-            .map_err(|error| format!("take InterruptSource.wait: {error:?}"))?;
-        if !crate::topology::interrupt_event_matches_lineage(
-            &response.event,
-            response.firmware_version,
-            &self.interrupt_lineage,
-        ) {
-            return Err("InterruptSource.wait returned a stale event lineage".into());
-        }
-        if response.event.flags & (INTERRUPT_FLAG_MASKED | INTERRUPT_FLAG_UNCERTAIN) != 0 {
-            return Err(format!(
-                "Virtio interrupt route is masked or uncertain: flags={:#x}",
-                response.event.flags
-            ));
-        }
-        if response.event.flags & INTERRUPT_FLAG_PENDING == 0 {
+        loop {
+            let mut request_wire = [];
+            let mut invocation = interrupt_source::submit_wait(
+                interrupt_source,
+                &interrupt_source::wait_request {},
+                ResourceTransferBuilder::new(),
+                &mut request_wire,
+                0,
+            )
+            .map_err(|error| format!("submit InterruptSource.wait: {error:?}"))?;
+            wait_for_call(invocation.get(), "InterruptSource.wait").await?;
+            let mut response_wire = [0_u8; interrupt_source::WAIT_RESPONSE_HEADER_BYTES + 32];
+            let response = interrupt_source::take_wait(&mut invocation, &mut response_wire)
+                .map_err(|error| format!("take InterruptSource.wait: {error:?}"))?;
+            if !crate::topology::interrupt_event_matches_lineage(
+                &response.event,
+                response.firmware_version,
+                &self.interrupt_lineage,
+            ) {
+                return Err("InterruptSource.wait returned a stale event lineage".into());
+            }
+            if response.event.flags & (INTERRUPT_FLAG_MASKED | INTERRUPT_FLAG_UNCERTAIN) != 0 {
+                return Err(format!(
+                    "Virtio interrupt route is masked or uncertain: flags={:#x}",
+                    response.event.flags
+                ));
+            }
+            if response.event.flags & INTERRUPT_FLAG_PENDING == 0 {
+                return Ok(());
+            }
+
+            let request = interrupt_source::ack_request {
+                sequence: response.event.sequence,
+            };
+            let mut request_wire = [0_u8; interrupt_source::ACK_REQUEST_HEADER_BYTES];
+            let mut invocation = interrupt_source::submit_ack(
+                interrupt_source,
+                &request,
+                ResourceTransferBuilder::new(),
+                &mut request_wire,
+                0,
+            )
+            .map_err(|error| format!("submit InterruptSource.ack: {error:?}"))?;
+            wait_for_call(invocation.get(), "InterruptSource.ack").await?;
+            let mut response_wire = [0_u8; interrupt_source::ACK_RESPONSE_HEADER_BYTES + 32];
+            let ack = match interrupt_source::take_ack(&mut invocation, &mut response_wire) {
+                Ok(ack) => ack,
+                Err(naos_idl::CallError::Outcome {
+                    execution: 0,
+                    reason: 0,
+                    protocol_error: ERR_EALREADY,
+                }) => {
+                    // A second MSI can advance the coalesced event sequence
+                    // between wait and ack. The kernel keeps that newer event
+                    // pending, so fetch its sequence and acknowledge it rather
+                    // than taking the device offline for this normal race.
+                    continue;
+                }
+                Err(error) => return Err(format!("take InterruptSource.ack: {error:?}")),
+            };
+            if !crate::topology::interrupt_event_matches_lineage(
+                &ack.event,
+                ack.firmware_version,
+                &self.interrupt_lineage,
+            ) || ack.event.sequence < response.event.sequence
+                || ack.event.flags & (INTERRUPT_FLAG_MASKED | INTERRUPT_FLAG_UNCERTAIN) != 0
+            {
+                return Err(format!(
+                    "InterruptSource.ack returned an invalid event: sequence={} flags={:#x}",
+                    ack.event.sequence, ack.event.flags
+                ));
+            }
             return Ok(());
         }
-
-        let request = interrupt_source::ack_request {
-            sequence: response.event.sequence,
-        };
-        let mut request_wire = [0_u8; interrupt_source::ACK_REQUEST_HEADER_BYTES];
-        let mut invocation = interrupt_source::submit_ack(
-            interrupt_source,
-            &request,
-            ResourceTransferBuilder::new(),
-            &mut request_wire,
-            0,
-        )
-        .map_err(|error| format!("submit InterruptSource.ack: {error:?}"))?;
-        wait_for_call(invocation.get(), "InterruptSource.ack").await?;
-        let mut response_wire = [0_u8; interrupt_source::ACK_RESPONSE_HEADER_BYTES + 32];
-        let ack = interrupt_source::take_ack(&mut invocation, &mut response_wire)
-            .map_err(|error| format!("take InterruptSource.ack: {error:?}"))?;
-        if !crate::topology::interrupt_event_matches_lineage(
-            &ack.event,
-            ack.firmware_version,
-            &self.interrupt_lineage,
-        ) || ack.event.sequence < response.event.sequence
-            || ack.event.flags & (INTERRUPT_FLAG_MASKED | INTERRUPT_FLAG_UNCERTAIN) != 0
-        {
-            return Err(format!(
-                "InterruptSource.ack returned an invalid event: sequence={} flags={:#x}",
-                ack.event.sequence, ack.event.flags
-            ));
-        }
-        Ok(())
     }
 
     async fn take_dma_faults_if_ready(&mut self) -> Result<bool, String> {
@@ -756,6 +827,12 @@ impl VirtioBlock {
             log::error!("Virtio failure path could not deregister MSI-X readiness: {status}");
         }
         drop(self.interrupt_source.take());
+        #[cfg(feature = "pci-virtio-block-fault-smoke")]
+        report_fault_smoke(
+            log::Level::Info,
+            format_args!("Virtio failure path dropped its MSI-X route capability"),
+        );
+        #[cfg(not(feature = "pci-virtio-block-fault-smoke"))]
         log::info!("Virtio failure path dropped its MSI-X route capability");
     }
 }

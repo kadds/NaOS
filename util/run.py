@@ -21,43 +21,81 @@ from mod import run_shell, run_shell_input
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
-MAKE_ROOT_IMAGE_SCRIPT = REPOSITORY_ROOT / "util" / "make_root_image.py"
-OVMF_PATH = "/usr/share/ovmf/x64/OVMF_CODE.fd"
+OVMF_PATHS = (
+    Path("/usr/share/ovmf/x64/OVMF_CODE.fd"),
+    Path("/usr/share/edk2/x64/OVMF.4m.fd"),
+)
 
 QEMU_GRAPHIC_ARGS = ["-display", "gtk"]
-QEMU_UEFI_ARGS = ["-drive", f"file={OVMF_PATH},format=raw,readonly=on,if=pflash"]
 VBOX_COMMAND = "VBoxManage startvm boot"
 KVM_DEVICE = Path("/dev/kvm")
 
-# Fixed Multiboot authority tokens.  The source filenames intentionally keep
-# the concrete implementation names: blockd is currently ramdiskd and rootfsd
-# is currently exfatd.
+# Fixed Multiboot authority tokens. The early set contains only the services
+# required to mount the real system disk; init is loaded from that disk later.
 BOOT_MODULE_SOURCES = (
     ("platformd", "platformd"),
     ("pcied", "pcied"),
     ("vfsd", "vfsd"),
-    ("blockd", "ramdiskd"),
-    ("rootfsd", "rootfsd"),
-    ("init", "init"),
-    ("rootimage", "root.img"),
+    ("rootfsd", "exfatd"),
 )
-OPTIONAL_BOOT_MODULE_TOKENS = frozenset({"pdrv-edud", "pdrv-vblk"})
+# Only the production root-disk driver is part of the normal boot profile.
+# Test-only drivers such as edud are launched by opt-in smoke configurations.
+OPTIONAL_BOOT_MODULE_TOKENS = frozenset()
 MAX_BOOT_MODULES = 12
-PCI_DRIVER_BOOT_MODULES = (("pdrv-edud", "edud"), ("pdrv-vblk", "virtioblkd"))
+PCI_DRIVER_BOOT_MODULES = (("pdrv-vblk", "virtioblkd"),)
+EDU_BOOT_MODULE = ("pdrv-edud", "edud")
+Q35_TEST_ROOT_LAYOUTS = {
+    "amd": ("NAOS_EXTRA_PCI",),
+    "edu": ("NAOS_EXTRA_PCI", "NAOS_EDU"),
+    "edu-multi": ("NAOS_EXTRA_PCI", "NAOS_EDU", "NAOS_EDU_MULTI"),
+    "rocker": ("NAOS_EXTRA_PCI", "NAOS_ROCKER"),
+}
+# Exact paths owned by the former initramfs/root-image boot layout. Reconcile
+# only these paths so existing user files elsewhere on a persistent volume stay
+# untouched when a build directory or image is reused.
+LEGACY_BOOT_PATHS = (
+    "/bin/kernel",
+    "/bin/init",
+    "/bin/ttyd",
+    "/bin/consoled",
+    "/bin/platformd",
+    "/bin/pcied",
+    "/bin/vfsd",
+    "/bin/exfatd",
+    "/bin/virtioblkd",
+    "/bin/sys/rootfsd",
+    "/bin/root.img",
+    "/bin/sys/root.img",
+    "/bin/system/root.img",
+    "/bin/naos-vfsd",
+    "/bin/naos-ramdiskd",
+    "/bin/naos-exfatd",
+    "/boot/kernel",
+    "/boot/root.img",
+    "/boot/init",
+    "/boot/ttyd",
+    "/boot/consoled",
+    "/boot/platformd",
+    "/boot/pcied",
+    "/boot/vfsd",
+    "/boot/exfatd",
+    "/boot/virtioblkd",
+)
 
 
-def boot_module_sources() -> tuple[tuple[str, str], ...]:
+def boot_module_sources(include_edu: bool = False) -> tuple[tuple[str, str], ...]:
     """Return fixed boot modules plus explicitly configured PCI driver images.
 
     A configured image named ``pdrv-<name>`` is both the GRUB module token and
     its one-shot ServiceDirectory image URI suffix. Keeping the list explicit
     prevents stale files in a reused build directory from becoming boot modules.
     """
-    modules = list(BOOT_MODULE_SOURCES) + list(PCI_DRIVER_BOOT_MODULES)
+    drivers = PCI_DRIVER_BOOT_MODULES + ((EDU_BOOT_MODULE,) if include_edu else ())
+    modules = BOOT_MODULE_SOURCES + drivers
     tokens = [token for token, _ in modules]
     if len(tokens) != len(set(tokens)):
         raise RunError("duplicate Multiboot module token")
-    for token, source in PCI_DRIVER_BOOT_MODULES:
+    for token, source in drivers:
         if (
             len(token) > 15
             or re.fullmatch(r"pdrv-[a-z0-9_-]{1,10}", token, flags=re.ASCII) is None
@@ -69,18 +107,28 @@ def boot_module_sources() -> tuple[tuple[str, str], ...]:
         raise RunError(
             f"boot image has {len(modules)} modules; kernel limit is {MAX_BOOT_MODULES}"
         )
-    return tuple(modules)
+    return modules
 
 
-def _append_pci_driver_modules(config: str, modules: tuple[tuple[str, str], ...], root: str) -> str:
+def module_guest_path(source_name: str) -> str:
+    """Return the canonical path used by GRUB and the system-root layout."""
+    directory = "drive" if source_name in {"virtioblkd", "edud"} else "sys"
+    return f"/bin/{directory}/{source_name}"
+
+
+def _append_pci_driver_modules(config: str, modules: tuple[tuple[str, str], ...], root: str = "") -> str:
     drivers = [(token, source) for token, source in modules if token.startswith("pdrv-")]
     if not drivers or not any(token == "pcied" for token, _ in modules):
         return config
-    prefix = f"{root}/" if root else "/"
-    anchor = f"    module2 {prefix}pcied pcied\n"
+    root_prefix = root.rstrip("/")
+    anchor = f"    module2 {root_prefix}{module_guest_path('pcied')} pcied\n"
     if anchor not in config:
         raise RunError("GRUB config is missing the PCIED boot module")
-    lines = "".join(f"    module2 {prefix}{source} {token}\n" for token, source in drivers)
+    lines = "".join(
+        f"    module2 {root_prefix}{module_guest_path(source)} {token}\n"
+        for token, source in drivers
+        if f"    module2 {root_prefix}{module_guest_path(source)} {token}\n" not in config
+    )
     return config.replace(anchor, anchor + lines)
 
 
@@ -95,7 +143,9 @@ def _remove_missing_module_entries(
         if (system_dir / source_name).is_file():
             continue
         if token in OPTIONAL_BOOT_MODULE_TOKENS or _is_allowed_missing(token, source_name, allowed):
-            config = config.replace(f"    module2 /{source_name} {token}\n", "")
+            config = config.replace(
+                f"    module2 {module_guest_path(source_name)} {token}\n", ""
+            )
     return config
 
 
@@ -199,8 +249,7 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
             raise ValueError("QEMU device arguments must not be empty")
         argv.extend(["-device", device])
 
-    acpi_ssdt = getattr(args, "acpi_ssdt", None)
-    if acpi_ssdt is not None:
+    for acpi_ssdt in getattr(args, "acpi_ssdt", ()):
         ssdt_path = Path(acpi_ssdt).expanduser().resolve()
         if not ssdt_path.is_file():
             raise FileNotFoundError(f"ACPI SSDT fixture does not exist: {ssdt_path}")
@@ -219,7 +268,14 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
         argv.append("-S")
 
     if args.uefi:
-        argv.extend(QEMU_UEFI_ARGS)
+        firmware = next((path for path in OVMF_PATHS if path.is_file()), None)
+        if firmware is None:
+            searched = ", ".join(str(path) for path in OVMF_PATHS)
+            raise RunError(f"OVMF firmware not found at {searched}")
+        argv.extend(["-drive", f"file={firmware},format=raw,readonly=on,if=pflash"])
+        if getattr(args, "root_virtio_profile", False):
+            # Keep OVMF's BAR assignment inside the profile's 32-bit PCI aperture.
+            argv.extend(["-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0"])
     # -nographic muxes the serial port onto stdio and conflicts with an
     # explicit `-serial file:` capture; keep headless mode display-only.
     if args.nographic:
@@ -227,9 +283,23 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
     else:
         argv.extend(QEMU_GRAPHIC_ARGS)
     if args.iso:
-        argv.extend(["-cdrom", str(paths.iso_image)])
-    else:
-        argv.extend(["-drive", f"file={paths.disk_image},format=raw,index=1"])
+        # A prepared system disk also contains BIOS GRUB. Select the DVD
+        # explicitly so the ISO's module list is the one that runs.
+        argv.extend(["-boot", "order=d", "-cdrom", str(paths.iso_image)])
+    if not getattr(args, "no_system_disk", False):
+        root_drive = f"file={paths.disk_image},format=raw,if=none,id=naos-root"
+        if getattr(args, "read_only_system_disk", False):
+            root_drive += ",readonly=on"
+        argv.extend(["-drive", root_drive])
+        root_device = "virtio-blk-pci,drive=naos-root,id=naos-root-device"
+        if not args.iso:
+            root_device += ",bootindex=1"
+        amd_iommu = any(
+            device.split(",", 1)[0] == "amd-iommu" for device in getattr(args, "qemu_device", ())
+        )
+        if intel_iommu or amd_iommu:
+            root_device += ",disable-legacy=on,iommu_platform=on"
+        argv.extend(["-device", root_device])
 
     if args.qemu_debug:
         argv.extend(["-d", "int,guest_errors,unimp,cpu_reset", "-D", str(paths.qemu_debug_log)])
@@ -251,7 +321,9 @@ def _is_allowed_missing(token: str, source: str, allowed: set[str]) -> bool:
     return token in allowed or source in allowed
 
 
-def require_boot_artifacts(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -> None:
+def require_boot_artifacts(
+    paths: BuildPaths, allow_missing: tuple[str, ...] = (), *, include_edu: bool = False
+) -> None:
     """Reject a boot before QEMU when required build outputs are absent."""
     allowed = set(allow_missing)
     missing = [
@@ -259,7 +331,7 @@ def require_boot_artifacts(paths: BuildPaths, allow_missing: tuple[str, ...] = (
         for path in [paths.system_dir / "kernel"]
         + [
             paths.system_dir / source
-            for token, source in boot_module_sources()
+            for token, source in boot_module_sources(include_edu)
             if token not in OPTIONAL_BOOT_MODULE_TOKENS and not _is_allowed_missing(token, source, allowed)
         ]
         if not path.is_file()
@@ -269,9 +341,62 @@ def require_boot_artifacts(paths: BuildPaths, allow_missing: tuple[str, ...] = (
         raise RunError(f"missing NaOS build artifact(s): {joined}; build the system first")
 
 
-def prepare_iso(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -> None:
-    """Stage the current build and create an ISO entirely below its build dir."""
-    allowed = set(allow_missing)
+def _reject_symlink_path_components(root: Path, path: Path) -> None:
+    """Prevent writes through rootfs symlinks into paths outside the ISO tree."""
+    try:
+        relative = path.relative_to(root)
+    except ValueError as error:
+        raise RunError(f"refusing to stage outside target root: {path}") from error
+    current = root
+    if current.is_symlink():
+        raise RunError(f"refusing to stage through symlink: {current}")
+    for component in relative.parts:
+        current = current / component
+        if current.is_symlink():
+            raise RunError(f"refusing to stage through symlink: {current}")
+
+
+def _stage_system_files(
+    paths: BuildPaths,
+    target_root: Path,
+    allow_missing: tuple[str, ...],
+    modules: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    """Overlay the fixed boot artifacts at their canonical system-root paths."""
+    sources = (("kernel", "kernel"),) + tuple((source, source) for _, source in modules)
+    staged: list[tuple[str, str]] = []
+    for source_name, _ in sources:
+        source = paths.system_dir / source_name
+        guest_path = module_guest_path(source_name)
+        destination = target_root / guest_path.lstrip("/")
+        _reject_symlink_path_components(target_root, destination)
+        if not source.is_file():
+            token = next((token for token, name in modules if name == source_name), source_name)
+            if source_name != "kernel" and (
+                token in OPTIONAL_BOOT_MODULE_TOKENS
+                or _is_allowed_missing(token, source_name, set(allow_missing))
+            ):
+                destination.unlink(missing_ok=True)
+                continue
+            raise FileNotFoundError(f"{source} does not exist; build NaOS before starting QEMU")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+        if source_name != "kernel":
+            token = next(token for token, name in modules if name == source_name)
+            staged.append((token, source_name))
+    return tuple(staged)
+
+
+def prepare_iso(
+    paths: BuildPaths, allow_missing: tuple[str, ...] = (), *, include_edu: bool = False
+) -> None:
+    """Stage just GRUB, the kernel and early services on the ISO."""
+    if paths.iso_dir.is_symlink():
+        raise RunError(f"refusing to replace symlinked ISO staging directory: {paths.iso_dir}")
+    if paths.iso_dir.is_dir():
+        shutil.rmtree(paths.iso_dir)
+    elif paths.iso_dir.exists():
+        paths.iso_dir.unlink()
     paths.iso_dir.mkdir(parents=True, exist_ok=True)
     paths.image_dir.mkdir(parents=True, exist_ok=True)
     shutil.copytree(
@@ -279,41 +404,17 @@ def prepare_iso(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -> None:
         paths.iso_dir / "boot",
         dirs_exist_ok=True,
     )
-
-    for name in ("kernel",):
-        source = paths.system_dir / name
-        if not source.is_file():
-            raise FileNotFoundError(f"{source} does not exist; build NaOS before starting QEMU")
-        shutil.copy2(source, paths.iso_dir / name)
-
-    omitted_modules: list[tuple[str, str]] = []
-    modules = boot_module_sources()
-    for token, source_name in modules:
-        source = paths.system_dir / source_name
-        if not source.is_file():
-            if token not in OPTIONAL_BOOT_MODULE_TOKENS and not _is_allowed_missing(token, source_name, allowed):
-                raise FileNotFoundError(f"{source} does not exist; build NaOS before starting QEMU")
-            (paths.iso_dir / source_name).unlink(missing_ok=True)
-            omitted_modules.append((token, source_name))
-            continue
-        shutil.copy2(source, paths.iso_dir / source_name)
+    modules = boot_module_sources(include_edu)
+    staged_modules = _stage_system_files(paths, paths.iso_dir, allow_missing, modules)
 
     grub_config = paths.iso_dir / "boot" / "grub" / "grub.cfg"
+    _reject_symlink_path_components(paths.iso_dir, grub_config)
     content = grub_config.read_text(encoding="utf-8")
-    if omitted_modules:
-        for token, source_name in omitted_modules:
-            content = content.replace(f"    module2 /{source_name} {token}\n", "")
-    staged_modules = tuple(
-        (token, source_name)
-        for token, source_name in modules
-        if (paths.system_dir / source_name).is_file()
+    content = _remove_missing_module_entries(
+        content, modules, paths.system_dir, allow_missing
     )
-    content = _append_pci_driver_modules(content, staged_modules, "")
+    content = _append_pci_driver_modules(content, staged_modules)
     grub_config.write_text(content, encoding="utf-8")
-
-    # Obsolete prefixed names must never survive from an older build tree.
-    for obsolete in ("naos-vfsd", "naos-ramdiskd", "naos-blockd", "naos-exfatd", "exfatd"):
-        (paths.iso_dir / obsolete).unlink(missing_ok=True)
 
     subprocess.run(
         ["grub-mkrescue", "-o", str(paths.iso_image), str(paths.iso_dir)],
@@ -321,27 +422,70 @@ def prepare_iso(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -> None:
     )
 
 
+def _stage_rootfs_on_disk(paths: BuildPaths) -> None:
+    if not paths.rootfs_dir.is_dir():
+        raise FileNotFoundError(f"{paths.rootfs_dir} does not exist; build the system root first")
+    for source in sorted(paths.rootfs_dir.rglob("*")):
+        relative = source.relative_to(paths.rootfs_dir).as_posix()
+        guest = f"/{relative}"
+        if guest in LEGACY_BOOT_PATHS:
+            continue
+        if source.is_symlink():
+            # FAT32 has no symbolic links. Stage applet aliases from the
+            # build tree without dereferencing paths in the host filesystem.
+            target = source.resolve()
+            if not target.is_relative_to(paths.rootfs_dir) or not target.is_file():
+                raise RunError(f"invalid FAT32 system-tree alias: {source}")
+            source = target
+        if source.is_dir():
+            disk.ensure_directory(paths.disk_image, guest)
+        elif source.is_file():
+            disk.ensure_directory(paths.disk_image, str(Path(guest).parent))
+            disk.add_file(paths.disk_image, source, guest, replace=True)
+
+
 def prepare_disk_image(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -> None:
-    """Refresh /boot directly in the build-local prepared disk image."""
+    """Stage the system root and install GRUB on the build-local disk image."""
     if not paths.disk_image.is_file():
         disk.create(paths.disk_image)
-        disk.mkexfat(paths.disk_image)
+        disk.mkfat(paths.disk_image)
+    kind = disk.filesystem_kind(paths.disk_image)
+    if kind not in {"fat32", "vfat"}:
+        raise RunError(
+            f"p1 must be FAT32 for the supported FAT root worker (found {kind or 'unformatted'}); "
+            "format it explicitly with util/disk.py mkfat"
+        )
     disk.mount(paths.disk_image)
-    disk.ensure_directory(paths.disk_image, "/boot")
-    for source in sorted(paths.system_dir.iterdir()):
-        if source.is_file():
-            disk.add_file(paths.disk_image, source, f"/boot/{source.name}", replace=True)
-    config = (REPOSITORY_ROOT / "run/iso/boot/grub/grub.cfg").read_text(encoding="utf-8")
+    for guest_path in LEGACY_BOOT_PATHS:
+        disk.remove_file(paths.disk_image, guest_path)
+    _stage_rootfs_on_disk(paths)
     modules = boot_module_sources()
-    config = _remove_missing_module_entries(config, modules, paths.system_dir, allow_missing)
-    for source_name in ("kernel",) + tuple(source_name for _, source_name in modules):
-        config = config.replace(f"/{source_name}", f"/boot/{source_name}")
     staged_modules = tuple(
         (token, source_name)
         for token, source_name in modules
         if (paths.system_dir / source_name).is_file()
     )
-    config = _append_pci_driver_modules(config, staged_modules, "/boot")
+    allowed = set(allow_missing)
+    for token, source_name in modules:
+        if (token, source_name) in staged_modules:
+            continue
+        if token in OPTIONAL_BOOT_MODULE_TOKENS or _is_allowed_missing(token, source_name, allowed):
+            continue
+        raise FileNotFoundError(
+            f"{paths.system_dir / source_name} does not exist; build NaOS before starting QEMU"
+        )
+    # Stage system ELF files via the direct image API after ensuring their dirs.
+    for source_name in ("kernel",) + tuple(source_name for _, source_name in modules):
+        source = paths.system_dir / source_name
+        if not source.is_file():
+            continue
+        guest = module_guest_path(source_name)
+        disk.ensure_directory(paths.disk_image, str(Path(guest).parent))
+        disk.add_file(paths.disk_image, source, guest, replace=True)
+    disk.ensure_directory(paths.disk_image, "/boot/grub")
+    config = (REPOSITORY_ROOT / "run/iso/boot/grub/grub.cfg").read_text(encoding="utf-8")
+    config = _remove_missing_module_entries(config, modules, paths.system_dir, allow_missing)
+    config = _append_pci_driver_modules(config, staged_modules)
     disk.install_bios_grub(paths.disk_image, config.encode("utf-8"))
     disk.umount(paths.disk_image)
 
@@ -406,6 +550,38 @@ def run_qemu(args: argparse.Namespace, paths: BuildPaths) -> QemuResult:
             trace_log.close()
 
 
+def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> None:
+    """Supply firmware BAR descriptions for the selected Q35 root-disk layout."""
+    layout = getattr(args, "root_virtio_layout", None)
+    if args.no_root_virtio_profile or args.no_system_disk:
+        return
+    if layout is None and (
+        args.machine != "q35"
+        or args.acpi_ssdt
+        or args.qemu_device
+        or args.qemu_drive
+        or args.intel_iommu
+    ):
+        return
+    if args.machine.split(",", 1)[0] != "q35" or (args.uefi and layout in Q35_TEST_ROOT_LAYOUTS):
+        raise RunError("the selected VirtIO root layout requires Q35 and a supported firmware")
+    prefix = paths.build_dir / "qemu-virtio-root"
+    source = REPOSITORY_ROOT / "run" / "cfg" / "qemu_virtio_root.asl"
+    command = ["iasl", "-p", str(prefix)]
+    if args.uefi:
+        command.extend(["-D", "NAOS_OVMF"])
+    for define in Q35_TEST_ROOT_LAYOUTS.get(layout, ()):
+        command.extend(["-D", define])
+    try:
+        subprocess.run([*command, str(source)], check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        raise RunError(f"could not compile the Q35 root SSDT: {error.stderr.strip()}") from error
+    args.acpi_ssdt = [*args.acpi_ssdt, prefix.with_suffix(".aml")]
+    if not any(device.split(",", 1)[0] == "amd-iommu" for device in args.qemu_device):
+        args.intel_iommu_ir = True
+    args.root_virtio_profile = True
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -447,13 +623,40 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--acpi-ssdt",
+        action="append",
+        default=[],
         type=Path,
-        help="inject one complete SSDT table for an opt-in firmware integration test",
+        help="inject an SSDT table for a firmware integration test; may be repeated",
+    )
+    parser.add_argument(
+        "--no-root-virtio-profile",
+        action="store_true",
+        help="omit the standard Q35 root-disk SSDT and VT-d setup for custom hardware tests",
+    )
+    parser.add_argument(
+        "--root-virtio-layout",
+        choices=("single", *Q35_TEST_ROOT_LAYOUTS),
+        help="select the firmware layout for the root disk on a custom Q35 test topology",
+    )
+    parser.add_argument(
+        "--boot-edu-driver",
+        action="store_true",
+        help="include the opt-in EDU driver in the QEMU ISO",
     )
     parser.add_argument("-n", "--nographic", action="store_true", help="run without a graphical display")
     parser.add_argument("-u", "--uefi", action="store_true", help="boot QEMU with UEFI firmware")
     parser.add_argument("--iso", action="store_true", help="build and boot an ISO from this build")
-    parser.add_argument("-m", "--memory", default="128", help="guest memory in MiB")
+    parser.add_argument(
+        "--no-system-disk",
+        action="store_true",
+        help="boot the ISO without staging or attaching the build-local system disk",
+    )
+    parser.add_argument(
+        "--read-only-system-disk",
+        action="store_true",
+        help="attach the prepared system disk read-only to QEMU",
+    )
+    parser.add_argument("-m", "--memory", default="512", help="guest memory in MiB (default: 512)")
     parser.add_argument("-c", "--cores", default="2", help="guest CPU core count")
     parser.add_argument("--max-cpus", type=int, help="maximum CPU slots; enables CPU hotplug when greater than -c")
     parser.add_argument("--wait-gdb", action="store_true", help="pause QEMU until GDB connects")
@@ -479,6 +682,14 @@ def parse_arguments() -> argparse.Namespace:
     args = parser.parse_args()
     if args.no_gdb and args.wait_gdb:
         parser.error("--no-gdb cannot be combined with --wait-gdb")
+    if args.no_system_disk and (
+        args.emulator_name != "q" or not args.iso or args.init_script or args.read_only_system_disk
+    ):
+        parser.error("--no-system-disk requires a QEMU ISO boot without system-disk options")
+    if args.root_virtio_layout and (args.no_root_virtio_profile or args.no_system_disk):
+        parser.error("--root-virtio-layout requires the Q35 root disk")
+    if args.boot_edu_driver and (args.emulator_name != "q" or not args.iso):
+        parser.error("--boot-edu-driver requires a QEMU ISO boot")
     return args
 
 
@@ -505,55 +716,77 @@ def run_checked_qemu(args: argparse.Namespace, paths: BuildPaths) -> int:
 
 
 def run_with_init_script(args: argparse.Namespace, paths: BuildPaths) -> int:
-    """Run an opt-in init script while restoring the normal build artifacts."""
+    """Run an opt-in init script while restoring the normal root tree."""
     script = args.init_script.expanduser().resolve()
     target = paths.rootfs_dir / "etc" / "init.sh"
-    root_image = paths.system_dir / "root.img"
     if not script.is_file():
         raise RunError(f"init script does not exist: {script}")
-    if not target.parent.is_dir() or not root_image.is_file():
-        raise RunError(f"temporary init-script boot requires {paths.rootfs_dir} and root.img")
+    if not target.parent.is_dir():
+        raise RunError(f"temporary init-script boot requires {paths.rootfs_dir}")
+    if target.exists() and not target.is_file():
+        raise RunError(f"init-script target is not a regular file: {target}")
 
     with tempfile.TemporaryDirectory(prefix="naos-run-") as temporary:
-        temporary_path = Path(temporary)
-        target_backup = temporary_path / "init.sh"
-        root_backup = temporary_path / "root.img"
+        temporary_dir = Path(temporary)
+        target_backup = temporary_dir / "init.sh"
         target_existed = target.is_file()
         if target_existed:
             shutil.copy2(target, target_backup)
-        shutil.copy2(root_image, root_backup)
+
+        disk_init_exists = False
+        disk_init_backup: bytes | None = None
+        disk_shell_exists = False
+        disk_shell_backup: bytes | None = None
+        if paths.disk_image.is_file() and disk.filesystem_kind(paths.disk_image) in {"fat32", "vfat"}:
+            disk_init_exists = disk.entry_exists(paths.disk_image, "/etc/init.sh")
+            if disk_init_exists:
+                disk_init_backup = disk.read_file(paths.disk_image, "/etc/init.sh")
+            disk_shell_exists = disk.entry_exists(paths.disk_image, "/bin/sh")
+            if disk_shell_exists:
+                disk_shell_backup = disk.read_file(paths.disk_image, "/bin/sh")
+        shell_alias = paths.rootfs_dir / "bin" / "sh"
+        busybox = paths.rootfs_dir / "bin" / "busybox"
+        shell_alias_source = temporary_dir / "sh"
+        needs_shell_alias = not shell_alias.is_file()
         try:
             shutil.copy2(script, target)
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(MAKE_ROOT_IMAGE_SCRIPT),
-                    "--input",
-                    str(paths.rootfs_dir),
-                    "--output",
-                    str(root_image),
-                ],
-                cwd=REPOSITORY_ROOT,
-                check=True,
-            )
-            # Stage only after the root image has been repacked.  The
-            # ISO/disk image is the artifact QEMU actually boots; staging it
-            # before this point silently drops the opt-in init script.
+            if needs_shell_alias and busybox.is_file():
+                # Keep the root tree (and ISO tree) untouched. FAT32 cannot
+                # represent its /bin/sh symlink, so stage a temporary copy only
+                # on the system disk used by this opt-in hook run.
+                shutil.copy2(busybox, shell_alias_source)
+            prepare_disk_image(paths, tuple(getattr(args, "allow_missing_artifact", ())))
+            if shell_alias_source.is_file():
+                disk.add_file(paths.disk_image, shell_alias_source, "/bin/sh", replace=True)
             if args.iso:
-                allow_missing = tuple(getattr(args, "allow_missing_artifact", ()))
-                if allow_missing:
-                    prepare_iso(paths, allow_missing)
-                else:
-                    prepare_iso(paths)
-            else:
-                prepare_disk_image(paths, tuple(getattr(args, "allow_missing_artifact", ())))
+                prepare_iso(
+                    paths, tuple(getattr(args, "allow_missing_artifact", ())),
+                    include_edu=getattr(args, "boot_edu_driver", False),
+                )
             return run_checked_qemu(args, paths)
         finally:
             if target_existed:
                 shutil.copy2(target_backup, target)
             else:
                 target.unlink(missing_ok=True)
-            shutil.copy2(root_backup, root_image)
+            # Restore the prepared system partition, including any pre-existing
+            # /etc/init.sh that the temporary run replaced.
+            try:
+                prepare_disk_image(paths, tuple(getattr(args, "allow_missing_artifact", ())))
+            finally:
+                if paths.disk_image.is_file() and disk.filesystem_kind(paths.disk_image) in {"fat32", "vfat"}:
+                    if disk_init_backup is not None:
+                        disk_restore = temporary_dir / "disk-init.sh"
+                        disk_restore.write_bytes(disk_init_backup)
+                        disk.add_file(paths.disk_image, disk_restore, "/etc/init.sh", replace=True)
+                    elif not disk_init_exists and not target_existed:
+                        disk.remove_file(paths.disk_image, "/etc/init.sh")
+                    if disk_shell_backup is not None:
+                        shell_restore = temporary_dir / "disk-sh"
+                        shell_restore.write_bytes(disk_shell_backup)
+                        disk.add_file(paths.disk_image, shell_restore, "/bin/sh", replace=True)
+                    elif not disk_shell_exists and needs_shell_alias:
+                        disk.remove_file(paths.disk_image, "/bin/sh")
 
 
 def main() -> int:
@@ -565,21 +798,22 @@ def main() -> int:
 
         if args.emulator_name == "q":
             allowed_missing = tuple(args.allow_missing_artifact)
-            modules = boot_module_sources()
+            modules = boot_module_sources(args.boot_edu_driver)
             known_modules = {name for token, name in modules} | {
                 token for token, _ in modules
             }
             unknown = sorted(set(allowed_missing) - known_modules)
             if unknown:
                 raise RunError(f"unknown boot module in --allow-missing-artifact: {', '.join(unknown)}")
-            require_boot_artifacts(paths, allowed_missing)
+            require_boot_artifacts(paths, allowed_missing, include_edu=args.boot_edu_driver)
             with exclusive_boot(paths):
+                prepare_qemu_root_profile(args, paths)
                 if args.init_script is not None:
                     return run_with_init_script(args, paths)
-                if args.iso:
-                    prepare_iso(paths, allowed_missing)
-                else:
+                if not args.no_system_disk:
                     prepare_disk_image(paths, allowed_missing)
+                if args.iso:
+                    prepare_iso(paths, allowed_missing, include_edu=args.boot_edu_driver)
                 return run_checked_qemu(args, paths)
 
         if args.emulator_name == "b":
@@ -588,7 +822,7 @@ def main() -> int:
         else:
             run_shell(VBOX_COMMAND)
         return 0
-    except (BuildDirectoryError, RunError, FileExistsError, FileNotFoundError, OSError, ValueError) as error:
+    except (BuildDirectoryError, RunError, disk.DiskError, OSError, ValueError) as error:
         print(f"run: {error}", file=sys.stderr)
         return 1
 

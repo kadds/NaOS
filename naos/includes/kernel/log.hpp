@@ -143,6 +143,7 @@ enum record_flags : u8
     unknown_context = 1 << 4,
     nmi_record = 1 << 5,
     user_record = 1 << 6,
+    bootstrap_record = 1 << 7,
 };
 
 constexpr u16 max_message_length = 512;

@@ -22,6 +22,7 @@ memory::KernelCommonAllocator host_allocator;
 
 namespace memory
 {
+KernelCommonAllocator::KernelCommonAllocator() = default;
 KernelCommonAllocator *KernelCommonAllocatorV = &host_allocator;
 void *KernelCommonAllocator::allocate(u64 size, u64) noexcept { return std::malloc(size); }
 void KernelCommonAllocator::deallocate(void *pointer) noexcept { std::free(pointer); }
@@ -54,6 +55,16 @@ timeclock::microsecond_t get_high_resolution_time() { return ++clock_us; }
 
 namespace log
 {
+namespace early
+{
+bool runtime_started() { return true; }
+void emit_formatted(level, module, const char *, u32, bool, const char *, u64, const format_arg *, u64)
+{
+    std::abort();
+}
+NoReturn void halt() { std::abort(); }
+} // namespace early
+
 bool enabled(level, module) { return false; }
 namespace detail
 {

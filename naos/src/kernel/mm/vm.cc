@@ -275,7 +275,8 @@ const vm_t *vm_allocator::allocate_map(u64 size, u64 flags, page_fault_method me
             u64 start = 0;
             if (fit(low_bound, vm->start, start))
             {
-                return &list.insert(vm_t(start, start + size, flags, method, user_data));
+                auto inserted = list.insert(vm_t(start, start + size, flags, method, user_data));
+                return &inserted;
             }
             low_bound = vm->end;
         }
@@ -285,7 +286,8 @@ const vm_t *vm_allocator::allocate_map(u64 size, u64 flags, page_fault_method me
     {
         return nullptr;
     }
-    return &list.insert(vm_t(start, start + size, flags, method, user_data));
+    auto inserted = list.insert(vm_t(start, start + size, flags, method, user_data));
+    return &inserted;
 }
 
 void vm_allocator::deallocate_map(const vm_t *vm)

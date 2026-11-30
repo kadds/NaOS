@@ -8,6 +8,7 @@
 
 namespace memory
 {
+KernelCommonAllocator::KernelCommonAllocator() = default;
 KernelCommonAllocator allocator;
 KernelCommonAllocator *KernelCommonAllocatorV = &allocator;
 
@@ -26,6 +27,16 @@ void KernelCommonAllocator::deallocate(void *allocation) noexcept { ::free(alloc
 
 namespace log
 {
+namespace early
+{
+bool runtime_started() { return true; }
+void emit_formatted(level, module, const char *, u32, bool, const char *, u64, const format_arg *, u64)
+{
+    std::abort();
+}
+NoReturn void halt() { std::abort(); }
+} // namespace early
+
 bool enabled(level, module) { return false; }
 
 namespace detail

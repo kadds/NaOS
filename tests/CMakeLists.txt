@@ -343,7 +343,8 @@ add_test(NAME q35_pci_discovery_boot
             ${NAOS_Q35_PCI_DISCOVERY_EXPECTED_MARKERS}
             --no-gdb
             --intel-iommu
-            q --machine q35 -m 512 -n)
+            --no-system-disk
+            q --iso --machine q35 -m 512 -n)
 set_tests_properties(q35_pci_discovery_boot PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 
 # Exercise VT-d interrupt-remapping setup, fenced global IEC invalidation, and
@@ -360,10 +361,11 @@ add_test(NAME q35_pci_interrupt_remapping_prepare_boot
             --expect-marker "IOAPIC IOMMU source resolved id="
             --expect-marker "IO APIC interrupt remapping active"
             --expect-marker "AcpiFixedHardware SCI owner claimed"
-            --expect-marker "pcied: INFO: ready regions=1 roots=1 devices=6"
+            --expect-marker "pcied: INFO: ready regions=1 roots=1 devices=7"
             --no-gdb
             --intel-iommu-ir
-            q --machine q35 -m 512 -n)
+            --root-virtio-layout single
+            q --iso --machine q35 -m 512 -n)
 set_tests_properties(q35_pci_interrupt_remapping_prepare_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 
 # Exercise the AMD-Vi ACPI inventory, MMIO admission, default-deny activation,
@@ -381,7 +383,8 @@ add_test(NAME q35_amd_vi_boot
             --expect-marker "pcied: INFO: ready regions=1 roots=1 devices="
             --no-gdb
             --qemu-device "amd-iommu,dma-remap=on,intremap=on"
-            q --machine q35,kernel-irqchip=split -m 512 -n --no-reboot)
+            --root-virtio-layout amd
+            q --iso --machine q35,kernel-irqchip=split -m 512 -n --no-reboot)
 set_tests_properties(q35_amd_vi_boot PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 
 # Global Lock AML is shared by the PCI smoke suite and the independent software
@@ -405,7 +408,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE OR NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK)
         DEPENDS "${NAOS_QEMU_GLOBAL_LOCK_ASL}" "${NAOS_IASL_EXECUTABLE}"
         VERBATIM)
     add_custom_target(naos_qemu_global_lock_ssdt ALL DEPENDS "${NAOS_QEMU_GLOBAL_LOCK_SSDT}")
-    add_dependencies(make-root-image naos_qemu_global_lock_ssdt)
+    add_dependencies(make-rfs-symbol naos_qemu_global_lock_ssdt)
 endif()
 
 # This build-only opt-in adds an EDU device and asks pcied to exercise one
@@ -519,7 +522,8 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                 "platformd: INFO: ACPI device identifier path=\\_SB_.GLKT kind=Uid value=Integer(42)"
                 "platformd: INFO: AML namespace uses the host-managed ACPI Global Lock protocol"
                 --no-gdb
-                q --machine q35 -m 512 -n --no-reboot)
+                --root-virtio-layout single
+                q --iso --machine q35 -m 512 -n --no-reboot)
     set_tests_properties(q35_acpi_global_lock_hid_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 
     # A root bridge with a valid PCI _HID/_CRS but _STA=0 must not be
@@ -532,10 +536,11 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                 --acpi-ssdt "${NAOS_QEMU_DISABLED_PCI_ROOT_SSDT}"
                 --expect-marker "ACPI PCI roots omitted because _STA did not confirm present and functioning count=1"
                 --expect-marker "platformd: INFO: ACPI device path=\\_SB_.OFF0 status=0"
-                --expect-marker "pcied: INFO: ready regions=1 roots=1 devices=6"
+                --expect-marker "pcied: INFO: ready regions=1 roots=1 devices=7"
                 --no-gdb
-                --intel-iommu
-                q --machine q35 -m 512 -n)
+                --intel-iommu-ir
+                --root-virtio-layout single
+                q --iso --machine q35 -m 512 -n)
     set_tests_properties(q35_acpi_disabled_pci_root_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 
     if(NAOS_TEST_ACPI_GLOBAL_LOCK_WAKE AND NOT NAOS_TEST_ACPI_GLOBAL_LOCK_OWNER_EXIT AND
@@ -560,7 +565,8 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                     --expect-marker "platformd: INFO: ACPI device path=\\_SB_.GLKT status=f initialized=true degraded=false"
                     --expect-qemu-trace-regex "ich9_acpi_global_lock_test_gbl_sts"
                     --no-gdb
-                    q --machine q35 -m 512 -n --no-reboot)
+                    --root-virtio-layout single
+                    q --iso --machine q35 -m 512 -n --no-reboot)
         set_tests_properties(q35_acpi_global_lock_waiter_wake_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
     endif()
 
@@ -634,7 +640,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                 --expect-marker "ACPI device path=\\_SB_.PCI0.S18_ status=f initialized=true degraded=false resources=1"
                 --expect-marker "PCI device resource attestation bound address=0000:00:03.0"
                 --expect-marker "pcied: INFO: scoped PCI ServiceDirectory view resolved PciDiscoveryFabric"
-                --expect-marker "pcied: INFO: PCI driver manager preflight complete matches=1 functions=7"
+                --expect-marker "pcied: INFO: PCI driver manager preflight complete matches=1 functions=8"
                 --expect-marker "pcied: INFO: PCI driver match address=0000:00:03.0 compatible_id=QEMU0002 image=edud"
                 --expect-marker "pcied: INFO: single-URI PCI ServiceDirectory view rejected nested view creation"
                 --expect-marker "pcied: INFO: single-URI PCI ServiceDirectory view denied unrelated locator"
@@ -661,7 +667,8 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                 --no-gdb
                 --intel-iommu-ir
                 --qemu-device edu
-                q --machine q35 -m 512 -n)
+                --root-virtio-layout edu --boot-edu-driver
+                q --iso --machine q35 -m 512 -n)
     set_tests_properties(q35_pci_msi_route_prepare_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 
     # Exercise AMD-Vi DMA authorization, MSI remapping, a denied DMA trace, and
@@ -672,6 +679,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
     set(NAOS_AMDVI_DMA_SMOKE_OUTCOME_MARKERS)
     if(NAOS_TEST_AMDVI_MEMORY_IOPF)
         list(APPEND NAOS_AMDVI_DMA_SMOKE_OUTCOME_MARKERS
+            --check-boot
             --expect-marker "edud: INFO: QEMU EDU DMA read-only IOVA write rejected iova=00005000"
             --expect-marker "edud: INFO: QEMU EDU IOMMU fault delivered bus_master=enabled"
             --expect-marker "edud: INFO: QEMU EDU IOMMU fault queued before source close iova=00005000"
@@ -688,13 +696,13 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
             --expect-marker "edud: INFO: QEMU EDU DMA domain bus_master=disabled"
             --expect-marker "edud: INFO: QEMU EDU DMA domain closed after missing fault report"
             --expect-marker "edud: INFO: QEMU EDU MSI route source closed after missing fault report"
-            --expect-marker "pcied: ERROR: PCI driver child outcome failed: granted PCI driver 0000:00:03.0 pid=")
+            --expect-marker "pcied: ERROR: PCI driver child outcome failed: granted PCI driver 0000:00:03.0 pid="
+            --forbid-marker "vfsd: INFO: init spawned pid=")
     endif()
     add_test(NAME q35_pci_amd_vi_dma_msi_fault_trace_boot
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
                 --build-dir ${CMAKE_BINARY_DIR}
                 --timeout 90
-                --check-boot
                 --acpi-ssdt "${NAOS_QEMU_EDU_SSDT}"
                 --qemu-trace-event "amdvi_page_fault"
                 --qemu-trace-event "amdvi_ir_remap_msi"
@@ -720,7 +728,8 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                 --qemu-device "AMDVI-PCI,id=amdvi,bus=pcie.0,addr=0x1e"
                 --qemu-device "amd-iommu,pci-id=amdvi,dma-remap=on,intremap=on"
                 --qemu-device "edu"
-                q --machine q35,kernel-irqchip=split -m 512 -n --no-reboot)
+                --root-virtio-layout edu --boot-edu-driver
+                q --iso --machine q35,kernel-irqchip=split -m 512 -n --no-reboot)
     set_tests_properties(q35_pci_amd_vi_dma_msi_fault_trace_boot PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 
     # Exercise one immutable match plan for two compatible PCI functions,
@@ -735,15 +744,15 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                 --qemu-trace-event "vtd_dmar_fault"
                 --expect-marker "PCI device resource attestation bound address=0000:00:03.0"
                 --expect-marker "PCI device resource attestation bound address=0000:00:04.0"
-                --expect-marker "pcied: INFO: PCI driver manager preflight complete matches=2 functions=8"
-                --expect-marker-count "PCI driver match address=" 2
+                --expect-marker "pcied: INFO: PCI driver manager preflight complete matches=2 functions=9"
+                --expect-marker-count "compatible_id=QEMU0002 image=edud" 2
                 --expect-marker "pcied: INFO: PCI driver grants staged before child start count=2"
-                --expect-marker-count "pcied: INFO: PCI child Process.start retry confirmed idempotent address=" 2
+                --expect-marker-count "pcied: INFO: PCI child Process.start retry confirmed idempotent address=" 3
                 --expect-marker "pcied: INFO: PCI driver start phase complete started=2 awaiting child exits"
                 --expect-marker-count "edud: INFO: QEMU EDU child published private data resource address=" 2
                 --expect-marker-count "pcied: INFO: PCI driver child data resource stayed private address=" 2
                 --expect-marker-order
-                "pcied: INFO: PCI driver manager preflight complete matches=2 functions=8"
+                "pcied: INFO: PCI driver manager preflight complete matches=2 functions=9"
                 "pcied: INFO: PCI driver grants staged before child start count=2"
                 "pcied: INFO: PCI driver start phase complete started=2 awaiting child exits"
                 "pcied: INFO: QEMU EDU granted driver process exited address="
@@ -756,7 +765,8 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                 --intel-iommu-ir
                 --qemu-device edu
                 --qemu-device edu
-                q --machine q35 -m 512 -n)
+                --root-virtio-layout edu-multi --boot-edu-driver
+                q --iso --machine q35 -m 512 -n)
     set_tests_properties(q35_pci_multi_driver_grant_boot PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 
     # The QEMU Rocker test device supports only MSI-X. Its fixed BAR _CRS
@@ -789,7 +799,8 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                 --no-gdb
                 --intel-iommu-ir
                 --qemu-device rocker
-                q --machine q35 -m 512 -n)
+                --root-virtio-layout rocker
+                q --iso --machine q35 -m 512 -n)
     set_tests_properties(q35_pci_msix_route_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 
     if(NOT NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE)
@@ -813,10 +824,10 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
         set_tests_properties(q35_virtio_block_terminal_dma_fault_boot PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE)
     endif()
 
-    # The documented make-root-image build precedes boot tests. Keep the
-    # generated PCI smoke SSDTs current there too.
-add_dependencies(make-root-image naos_qemu_edu_ssdt naos_qemu_edu_multi_ssdt naos_qemu_rocker_ssdt
-                 naos_qemu_virtio_blk_ssdt naos_qemu_gpe_ssdt naos_qemu_disabled_pci_root_ssdt)
+    # The normal system-tree build precedes boot tests. Keep the generated PCI
+    # smoke SSDTs current with the system artifacts too.
+    add_dependencies(make-rfs-symbol naos_qemu_edu_ssdt naos_qemu_edu_multi_ssdt naos_qemu_rocker_ssdt
+                     naos_qemu_virtio_blk_ssdt naos_qemu_gpe_ssdt naos_qemu_disabled_pci_root_ssdt)
 endif()
 
 if(NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK)
@@ -837,7 +848,8 @@ if(NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK)
                 --expect-marker "platformd: INFO: ACPI device identifier path=\\_SB_.GLKT kind=Uid value=Integer(42)"
                 --expect-marker "pcied: INFO: PlatformPciTopology ACPI PCI device paths snapshots="
                 --no-gdb
-                q --machine q35 -m 512 -n --no-reboot)
+                --root-virtio-layout single
+                q --iso --machine q35 -m 512 -n --no-reboot)
     set_tests_properties(q35_acpi_global_lock_software_fallback_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 endif()
 
@@ -851,7 +863,9 @@ add_test(NAME q35_pci_no_iommu_dma_quiesce_boot
             --expect-marker "ACPI: PCI DMA quiesced functions="
             --expect-marker "pcied: INFO: ready regions=1 roots=1 devices=6"
             --no-gdb
-            q --machine q35 -m 512 -n)
+            --no-root-virtio-profile
+            --no-system-disk
+            q --iso --machine q35 -m 512 -n)
 set_tests_properties(q35_pci_no_iommu_dma_quiesce_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 
 if(NAOS_TEST_ACPI_FACS_RESERVATION_COLLISION)
@@ -879,7 +893,6 @@ if(NAOS_TEST_ACPI_INIT_CAPABILITY_ROLLBACK)
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
                 --build-dir ${CMAKE_BINARY_DIR}
                 --timeout 25
-                --check-boot
                 --expect-marker "ACPI TEST: capability publication rollback injected"
                 --expect-marker "FirmwareRoot service unavailable; ACPI snapshot was not built"
                 --forbid-marker "FirmwareRoot service published"
@@ -894,9 +907,8 @@ if(NAOS_TEST_ACPI_INIT_CAPABILITY_ROLLBACK)
     set_tests_properties(acpi_init_capability_rollback_boot PROPERTIES TIMEOUT 75 RUN_SERIAL TRUE)
 endif()
 
-# The FAT filesystem worker is an independent userland process started by
-# vfsd. The default ramdisk is intentionally blank: startup must attempt only
-# a mount and report failure, never format the medium implicitly.
+# The FAT filesystem worker mounts the prepared VirtIO system disk before
+# vfsd launches init and starts the shell.
 add_test(NAME boot_smoke_userland_services
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
             --build-dir ${CMAKE_BINARY_DIR}
@@ -904,6 +916,13 @@ add_test(NAME boot_smoke_userland_services
             --check-boot
             q --iso -m 512 -n --no-reboot)
 set_tests_properties(boot_smoke_userland_services PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+
+foreach(ROOT_FAILURE missing damaged-fat worker-exit driver-exit)
+    add_test(NAME boot_root_failure_${ROOT_FAILURE}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/root_boot_failure_smoke.py
+                --build-dir ${CMAKE_BINARY_DIR} ${ROOT_FAILURE})
+    set_tests_properties(boot_root_failure_${ROOT_FAILURE} PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endforeach()
 
 # This opt-in init hook asks platformd for a typed reset after the normal
 # services have published. QEMU's -no-reboot turns the guest reset into a

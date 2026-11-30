@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import pathlib
+import shutil
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -21,15 +22,17 @@ def options(**overrides):
         "machine": "q35",
         "intel_iommu": False,
         "intel_iommu_ir": False,
-        "acpi_ssdt": None,
+        "no_root_virtio_profile": False,
+        "acpi_ssdt": [],
+        "no_system_disk": False,
         "qemu_device": [],
+        "qemu_drive": [],
         "memory": "128",
         "cores": "2",
         "wait_gdb": False,
         "gdb_port": None,
         "no_gdb": False,
         "qemu_debug": False,
-        "qemu_trace_event": [],
         "qemu_trace_event": [],
         "monitor": None,
         "no_reboot": False,
@@ -52,66 +55,208 @@ def assert_common_gdb(argv, port):
 def main() -> int:
     paths = build_paths(ROOT / "build-test")
 
-    # The boot contract is module-based: fixed early modules plus the
-    # prepared root image must be present.
+    with tempfile.TemporaryDirectory() as directory:
+        profile_paths = build_paths(pathlib.Path(directory))
+        original_subprocess_run = run.subprocess.run
+        commands = []
+        try:
+            run.subprocess.run = lambda command, **_kwargs: commands.append(command)
+            root = options(uefi=True)
+            run.prepare_qemu_root_profile(root, profile_paths)
+            assert root.intel_iommu_ir
+            assert root.acpi_ssdt == [profile_paths.build_dir / "qemu-virtio-root.aml"]
+            assert commands[0][3:5] == ["-D", "NAOS_OVMF"]
+            for custom in (options(no_root_virtio_profile=True), options(qemu_device=["edu"])):
+                run.prepare_qemu_root_profile(custom, profile_paths)
+                assert not custom.intel_iommu_ir
+                assert custom.acpi_ssdt == []
+            assert len(commands) == 1
+
+            edu_ssdt = profile_paths.build_dir / "edu.aml"
+            root_ssdt = profile_paths.build_dir / "qemu-virtio-root.aml"
+            edu_ssdt.touch()
+            root_ssdt.touch()
+            amd_edu = options(
+                acpi_ssdt=[edu_ssdt], qemu_device=["amd-iommu,pci-id=amdvi", "edu"],
+                root_virtio_layout="edu",
+            )
+            run.prepare_qemu_root_profile(amd_edu, profile_paths)
+            assert commands[-1][3:7] == ["-D", "NAOS_EXTRA_PCI", "-D", "NAOS_EDU"]
+            assert not amd_edu.intel_iommu_ir
+            argv = build_qemu_argv(amd_edu, profile_paths)
+            assert [
+                argv[index + 1] for index, argument in enumerate(argv) if argument == "-acpitable"
+            ] == [f"sig=SSDT,file={edu_ssdt}", f"sig=SSDT,file={root_ssdt}"]
+        finally:
+            run.subprocess.run = original_subprocess_run
+
+    # Production boot uses five bounded modules and stages the ordinary
+    # userspace tree as the real system root, not as a rootimage module.
     with tempfile.TemporaryDirectory() as directory:
         module_paths = build_paths(pathlib.Path(directory))
         module_paths.system_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("kernel", "platformd", "pcied", "edud", "vfsd", "ramdiskd", "rootfsd", "init", "root.img"):
+        for name in ("kernel", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
             module_paths.system_dir.joinpath(name).write_bytes(b"ELF")
+        module_paths.rootfs_dir.joinpath("etc").mkdir(parents=True, exist_ok=True)
+        module_paths.rootfs_dir.joinpath("etc", "hostname").write_text("naos\n", encoding="utf-8")
+        module_paths.rootfs_dir.joinpath("bin").mkdir(parents=True, exist_ok=True)
+        module_paths.rootfs_dir.joinpath("bin", "init").write_bytes(b"old-init")
+        module_paths.rootfs_dir.joinpath("bin", "busybox").write_bytes(b"busybox")
+        module_paths.rootfs_dir.joinpath("bin", "sh").symlink_to("busybox")
+        module_paths.rootfs_dir.joinpath("boot").mkdir(parents=True, exist_ok=True)
+        module_paths.rootfs_dir.joinpath("boot", "kernel").write_bytes(b"old-kernel")
+        module_paths.rootfs_dir.joinpath("boot", "user-data").write_bytes(b"keep")
         run.require_boot_artifacts(module_paths)
-        module_paths.system_dir.joinpath("rootfsd").unlink()
+        module_paths.system_dir.joinpath("exfatd").unlink()
         try:
             run.require_boot_artifacts(module_paths)
         except run.RunError:
             pass
         else:
             raise AssertionError("missing rootfsd boot module must reject the boot")
-        module_paths.system_dir.joinpath("rootfsd").write_bytes(b"ELF")
+        module_paths.system_dir.joinpath("exfatd").write_bytes(b"ELF")
 
         original_subprocess_run = run.subprocess.run
         try:
             run.subprocess.run = lambda *_args, **_kwargs: None
             run.prepare_iso(module_paths)
+            # A second QEMU boot rebuilds the ISO staging directory.
+            run.prepare_iso(module_paths)
         finally:
             run.subprocess.run = original_subprocess_run
-        for name in ("kernel", "platformd", "pcied", "edud", "vfsd", "ramdiskd", "rootfsd", "init", "root.img"):
-            assert module_paths.iso_dir.joinpath(name).is_file()
+        for path in ("bin/sys/kernel", "bin/sys/platformd", "bin/sys/pcied", "bin/sys/vfsd",
+                     "bin/sys/exfatd", "bin/drive/virtioblkd"):
+            assert module_paths.iso_dir.joinpath(path).is_file(), path
         grub_config = module_paths.iso_dir / "boot" / "grub" / "grub.cfg"
-        assert "module2 /edud pdrv-edud" in grub_config.read_text(encoding="utf-8")
+        config_text = grub_config.read_text(encoding="utf-8")
+        assert "module2 /bin/drive/virtioblkd pdrv-vblk" in config_text
+        assert "module2 /bin/sys/exfatd rootfsd" in config_text
+        assert "blockd" not in config_text
+        assert "rootimage" not in config_text
+        assert "module2 /bin/sys/init init" not in config_text
+        assert "pdrv-edud" not in config_text
+        for path in ("bin/init", "bin/sys/init", "bin/sys/rootfsd", "boot/kernel",
+                     "bin/busybox", "bin/sh", "boot/user-data", "etc/hostname"):
+            assert not module_paths.iso_dir.joinpath(path).exists(), path
 
-        # The driver image is opt-in. A normal build may omit it without
-        # turning the fixed boot-module contract into a missing-artifact error.
-        module_paths.system_dir.joinpath("edud").unlink()
-        run.require_boot_artifacts(module_paths)
-        run.prepare_iso(module_paths)
-        assert not module_paths.iso_dir.joinpath("edud").exists()
-        grub_config = module_paths.iso_dir / "boot" / "grub" / "grub.cfg"
-        assert "module2 /edud pdrv-edud" not in grub_config.read_text(encoding="utf-8")
+        # Test-only EDU is never added to the production module profile.
         module_paths.system_dir.joinpath("edud").write_bytes(b"ELF")
+        assert all(name != "edud" for _, name in run.boot_module_sources())
+        try:
+            run.subprocess.run = lambda *_args, **_kwargs: None
+            run.prepare_iso(module_paths, include_edu=True)
+        finally:
+            run.subprocess.run = original_subprocess_run
+        assert module_paths.iso_dir.joinpath("bin/drive/edud").is_file()
+        assert "module2 /bin/drive/edud pdrv-edud" in grub_config.read_text()
 
-        # A negative boot may intentionally omit one named early module. The
-        # runner removes its GRUB module entry instead of leaving a stale copy
-        # in the build-local ISO.
+        # A negative boot may intentionally omit one named early module.
         module_paths.system_dir.joinpath("vfsd").unlink()
         run.require_boot_artifacts(module_paths, ("vfsd",))
-        run.prepare_iso(module_paths, ("vfsd",))
-        assert not module_paths.iso_dir.joinpath("vfsd").exists()
+        try:
+            run.subprocess.run = lambda *_args, **_kwargs: None
+            run.prepare_iso(module_paths, ("vfsd",))
+        finally:
+            run.subprocess.run = original_subprocess_run
+        assert not module_paths.iso_dir.joinpath("bin/sys/vfsd").exists()
         grub_config = module_paths.iso_dir / "boot" / "grub" / "grub.cfg"
-        assert "module2 /vfsd vfsd" not in grub_config.read_text(encoding="utf-8")
+        assert "module2 /bin/sys/vfsd vfsd" not in grub_config.read_text(encoding="utf-8")
 
-        # Disk-image preparation must apply the same explicit missing-module
-        # policy before installing its GRUB configuration.
-        module_paths.system_dir.joinpath("pcied").unlink()
+        outside_iso = module_paths.iso_dir.parent / "outside-iso"
+        outside_iso.mkdir()
+        shutil.rmtree(module_paths.iso_dir)
+        module_paths.iso_dir.symlink_to(outside_iso, target_is_directory=True)
+        try:
+            run.prepare_iso(module_paths)
+        except run.RunError:
+            pass
+        else:
+            raise AssertionError("ISO staging must reject a symlinked output directory")
+        assert not any(outside_iso.iterdir())
+        module_paths.iso_dir.unlink()
+
         disk_config = (ROOT / "run/iso/boot/grub/grub.cfg").read_text(encoding="utf-8")
         disk_config = run._remove_missing_module_entries(
             disk_config,
             run.boot_module_sources(),
             module_paths.system_dir,
-            ("pcied",),
+            ("vfsd",),
         )
-        assert "module2 /pcied pcied" not in disk_config
-        module_paths.system_dir.joinpath("pcied").write_bytes(b"ELF")
+        assert "module2 /bin/sys/vfsd vfsd" not in disk_config
+
+    # Disk preparation formats only a newly created image, stages the real
+    # root tree, and refuses an existing non-FAT volume without changing it.
+    with tempfile.TemporaryDirectory() as directory:
+        disk_paths = build_paths(pathlib.Path(directory))
+        disk_paths.system_dir.mkdir(parents=True, exist_ok=True)
+        disk_paths.rootfs_dir.joinpath("etc").mkdir(parents=True, exist_ok=True)
+        disk_paths.rootfs_dir.joinpath("etc", "hostname").write_text("naos\n", encoding="utf-8")
+        disk_paths.rootfs_dir.joinpath("bin").mkdir(parents=True, exist_ok=True)
+        disk_paths.rootfs_dir.joinpath("bin", "consoled").write_bytes(b"stale build artifact")
+        for name in ("kernel", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
+            disk_paths.system_dir.joinpath(name).write_bytes(b"ELF")
+        original_disk_functions = {
+            name: getattr(run.disk, name)
+            for name in ("create", "mkfat", "filesystem_kind", "mount", "ensure_directory",
+                         "add_file", "remove_file", "install_bios_grub", "umount")
+        }
+        disk_events = []
+        try:
+            def fake_create(image):
+                pathlib.Path(image).parent.mkdir(parents=True, exist_ok=True)
+                pathlib.Path(image).touch()
+                disk_events.append("create")
+
+            run.disk.create = fake_create
+            run.disk.mkfat = lambda _image: disk_events.append("mkfat")
+            run.disk.filesystem_kind = lambda _image: "fat32"
+            run.disk.mount = lambda _image: disk_events.append("mount")
+            run.disk.ensure_directory = lambda _image, guest: disk_events.append(("mkdir", guest))
+            run.disk.add_file = lambda _image, _source, guest, **_kwargs: disk_events.append(("add", guest))
+            run.disk.remove_file = lambda _image, guest: disk_events.append(("remove", guest))
+            run.disk.install_bios_grub = lambda _image, config: disk_events.append(("grub", config.decode()))
+            run.disk.umount = lambda _image: disk_events.append("umount")
+            run.prepare_disk_image(disk_paths)
+            assert disk_events.count("mkfat") == 1
+            added = {event[1] for event in disk_events if isinstance(event, tuple) and event[0] == "add"}
+            assert "/etc/hostname" in added
+            assert "/bin/sys/kernel" in added
+            assert "/bin/sys/exfatd" in added
+            assert "/bin/sys/rootfsd" not in added
+            assert "/bin/drive/virtioblkd" in added
+            assert "/bin/consoled" not in added
+            removed = {event[1] for event in disk_events if isinstance(event, tuple) and event[0] == "remove"}
+            assert "/bin/init" in removed and "/boot/kernel" in removed
+            assert disk_events.index(("remove", "/bin/consoled")) < disk_events.index(("add", "/etc/hostname"))
+            grub = next(event[1] for event in disk_events if isinstance(event, tuple) and event[0] == "grub")
+            assert "module2 /bin/sys/exfatd rootfsd" in grub
+            assert "module2 /bin/drive/virtioblkd pdrv-vblk" in grub
+            assert "rootimage" not in grub
+        finally:
+            for name, function in original_disk_functions.items():
+                setattr(run.disk, name, function)
+
+    with tempfile.TemporaryDirectory() as directory:
+        disk_paths = build_paths(pathlib.Path(directory))
+        disk_paths.image_dir.mkdir(parents=True, exist_ok=True)
+        disk_paths.disk_image.touch()
+        original_kind = run.disk.filesystem_kind
+        original_mkfat = run.disk.mkfat
+        original_mount = run.disk.mount
+        try:
+            run.disk.filesystem_kind = lambda _image: "exfat"
+            run.disk.mkfat = lambda _image: (_ for _ in ()).throw(AssertionError("existing disk reformatted"))
+            run.disk.mount = lambda _image: (_ for _ in ()).throw(AssertionError("unsupported disk mounted"))
+            try:
+                run.prepare_disk_image(disk_paths)
+            except run.RunError as error:
+                assert "FAT32" in str(error)
+            else:
+                raise AssertionError("existing exFAT root volume must be refused")
+        finally:
+            run.disk.filesystem_kind = original_kind
+            run.disk.mkfat = original_mkfat
+            run.disk.mount = original_mount
 
     default = build_qemu_argv(options(), paths)
     assert "-s" in default
@@ -119,6 +264,13 @@ def main() -> int:
     assert "-serial" in default
     assert f"file:{paths.serial_log}" in default
     assert str(paths.iso_image) in default
+    assert default[default.index("-boot") + 1] == "order=d"
+    assert f"file={paths.disk_image},format=raw,if=none,id=naos-root" in default
+    assert "virtio-blk-pci,drive=naos-root,id=naos-root-device" in default
+    diskless = build_qemu_argv(options(no_system_disk=True), paths)
+    assert not any("naos-root" in argument for argument in diskless)
+    read_only = build_qemu_argv(options(read_only_system_disk=True), paths)
+    assert f"file={paths.disk_image},format=raw,if=none,id=naos-root,readonly=on" in read_only
     assert default[default.index("-machine") + 1] == "q35"
     assert default[default.index("-display") + 1] == "none"
     expected_cpu = "host" if run.kvm_available() else "Haswell-v4,pdpe1gb"
@@ -144,11 +296,14 @@ def main() -> int:
 
     iommu_machine = build_qemu_argv(options(machine="q35", intel_iommu=True), paths)
     assert iommu_machine[iommu_machine.index("-device") + 1] == "intel-iommu"
+    modern = "virtio-blk-pci,drive=naos-root,id=naos-root-device,disable-legacy=on,iommu_platform=on"
+    assert modern in iommu_machine
     interrupt_remapping_machine = build_qemu_argv(options(machine="q35", intel_iommu_ir=True), paths)
     assert interrupt_remapping_machine[interrupt_remapping_machine.index("-machine") + 1] == \
         f"q35,kernel-irqchip={'split' if run.kvm_available() else 'off'}"
     assert interrupt_remapping_machine[interrupt_remapping_machine.index("-device") + 1] == \
         "intel-iommu,intremap=on"
+    assert modern in interrupt_remapping_machine
     edu_machine = build_qemu_argv(options(machine="q35", qemu_device=["edu"]), paths)
     edu_device_index = edu_machine.index("-device")
     assert edu_machine[edu_device_index:edu_device_index + 2] == ["-device", "edu"]
@@ -176,7 +331,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as directory:
         ssdt = pathlib.Path(directory) / "qemu_edu_ssdt.aml"
         ssdt.write_bytes(b"SSDT fixture")
-        ssdt_machine = build_qemu_argv(options(machine="q35", acpi_ssdt=ssdt), paths)
+        ssdt_machine = build_qemu_argv(options(machine="q35", acpi_ssdt=[ssdt]), paths)
         ssdt_index = ssdt_machine.index("-acpitable")
         assert ssdt_machine[ssdt_index:ssdt_index + 2] == [
             "-acpitable",
@@ -262,28 +417,43 @@ def main() -> int:
         temporary_paths = build_paths(temporary_build)
         temporary_paths.system_dir.mkdir(parents=True, exist_ok=True)
         temporary_paths.rootfs_dir.joinpath("etc").mkdir(parents=True, exist_ok=True)
-        temporary_paths.system_dir.joinpath("root.img").write_bytes(b"original")
+        target = temporary_paths.rootfs_dir / "etc" / "init.sh"
+        target.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        original_target = target.read_text(encoding="utf-8")
+        bin_dir = temporary_paths.rootfs_dir / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "sh").write_text("shell alias\n", encoding="utf-8")
+        temporary_paths.disk_image.parent.mkdir(parents=True, exist_ok=True)
+        temporary_paths.disk_image.touch()
         script = temporary_build / "init.sh"
         script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         events = []
-        original_subprocess_run = run.subprocess.run
+        original_prepare_disk_image = run.prepare_disk_image
         original_prepare_iso = run.prepare_iso
         original_checked_qemu = run.run_checked_qemu
+        original_filesystem_kind = run.disk.filesystem_kind
+        original_entry_exists = run.disk.entry_exists
+        original_remove_file = run.disk.remove_file
+        removed_disk_files = []
         try:
-            def record_subprocess(command, **_kwargs):
-                events.append("root-image" if str(run.MAKE_ROOT_IMAGE_SCRIPT) in command else "unexpected")
-
-            run.subprocess.run = record_subprocess
-            run.prepare_iso = lambda _paths: events.append("stage")
+            run.prepare_disk_image = lambda _paths, _allow=(): events.append("disk stage")
+            run.prepare_iso = lambda _paths, _allow=(), **_options: events.append("iso stage")
             run.run_checked_qemu = lambda _args, _paths: events.append("qemu") or 0
+            run.disk.filesystem_kind = lambda _image: "fat32"
+            run.disk.entry_exists = lambda _image, _path: False
+            run.disk.remove_file = lambda _image, path: removed_disk_files.append(path)
             script_options = options(init_script=script, build_dir=str(temporary_build))
             assert run.run_with_init_script(script_options, temporary_paths) == 0
-            assert events == ["root-image", "stage", "qemu"], events
-            assert temporary_paths.system_dir.joinpath("root.img").read_bytes() == b"original"
+            assert events == ["disk stage", "iso stage", "qemu", "disk stage"], events
+            assert target.read_text(encoding="utf-8") == original_target
+            assert removed_disk_files == [], removed_disk_files
         finally:
-            run.subprocess.run = original_subprocess_run
+            run.prepare_disk_image = original_prepare_disk_image
             run.prepare_iso = original_prepare_iso
             run.run_checked_qemu = original_checked_qemu
+            run.disk.filesystem_kind = original_filesystem_kind
+            run.disk.entry_exists = original_entry_exists
+            run.disk.remove_file = original_remove_file
 
     return 0
 

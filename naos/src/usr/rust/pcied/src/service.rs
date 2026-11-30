@@ -47,7 +47,7 @@ const VIRTIO_BLK_DRIVER_CATALOG: [DriverBinding; 2] = [
             device_id: 0x1001,
         },
         image_uri: VIRTIO_BLK_DRIVER_IMAGE_URI,
-        executable_path: "/virtioblkd",
+        executable_path: "/bin/drive/virtioblkd",
         profile_rights: PCI_DRIVER_PROFILE_READ_CONFIG
             | PCI_DRIVER_PROFILE_DMA_DOMAIN
             | PCI_DRIVER_PROFILE_ROUTE_INTERRUPT,
@@ -59,7 +59,7 @@ const VIRTIO_BLK_DRIVER_CATALOG: [DriverBinding; 2] = [
             device_id: 0x1042,
         },
         image_uri: VIRTIO_BLK_DRIVER_IMAGE_URI,
-        executable_path: "/virtioblkd",
+        executable_path: "/bin/drive/virtioblkd",
         profile_rights: PCI_DRIVER_PROFILE_READ_CONFIG
             | PCI_DRIVER_PROFILE_DMA_DOMAIN
             | PCI_DRIVER_PROFILE_ROUTE_INTERRUPT,
@@ -1575,12 +1575,18 @@ pub async fn run(context: Context) -> i64 {
     };
     #[cfg(feature = "pci-msi-route-smoke")]
     if let Err(error) = smoke::exercise_qemu_edu_route(&context, &topology_endpoint, &tree).await {
-        log::error!("QEMU EDU MSI route smoke failed: {error}");
+        smoke::report(
+            log::Level::Error,
+            format_args!("QEMU EDU MSI route smoke failed: {error}"),
+        );
         return 1;
     }
     #[cfg(feature = "pci-msi-route-smoke")]
     if let Err(error) = smoke::exercise_qemu_rocker_msix_route(&topology_endpoint, &tree).await {
-        log::error!("QEMU Rocker MSI-X route smoke failed: {error}");
+        smoke::report(
+            log::Level::Error,
+            format_args!("QEMU Rocker MSI-X route smoke failed: {error}"),
+        );
         return 1;
     }
     let devices = tree

@@ -82,6 +82,10 @@ endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system)
 add_definitions(-DOS_KERNEL)
 add_executable(kernel ${DIR_ALL})
+if(NAOS_BOOT_MEMORY_PROFILE)
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/mm/zone.cc
+        APPEND PROPERTY COMPILE_DEFINITIONS NAOS_BOOT_MEMORY_PROFILE=1)
+endif()
 target_include_directories(kernel PRIVATE
     ${PROJECT_SOURCE_DIR}/naos/includes
     ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR}

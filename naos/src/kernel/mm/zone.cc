@@ -8,6 +8,7 @@
 #include "kernel/mm/page.hpp"
 #include "kernel/ucontext.hpp"
 #include "zone_buddy.hpp"
+#include <atomic>
 #include <new>
 
 KLOG_MODULE(mm);
@@ -15,6 +16,22 @@ namespace memory
 {
 
 using detail::buddy_t;
+
+#if defined(NAOS_BOOT_MEMORY_PROFILE)
+// Debugger-visible totals after bootstrap reservations have been replayed.
+// Count allocator pages, including reserved pages and rounded buddy blocks.
+constinit std::atomic_uint64_t boot_profile_used_pages{0};
+constinit std::atomic_uint64_t boot_profile_peak_pages{0};
+
+static void profile_allocation(u64 pages)
+{
+    const u64 used = boot_profile_used_pages.fetch_add(pages, std::memory_order_relaxed) + pages;
+    auto peak = boot_profile_peak_pages.load(std::memory_order_relaxed);
+    while (used > peak && !boot_profile_peak_pages.compare_exchange_weak(peak, used, std::memory_order_relaxed))
+    {
+    }
+}
+#endif
 
 void zone::initialize_runtime_allocator()
 {
@@ -45,9 +62,12 @@ void zones::initialize_runtime_allocators()
 {
     for (int index = 0; index < zone_count(); ++index)
         zone_array_[index].initialize_runtime_allocator();
+#if defined(NAOS_BOOT_MEMORY_PROFILE)
+    profile_allocation(total_pages() - free_pages());
+#endif
 }
 
-#if defined(NAOS_KASAN_SHADOW)
+#if defined(NAOS_KASAN_SHADOW) || defined(NAOS_BOOT_MEMORY_PROFILE)
 u64 buddy_block_size(const page *p)
 {
     const int order = p->get_buddy_order();
@@ -237,6 +257,9 @@ phy_addr_t zone::malloc(u64 pages, u64 requested_bytes)
 #if defined(NAOS_KASAN_SHADOW)
             allocated_bytes = buddy_block_size(p);
 #endif
+#if defined(NAOS_BOOT_MEMORY_PROFILE)
+            profile_allocation(buddy_block_size(p) / page_size);
+#endif
         }
     }
 #if defined(NAOS_KASAN_SHADOW)
@@ -319,6 +342,9 @@ void zone::free(phy_addr_t ptr)
     auto impl = reinterpret_cast<buddy_t *>(impl_ptr_);
     if (unlikely(!impl->free(p - page_array)))
         KLOG_PANIC("buddy free failed page_index={}", p - page_array);
+#if defined(NAOS_BOOT_MEMORY_PROFILE)
+    boot_profile_used_pages.fetch_sub(released_bytes / page_size, std::memory_order_relaxed);
+#endif
 #else
     uctx::RawSpinLockUninterruptibleContext ctx(spin);
     if (p->get_ref_count() > 0)
@@ -327,8 +353,15 @@ void zone::free(phy_addr_t ptr)
         if (p->get_ref_count() == 0)
         {
             auto impl = reinterpret_cast<buddy_t *>(impl_ptr_);
+#if defined(NAOS_BOOT_MEMORY_PROFILE)
+            const u64 released_pages = buddy_block_size(p) / page_size;
+#endif
             [[maybe_unused]] bool ok = impl->free(p - page_array);
             kassert(ok, "fail {}", p - page_array);
+#if defined(NAOS_BOOT_MEMORY_PROFILE)
+            if (ok)
+                boot_profile_used_pages.fetch_sub(released_pages, std::memory_order_relaxed);
+#endif
         }
     }
 #endif

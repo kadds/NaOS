@@ -31,6 +31,15 @@ extern "C" int naos_resolve_terminal_driver_factory(na_handle_t *handle);
 
 namespace
 {
+void log_to_stdout(const char *message)
+{
+    std::printf("%s", message);
+    std::fflush(stdout);
+#if defined(NAOS_TEST_KERNEL_LOG_MIRROR)
+    _s_log(message);
+#endif
+}
+
 struct service_state;
 struct pty_pair;
 struct pending_read;
@@ -592,7 +601,7 @@ bool create_endpoint_pair(na_handle_t descriptor, na_handle_t &client, na_handle
 {
     const auto status = _na_protocol_endpoint_create(descriptor, nullptr, &client, &server);
     if (status != NA_STATUS_OK)
-        _s_log("ttyd: endpoint create failed\n");
+        log_to_stdout("ttyd: endpoint create failed\n");
     return status == NA_STATUS_OK;
 }
 
@@ -696,7 +705,7 @@ void remove_endpoint(service_state &state, na_handle_t endpoint)
                 pair.core.hangup_master();
                 pair.revoked = true;
                 if (!queue_driver_action(pair, driver_action_kind::hangup, 0))
-                    _s_log("ttyd: unable to queue driver hangup\n");
+                    log_to_stdout("ttyd: unable to queue driver hangup\n");
             }
         }
         else
@@ -1733,12 +1742,12 @@ void finish_driver_action(pty_pair &pair)
     if (responder == NA_HANDLE_INVALID)
     {
         if (error < 0)
-            _s_log("ttyd: queued driver action failed\n");
+            log_to_stdout("ttyd: queued driver action failed\n");
         return;
     }
     if (error < 0)
     {
-        _s_log("ttyd: driver action rejecting responder\n");
+        log_to_stdout("ttyd: driver action rejecting responder\n");
         reject_responder(responder, terminal_error_reason(error));
         return;
     }
@@ -3297,13 +3306,12 @@ service_state g_service_state;
 
 int main()
 {
-    _s_log("ttyd: starting\n");
+    log_to_stdout("ttyd: starting\n");
 
     na_handle_t manager_descriptor = NA_HANDLE_INVALID;
     if (_na_protocol_descriptor_create(&naos::system::TerminalManager::descriptor, &manager_descriptor) != NA_STATUS_OK)
     {
-        std::printf("ttyd: cannot create TerminalManager descriptor\n");
-        _s_log("ttyd: TerminalManager descriptor creation failed\n");
+        log_to_stdout("ttyd: TerminalManager descriptor creation failed\n");
         return 1;
     }
     na_handle_t master_descriptor = NA_HANDLE_INVALID;
@@ -3311,16 +3319,14 @@ int main()
     if (_na_protocol_descriptor_create(&naos::system::TerminalMaster::descriptor, &master_descriptor) != NA_STATUS_OK)
     {
         (void)naos_handle_close(manager_descriptor);
-        std::printf("ttyd: cannot create terminal descriptors\n");
-        _s_log("ttyd: TerminalMaster descriptor creation failed\n");
+        log_to_stdout("ttyd: TerminalMaster descriptor creation failed\n");
         return 1;
     }
     if (_na_protocol_descriptor_create(&naos::system::TerminalSlave::descriptor, &slave_descriptor) != NA_STATUS_OK)
     {
         (void)naos_handle_close(master_descriptor);
         (void)naos_handle_close(manager_descriptor);
-        std::printf("ttyd: cannot create terminal descriptors\n");
-        _s_log("ttyd: TerminalSlave descriptor creation failed\n");
+        log_to_stdout("ttyd: TerminalSlave descriptor creation failed\n");
         return 1;
     }
 
@@ -3334,7 +3340,6 @@ int main()
         (void)naos_handle_close(slave_descriptor);
         (void)naos_handle_close(master_descriptor);
         std::printf("ttyd: terminal factory bootstrap missing (%d)\n", factory_error);
-        _s_log("ttyd: factory bootstrap missing\n");
         return 1;
     }
     na_handle_t provider_endpoint = NA_HANDLE_INVALID;
@@ -3358,9 +3363,8 @@ int main()
     state.listener_endpoint = provider_endpoint;
     state.endpoints[state.endpoint_count++] = provider_endpoint;
     std::printf("ttyd: listener registered; waiting for clients\n");
-    _s_log("ttyd: listener registered\n");
 
-    _s_log("ttyd: factory ready\n");
+    log_to_stdout("ttyd: factory ready\n");
 
     static na_handle_t wait_handles[max_wait_items]{};
     static na_epoll_event_t wait_registrations[max_wait_items]{};
@@ -3370,7 +3374,7 @@ int main()
     auto *request_resources = static_cast<na_handle_t *>(malloc(sizeof(na_handle_t) * NA_CHANNEL_MAX_RESOURCES));
     if (request_bytes == nullptr || response_bytes == nullptr || request_resources == nullptr)
     {
-        _s_log("ttyd: buffer allocation failed\n");
+        log_to_stdout("ttyd: buffer allocation failed\n");
         return 1;
     }
 
@@ -3535,7 +3539,7 @@ int main()
             {
                 if ((observed & NA_EPOLL_EVENT_HANGUP) != 0)
                 {
-                    _s_log("ttyd: listener peer closed; exiting for supervision\n");
+                    log_to_stdout("ttyd: listener peer closed; exiting for supervision\n");
                     (void)naos_handle_close(endpoint);
                     state.listener_endpoint = NA_HANDLE_INVALID;
                     return 1;
@@ -3555,7 +3559,7 @@ int main()
                 if (frame.actual_bytes != 0 || frame.actual_resources != 1 || frame.responder != NA_HANDLE_INVALID ||
                     !valid_terminal_manager_server(request_resources[0]))
                 {
-                    _s_log("ttyd: rejected malformed TerminalManager handshake\n");
+                    log_to_stdout("ttyd: rejected malformed TerminalManager handshake\n");
                     close_received_resources(frame, request_resources);
                     continue;
                 }
@@ -3563,7 +3567,6 @@ int main()
                 {
                     state.endpoints[state.endpoint_count++] = request_resources[0];
                     std::printf("ttyd: accepted TerminalManager connection\n");
-                    _s_log("ttyd: accepted manager connection\n");
                 }
                 else
                     close_received_resources(frame, request_resources);
@@ -3603,10 +3606,7 @@ int main()
                 }
                 if (dispatch_status != NA_STATUS_WOULD_BLOCK)
                 {
-                    char message[96]{};
-                    snprintf(message, sizeof(message), "ttyd: dispatch failed status=%d\n",
-                             static_cast<int>(dispatch_status));
-                    _s_log(message);
+                    std::printf("ttyd: dispatch failed status=%d\n", static_cast<int>(dispatch_status));
                 }
             }
         }

@@ -1,10 +1,12 @@
 # ADR：将文件系统迁移到用户态
 
-- 状态：Accepted
+- 状态：Superseded by [FAT32 system-disk boot ADR](INITRAMFS_BOOT_ADR.md)
 - 日期：2026-08-17
 - 负责人：NaOS kernel / userland 维护者
 - 关联：[总体架构](ARCHITECTURE.md)、[Capability 与 Invocation ADR](OBJECT_CALL_ADR.md)
-- 本文对应基线：2026-09-12 当前实现；本文记录用户态文件系统迁移的架构决策、边界和验证要求。
+- 本文对应基线：2026-09-12；当前启动架构以 `INITRAMFS_BOOT_ADR.md` 为准。
+
+> Historical design record: the boot/archive and `root.img` passages below describe the earlier proposal, not the current production boot flow. Current boot mounts the build-local FAT32 VirtIO system disk and loads `/bin/sys/init` through vfsd.
 
 ## 1. 摘要
 

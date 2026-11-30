@@ -73,9 +73,25 @@ pub fn read_module(_context: &crate::Context, _uri: &str) -> Result<Vec<u8>, Boo
 }
 
 #[cfg(target_os = "linux")]
+pub fn open_module(
+    _context: &crate::Context,
+    _uri: &str,
+) -> Result<crate::memory::MemoryObject, BootError> {
+    Err(BootError::Unavailable)
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_executable_module(
+    _context: &crate::Context,
+    _uri: &str,
+) -> Result<crate::memory::MemoryObject, BootError> {
+    Err(BootError::Unavailable)
+}
+
+#[cfg(target_os = "linux")]
 pub fn spawn_init(
     _context: &crate::Context,
-    _executable: &[u8],
+    _executable: crate::memory::MemoryObject,
     _root: &mut crate::server::EndpointResource,
     _cwd: &mut crate::server::EndpointResource,
 ) -> Result<u64, SpawnError> {
@@ -85,9 +101,9 @@ pub fn spawn_init(
 #[cfg(target_os = "linux")]
 pub fn spawn_early_service(
     _context: &crate::Context,
-    _executable: &[u8],
+    _executable: crate::memory::MemoryObject,
     _path: &str,
-) -> Result<u64, SpawnError> {
+) -> Result<(u64, naos_idl::OwnedHandle), SpawnError> {
     Err(SpawnError::Unavailable)
 }
 
@@ -116,6 +132,26 @@ mod naos_boot {
     pub fn open_module(context: &Context, uri: &str) -> Result<memory::MemoryObject, BootError> {
         let module = crate::naos::resolve_resource(context.service_directory_handle(), uri)
             .map_err(|_| BootError::Unavailable)?;
+        let object = memory::MemoryObject::from_owned(module);
+        let size = object.size().ok_or(BootError::Invalid)?;
+        if size == 0 || size > BOOT_MODULE_MAX_BYTES as u64 {
+            return Err(BootError::Invalid);
+        }
+        Ok(object)
+    }
+
+    /// Open an executable boot module with the one-use transfer right needed
+    /// by process_spawn. The returned handle is not duplicable and should be
+    /// moved directly into the process creation syscall.
+    pub fn open_executable_module(
+        context: &Context,
+        uri: &str,
+    ) -> Result<memory::MemoryObject, BootError> {
+        let module = crate::naos::resolve_resource_for_process_spawn(
+            context.service_directory_handle(),
+            uri,
+        )
+        .map_err(|_| BootError::Unavailable)?;
         let object = memory::MemoryObject::from_owned(module);
         let size = object.size().ok_or(BootError::Invalid)?;
         if size == 0 || size > BOOT_MODULE_MAX_BYTES as u64 {
@@ -163,6 +199,19 @@ mod naos_boot {
         Ok(duplicate)
     }
 
+    fn duplicate_for_init(
+        handle: sys::Handle,
+        stage: &'static str,
+    ) -> Result<sys::Handle, SpawnError> {
+        let mut duplicate = sys::HANDLE_INVALID;
+        let status = unsafe { sys::_na_handle_duplicate(handle, 0, &mut duplicate) };
+        if status != sys::STATUS_OK || duplicate == sys::HANDLE_INVALID {
+            log::error!("init spawn preparation failed stage={stage} status={status}");
+            return Err(SpawnError::Status(status));
+        }
+        Ok(duplicate)
+    }
+
     fn wait_start(process: &OwnedHandle) -> Result<(), SpawnError> {
         let endpoint = unsafe { ProtocolClientEndpoint::from_raw(duplicate(process.get())?) };
         let mut request_wire = [0u8; 64];
@@ -185,15 +234,15 @@ mod naos_boot {
 
     pub fn spawn_init(
         context: &Context,
-        executable_bytes: &[u8],
+        executable: memory::MemoryObject,
         root: &mut EndpointResource,
         cwd: &mut EndpointResource,
     ) -> Result<u64, SpawnError> {
-        if executable_bytes.is_empty() {
+        let executable_size = executable.size().ok_or(SpawnError::Invalid)?;
+        if executable_size == 0 || executable_size > BOOT_MODULE_MAX_BYTES as u64 {
             return Err(SpawnError::Invalid);
         }
-        let executable =
-            memory::create_and_fill_read_only(executable_bytes).map_err(|_| SpawnError::Io)?;
+        let executable = executable.into_handle();
         let root = root.take_handle().ok_or(SpawnError::Invalid)?;
         let cwd = cwd.take_handle().ok_or(SpawnError::Invalid)?;
         let options = sys::ChannelOptions {
@@ -203,10 +252,13 @@ mod naos_boot {
             max_resources: 64,
             ..sys::ChannelOptions::default()
         };
-        let (parent, child) = Channel::create(Some(&options)).map_err(SpawnError::Status)?;
+        let (parent, child) = Channel::create(Some(&options)).map_err(|status| {
+            log::error!("process bootstrap channel creation failed status={status}");
+            SpawnError::Status(status)
+        })?;
         let mut process = sys::HANDLE_INVALID;
         let mut pid = 0;
-        let path = b"/bin/init\0";
+        let path = b"/bin/sys/init\0";
         let argv = [path.as_ptr(), core::ptr::null()];
         let mut frame = sys::ProcessSpawnFrame {
             struct_size: size_of::<sys::ProcessSpawnFrame>() as u32,
@@ -222,24 +274,50 @@ mod naos_boot {
         };
         let status = unsafe { sys::_na_process_spawn(&mut frame) };
         if status != sys::STATUS_OK {
+            log::error!("process_spawn syscall rejected status={status}");
             return Err(SpawnError::Status(status));
         }
+        // The kernel consumed these two handles before bootstrap delivery.
+        core::mem::forget(executable);
+        core::mem::forget(child);
         let process = unsafe { OwnedHandle::from_raw(process) };
-        let service_directory =
-            unsafe { OwnedHandle::from_raw(duplicate(context.service_directory_handle())?) };
+        let service_directory = unsafe {
+            OwnedHandle::from_raw(duplicate_for_init(
+                context.service_directory_handle(),
+                "service-directory-duplicate",
+            )?)
+        };
         let restriction = sys::HandleRestriction {
             struct_size: size_of::<sys::HandleRestriction>() as u32,
             flags: sys::RESTRICTION_PROTOCOL_RIGHTS,
+            // Init supervises system processes and delegates the scoped
+            // system-manager right to the terminal service it starts.
             protocol_rights: sys::PROTOCOL_RIGHT_INVOKE
                 | sys::SERVICE_DIRECTORY_RIGHT_SYSTEM_MANAGER,
             ..sys::HandleRestriction::default()
         };
-        let service_directory = service_directory
-            .restrict(&restriction)
-            .map_err(SpawnError::Status)?;
-        let stdin = unsafe { OwnedHandle::from_raw(duplicate(context.stdin_stream())?) };
-        let stdout = unsafe { OwnedHandle::from_raw(duplicate(context.stdout_stream())?) };
-        let stderr = unsafe { OwnedHandle::from_raw(duplicate(context.stderr_stream())?) };
+        let service_directory = service_directory.restrict(&restriction).map_err(|status| {
+            log::error!("service directory restriction failed status={status}");
+            SpawnError::Status(status)
+        })?;
+        let stdin = unsafe {
+            OwnedHandle::from_raw(duplicate_for_init(
+                context.stdin_stream(),
+                "stdin-duplicate",
+            )?)
+        };
+        let stdout = unsafe {
+            OwnedHandle::from_raw(duplicate_for_init(
+                context.stdout_stream(),
+                "stdout-duplicate",
+            )?)
+        };
+        let stderr = unsafe {
+            OwnedHandle::from_raw(duplicate_for_init(
+                context.stderr_stream(),
+                "stderr-duplicate",
+            )?)
+        };
         let message = BootstrapMessage {
             struct_size: size_of::<BootstrapMessage>() as u32,
             flags: 0,
@@ -281,11 +359,10 @@ mod naos_boot {
                 size_of::<BootstrapMessage>(),
             )
         };
-        parent
-            .send(message_bytes, resources)
-            .map_err(SpawnError::Status)?;
-        core::mem::forget(executable);
-        core::mem::forget(child);
+        parent.send(message_bytes, resources).map_err(|status| {
+            log::error!("init spawn preparation failed stage=bootstrap-send status={status}");
+            SpawnError::Status(status)
+        })?;
         // Bootstrap is fully queued before starting the child, so the child
         // cannot race std initialization.  Process.start is a kernel request;
         // wait for its short response concurrently with the VFS server.  The
@@ -486,11 +563,21 @@ mod naos_boot {
         executable_bytes: &[u8],
         path: &str,
     ) -> Result<PreparedEarlyService, SpawnError> {
-        if executable_bytes.is_empty() || path.is_empty() || path.as_bytes().contains(&0) {
+        if executable_bytes.is_empty() {
             return Err(SpawnError::Invalid);
         }
         let executable =
             memory::create_and_fill_read_only(executable_bytes).map_err(|_| SpawnError::Io)?;
+        prepare_early_service_image(executable, path)
+    }
+
+    fn prepare_early_service_image(
+        executable: OwnedHandle,
+        path: &str,
+    ) -> Result<PreparedEarlyService, SpawnError> {
+        if path.is_empty() || path.as_bytes().contains(&0) {
+            return Err(SpawnError::Invalid);
+        }
         let options = sys::ChannelOptions {
             struct_size: size_of::<sys::ChannelOptions>() as u32,
             max_messages: 16,
@@ -498,7 +585,10 @@ mod naos_boot {
             max_resources: 64,
             ..sys::ChannelOptions::default()
         };
-        let (parent, child) = Channel::create(Some(&options)).map_err(SpawnError::Status)?;
+        let (parent, child) = Channel::create(Some(&options)).map_err(|status| {
+            log::error!("process bootstrap channel creation failed status={status}");
+            SpawnError::Status(status)
+        })?;
         let path_bytes = alloc::format!("{path}\0");
         let argv = [path_bytes.as_ptr(), core::ptr::null()];
         let mut process = sys::HANDLE_INVALID;
@@ -517,6 +607,7 @@ mod naos_boot {
         };
         let status = unsafe { sys::_na_process_spawn(&mut frame) };
         if status != sys::STATUS_OK {
+            log::error!("process_spawn syscall rejected status={status}");
             return Err(SpawnError::Status(status));
         }
         let process = unsafe { OwnedHandle::from_raw(process) };
@@ -541,9 +632,10 @@ mod naos_boot {
                 | sys::SERVICE_DIRECTORY_RIGHT_SYSTEM_MANAGER,
             ..sys::HandleRestriction::default()
         };
-        let service_directory = service_directory
-            .restrict(&restriction)
-            .map_err(SpawnError::Status)?;
+        let service_directory = service_directory.restrict(&restriction).map_err(|status| {
+            log::error!("service directory restriction failed status={status}");
+            SpawnError::Status(status)
+        })?;
         Ok(service_directory)
     }
 
@@ -552,18 +644,20 @@ mod naos_boot {
     /// protocols rather than service-specific bootstrap handles.
     pub fn spawn_early_service(
         context: &Context,
-        executable_bytes: &[u8],
+        executable: memory::MemoryObject,
         path: &str,
-    ) -> Result<u64, SpawnError> {
-        let prepared = prepare_early_service(executable_bytes, path)?;
-        prepared.start(context, inherited_service_directory(context)?)
+    ) -> Result<(u64, OwnedHandle), SpawnError> {
+        let prepared = prepare_early_service_image(executable.into_handle(), path)?;
+        let process = prepared.process_capability()?;
+        let pid = prepared.start(context, inherited_service_directory(context)?)?;
+        Ok((pid, process))
     }
 }
 
 #[cfg(target_os = "naos")]
 pub use naos_boot::{
-    PreparedEarlyService, open_module, prepare_early_service, read_module, spawn_early_service,
-    spawn_init,
+    PreparedEarlyService, open_executable_module, open_module, prepare_early_service, read_module,
+    spawn_early_service, spawn_init,
 };
 
 #[cfg(test)]
