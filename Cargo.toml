@@ -4,6 +4,8 @@ members = [
     "naos/src/usr/rust/naos-sys",
     "naos/src/usr/rust/naos-ipc-core-sys",
     "naos/src/usr/rust/naos-runtime",
+    "naos/src/usr/rust/naos-elf-loader-core",
+    "naos/src/usr/rust/ld-naos",
     "naos/src/usr/rust/naos-idl",
     "naos/src/usr/rust/rust-tls-probe",
     "naos/src/usr/rust/rust-std-smoke",

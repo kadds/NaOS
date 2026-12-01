@@ -1,0 +1,12 @@
+[package]
+name = "naos-elf-loader-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+
+[dependencies]
+elf_loader = { version = "=0.19.1", default-features = false }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+servicekit = { path = "../servicekit" }

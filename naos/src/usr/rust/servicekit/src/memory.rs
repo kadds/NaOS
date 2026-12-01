@@ -13,6 +13,7 @@ use naos_idl::OwnedHandle;
 pub enum MemoryError {
     InvalidArgument,
     AccessDenied,
+    WouldBlock,
     Io,
     Unsupported,
 }
@@ -183,6 +184,7 @@ pub fn check_direction_rights(
 mod platform {
     use super::{MemoryError, OwnedHandle};
     use crate::sys;
+    use naos_idl::{CallError, ProtocolClientEndpoint, ResourceTransferBuilder, memory_object};
 
     pub struct MemoryObject {
         handle: OwnedHandle,
@@ -206,11 +208,19 @@ mod platform {
 
     impl MemoryObject {
         pub fn new(size: usize) -> Result<Self, MemoryError> {
+            Self::create(size, 0)
+        }
+
+        pub fn new_sealable(size: usize) -> Result<Self, MemoryError> {
+            Self::create(size, sys::MEMORY_FLAG_SEALABLE)
+        }
+
+        fn create(size: usize, flags: u32) -> Result<Self, MemoryError> {
             if size == 0 {
                 return Err(MemoryError::InvalidArgument);
             }
             let mut handle = sys::HANDLE_INVALID;
-            let status = unsafe { sys::_na_memory_create(size as u64, 0, &mut handle) };
+            let status = unsafe { sys::_na_memory_create(size as u64, flags.into(), &mut handle) };
             if status != sys::STATUS_OK || handle == sys::HANDLE_INVALID {
                 return Err(map_status(status));
             }
@@ -292,6 +302,54 @@ mod platform {
             self.handle
         }
 
+        /// Freeze the backing for all capabilities. Drop writable mappings
+        /// to this object before sealing it.
+        pub fn seal(&self) -> impl core::future::Future<Output = Result<(), MemoryError>> + use<> {
+            // The MemoryObject keeps the target handle. The invocation owns
+            // its own reference once submit succeeds.
+            let target = core::mem::ManuallyDrop::new(unsafe {
+                ProtocolClientEndpoint::from_raw(self.handle.get())
+            });
+            let submitted = memory_object::submit_seal(
+                &target,
+                &memory_object::seal_request {},
+                ResourceTransferBuilder::new(),
+                &mut [],
+                0,
+            );
+            async move {
+                let mut invocation = submitted.map_err(map_seal_error)?;
+                match memory_object::take_seal(&mut invocation, &mut []) {
+                    Err(CallError::Status(sys::STATUS_WOULD_BLOCK)) => {}
+                    result => return result.map(|_| ()).map_err(map_seal_error),
+                }
+                let ready = crate::naos::wait_ready_async(&[invocation.get()], None)
+                    .await
+                    .map_err(map_status)?;
+                if !ready.readable {
+                    return Err(MemoryError::Io);
+                }
+                memory_object::take_seal(&mut invocation, &mut [])
+                    .map(|_| ())
+                    .map_err(map_seal_error)
+            }
+        }
+
+        pub async fn into_immutable(mut self) -> Result<OwnedHandle, MemoryError> {
+            if let Some(mut mapping) = self.region.get_mut().take() {
+                mapping.unmap()?;
+            }
+            self.seal().await?;
+            self.into_read_only()
+        }
+
+        /// Bridge generated synchronous handlers on the service runtime.
+        pub fn into_immutable_blocking(self) -> Result<OwnedHandle, MemoryError> {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.into_immutable())
+            })
+        }
+
         pub fn into_read_only(self) -> Result<OwnedHandle, MemoryError> {
             let restriction = sys::HandleRestriction {
                 struct_size: core::mem::size_of::<sys::HandleRestriction>() as u32,
@@ -334,6 +392,11 @@ mod platform {
                 usize::try_from(size).map_err(|_| MemoryError::InvalidArgument)?,
                 flags,
             )
+        }
+
+        /// Borrow stable bytes directly from immutable backing.
+        pub fn map_immutable(&self) -> Result<MappedMemory, MemoryError> {
+            self.map_all(sys::MEMORY_MAP_READ | sys::MEMORY_MAP_SHARED | sys::MEMORY_MAP_IMMUTABLE)
         }
 
         pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), MemoryError> {
@@ -529,6 +592,192 @@ mod platform {
         }
     }
 
+    /// Owns a persistent exact-address reservation for a multi-segment image.
+    /// Dropping or explicitly releasing it asks the kernel to unmap every
+    /// token-owned MemoryObject segment and release the remaining gaps.
+    pub struct ImageReservation {
+        base: u64,
+        length: u64,
+        token: u64,
+    }
+
+    impl ImageReservation {
+        pub fn reserve(hint: u64, length: u64) -> Result<Self, MemoryError> {
+            if length == 0 || length % super::MEMORY_PAGE_SIZE as u64 != 0 {
+                return Err(MemoryError::InvalidArgument);
+            }
+            let mut frame = sys::MemoryReserveFrame {
+                struct_size: core::mem::size_of::<sys::MemoryReserveFrame>() as u32,
+                flags: 0,
+                hint,
+                length,
+                address: 0,
+                token: 0,
+                reserved0: 0,
+                reserved1: 0,
+            };
+            let status = unsafe { sys::_na_memory_reserve(&mut frame) };
+            if status != sys::STATUS_OK {
+                return Err(map_status(status));
+            }
+            if frame.address == 0 || frame.token == 0 {
+                if frame.token != 0 {
+                    let mut release = sys::MemoryReleaseReservationFrame {
+                        struct_size: core::mem::size_of::<sys::MemoryReleaseReservationFrame>()
+                            as u32,
+                        flags: 0,
+                        token: frame.token,
+                        reserved0: 0,
+                        reserved1: 0,
+                    };
+                    let _ = unsafe { sys::_na_memory_release_reservation(&mut release) };
+                }
+                return Err(MemoryError::Io);
+            }
+            Ok(Self {
+                base: frame.address,
+                length,
+                token: frame.token,
+            })
+        }
+
+        pub fn base(&self) -> u64 {
+            self.base
+        }
+
+        pub fn length(&self) -> u64 {
+            self.length
+        }
+
+        /// Map one page-aligned MemoryObject range at its exact image offset.
+        /// Access flags are a permission ceiling: later `protect` calls may
+        /// only reduce them. W+X is rejected by both this adapter and kernel.
+        pub fn map_object(
+            &self,
+            object: &OwnedHandle,
+            object_offset: u64,
+            image_offset: u64,
+            length: u64,
+            access_flags: u32,
+        ) -> Result<u64, MemoryError> {
+            let page = super::MEMORY_PAGE_SIZE as u64;
+            let allowed = sys::MEMORY_MAP_READ
+                | sys::MEMORY_MAP_WRITE
+                | sys::MEMORY_MAP_EXEC
+                | sys::MEMORY_MAP_SHARED
+                | sys::MEMORY_MAP_IMMUTABLE;
+            if self.token == 0
+                || length == 0
+                || object_offset % page != 0
+                || image_offset % page != 0
+                || length % page != 0
+                || image_offset > self.length
+                || length > self.length - image_offset
+                || access_flags == 0
+                || access_flags & !allowed != 0
+                || access_flags & (sys::MEMORY_MAP_WRITE | sys::MEMORY_MAP_EXEC)
+                    == (sys::MEMORY_MAP_WRITE | sys::MEMORY_MAP_EXEC)
+            {
+                return Err(MemoryError::InvalidArgument);
+            }
+            let address = self
+                .base
+                .checked_add(image_offset)
+                .ok_or(MemoryError::InvalidArgument)?;
+            let mut frame = sys::MemoryMapFrame {
+                struct_size: core::mem::size_of::<sys::MemoryMapFrame>() as u32,
+                flags: access_flags | sys::MEMORY_MAP_RESERVED,
+                hint: address,
+                object: object.get(),
+                pager: sys::HANDLE_INVALID,
+                offset: object_offset,
+                length,
+                address: 0,
+                data_offset: 0,
+                reserved0: self.token,
+                reserved1: 0,
+            };
+            let status = unsafe { sys::_na_memory_map(&mut frame) };
+            if status != sys::STATUS_OK {
+                return Err(map_status(status));
+            }
+            if frame.address != address {
+                return Err(MemoryError::Io);
+            }
+            Ok(frame.address)
+        }
+
+        /// Reduce permissions on one exact token-owned mapping VMA.
+        pub fn protect(
+            &self,
+            image_offset: u64,
+            length: u64,
+            access_flags: u32,
+        ) -> Result<(), MemoryError> {
+            let page = super::MEMORY_PAGE_SIZE as u64;
+            let allowed =
+                sys::MEMORY_PROTECT_READ | sys::MEMORY_PROTECT_WRITE | sys::MEMORY_PROTECT_EXEC;
+            if self.token == 0
+                || length == 0
+                || image_offset % page != 0
+                || length % page != 0
+                || image_offset > self.length
+                || length > self.length - image_offset
+                || access_flags == 0
+                || access_flags & !allowed != 0
+                || access_flags & (sys::MEMORY_PROTECT_WRITE | sys::MEMORY_PROTECT_EXEC)
+                    == (sys::MEMORY_PROTECT_WRITE | sys::MEMORY_PROTECT_EXEC)
+            {
+                return Err(MemoryError::InvalidArgument);
+            }
+            let address = self
+                .base
+                .checked_add(image_offset)
+                .ok_or(MemoryError::InvalidArgument)?;
+            let mut frame = sys::MemoryProtectFrame {
+                struct_size: core::mem::size_of::<sys::MemoryProtectFrame>() as u32,
+                flags: access_flags | sys::MEMORY_PROTECT_RESERVED,
+                address,
+                length,
+                reserved0: self.token,
+                reserved1: 0,
+            };
+            let status = unsafe { sys::_na_memory_protect(&mut frame) };
+            if status == sys::STATUS_OK {
+                Ok(())
+            } else {
+                Err(map_status(status))
+            }
+        }
+
+        pub fn release(&mut self) -> Result<(), MemoryError> {
+            if self.token == 0 {
+                return Ok(());
+            }
+            let mut frame = sys::MemoryReleaseReservationFrame {
+                struct_size: core::mem::size_of::<sys::MemoryReleaseReservationFrame>() as u32,
+                flags: 0,
+                token: self.token,
+                reserved0: 0,
+                reserved1: 0,
+            };
+            let status = unsafe { sys::_na_memory_release_reservation(&mut frame) };
+            if status != sys::STATUS_OK {
+                return Err(map_status(status));
+            }
+            self.base = 0;
+            self.length = 0;
+            self.token = 0;
+            Ok(())
+        }
+    }
+
+    impl Drop for ImageReservation {
+        fn drop(&mut self) {
+            let _ = self.release();
+        }
+    }
+
     pub struct MappedMemory {
         address: *mut u8,
         map_address: *mut u8,
@@ -705,15 +954,39 @@ mod platform {
     }
 
     pub fn create_and_fill_read_only(bytes: &[u8]) -> Result<OwnedHandle, MemoryError> {
-        let object = MemoryObject::new(bytes.len())?;
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(create_and_fill_read_only_async(bytes))
+        })
+    }
+
+    pub async fn create_and_fill_read_only_async(bytes: &[u8]) -> Result<OwnedHandle, MemoryError> {
+        let object = MemoryObject::new_sealable(bytes.len())?;
         object.write_at(0, bytes)?;
-        object.into_read_only()
+        object.into_immutable().await
+    }
+
+    fn map_seal_error(error: CallError) -> MemoryError {
+        match error {
+            CallError::Status(status) => map_status(status),
+            CallError::Outcome {
+                execution: 0,
+                protocol_error,
+                ..
+            } => match protocol_error {
+                memory_object::SEAL_ERROR_EACCES => MemoryError::AccessDenied,
+                memory_object::SEAL_ERROR_EBUSY => MemoryError::WouldBlock,
+                memory_object::SEAL_ERROR_ENOTSUP => MemoryError::Unsupported,
+                _ => MemoryError::Io,
+            },
+            _ => MemoryError::Io,
+        }
     }
 
     fn map_status(status: sys::Status) -> MemoryError {
         match status {
             sys::STATUS_INVALID_ARGUMENT => MemoryError::InvalidArgument,
             sys::STATUS_ACCESS_DENIED => MemoryError::AccessDenied,
+            sys::STATUS_WOULD_BLOCK => MemoryError::WouldBlock,
             sys::STATUS_NOT_SUPPORTED => MemoryError::Unsupported,
             _ => MemoryError::Io,
         }
@@ -777,6 +1050,16 @@ mod platform {
                 .map_err(|_| MemoryError::Io)
         }
 
+        pub fn new_sealable(length: usize) -> Result<Self, MemoryError> {
+            LinuxMemoryObject::new_sealable(length)
+                .map(|region| Self { region })
+                .map_err(|_| MemoryError::Io)
+        }
+
+        pub async fn seal(&self) -> Result<(), MemoryError> {
+            self.region.seal().map_err(map_linux_error)
+        }
+
         /// Extent of the region in bytes.
         pub fn size(&self) -> Option<u64> {
             Some(self.region.length())
@@ -796,9 +1079,7 @@ mod platform {
         }
 
         pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), MemoryError> {
-            self.region
-                .write_at(offset, data)
-                .map_err(|_| MemoryError::Io)
+            self.region.write_at(offset, data).map_err(map_linux_error)
         }
 
         pub fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<(), MemoryError> {
@@ -1114,12 +1395,21 @@ mod platform {
             _ => MemoryError::Io,
         }
     }
+
+    fn map_linux_error(error: std::io::Error) -> MemoryError {
+        match error.raw_os_error() {
+            Some(libc::EPERM | libc::EACCES) => MemoryError::AccessDenied,
+            Some(libc::EBUSY) => MemoryError::WouldBlock,
+            _ => MemoryError::Io,
+        }
+    }
 }
 
 #[cfg(target_os = "naos")]
 pub use platform::{
-    MappedMemory, MemoryObject, MemoryView, create_and_fill_read_only, map_read, map_read_at,
-    map_write, map_write_at, with_region_read, with_region_write,
+    ImageReservation, MappedMemory, MemoryObject, MemoryView, create_and_fill_read_only,
+    create_and_fill_read_only_async, map_read, map_read_at, map_write, map_write_at,
+    with_region_read, with_region_write,
 };
 
 #[cfg(target_os = "linux")]

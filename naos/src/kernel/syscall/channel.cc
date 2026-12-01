@@ -1,4 +1,5 @@
 #include "kernel/ipc/channel.hpp"
+#include "freelibcxx/function_ref.hpp"
 #include "kernel/arch/klib.hpp"
 #include "kernel/dev/framebuffer.hpp"
 #include "kernel/input_event_source.hpp"
@@ -9,6 +10,7 @@
 #include "kernel/service_directory_policy.hpp"
 #include "kernel/syscall.hpp"
 #include "kernel/task.hpp"
+#include "kernel/task/process_start_resources.hpp"
 #include "kernel/terminal_views.hpp"
 #include "kernel/time.hpp"
 #include "kernel/usercopy.hpp"
@@ -277,8 +279,8 @@ na_status_t bootstrap_exec_image(na_bootstrap_frame_t *frame, na_bootstrap_frame
     return status;
 }
 
-__attribute__((noinline)) na_status_t bootstrap_channel_child(na_bootstrap_frame_t *frame, na_bootstrap_frame_t values,
-                                                              task::process_t &process)
+__attribute__((noinline)) na_status_t receive_bootstrap_contract(
+    task::process_t &process, freelibcxx::function_ref<na_status_t(const bootstrap_contract &)> deliver)
 {
     if (process.bootstrap_consumed.exchange(true))
         return NA_STATUS_ALREADY_CONSUMED;
@@ -293,21 +295,14 @@ __attribute__((noinline)) na_status_t bootstrap_channel_child(na_bootstrap_frame
         }
     };
 
-    auto *message_bytes =
-        reinterpret_cast<byte *>(memory::MemoryAllocatorV->allocate(NA_CHANNEL_MAX_MESSAGE_BYTES, alignof(byte)));
-    if (message_bytes == nullptr)
-    {
-        close_endpoint();
-        return NA_STATUS_RESOURCE_EXHAUSTED;
-    }
-
+    na_bootstrap_message_t message{};
     freelibcxx::vector<na_handle_t> received(memory::KernelCommonAllocatorV);
     u64 actual_bytes = 0;
     na_status_t status = NA_STATUS_OK;
     for (;;)
     {
-        status = ipc::receive_raw_channel_kernel(resources, endpoint, message_bytes, NA_CHANNEL_MAX_MESSAGE_BYTES,
-                                                 actual_bytes, received);
+        status = ipc::receive_raw_channel_kernel(resources, endpoint, reinterpret_cast<byte *>(&message),
+                                                 sizeof(message), actual_bytes, received);
         if (status != NA_STATUS_WOULD_BLOCK)
             break;
         status = ipc::wait_for_raw_channel(resources, endpoint, NA_SIGNAL_READABLE | NA_SIGNAL_PEER_CLOSED,
@@ -315,24 +310,20 @@ __attribute__((noinline)) na_status_t bootstrap_channel_child(na_bootstrap_frame
         if (status != NA_STATUS_OK)
             break;
     }
+    if (status == NA_STATUS_BUFFER_TOO_SMALL)
+    {
+        // The kernel receive leaves a message that does not fit queued.
+        // Drop it so an oversized bootstrap cannot retain capabilities.
+        (void)ipc::discard_raw_channel(resources, endpoint);
+        status = NA_STATUS_INVALID_MESSAGE;
+    }
     close_endpoint();
     if (status != NA_STATUS_OK)
     {
         close_received_handles(resources, received);
-        memory::MemoryAllocatorV->deallocate(message_bytes);
         return status;
     }
-    if (actual_bytes != sizeof(na_bootstrap_message_t))
-    {
-        close_received_handles(resources, received);
-        memory::MemoryAllocatorV->deallocate(message_bytes);
-        return NA_STATUS_INVALID_MESSAGE;
-    }
-
-    na_bootstrap_message_t message{};
-    memcpy(&message, message_bytes, sizeof(message));
-    memory::MemoryAllocatorV->deallocate(message_bytes);
-    if (!naos::bootstrap::valid_message(message, received.size()))
+    if (actual_bytes != sizeof(message) || !naos::bootstrap::valid_message(message, received.size()))
     {
         close_received_handles(resources, received);
         return NA_STATUS_INVALID_MESSAGE;
@@ -356,44 +347,43 @@ __attribute__((noinline)) na_status_t bootstrap_channel_child(na_bootstrap_frame
     }
 
     auto contract = initial_contract;
-    bool replaced_stdio = false;
-    if (kind == bootstrap_kind::namespace_view && process.klog_stdio)
+    const bool replace_stdio = kind == bootstrap_kind::namespace_view && process.klog_stdio;
+    const bool shared_output = initial_contract.stdout_stream == initial_contract.stderr_stream;
+    if (replace_stdio)
     {
-        resources.close_native(contract.stdout_stream);
-        if (contract.stderr_stream != contract.stdout_stream)
-            resources.close_native(contract.stderr_stream);
-
-        auto stdout_object = handle_t<dev::tty::klog_stream>::make();
-        auto stderr_object = handle_t<dev::tty::klog_stream>::make();
-        if (!stdout_object || !stderr_object)
-        {
-            close_received_handles(resources, received);
-            return NA_STATUS_RESOURCE_EXHAUSTED;
-        }
-        contract.stdout_stream = resources.install_native(std::move(stdout_object), stream_metadata());
-        contract.stderr_stream = resources.install_native(std::move(stderr_object), stream_metadata());
-        replaced_stdio = true;
+        auto install_output = [&] {
+            return resources.install_native(handle_t<dev::tty::klog_stream>::make(), stream_metadata());
+        };
+        contract.stdout_stream = install_output();
+        contract.stderr_stream =
+            shared_output || contract.stdout_stream == NA_HANDLE_INVALID ? contract.stdout_stream : install_output();
         if (contract.stdout_stream == NA_HANDLE_INVALID || contract.stderr_stream == NA_HANDLE_INVALID)
-        {
-            resources.close_native(contract.stdout_stream);
-            resources.close_native(contract.stderr_stream);
-            close_received_handles(resources, received);
-            return NA_STATUS_RESOURCE_EXHAUSTED;
-        }
+            status = NA_STATUS_RESOURCE_EXHAUSTED;
     }
 
-    status = deliver_bootstrap_contract(frame, values, contract);
+    if (status == NA_STATUS_OK)
+        status = deliver(contract);
     if (status != NA_STATUS_OK)
     {
-        if (replaced_stdio)
+        if (replace_stdio)
         {
             resources.close_native(contract.stdout_stream);
-            resources.close_native(contract.stderr_stream);
+            if (!shared_output)
+                resources.close_native(contract.stderr_stream);
         }
         close_received_handles(resources, received);
         return status;
     }
 
+    if (replace_stdio)
+    {
+        // Either replaced handle can also be the child's stdin. Keep the
+        // original slot in that case and close superseded slots only once.
+        if (initial_contract.stdout_stream != contract.stdin_stream)
+            resources.close_native(initial_contract.stdout_stream);
+        if (!shared_output && initial_contract.stderr_stream != contract.stdin_stream)
+            resources.close_native(initial_contract.stderr_stream);
+    }
     process.console_in_handle = contract.stdin_stream;
     process.console_out_handle = contract.stdout_stream;
     process.console_err_handle = contract.stderr_stream;
@@ -401,6 +391,20 @@ __attribute__((noinline)) na_status_t bootstrap_channel_child(na_bootstrap_frame
 }
 
 } // namespace
+
+na_status_t take_process_start_resources(task::process_t &process, na_bootstrap_frame_t &frame)
+{
+    if (&process != task::current_process())
+        return NA_STATUS_INVALID_ARGUMENT;
+    if (process.bootstrap_channel_handle == NA_HANDLE_INVALID)
+        return process.bootstrap_consumed.load() ? NA_STATUS_ALREADY_CONSUMED : NA_STATUS_NOT_SUPPORTED;
+    return receive_bootstrap_contract(process, [&](const bootstrap_contract &contract) {
+        frame = {};
+        frame.struct_size = sizeof(frame);
+        apply_bootstrap_contract(frame, contract);
+        return NA_STATUS_OK;
+    });
+}
 
 na_status_t handle_close(na_handle_t handle)
 {
@@ -755,7 +759,9 @@ na_status_t bootstrap(na_bootstrap_frame_t *frame)
         return bootstrap_exec_image(frame, values, *process);
 
     if (process->bootstrap_channel_handle != NA_HANDLE_INVALID)
-        return bootstrap_channel_child(frame, values, *process);
+        return receive_bootstrap_contract(*process, [&](const bootstrap_contract &contract) {
+            return deliver_bootstrap_contract(frame, values, contract);
+        });
 
     // A normal bootstrap must arrive through the explicit channel created by
     // Process.spawn.  There is intentionally no implicit global_root fallback

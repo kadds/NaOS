@@ -61,12 +61,10 @@ direct-mapped 设备内存（framebuffer）返回 `NA_STATUS_NOT_SUPPORTED`：�
 | 拆除 | 不需要回写（`release_frames=false`，帧归对象） | 需要回写时保留既有 COW/回写路径 |
 | fork | 保持共享，见 §2.3 | COW |
 
-映射只有在其对象范围覆盖**整个 VMA 且逻辑范围页对齐**时才标记为共享
-（`map_t::pages_shared`）。
-`map_memory_object` 只接受 `object_offset + map_length <= object->size()` 的
-SHARED 映射；否则返回 `nullptr`。这样 `pages_shared` 是一个覆盖整个 VMA 的
-不变量，缺页时取不到帧就只可能是内核不变量被破坏，直接 fault，而不是悄悄退回
-私有页——后者会让 SHARED 映射失去别名语义。
+映射从页边界开始，且逻辑末尾为页边界或对象末尾时，才能直接共享对象页
+（`map_t::pages_shared`）。对象末尾可以使用自己的填充字节。view 的逻辑末尾落在
+对象内部的页中间时，映射使用私有页以免暴露该页上的相邻对象字节。
+`pages_shared` 覆盖整个 VMA。缺页处理在 backing 无法提供页帧时报告 fault。
 
 ### 2.6 Bounded view 与非页对齐范围
 
@@ -82,9 +80,8 @@ Memory mapping 的 syscall offset 始终相对于传入 view。内核内部把�
 offset 向下对齐到页，并在 `MemoryMapFrame.data_offset` 返回 leading offset，同时
 保存逻辑 `data_length`。非页对齐
 范围的边缘页使用私有、清零后只加载逻辑交集的页；销毁映射时只回写逻辑交集。这样
-普通 byte pointer 不会因为页粒度而看到 view 外的 storage bytes。只有逻辑范围完整
-覆盖页边界时才使用对象页缓存的直接 alias；因此 unaligned view 仍可用，但不会错误
-地把相邻字节暴露给 client。
+普通 byte pointer 不会因为页粒度而看到 view 外的 storage bytes。符合 §2.2 页边界
+条件的范围可直接使用对象页缓存。
 
 需要跨 IPC 长期保留并直接读写的共享窗口必须把 MemoryObject 的分配尺寸和持久映射
 尺寸向上取整到页边界；本次传输的逻辑 size 仍可以是任意字节数。servicekit
@@ -118,6 +115,9 @@ VMA 的 COW 标记。只读映射不参与（它们不会触发写 fault）。�
 页缓存不放松这层判定：SHARED 与否只决定页帧来源，不决定权限。映射的读写
 权限仍由页表表征。**对象页缓存一旦成为权威就不能再从用户映射"写回"**，
 因此 `write_back_memory_object` 对 `pages_shared` 直接返回成功。
+
+`NA_MEMORY_MAP_IMMUTABLE` 要求对象已 seal，且请求能直接共享对象帧。对象 seal、
+映像发布及 loader 使用方式见 [MemoryObject seal 改造计划](MEMORY_OBJECT_SEAL_PLAN.md)。
 
 ### 2.5 生命周期与引用计数
 

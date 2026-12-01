@@ -319,6 +319,13 @@ class page_table_t
     void load_bootstrap();
     static void reload();
 
+    /// Refresh the local TLB and wait for remote CPUs outside VM locks.
+    /// Include any pending permission changes in the same shootdown.
+    static void flush_tlb();
+
+    /// Complete a permission-change TLB shootdown deferred by a VM paging lock.
+    static void flush_pending_tlb();
+
     /// Set cache flags on the kernel's fixed physical linear mapping. Large
     /// pages are split as needed; the caller must flush caches and TLBs before
     /// switching to a page table with changed memory types.
@@ -358,6 +365,10 @@ class page_table_t
     /// page cache) must pass false: the frame outlives the mapping and would
     /// otherwise be freed twice.
     void unmap(void *virt_start, size_t pages, bool release_frames = true);
+
+    /// Change writable/NX leaf permissions without replacing or releasing frames.
+    /// Missing pages remain demand-paged and inherit the updated VMA permissions.
+    bool protect_range(void *virt_start, size_t pages, u64 flags);
 
     /// Remove mappings while retaining leaf frames and page-table pages until
     /// a remote TLB shootdown has completed. Call reclaim_unmapped() only

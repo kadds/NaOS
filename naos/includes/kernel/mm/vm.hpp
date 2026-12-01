@@ -45,6 +45,22 @@ enum flags : u64
 };
 } // namespace flags
 
+/// Translate VM access flags into x86 page-table flags. User mappings are
+/// non-executable unless the VMA explicitly requests execute permission.
+constexpr u64 to_paging_flags(u64 vm_flags) noexcept
+{
+    u64 paging_flags = 0;
+    if ((vm_flags & flags::writeable) != 0)
+        paging_flags |= arch::paging::flags::writable;
+    if ((vm_flags & flags::user_mode) != 0)
+        paging_flags |= arch::paging::flags::user_mode;
+    if ((vm_flags & flags::disable_cache) != 0)
+        paging_flags |= arch::paging::flags::cache_disable;
+    if ((vm_flags & flags::executeable) == 0)
+        paging_flags |= arch::paging::flags::no_execute;
+    return paging_flags;
+}
+
 void init();
 void listen_page_fault();
 
@@ -91,10 +107,29 @@ class vm_allocator
   public:
     using list_t = freelibcxx::skip_list<vm_t>;
 
+    /// Opaque, move-only capability for modifying one reserved VM span.
+    class span_reservation_t
+    {
+        friend class vm_allocator;
+        vm_allocator *owner_ = nullptr;
+        u64 id_ = 0;
+        u64 start_ = 0;
+        u64 end_ = 0;
+
+      public:
+        span_reservation_t() = default;
+        span_reservation_t(const span_reservation_t &) = delete;
+        span_reservation_t &operator=(const span_reservation_t &) = delete;
+        span_reservation_t(span_reservation_t &&other) noexcept;
+        span_reservation_t &operator=(span_reservation_t &&other) noexcept;
+        explicit operator bool() const { return owner_ != nullptr && id_ != 0; }
+    };
+
   private:
     list_t list;
     lock::rw_lock_t list_lock;
     u64 range_top, range_bottom;
+    u64 next_reservation_id = 1;
 
   public:
     vm_allocator(u64 top, u64 bottom);
@@ -115,6 +150,21 @@ class vm_allocator
 
     const vm_t *add_map(u64 start, u64 end, u64 flags, page_fault_method method, u64 user_data);
 
+    bool reserve_span(u64 start, u64 end, span_reservation_t &reservation);
+    /// Reserve a persistent span. A zero hint selects the first available
+    /// page-aligned span; a nonzero hint must be available exactly. The
+    /// globally unique token is scoped to this allocator's VMA entries.
+    bool reserve_span_persistent(u64 hint, u64 length, u64 &base_out, u64 &token_out);
+    /// Returns whether a live token owns the whole page-aligned interval.
+    bool reservation_contains(u64 token, u64 start, u64 end);
+    /// Claim exactly [start, end) within a live RAII reservation. Returns
+    /// success without exposing the inserted VMA node beyond the write lock.
+    bool claim_reserved(const span_reservation_t &reservation, u64 start, u64 end, u64 flags, page_fault_method method,
+                        u64 user_data);
+    bool finish_reservation(const span_reservation_t &reservation);
+    /// Internal token-authorized claim used by info_t's MemoryObject mapper.
+    bool claim_persistent(u64 token, u64 start, u64 end, u64 map_flags, page_fault_method method, u64 user_data);
+
     vm_t *get_vm_area(u64 p);
 
     list_t &get_list() { return list; }
@@ -122,6 +172,10 @@ class vm_allocator
     bool clone(info_t *info, vm_allocator &to, flag_t flag);
 
   private:
+    friend class info_t;
+    bool begin_persistent_release(u64 token);
+    void abort_persistent_release(u64 token);
+    bool finish_persistent_release(u64 token);
 };
 
 struct shared_info_t
@@ -157,9 +211,24 @@ class info_t
     // mmap virtual address
     const vm_t *map_memory_object(u64 start, khandle backing, naos::data_plane::memory_object *object,
                                   u64 object_offset, u64 data_offset, u64 data_length, u64 map_length,
-                                  flag_t page_ext_attr);
+                                  flag_t page_ext_attr, na_status_t *failure = nullptr);
+    bool map_memory_object_reserved(u64 start, khandle backing, naos::data_plane::memory_object *object,
+                                    u64 object_offset, u64 data_offset, u64 data_length, u64 map_length,
+                                    flag_t page_ext_attr, const vm_allocator::span_reservation_t &reservation);
+    bool map_memory_object_reserved(u64 token, u64 start, khandle backing, naos::data_plane::memory_object *object,
+                                    u64 object_offset, u64 data_offset, u64 data_length, u64 map_length,
+                                    flag_t page_ext_attr, na_status_t *failure = nullptr);
+    /// Unmap every segment owned by token and release its remaining gaps.
+    /// On a deferred-unmap failure the token remains closed to new maps and
+    /// may be retried; no address is made available prematurely.
+    bool release_span_persistent(u64 token);
 
     bool unmap(u64 addr, u64 size);
+    /// Change permissions on an entire, page-aligned VMA without replacing frames.
+    bool protect(u64 addr, u64 size, flag_t access_flags);
+    /// Same protection operation, atomically scoped to the persistent token
+    /// owning this exact MemoryObject mapping.
+    bool protect_reserved(u64 token, u64 addr, u64 size, flag_t access_flags);
     /// Release the physical pages in an anonymous VMA without removing the
     /// VMA.  The next access faults in a fresh zero page.
     bool decommit(u64 addr, u64 size);
@@ -194,6 +263,7 @@ class info_t
     bool expand_vm(u64 alignment_page, u64 access_address, vm_t *item);
     bool expand_bss(u64 alignment_page, u64 access_address, vm_t *item);
     bool expand_memory_object(u64 alignment_page, u64 access_address, vm_t *item);
+    bool protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags);
     void restore_fork_disallowed_mappings();
 
   private:
@@ -219,12 +289,17 @@ struct map_t
     u64 data_offset;
     u64 data_length;
     u64 mmap_length;
+    /// Persistent VM reservation that owns this mapping; zero for ordinary
+    /// mappings and mappings copied into a fork child.
+    u64 reservation_token = 0;
     bool shared;
     /// True when this mapping faults onto the object's own page frames instead
     /// of private COW pages.  Such mappings observe each other's writes
     /// directly, so they are never written back and never privatized on fork.
     bool pages_shared;
     bool physical_mapping_acquired = false;
+    /// Held until the last writable PTE and TLB entry for this VMA are gone.
+    bool writable_mapping_acquired = false;
     fault_history_t fault_history;
     info_t *vm_info;
     map_t(khandle backing, naos::data_plane::memory_object *object, u64 object_offset, u64 data_offset, u64 data_length,
@@ -241,6 +316,7 @@ struct map_t
         , fault_history()
         , vm_info(vmi) {};
     map_t(const map_t &rhs, info_t *vmi);
+    ~map_t();
 };
 
 struct vm_t

@@ -15,7 +15,10 @@
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/vm.hpp"
 #include "kernel/mm/zone.hpp"
+#include "kernel/smp.hpp"
 #include "kernel/ucontext.hpp"
+#include <atomic>
+#include <limits>
 #include <termios.h>
 #include <type_traits>
 KLOG_MODULE(arch);
@@ -90,6 +93,20 @@ void base_entry::set_phy_addr(void *ptr)
 inline int get_bits(u64 addr, u8 start_bit, u8 bit_count) { return (addr >> start_bit) & ((1 << (bit_count + 1)) - 1); }
 
 lock::spinlock_t share_spin;
+std::atomic_bool tlb_flush_pending{false};
+
+void flush_tlb_permission_changes(u64 old_flags, u64 new_flags)
+{
+    constexpr u64 permission_bits = flags::present | flags::writable | flags::user_mode | flags::no_execute;
+    if ((old_flags ^ new_flags) & permission_bits)
+    {
+        // The current CPU must observe the stricter permission before leaving
+        // the map operation; remote CPUs are shot down after the VM paging lock
+        // is released to avoid waiting on CPUs that cannot take IPIs yet.
+        page_table_t::reload();
+        tlb_flush_pending.store(true, std::memory_order_release);
+    }
+}
 
 template <typename PageTable, typename PageEntry>
     requires page_table<PageTable>
@@ -100,7 +117,10 @@ bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions)
         // Kernel virtual mappings are intentionally visible in every address
         // space.  COW-cloning a lower kernel table would make a later vmalloc
         // invisible to the currently running user process.
-        entry.set_flags(entry.flags() | flags);
+        const u64 old_flags = entry.flags();
+        const u64 new_flags = old_flags | flags;
+        entry.set_flags(new_flags);
+        flush_tlb_permission_changes(old_flags, new_flags);
         return false;
     }
     auto readonly_flags = flags & ~flags::writable;
@@ -112,60 +132,84 @@ bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions)
     auto &next = entry.next();
     if (memory::global_zones->get_page_reference(&next) == 1)
     {
+        const u64 old_flags = entry.flags();
         entry.set_flags(flags);
+        flush_tlb_permission_changes(old_flags, flags);
         return false;
     }
 
     // Most mappings are private to one address space. Avoid taking the
     // global sharing lock for that common case; it is only needed while
-    // cloning a page-table node that is actually shared.
-    uctx::RawSpinLockUninterruptibleContext icu(share_spin);
-    if (memory::global_zones->get_page_reference(&next) == 1)
-    {
-        entry.set_flags(flags);
-        return false;
-    }
-
-    using NextPageTable = std::remove_reference_t<decltype(entry.next())>;
-
-    int old_counter = page_table2page(next)->page_table_counter();
-    const int observed_counter = counter(next);
-    if (old_counter != observed_counter)
-    {
-        // Kernel page-table entries are shared with every user address space.
-        // A stale cached child count must not turn a harmless first mapping
-        // into a kernel panic (and, worse, make the copy loop omit entries).
-        // Reconcile from the authoritative present-bit scan before cloning.
-        KLOG_WARN("reconciling page-table counter {} -> {}", old_counter, observed_counter);
-        old_counter = observed_counter;
-        page_table2page(next)->set_page_table_counter(static_cast<u16>(observed_counter));
-    }
-
-    auto p = new_page_table<NextPageTable>();
-
-    // copy next level page entry
-    int new_counter = 0;
-    for (int i = 0; i < 512 && new_counter < old_counter; i++)
-    {
-        if (next[i].is_present())
+    // cloning a page-table node that is actually shared. Keep TLB shootdown
+    // outside the lock so remote CPUs can always service their IPI handlers.
+    bool tlb_change = false;
+    const bool cloned = [&]() {
+        uctx::RawSpinLockUninterruptibleContext icu(share_spin);
+        if (memory::global_zones->get_page_reference(&next) == 1)
         {
-            memory::page *page = memory::global_zones->get_page(next[i].get_addr());
-            page->add_ref_count();
-
-            next[i].set_flags(readonly_flags);
-            (*p)[i] = next[i];
-            new_counter++;
+            const u64 old_flags = entry.flags();
+            entry.set_flags(flags);
+            tlb_change =
+                ((old_flags ^ flags) & (flags::present | flags::writable | flags::user_mode | flags::no_execute)) != 0;
+            return false;
         }
+
+        using NextPageTable = std::remove_reference_t<decltype(entry.next())>;
+
+        int old_counter = page_table2page(next)->page_table_counter();
+        const int observed_counter = counter(next);
+        if (old_counter != observed_counter)
+        {
+            // Kernel page-table entries are shared with every user address space.
+            // A stale cached child count must not turn a harmless first mapping
+            // into a kernel panic (and, worse, make the copy loop omit entries).
+            // Reconcile from the authoritative present-bit scan before cloning.
+            KLOG_WARN("reconciling page-table counter {} -> {}", old_counter, observed_counter);
+            old_counter = observed_counter;
+            page_table2page(next)->set_page_table_counter(static_cast<u16>(observed_counter));
+        }
+
+        auto p = new_page_table<NextPageTable>();
+
+        // Copy the next-level page entries. Preserve each child's execute and
+        // user permissions while making writable mappings fault through COW.
+        int new_counter = 0;
+        for (int i = 0; i < 512 && new_counter < old_counter; i++)
+        {
+            if (next[i].is_present())
+            {
+                using ChildEntry = std::remove_cvref_t<decltype(next[i])>;
+                if constexpr (std::is_same_v<ChildEntry, pdpt_entry> || std::is_same_v<ChildEntry, pd_entry>)
+                {
+                    // Large-page COW needs range-aware reference accounting and
+                    // splitting. Reject rather than pretending the base frame
+                    // represents the entire mapping.
+                    if (next[i].is_big_page())
+                        KLOG_PANIC("Large-page COW clone is unsupported");
+                }
+                memory::page *page = memory::global_zones->get_page(next[i].get_addr());
+                page->add_ref_count();
+                next[i].set_flags(next[i].flags() & ~flags::writable);
+                (*p)[i] = next[i];
+                new_counter++;
+            }
+        }
+        kassert(new_counter == old_counter, "{} != {}", new_counter, old_counter);
+
+        delete_page_table(&next);
+        page_table2page(*p)->set_page_table_counter(new_counter);
+        entry.set_next(p);
+        entry.set_flags(flags);
+        tlb_change = true;
+        return true;
+    }();
+
+    if (tlb_change)
+    {
+        page_table_t::reload();
+        tlb_flush_pending.store(true, std::memory_order_release);
     }
-    kassert(new_counter == old_counter, "{} != {}", new_counter, old_counter);
-
-    delete_page_table(&next);
-
-    page_table2page(*p)->set_page_table_counter(new_counter);
-    entry.set_next(p);
-    entry.set_flags(flags);
-
-    return true;
+    return cloned;
 }
 
 template <typename PageTable>
@@ -402,6 +446,21 @@ void page_table_t::reload()
                          : "+g"(c)
                          :
                          : "memory");
+}
+
+void page_table_t::flush_tlb()
+{
+    // Take pending changes before the reload and broadcast. A later update
+    // may set the flag again and must remain pending for its own caller.
+    tlb_flush_pending.exchange(false, std::memory_order_acq_rel);
+    reload();
+    ::SMP::flush_all_tlb();
+}
+
+void page_table_t::flush_pending_tlb()
+{
+    if (tlb_flush_pending.exchange(false, std::memory_order_acq_rel))
+        ::SMP::flush_all_tlb();
 }
 
 bool page_table_t::set_linear_cache_flags(phy_addr_t physical_base, size_t pages, u64 cache_flags)
@@ -906,21 +965,47 @@ template <typename PageTable>
     requires page_table<PageTable>
 bool ensure_single(PageTable &base, int index, u64 flags, u64 actions)
 {
+    // NX is a leaf permission. Setting it on an intermediate entry also
+    // disables executable siblings that share the same page-table subtree.
+    flags &= ~flags::no_execute;
     auto &entry = base[index];
+    using Entry = std::remove_cvref_t<decltype(entry)>;
     using NextPageTable = std::remove_reference_t<decltype(entry.next())>;
+
+    if constexpr (std::is_same_v<Entry, pdpt_entry> || std::is_same_v<Entry, pd_entry>)
+    {
+        // A large-page entry is a leaf, not a page-table pointer. This path
+        // requires a lower-level table, so reject overlap rather than treating
+        // the mapped physical page as a page-table allocation.
+        if (entry.is_present() && entry.is_big_page())
+            error_map();
+    }
 
     if (entry.is_present())
     {
+        // Normalize an ancestor created by an earlier non-executable mapping.
+        // Leaf entries retain the actual execute policy. Shared page-table
+        // branches can be active on another CPU, so flush after changing NX.
+        if (entry.flags() & flags::no_execute)
+        {
+            const u64 old_flags = entry.flags();
+            const u64 new_flags = old_flags & ~flags::no_execute;
+            entry.set_flags(new_flags);
+            flush_tlb_permission_changes(old_flags, new_flags);
+        }
         if (actions & action_flags::shared_kernel)
         {
-            entry.set_flags(entry.flags() | flags);
+            const u64 old_flags = entry.flags();
+            const u64 new_flags = old_flags | flags;
+            entry.set_flags(new_flags);
+            flush_tlb_permission_changes(old_flags, new_flags);
             return false;
         }
         if ((entry.flags() | flags) != entry.flags() && actions & (action_flags::cow | action_flags::override))
         {
             flags |= entry.flags();
         }
-        flags &= ~(flags::accessed | flags::dirty);
+        flags &= ~(flags::accessed | flags::dirty | flags::no_execute);
 
         return share_page_entry(base, entry, flags, actions);
     }
@@ -960,6 +1045,55 @@ void page_table_t::ensure(int pml4e_index, u64 flags, u64 actions)
     if (pml4e_index >= 256)
         actions |= action_flags::shared_kernel;
     ensure_single(*base_, pml4e_index, flags, actions);
+}
+
+bool page_table_t::protect_range(void *virt_start, size_t pages, u64 permissions)
+{
+    const u64 start = reinterpret_cast<u64>(virt_start);
+    if ((start & (frame_size::size_4kb - 1)) != 0 || pages == 0 ||
+        pages > (std::numeric_limits<u64>::max() - start) / frame_size::size_4kb)
+        return false;
+
+    for (size_t page = 0; page < pages; ++page)
+    {
+        const u64 address = start + page * frame_size::size_4kb;
+        auto index = from_virt_addr(address);
+        auto [pml4e_index, pdpe_index, pde_index, pte_index] = index.unpack();
+        auto &pml4e = (*base_)[pml4e_index];
+        if (!pml4e.is_present())
+            continue;
+        auto &pdpe = pml4e[pdpe_index];
+        if (!pdpe.is_present())
+            continue;
+        if (pdpe.is_big_page())
+            return false;
+        auto &pde = pdpe[pde_index];
+        if (!pde.is_present())
+            continue;
+        if (pde.is_big_page())
+            return false;
+        auto &pte = pde[pte_index];
+        if (!pte.is_present())
+            continue;
+
+        // Upper-level entries must not suppress permissions granted at the
+        // leaf. Restrict access at the PTE, where different VMAs can share a
+        // page-table branch.
+        const auto loosen_parent = [](base_entry &entry) {
+            entry.set_flags((entry.flags() | flags::writable) & ~flags::no_execute);
+        };
+        loosen_parent(pml4e);
+        loosen_parent(pdpe);
+        loosen_parent(pde);
+
+        u64 leaf_flags = pte.flags() & ~(flags::writable | flags::no_execute);
+        if ((permissions & flags::writable) != 0)
+            leaf_flags |= flags::writable;
+        if ((permissions & flags::no_execute) != 0)
+            leaf_flags |= flags::no_execute;
+        pte.set_flags(leaf_flags);
+    }
+    return true;
 }
 
 bool page_table_t::has_flags(void *virt_start, u64 flags)
@@ -1120,10 +1254,11 @@ void page_table_t::clone_readonly_to(void *virt_start, size_t pages, page_table_
         auto addr = src.get_addr();
 
         memory::global_zones->page_add_reference(addr);
-        auto flags = src.flags();
-        flags &= ~flags::writable;
+        const u64 old_flags = src.flags();
+        auto flags = old_flags & ~flags::writable;
 
         src.set_flags(flags);
+        flush_tlb_permission_changes(old_flags, flags);
 
         dst = src;
         to_page->add_page_table_counter();

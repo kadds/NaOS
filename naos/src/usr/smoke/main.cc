@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <naos/generated/system/MemoryObject_client.hpp>
 #include <naos/generated/system/TerminalManager.hpp>
 #include <naos/generated/system/TerminalManager_client.hpp>
 #include <naos/generated/system/TerminalMaster.hpp>
@@ -174,6 +175,24 @@ int wait_invocation(na_handle_t invocation)
 {
     const auto status = nao::event_loop::wait_invocation(invocation);
     return status == NA_STATUS_OK ? 0 : static_cast<int>(status);
+}
+
+int64_t seal_memory_object(na_handle_t object)
+{
+    namespace memory_object = naos::system::MemoryObject;
+    auto transport = make_native_transport();
+    memory_object::MemoryObjectClient client(transport.async(), object);
+    na_handle_t invocation = NA_HANDLE_INVALID;
+    const auto submitted = client.submit_seal({}, nullptr, 0, &invocation, nullptr, 0);
+    if (submitted != NA_STATUS_OK)
+        return -EIO;
+    nao::handle pending(invocation);
+    if (wait_invocation(invocation) != 0)
+        return -EIO;
+    memory_object::seal_response response{};
+    na_result_frame_t result{};
+    const auto status = client.take_seal(invocation, response, nullptr, 0, nullptr, 0, result);
+    return status == NA_STATUS_OK && result.execution_outcome == NA_EXECUTION_NONE ? result.protocol_error : -EIO;
 }
 
 int wait_readable(na_handle_t handle, const struct timespec *deadline)
@@ -1222,13 +1241,51 @@ int mobj_share_smoke()
         smoke_log("mobj-share: read-only create failed\n");
     }
 
+    bool seal_ok = false;
+    const bool missing_seal_denied = seal_memory_object(object) == -EACCES;
+    na_handle_t sealable = NA_HANDLE_INVALID;
+    na_handle_t alias = NA_HANDLE_INVALID;
+    if (_na_memory_create(kPageBytes, NA_MEMORY_FLAG_SEALABLE, &sealable) == NA_STATUS_OK &&
+        _na_handle_duplicate(sealable, 0, &alias) == NA_STATUS_OK)
+    {
+        nao::memory_object source{nao::handle(sealable)};
+        sealable = NA_HANDLE_INVALID;
+        const auto bounded = source.subspan(0, kPageBytes - 1);
+        const bool bounded_denied = bounded.valid() && seal_memory_object(bounded.get()) == -EACCES;
+        const uint32_t immutable_flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_SHARED | NA_MEMORY_MAP_IMMUTABLE;
+        uint64_t address = 0;
+        const bool initially_denied = !map_region(alias, 0, kPageBytes, immutable_flags, address);
+        if (!initially_denied)
+            (void)unmap_region(address, kPageBytes);
+        if (map_region(alias, 0, kPageBytes, kSharedRw, address))
+        {
+            write_byte(address, 0, 0x42);
+            const bool writer_blocks_seal = seal_memory_object(source.get()) == -EBUSY;
+            const bool unmapped = unmap_region(address, kPageBytes);
+            const bool sealed = seal_memory_object(source.get()) == 0 && seal_memory_object(alias) == 0;
+            const bool write_denied = !map_region(alias, 0, kPageBytes, kSharedRw, address);
+            if (!write_denied)
+                (void)unmap_region(address, kPageBytes);
+            const bool mapped = map_region(alias, 0, kPageBytes, immutable_flags, address);
+            seal_ok = missing_seal_denied && bounded_denied && initially_denied && writer_blocks_seal && unmapped &&
+                      sealed && write_denied && mapped && read_byte(address, 0) == 0x42;
+            if (mapped)
+                (void)unmap_region(address, kPageBytes);
+        }
+    }
+    if (alias != NA_HANDLE_INVALID)
+        (void)_na_handle_close(alias);
+    if (sealable != NA_HANDLE_INVALID)
+        (void)_na_handle_close(sealable);
+    smoke_printf("mobj-share: seal %s\n", seal_ok ? "PASS" : "FAIL");
+
     (void)unmap_region(first, kPageBytes);
     (void)unmap_region(second, kPageBytes);
     if (page_two_mapped)
         (void)unmap_region(page_two, kPageBytes);
     (void)_na_handle_close(object);
 
-    const bool ok = aliased && view_ok && steady && page_two_ok && private_ok && fork_ok && read_only_ok;
+    const bool ok = aliased && view_ok && steady && page_two_ok && private_ok && fork_ok && read_only_ok && seal_ok;
     // One line, emitted last, so the console ring keeps the whole verdict.
     smoke_printf("mobj-share: %s alias=%d view=%d steady=%d page2=%d private=%d fork=%d readonly=%d\n",
                  ok ? "PASS" : "FAIL", aliased ? 1 : 0, view_ok ? 1 : 0, steady ? 1 : 0, page_two_ok ? 1 : 0,

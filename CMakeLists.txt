@@ -4,6 +4,20 @@ project (Naos C CXX ASM)
 ENABLE_LANGUAGE( ASM)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+set(NAOS_PACKAGE_SMOKE "AUTO" CACHE STRING "Package guest smoke binaries: AUTO (Debug only), ON, or OFF")
+set_property(CACHE NAOS_PACKAGE_SMOKE PROPERTY STRINGS AUTO ON OFF)
+if(NAOS_PACKAGE_SMOKE STREQUAL "AUTO")
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        set(NAOS_PACKAGE_SMOKE_ENABLED ON)
+    else()
+        set(NAOS_PACKAGE_SMOKE_ENABLED OFF)
+    endif()
+elseif(NAOS_PACKAGE_SMOKE STREQUAL "ON" OR NAOS_PACKAGE_SMOKE STREQUAL "OFF")
+    set(NAOS_PACKAGE_SMOKE_ENABLED ${NAOS_PACKAGE_SMOKE})
+else()
+    message(FATAL_ERROR "NAOS_PACKAGE_SMOKE must be AUTO, ON, or OFF")
+endif()
+
 # Keep the standard QEMU EDU route suite available in developer builds. Release
 # images stay production-like unless the smoke is explicitly requested.
 set(NAOS_PCIED_MSI_ROUTE_SMOKE_DEFAULT OFF)
@@ -107,7 +121,9 @@ set(LINKER_X86 "-Wl,-n -Wl,-melf_i386 -Wl,--no-relax -Wl,--build-id=none")
 set(ASM_X86 "-Wa,--32")
 set(CXX_X86 "-m32")
 
-set(LINKER_X64 "-Wl,-n -Wl,-melf_x86_64 -Wl,--no-relax -Wl,--build-id=none")
+# Nmagic (-n) forces an RWX LOAD segment with the shared GNU linker script.
+# Keep user ELF segments page-aligned and compatible with the kernel's W^X admission.
+set(LINKER_X64 "-Wl,-melf_x86_64 -Wl,--no-relax -Wl,--build-id=none -Wl,-z,max-page-size=0x1000")
 
 set(CXX_X64 "-mcmodel=large -m64")
 set(KERNEL_CXX_X64 "-mcmodel=kernel -m64")

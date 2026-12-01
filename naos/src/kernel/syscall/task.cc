@@ -514,6 +514,8 @@ int fork() { return task::fork(); }
 
 int clone(void *entry, void *arg, void *tcb)
 {
+    if (task::current_process()->loader_generation.load(std::memory_order_acquire) != 0)
+        return EPERM;
     if (!is_user_space_pointer(entry) || !is_user_space_pointer_or_null(arg))
         return EPARAM;
     const auto tcb_validation = validate_tcb_address(tcb);
@@ -545,15 +547,11 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
     if (values.flags != 0 || values.reserved0 != 0 || values.reserved1 != 0 || values.executable == NA_HANDLE_INVALID)
         return NA_STATUS_INVALID_ARGUMENT;
 
-    const auto path = reinterpret_cast<const char *>(values.path);
-    const auto argv = reinterpret_cast<char *const *>(values.argv);
-    const auto envp = reinterpret_cast<char *const *>(values.envp);
-    if (!is_user_space_pointer(path) || !is_user_space_pointer_or_null(argv) || !is_user_space_pointer(envp))
-        return NA_STATUS_FAULT;
-
     auto *process = task::current_process();
     if (process == nullptr)
         return NA_STATUS_INVALID_HANDLE;
+    if (process->loader_generation.load(std::memory_order_acquire) != 0)
+        return NA_STATUS_ACCESS_DENIED;
     const bool has_exec_namespace = values.root_directory != NA_HANDLE_INVALID ||
                                     values.current_directory != NA_HANDLE_INVALID ||
                                     values.service_directory != NA_HANDLE_INVALID;
@@ -614,6 +612,11 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
             pager = pager_entry.object;
         }
 
+        task::process_args_ptr arguments;
+        const auto args_status = task::capture_process_args(values.path, values.argv, values.envp, arguments);
+        if (args_status != NA_STATUS_OK)
+            return args_status;
+
         handle_t<naos::data_plane::memory_object> object(entry.object.get_control());
         khandle backing = entry.object;
         // Successful exec never unwinds this syscall frame, so the copied
@@ -622,8 +625,8 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
         // needed by ELF loading and the VMA mappings.
         entry.object.reset();
         arm_exec_bootstrap();
-        const auto result = task::execve(std::move(object), std::move(backing), values.executable, path,
-                                         before_user_thread, argv, envp, std::move(pager), values.pager);
+        const auto result = task::execve(std::move(object), std::move(backing), values.executable, before_user_thread,
+                                         std::move(arguments), std::move(pager), values.pager);
         clear_exec_bootstrap_on_failure();
         return native_status_from_errno(result);
     }
@@ -640,22 +643,20 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     if (copy_status != NA_STATUS_OK)
         return copy_status;
     if (values.struct_size != sizeof(values) ||
-        (values.flags & ~(NA_PROCESS_SPAWN_DEFERRED_START | NA_PROCESS_SPAWN_KLOG_STDIO)) != 0 ||
+        (values.flags &
+         ~(NA_PROCESS_SPAWN_DEFERRED_START | NA_PROCESS_SPAWN_KLOG_STDIO | NA_PROCESS_SPAWN_LOADER_FIRST)) != 0 ||
         values.reserved0 != 0 || values.reserved1 != 0 || values.executable == NA_HANDLE_INVALID ||
         values.bootstrap_endpoint == NA_HANDLE_INVALID || values.process == 0)
         return NA_STATUS_INVALID_ARGUMENT;
 
-    const auto path = reinterpret_cast<const char *>(values.path);
-    const auto argv = reinterpret_cast<char *const *>(values.argv);
-    const auto envp = reinterpret_cast<char *const *>(values.envp);
-    if (!is_user_space_pointer(path) || !is_user_space_pointer_or_null(argv) || !is_user_space_pointer_or_null(envp) ||
-        !is_user_space_range(reinterpret_cast<void *>(values.process), sizeof(na_handle_t)) ||
+    if (!is_user_space_range(reinterpret_cast<void *>(values.process), sizeof(na_handle_t)) ||
         (values.pid != 0 && !is_user_space_range(reinterpret_cast<void *>(values.pid), sizeof(process_id))))
         return NA_STATUS_FAULT;
     if (values.pid != 0 &&
         naos::usercopy::ranges_overlap(values.process, sizeof(na_handle_t), values.pid, sizeof(process_id)))
         return NA_STATUS_INVALID_ARGUMENT;
 
+    const bool loader_first = (values.flags & NA_PROCESS_SPAWN_LOADER_FIRST) != 0;
     auto *parent = task::current_process();
     capability::entry executable_entry;
     capability::entry endpoint_entry;
@@ -693,6 +694,11 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     if (endpoint_entry.meta.binding != NA_BINDING_RAW_CHANNEL_END)
         return NA_STATUS_WRONG_BINDING;
 
+    task::process_args_ptr arguments;
+    const auto args_status = task::capture_process_args(values.path, values.argv, values.envp, arguments);
+    if (args_status != NA_STATUS_OK)
+        return args_status;
+
     na_resource_disposition_t dispositions[2]{};
     dispositions[0].handle = values.executable;
     dispositions[0].operation = NA_RESOURCE_MOVE;
@@ -707,20 +713,37 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
         return restore_status == NA_STATUS_OK ? failure : restore_status;
     };
 
-    const auto child_flags = task::create_process_flags::deferred_start | task::create_process_flags::no_shared_root |
-                             task::create_process_flags::no_shared_work_dir |
-                             task::create_process_flags::no_shared_files | task::create_process_flags::no_shared_stdin |
-                             task::create_process_flags::no_shared_stdout |
-                             task::create_process_flags::no_shared_stderror;
+    auto &target = records[0].resource;
+    if (loader_first)
+    {
+        const auto &meta = target.meta();
+        const auto *image = target.object()->get<naos::data_plane::memory_object>();
+        if (image == nullptr || meta.view_length == 0 || meta.view_offset > image->size() ||
+            meta.view_length > image->size() - meta.view_offset)
+            return restore(NA_STATUS_INVALID_ARGUMENT);
+        if ((meta.meta_rights & NA_RIGHT_INSPECT) == 0 || !image->immutable())
+            return restore(NA_STATUS_ACCESS_DENIED);
+        if ((meta.view_offset & (memory::page_size - 1)) != 0 ||
+            ((meta.view_length & (memory::page_size - 1)) != 0 &&
+             meta.view_length != image->size() - meta.view_offset) ||
+            pager)
+            return restore(NA_STATUS_INVALID_ARGUMENT);
+    }
+
+    auto child_flags = task::create_process_flags::deferred_start | task::create_process_flags::no_shared_root |
+                       task::create_process_flags::no_shared_work_dir | task::create_process_flags::no_shared_files |
+                       task::create_process_flags::no_shared_stdin | task::create_process_flags::no_shared_stdout |
+                       task::create_process_flags::no_shared_stderror;
+    if (loader_first)
+        child_flags |= task::create_process_flags::loader_first;
 
     task::process_t *child = nullptr;
     if (memory_object_executable)
     {
         handle_t<naos::data_plane::memory_object> object(records[0].resource.object().get_control());
         khandle backing = records[0].resource.object();
-        child = task::create_process(std::move(object), std::move(backing), path, before_user_thread,
-                                     reinterpret_cast<const char *const *>(argv),
-                                     reinterpret_cast<const char *const *>(envp), child_flags, std::move(pager));
+        child = task::create_process(std::move(object), std::move(backing), before_user_thread, std::move(arguments),
+                                     child_flags, std::move(pager));
     }
 
     if (child == nullptr)
@@ -730,48 +753,68 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     child->console_err_handle = NA_HANDLE_INVALID;
     child->klog_stdio = (values.flags & NA_PROCESS_SPAWN_KLOG_STDIO) != 0;
 
-    auto process_object = handle_t<task::process_object>::make(child);
-    const auto process_handle =
-        parent->resource.install_native(std::move(process_object), process_capability_metadata());
-    if (process_handle == NA_HANDLE_INVALID)
+    if (loader_first)
+    {
+        auto metadata = target.meta();
+        metadata.meta_rights &= NA_RIGHT_INSPECT;
+        metadata.protocol_rights &= NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_INFO;
+        child->pending_loader_target = child->resource.install_native(target.object(), metadata);
+        if (child->pending_loader_target == NA_HANDLE_INVALID)
+        {
+            task::abort_unstarted_process(child);
+            return restore(NA_STATUS_RESOURCE_EXHAUSTED);
+        }
+    }
+    // Keep the original transit reference until the whole spawn commits.
+    // This lets a failed output copy restore the caller's channel handle.
+    auto &bootstrap = records[1].resource;
+    child->bootstrap_channel_handle = child->resource.install_native(bootstrap.object(), bootstrap.meta());
+    if (child->bootstrap_channel_handle == NA_HANDLE_INVALID)
     {
         task::abort_unstarted_process(child);
         return restore(NA_STATUS_RESOURCE_EXHAUSTED);
     }
 
+    auto process_object = handle_t<task::process_object>::make(child);
+    if (!process_object)
+    {
+        task::abort_unstarted_process(child);
+        return restore(NA_STATUS_RESOURCE_EXHAUSTED);
+    }
+
+    freelibcxx::vector<na_handle_t> outputs(memory::KernelCommonAllocatorV);
+    status = parent->resource.reserve_native(outputs, 1);
+    if (status != NA_STATUS_OK)
+        return restore(status);
+    const auto process_handle = outputs[0];
     status = naos::usercopy::copy_to(values.process, &process_handle, sizeof(process_handle));
     if (status == NA_STATUS_OK && values.pid != 0)
     {
         const auto pid = child->pid;
         status = naos::usercopy::copy_to(values.pid, &pid, sizeof(pid));
     }
-    if (status != NA_STATUS_OK)
-    {
-        parent->resource.close_native(process_handle);
-        task::abort_unstarted_process(child);
-        return restore(status);
-    }
-
-    freelibcxx::vector<na_handle_t> child_handles(memory::KernelCommonAllocatorV);
-    status = child->resource.reserve_native(child_handles, 1);
     if (status == NA_STATUS_OK)
-        status = child->resource.activate_native(child_handles[0], std::move(records[1].resource));
+        status = parent->resource.activate_native(
+            process_handle,
+            capability::transferred_resource(khandle(process_object.get_control()), process_capability_metadata()));
     if (status != NA_STATUS_OK)
     {
-        child->resource.rollback_native(child_handles);
-        parent->resource.close_native(process_handle);
-        task::abort_unstarted_process(child);
+        parent->resource.rollback_native(outputs);
         return restore(status);
     }
 
-    child->bootstrap_channel_handle = child_handles[0];
-    auto dropped_executable = records[0].resource.take_object();
-    dropped_executable.reset();
     parent->resource.commit_native_batch(records);
     if ((values.flags & NA_PROCESS_SPAWN_DEFERRED_START) == 0 && !task::start_process(child) &&
         child->start_state.load(std::memory_order_acquire) != task::process_start_state::started)
         return NA_STATUS_OBJECT_REVOKED;
     return NA_STATUS_OK;
+}
+
+na_status_t image_enter(const na_image_enter_frame_t *frame)
+{
+    na_image_enter_frame_t values{};
+    const auto status = naos::usercopy::copy_versioned(values, frame);
+    return status == NA_STATUS_OK ? task::image_enter(values) : status;
 }
 int yield()
 {
@@ -803,6 +846,7 @@ SYSCALL(NA_SYSCALL_YIELD, yield)
 SYSCALL(NA_SYSCALL_PROCESS_EXEC, process_exec)
 SYSCALL(NA_SYSCALL_PROCESS_HANDLE_OPEN, process_handle_open)
 SYSCALL(NA_SYSCALL_PROCESS_SPAWN, process_spawn)
+SYSCALL(NA_SYSCALL_IMAGE_ENTER, image_enter)
 SYSCALL(NA_SYSCALL_PIPE_CREATE, pipe_create)
 
 END_SYSCALL

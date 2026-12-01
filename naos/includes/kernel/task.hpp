@@ -14,6 +14,7 @@
 #include "signal.hpp"
 #include "types.hpp"
 #include "wait.hpp"
+#include <memory>
 #include <utility>
 namespace naos::data_plane
 {
@@ -55,6 +56,7 @@ extern const group_id max_group_id;
 extern const session_id max_session_id;
 
 struct thread_t;
+struct process_args_t;
 struct session_t;
 struct process_group_t;
 
@@ -154,6 +156,9 @@ struct process_t
     na_handle_t exec_service_directory = NA_HANDLE_INVALID;
     std::atomic_bool exec_bootstrap_pending{false};
     std::atomic_bool bootstrap_consumed{false};
+    /// The nonzero generation authorizes one image_enter by the main thread.
+    std::atomic_uint64_t loader_generation{0};
+    na_handle_t pending_loader_target = NA_HANDLE_INVALID;
     std::atomic<process_start_state> start_state{process_start_state::unstarted};
     void *thread_id_gen;
     wait_queue_t wait_queue;
@@ -354,6 +359,7 @@ struct thread_t
     /// Timer used by a blocking wait with a deadline.
     u64 wait_timeout_watcher = 0;
     void *tcb = 0;
+    process_args_t *pending_start_arguments = nullptr;
 
     // A fault-safe usercopy temporarily arms the page-fault dispatcher with
     // a recovery continuation.  These fields are per-thread because a
@@ -414,6 +420,7 @@ enum create_process_flags : flag_t
     binary_file = 1UL << 1,
     real_time_rr = 1UL << 2,
     deferred_start = 1UL << 3,
+    loader_first = 1UL << 4,
 
     no_shared_root = 1UL << 20,
     no_shared_work_dir = 1UL << 21,
@@ -438,39 +445,46 @@ struct args_array_item_t
 
 struct process_args_t
 {
-    byte *data_ptr;
-    u64 size;
-    u32 execfn_offset;
     void *program_header;
     u64 program_header_entry_size;
     u64 program_header_count;
     u64 base_address;
     u64 hwcap;
+    freelibcxx::vector<byte> data;
     freelibcxx::vector<args_array_item_t> argv;
     freelibcxx::vector<args_array_item_t> env;
-    process_args_t(freelibcxx::Allocator *allocator)
-        : data_ptr(nullptr)
-        , size(0)
-        , execfn_offset(0)
-        , program_header(nullptr)
+    process_args_t(freelibcxx::Allocator *allocator, freelibcxx::Allocator *data_allocator)
+        : program_header(nullptr)
         , program_header_entry_size(0)
         , program_header_count(0)
         , base_address(0)
         , hwcap(0)
+        , data(data_allocator)
         , argv(allocator)
         , env(allocator)
     {
     }
+
+    const char *path() const { return reinterpret_cast<const char *>(data.data()); }
 };
+
+struct process_args_deleter
+{
+    void operator()(process_args_t *args) const;
+};
+using process_args_ptr = std::unique_ptr<process_args_t, process_args_deleter>;
 
 thread_t *create_thread(process_t *process, thread_start_func start_func, void *userland_entry, void *arg, flag_t flags,
                         void *tcb = nullptr);
 
-process_args_t *copy_args(const char *path, const char *argv[], const char *env[]);
+na_status_t capture_process_args(u64 path, u64 argv, u64 envp, process_args_ptr &result);
+process_args_ptr make_boot_process_args(const char *path);
+bool install_boot_loader(byte *image, u64 size);
+na_status_t image_enter(const na_image_enter_frame_t &frame);
 
-process_t *create_process(handle_t<naos::data_plane::memory_object> object, khandle backing, const char *path,
-                          thread_start_func start_func, const char *const args[], const char *const envp[],
-                          flag_t flags, khandle pager = {});
+process_t *create_process(handle_t<naos::data_plane::memory_object> object, khandle backing,
+                          thread_start_func start_func, process_args_ptr process_args, flag_t flags,
+                          khandle pager = {});
 
 /// Publish a process created with create_process_flags::deferred_start.
 bool start_process(process_t *process);
@@ -483,7 +497,7 @@ process_t *create_kernel_process(thread_start_func start_func, void *arg, flag_t
 int fork();
 
 int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na_handle_t executable_handle,
-           const char *path, thread_start_func start_func, char *const argv[], char *const envp[], khandle pager = {},
+           thread_start_func start_func, process_args_ptr process_args, khandle pager = {},
            na_handle_t pager_handle = NA_HANDLE_INVALID);
 
 NoReturn void do_exit(i64 value);

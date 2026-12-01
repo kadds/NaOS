@@ -28,21 +28,27 @@ na_status_t copy_bytes(void *destination, const void *source, u64 size, u64 user
     u64 remaining = size;
     auto *dst = static_cast<byte *>(destination);
     auto *src = static_cast<const byte *>(source);
+    u32 faulted;
 
-    // `rep movsb` is deliberately in this function rather than delegated to
-    // libc memcpy: its faulting instruction has this function's stack frame,
-    // so the exception path can safely continue at copy_fault without having
-    // to unwind an implementation-dependent memcpy frame.
-    thread->usercopy_resume = reinterpret_cast<u64>(&&copy_fault);
+    // Keep the fault continuation inside the assembly. The compiler cannot
+    // see the interrupt handler's control-flow edge to a C++ label.
+    thread->usercopy_resume = 0;
     thread->usercopy_instruction = 0;
     thread->usercopy_user_begin = user_address;
     thread->usercopy_user_end = user_address + size;
     thread->usercopy_active = true;
-    asm volatile("cld\n\t"
+    asm volatile("xorl %k[faulted], %k[faulted]\n\t"
+                 "cld\n\t"
+                 "leaq 2f(%%rip), %%r8\n\t"
+                 "movq %%r8, %[resume]\n\t"
                  "leaq 1f(%%rip), %%r8\n\t"
-                 "movq %%r8, %3\n\t"
-                 "1: rep movsb"
-                 : "+D"(dst), "+S"(src), "+c"(remaining), "=m"(thread->usercopy_instruction)
+                 "movq %%r8, %[instruction]\n\t"
+                 "1: rep movsb\n\t"
+                 "jmp 3f\n\t"
+                 "2: movl $1, %k[faulted]\n\t"
+                 "3:"
+                 : "+D"(dst), "+S"(src), "+c"(remaining), [faulted] "=&r"(faulted),
+                   [resume] "=m"(thread->usercopy_resume), [instruction] "=m"(thread->usercopy_instruction)
                  :
                  : "cc", "r8", "memory");
     thread->usercopy_active = false;
@@ -50,15 +56,7 @@ na_status_t copy_bytes(void *destination, const void *source, u64 size, u64 user
     thread->usercopy_instruction = 0;
     thread->usercopy_user_begin = 0;
     thread->usercopy_user_end = 0;
-    return NA_STATUS_OK;
-
-copy_fault:
-    thread->usercopy_active = false;
-    thread->usercopy_resume = 0;
-    thread->usercopy_instruction = 0;
-    thread->usercopy_user_begin = 0;
-    thread->usercopy_user_end = 0;
-    return NA_STATUS_FAULT;
+    return faulted ? NA_STATUS_FAULT : NA_STATUS_OK;
 }
 } // namespace
 

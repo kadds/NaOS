@@ -70,8 +70,7 @@ na_status_t _na_channel_send(na_handle_t endpoint, const na_channel_send_frame_t
 na_status_t _na_channel_receive(na_handle_t endpoint, na_channel_receive_frame_t *frame);
 na_status_t _na_channel_discard(na_handle_t endpoint);
 na_status_t _na_epoll_create(na_handle_t *result);
-na_status_t _na_epoll_ctl(na_handle_t epoll, uint32_t operation, na_handle_t target,
-                          const na_epoll_event_t *event);
+na_status_t _na_epoll_ctl(na_handle_t epoll, uint32_t operation, na_handle_t target, const na_epoll_event_t *event);
 na_status_t _na_epoll_wait(na_handle_t epoll, na_epoll_event_t *events, uint64_t capacity, uint64_t *actual,
                            const struct timespec *deadline);
 na_status_t _na_handle_duplicate(na_handle_t source, na_meta_rights_t rights, na_handle_t *result);
@@ -89,9 +88,13 @@ na_status_t _na_responder_fail(na_handle_t responder, const na_fail_frame_t *fra
 na_status_t _na_bootstrap(na_bootstrap_frame_t *frame);
 na_status_t _na_memory_map(na_memory_map_frame_t *frame);
 na_status_t _na_memory_unmap(na_memory_unmap_frame_t *frame);
+na_status_t _na_memory_protect(na_memory_protect_frame_t *frame);
+na_status_t _na_memory_reserve(na_memory_reserve_frame_t *frame);
+na_status_t _na_memory_release_reservation(na_memory_release_reservation_frame_t *frame);
 na_status_t _na_process_exec(const na_process_exec_frame_t *frame);
 na_status_t _na_process_handle_open(int64_t pid, na_handle_t *result);
 na_status_t _na_process_spawn(const na_process_spawn_frame_t *frame);
+na_status_t _na_image_enter(const na_image_enter_frame_t *frame);
 na_status_t _na_pipe_create(na_pipe_create_frame_t *frame);
 na_status_t _na_memory_create(uint64_t size, uint64_t flags, na_handle_t *result);
 #ifdef __cplusplus

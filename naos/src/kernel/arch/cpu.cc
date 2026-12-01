@@ -154,6 +154,16 @@ cpu_t &current()
     }
     u64 cpuid;
 #ifdef _DEBUG
+    // A zero GS base means ring0 code runs with the user GS base active (for
+    // example an interrupt taken between swapgs and iretq/sysretq). Do not
+    // assert through the formatter: build_record() calls current() again, so
+    // the assert recursion overflows the exception stack instead of reporting.
+    // Use the emergency sink, which neither allocates nor looks up the CPU.
+    if (unlikely(_rdmsr(0xC0000101) == 0))
+    {
+        static constexpr char message[] = "kernel entered with user gs base active (swapgs window)\n";
+        log::detail::kasan_panic(message, sizeof(message) - 1);
+    }
     kassert(_rdmsr(0xC0000101) != 0, "Unreadable gs base");
     kassert(_rdmsr(0xC0000102) == 0, "Unreadable kernel gs base");
 #endif
@@ -192,6 +202,7 @@ void map(u64 &base, u64 pg, bool preserve_boot_stack = false)
     auto &paging = memory::kernel_vm_info->paging();
 
     paging.map_to(reinterpret_cast<void *>(base), pg, ks, paging::flags::writable, 0);
+    paging::page_table_t::flush_pending_tlb();
 
     base += size;
 }

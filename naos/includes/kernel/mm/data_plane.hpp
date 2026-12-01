@@ -7,6 +7,7 @@
 #include "kernel/mm/new.hpp"
 #include "kernel/wait.hpp"
 #include "naos/abi.h"
+#include <atomic>
 
 namespace naos::ipc
 {
@@ -82,11 +83,15 @@ class memory_object final : public kobject
 
     bool readable(u64 offset, u64 size) const;
     bool writable(u64 offset, u64 size) const;
-    na_status_t read(u64 offset, byte *destination, u64 size, u64 &actual) const;
+    na_status_t read(u64 offset, byte *destination, u64 size, u64 &actual, const khandle &backing = {}) const;
     na_status_t write(u64 offset, const byte *source, u64 size, u64 &actual);
 
     u64 size() const;
-    u32 flags() const { return flags_; }
+    u32 flags() const { return flags_.load(std::memory_order_acquire); }
+    bool immutable() const { return (flags() & NA_MEMORY_FLAG_IMMUTABLE) != 0; }
+    na_status_t seal();
+    na_status_t acquire_writable_mapping();
+    void release_writable_mapping();
     /// Non-null physical base when this object is direct-mapped device
     /// memory (framebuffer).  The kernel view remains valid for read/write.
     phy_addr_t physical() const { return physical_; }
@@ -117,6 +122,9 @@ class memory_object final : public kobject
     na_status_t dma_page_frame(u64 object_offset, dma_direction direction, phy_addr_t &frame) const;
     /// True once publish_shared_pages() bound owned bytes to page frames.
     bool page_backed() const;
+    /// True when page frames are borrowed from another object and may alias
+    /// pages visible through a distinct MemoryObject wrapper.
+    bool has_borrowed_page_frames() const { return !pages_owned_; }
     /// True when pages are supplied lazily by a user-space File pager.
     bool pager_backed() const;
 
@@ -149,7 +157,8 @@ class memory_object final : public kobject
 
     mutable lock::spinlock_t lock_;
     freelibcxx::vector<byte> bytes_;
-    u32 flags_;
+    std::atomic<u32> flags_;
+    u64 writable_mappings_ = 0;
     /// Non-null when this object is an external view over kernel-owned
     /// storage instead of an owned byte vector.  For direct-mapped device
     /// memory this is the kernel's cached view of the physical range.

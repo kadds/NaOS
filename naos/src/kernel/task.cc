@@ -11,6 +11,7 @@
 #include "kernel/pci/discovery_fabric.hpp"
 #include "kernel/pci/platform.hpp"
 #include "kernel/task/process_start_lifecycle.hpp"
+#include "kernel/task/process_start_resources.hpp"
 
 #include "kernel/handle.hpp"
 #include "kernel/ipc/channel.hpp"
@@ -32,6 +33,7 @@
 #include "kernel/terminal_views.hpp"
 #include "kernel/time.hpp"
 #include "kernel/types.hpp"
+#include "kernel/usercopy.hpp"
 #include "kernel/util/id_generator.hpp"
 #include "naos/generated/system/AcpiFixedHardware.hpp"
 #include "naos/generated/system/AcpiResourceAuthority.hpp"
@@ -56,7 +58,6 @@
 #include "kernel/errno.hpp"
 #include "kernel/smp.hpp"
 #include "kernel/task/binary_handle/bin_handle.hpp"
-#include "kernel/task/binary_handle/elf.hpp"
 #include "kernel/task/builtin/idle_task.hpp"
 #include "kernel/task/builtin/soft_irq_task.hpp"
 #include "kernel/task/io_lease_lifecycle.hpp"
@@ -218,7 +219,7 @@ bool build_process_command_line(const process_args_t &args, freelibcxx::vector<b
         if (index != 0)
             command_line.push_back(byte(' '));
         for (u32 offset = 0; offset + 1 < item.size; offset++)
-            command_line.push_back(args.data_ptr[item.offset + offset]);
+            command_line.push_back(args.data[item.offset + offset]);
     }
     command_line.push_back(byte(0));
     return command_line.size() == required;
@@ -468,42 +469,56 @@ inline process_t *new_process()
 
 inline process_t *copy_process(process_t *p)
 {
-    uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
-    auto id = process_id_generator->next();
-    if (id == util::null_id)
-        return nullptr;
-    process_t *process = memory::New<process_t>(process_t_allocator);
-    process->attributes.store(p->attributes.load() & ~process_attributes::job_control_cleanup_done);
-    process->pid = id;
-    memcpy(process->name, p->name, sizeof(process->name));
+    process_t *process = nullptr;
+    thread_list_t *thread_list = nullptr;
+    thread_id_generator_t *thread_id_gen = nullptr;
+    mm_info_t *info = nullptr;
+    bool failed = false;
     {
-        uctx::RawSpinLockUninterruptibleContext command_line_guard(p->command_line_lock);
-        process->command_line = p->command_line;
+        uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
+        const auto id = process_id_generator->next();
+        if (id == util::null_id)
+            return nullptr;
+        process = memory::New<process_t>(process_t_allocator);
+        if (process == nullptr)
+            return nullptr;
+        process->attributes.store(p->attributes.load() & ~process_attributes::job_control_cleanup_done);
+        process->pid = id;
+        memcpy(process->name, p->name, sizeof(process->name));
+        {
+            uctx::RawSpinLockUninterruptibleContext command_line_guard(p->command_line_lock);
+            process->command_line = p->command_line;
+        }
+        process->parent_pid = p->pid;
+        process->session_id = p->session_id;
+        process->process_group_id = p->process_group_id;
+        process->signal_pack.inherit_mask_from(p->signal_pack);
+        process->foreground_process_group = 0;
+        thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
+        thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, 0, 1);
+        info = memory::New<mm_info_t>(mm_info_t_allocator);
+        process->thread_list = thread_list;
+        process->thread_id_gen = thread_id_gen;
+        failed = thread_list == nullptr || thread_id_gen == nullptr || info == nullptr ||
+                 !reinterpret_cast<mm_info_t *>(p->mm_info)->share_to(p->pid, id, info);
+        if (!failed)
+        {
+            process->mm_info = info;
+            global_process_map->insert(id, process);
+            register_process_job_control_unlocked(process);
+            return process;
+        }
     }
-    process->parent_pid = p->pid;
-    process->session_id = p->session_id;
-    process->process_group_id = p->process_group_id;
-    process->signal_pack.inherit_mask_from(p->signal_pack);
-    process->foreground_process_group = 0;
-    process->thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
-    process->thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, 0, 1);
-    auto info = memory::New<mm_info_t>(mm_info_t_allocator);
-    if (process->thread_list == nullptr || process->thread_id_gen == nullptr || info == nullptr ||
-        !reinterpret_cast<mm_info_t *>(p->mm_info)->share_to(p->pid, id, info))
-    {
-        if (info != nullptr)
-            memory::Delete(mm_info_t_allocator, info);
-        memory::Delete<thread_list_t>(memory::KernelCommonAllocatorV,
-                                      reinterpret_cast<thread_list_t *>(process->thread_list));
-        memory::KernelCommonAllocatorV->Delete(reinterpret_cast<thread_id_generator_t *>(process->thread_id_gen));
-        memory::Delete<>(process_t_allocator, process);
-        return nullptr;
-    }
-    process->mm_info = info;
-    global_process_map->insert(id, process);
-    register_process_job_control_unlocked(process);
 
-    return process;
+    // Address-space teardown performs synchronous TLB work. Keep it outside
+    // process_list_lock so a remote CPU can always service the shootdown IPI.
+    if (info != nullptr)
+        memory::Delete(mm_info_t_allocator, info);
+    memory::Delete<thread_list_t>(memory::KernelCommonAllocatorV, thread_list);
+    if (thread_id_gen != nullptr)
+        memory::KernelCommonAllocatorV->Delete(thread_id_gen);
+    memory::Delete<>(process_t_allocator, process);
+    return nullptr;
 }
 
 void revoke_process_physical_mappings(process_t *p)
@@ -667,6 +682,7 @@ void delete_thread_claimed(thread_t *thd)
 
     // ((thread_id_generator_t *)thd->process->thread_id_gen)->collect(thd->tid);
     arch::task::delete_register(thd->register_info);
+    process_args_deleter{}(thd->pending_start_arguments);
     memory::Delete<>(thread_t_allocator, thd);
 
     {
@@ -1070,7 +1086,6 @@ void init()
         is_init = true;
         term::get_terms()->switch_term(term::terminal_manager::user_terminal_index);
 
-        bin_handle::init();
         init_ok = true;
     }
     while (!init_ok)
@@ -1157,14 +1172,16 @@ thread_t *create_thread(process_t *process, thread_start_func start_func, void *
     return thd;
 }
 
-void befor_run_process(thread_start_func start_func, process_args_t *args, u64 none, void *entry)
+void befor_run_process(thread_start_func start_func, process_args_t *initial_args, u64 none, void *entry)
 {
     thread_t *thd = current();
+    process_args_ptr args(initial_args);
+    thd->pending_start_arguments = nullptr;
     byte *base = reinterpret_cast<byte *>(thd->user_stack_top);
-    u64 argument_size = args->size;
+    u64 argument_size = args->data.size();
     u64 stack_data_size = argument_size + aux_data_size;
     byte *base_array = base - stack_data_size;
-    memcpy(base_array, args->data_ptr, argument_size);
+    memcpy(base_array, args->data.data(), argument_size);
 
     byte *aux_data = base_array + argument_size;
     memcpy(aux_data, aux_platform, sizeof(aux_platform));
@@ -1173,7 +1190,7 @@ void befor_run_process(thread_start_func start_func, process_args_t *args, u64 n
     u64 random_value1 = _rdtsc() ^ random_value0 ^ (random_value0 << 17);
     memcpy(random, &random_value0, sizeof(random_value0));
     memcpy(random + sizeof(random_value0), &random_value1, sizeof(random_value1));
-    const char *execfn = reinterpret_cast<const char *>(base_array + args->execfn_offset);
+    const char *execfn = reinterpret_cast<const char *>(base_array);
 
     // bytes
     // env[0], env[1], nullptr
@@ -1216,8 +1233,7 @@ void befor_run_process(thread_start_func start_func, process_args_t *args, u64 n
 
     fill_auxiliary_vector(tail, *args, entry, reinterpret_cast<const char *>(aux_data), random, execfn);
 
-    memory::DeleteArray(memory::KernelCommonAllocatorV, args->data_ptr, args->size);
-    memory::Delete(memory::KernelCommonAllocatorV, args);
+    args.reset();
 
     thread_start_info_t *info = memory::New<thread_start_info_t>(memory::KernelCommonAllocatorV);
     info->userland_entry = entry;
@@ -1232,90 +1248,220 @@ void befor_run_process(thread_start_func start_func, process_args_t *args, u64 n
     start_func(info);
 }
 
-struct str_len_t
+void process_args_deleter::operator()(process_args_t *args) const
 {
-    const char *ptr;
-    int len;
-};
+    if (args != nullptr)
+        memory::Delete(memory::KernelCommonAllocatorV, args);
+}
 
-freelibcxx::vector<str_len_t> do_count_string_array(const char *const arr[], int *cur_bytes, int max_bytes)
+namespace
 {
-    const char *const *tmp_arr = arr;
-    freelibcxx::vector<str_len_t> args(memory::KernelCommonAllocatorV);
-    if (tmp_arr == nullptr)
+process_args_ptr allocate_process_args()
+{
+    auto *allocator = memory::KernelCommonAllocatorV;
+    auto *storage = allocator->allocate(sizeof(process_args_t), alignof(process_args_t));
+    if (storage == nullptr)
+        return {};
+    return process_args_ptr(new (storage) process_args_t(allocator, memory::MemoryAllocatorV));
+}
+
+na_status_t append_user_start_string(freelibcxx::vector<byte> &data, u64 source)
+{
+    if (!is_user_space_pointer(source))
+        return NA_STATUS_FAULT;
+    while (data.size() < NA_PROCESS_START_MAX_PAYLOAD_BYTES)
     {
-        *cur_bytes = (*cur_bytes + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
-        return args;
-    }
-    while (*tmp_arr != nullptr)
-    {
-        int len = strlen(*tmp_arr) + 1;
-        *cur_bytes += len;
-        args.push_back(str_len_t{*tmp_arr, len});
-        if (*cur_bytes >= max_bytes)
+        const u64 offset = data.size();
+        // A string ending on the current page does not require access to the next page.
+        const u64 page_bytes = memory::page_size - (source & (memory::page_size - 1));
+        const u64 remaining = NA_PROCESS_START_MAX_PAYLOAD_BYTES - offset;
+        const u64 bytes = page_bytes < remaining ? page_bytes : remaining;
+        data.resize(offset + bytes, byte{});
+        if (data.size() != offset + bytes)
+            return NA_STATUS_RESOURCE_EXHAUSTED;
+        const auto status = naos::usercopy::copy_from(data.data() + offset, source, bytes);
+        if (status != NA_STATUS_OK)
+            return status;
+        for (u64 i = 0; i < bytes; ++i)
         {
-            return args;
+            if (data[offset + i] == byte{})
+            {
+                data.truncate(offset + i + 1);
+                return NA_STATUS_OK;
+            }
         }
-        tmp_arr++;
+        source += bytes;
     }
-    *cur_bytes = (*cur_bytes + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
+    return NA_STATUS_INVALID_ARGUMENT;
+}
+
+na_status_t capture_user_start_list(freelibcxx::vector<args_array_item_t> &items, freelibcxx::vector<byte> &data,
+                                    u64 source, u64 limit)
+{
+    if (source == 0)
+        return NA_STATUS_OK;
+    if (!is_user_space_pointer(source))
+        return NA_STATUS_FAULT;
+    for (u64 i = 0; i <= limit; ++i)
+    {
+        u64 entry = 0;
+        const auto status = naos::usercopy::copy_from(&entry, source + i * sizeof(entry), sizeof(entry));
+        if (status != NA_STATUS_OK || entry == 0)
+            return status;
+        if (i == limit)
+            return NA_STATUS_INVALID_ARGUMENT;
+        const u64 begin = data.size();
+        const auto string_status = append_user_start_string(data, entry);
+        if (string_status != NA_STATUS_OK)
+            return string_status;
+        if (!items.ensure(items.size() + 1))
+            return NA_STATUS_RESOURCE_EXHAUSTED;
+        items.push_back(data.size() - begin, begin);
+    }
+    return NA_STATUS_INVALID_ARGUMENT;
+}
+} // namespace
+
+na_status_t capture_process_args(u64 path, u64 argv, u64 envp, process_args_ptr &result)
+{
+    auto args = allocate_process_args();
+    if (!args)
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+
+    auto status = append_user_start_string(args->data, path);
+    if (status != NA_STATUS_OK)
+        return status;
+    const u64 path_bytes = args->data.size();
+    status = capture_user_start_list(args->argv, args->data, argv, NA_PROCESS_START_MAX_ARGC);
+    if (status != NA_STATUS_OK)
+        return status;
+    if (args->argv.empty())
+    {
+        if (!args->argv.ensure(1))
+            return NA_STATUS_RESOURCE_EXHAUSTED;
+        args->argv.push_back(path_bytes, 0);
+    }
+    status = capture_user_start_list(args->env, args->data, envp, NA_PROCESS_START_MAX_ENVC);
+    if (status == NA_STATUS_OK)
+        result = std::move(args);
+    return status;
+}
+
+process_args_ptr make_boot_process_args(const char *path)
+{
+    const u64 bytes = strlen(path) + 1;
+    auto args = allocate_process_args();
+    if (!args || bytes > NA_PROCESS_START_MAX_PAYLOAD_BYTES || !args->argv.ensure(1))
+        return {};
+    args->data.resize(bytes, byte{});
+    if (args->data.size() != bytes)
+        return {};
+    memcpy(args->data.data(), path, bytes);
+    args->argv.push_back(bytes, 0);
     return args;
 }
 
-process_args_t *copy_args(const char *path, const char *const argv[], const char *const env[])
+namespace
 {
-    process_args_t *ret = memory::New<process_args_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
-    constexpr int max_args_bytes = memory::page_size * 8 - 2;
-    int path_bytes = strlen(path) + 1;
+// The admitted Multiboot image owns one reference for the lifetime of the kernel.
+std::atomic<handle_control *> boot_loader_image{nullptr};
 
-    int count_bytes = 0;
+void describe_start_strings(const freelibcxx::vector<args_array_item_t> &strings, u64 &offset, u64 &bytes, u64 &count)
+{
+    if (strings.empty())
+        return;
+    const auto first = strings.front();
+    const auto last = strings.back();
+    offset = sizeof(na_process_start_v1_t) + first.offset;
+    bytes = last.offset + last.size - first.offset;
+    count = strings.size();
+}
 
-    freelibcxx::vector<str_len_t> argvs = do_count_string_array(argv, &count_bytes, max_args_bytes);
-    // execve() supplies argv[0] itself. Keep a useful fallback for callers
-    // that pass an empty argument vector, but do not prepend path in the
-    // normal case: execl(path, arg0, ...) must not gain an extra argument.
-    if (argvs.empty())
+na_status_t map_process_start(process_t &process, const process_args_t &args, const na_bootstrap_frame_t &resources,
+                              u64 generation, u64 &address)
+{
+    na_process_start_v1_t start{};
+    start.struct_size = sizeof(start);
+    start.version = NA_PROCESS_START_V1_VERSION;
+    start.total_size = sizeof(start) + args.data.size();
+    start.loader_generation = generation;
+    start.target_image = process.pending_loader_target;
+    describe_start_strings(args.argv, start.argv_offset, start.argv_bytes, start.argc);
+    describe_start_strings(args.env, start.env_offset, start.env_bytes, start.envc);
+    start.root_directory = resources.root_directory;
+    start.current_directory = resources.current_directory;
+    start.service_directory = resources.service_directory;
+    start.stdin_stream = resources.stdin_stream;
+    start.stdout_stream = resources.stdout_stream;
+    start.stderr_stream = resources.stderr_stream;
+
+    auto snapshot = handle_t<naos::data_plane::memory_object>::make(start.total_size, 0);
+    if (!snapshot || snapshot->size() != start.total_size)
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+
+    u64 written = 0;
+    auto status = snapshot->write(0, reinterpret_cast<const byte *>(&start), sizeof(start), written);
+    if (status != NA_STATUS_OK || written != sizeof(start))
+        return NA_STATUS_IO_ERROR;
+    status = snapshot->write(sizeof(start), args.data.data(), args.data.size(), written);
+    if (status != NA_STATUS_OK || written != args.data.size())
+        return NA_STATUS_IO_ERROR;
+
+    // Neither the loader nor its caller owns a handle to this object.
+    // The sole VMA is created read-only and its permissions can only shrink.
+    auto *mm = static_cast<mm_info_t *>(process.mm_info);
+    khandle backing(snapshot.get_control());
+    const auto *mapping = mm->map_memory_object(0, std::move(backing), &*snapshot, 0, 0, start.total_size,
+                                                start.total_size, memory::vm::flags::readable);
+    if (!mapping)
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    address = mapping->start;
+    return NA_STATUS_OK;
+}
+
+void before_run_loader(thread_start_func, process_args_t *, u64, void *entry)
+{
+    auto *thread = current();
+    auto &process = *thread->process;
+
+    // This is the first image generation in a new child. No user thread
+    // executes until the startup handles have been installed in its table.
+    constexpr u64 generation = 1;
+    na_bootstrap_frame_t resources{};
+    auto status = naos::syscall::take_process_start_resources(process, resources);
+    process_args_ptr args(std::exchange(thread->pending_start_arguments, nullptr));
+    u64 start_address = 0;
+    if (status == NA_STATUS_OK)
     {
-        count_bytes += path_bytes;
+        if (process.pending_loader_target == NA_HANDLE_INVALID)
+            status = NA_STATUS_INVALID_HANDLE;
+        else
+            status = map_process_start(process, *args, resources, generation, start_address);
     }
-
-    freelibcxx::vector<str_len_t> envs = do_count_string_array(env, &count_bytes, max_args_bytes);
-    count_bytes += path_bytes;
-
-    byte *ptr = memory::NewArray<byte>(memory::KernelCommonAllocatorV, count_bytes);
-    byte *cur = ptr;
-
-    // argv
-    if (argvs.empty())
+    args.reset();
+    if (status != NA_STATUS_OK)
     {
-        memcpy(cur, path, path_bytes);
-        ret->argv.push_back(args_array_item_t(path_bytes, cur - ptr));
-        cur += path_bytes;
+        KLOG_WARN("ProcessStart setup failed for {} status={}", static_cast<const char *>(process.name), status);
+        do_exit(126);
     }
+    process.pending_loader_target = NA_HANDLE_INVALID;
+    process.loader_generation.store(generation, std::memory_order_release);
+    arch::task::enter_userland(thread, 0, entry, start_address, 0);
+}
+} // namespace
 
-    for (auto item : argvs)
-    {
-        ret->argv.push_back(args_array_item_t(item.len, cur - ptr));
-        memcpy(cur, item.ptr, item.len);
-        cur += item.len;
-    }
-
-    // env
-    for (auto item : envs)
-    {
-        ret->env.push_back(args_array_item_t(item.len, cur - ptr));
-        memcpy(cur, item.ptr, item.len);
-        cur += item.len;
-    }
-
-    ret->execfn_offset = cur - ptr;
-    memcpy(cur, path, path_bytes);
-    cur += path_bytes;
-
-    ret->data_ptr = ptr;
-    ret->size = count_bytes;
-
-    return ret;
+bool install_boot_loader(byte *image, u64 size)
+{
+    if (image == nullptr || size == 0)
+        return false;
+    auto object = handle_t<naos::data_plane::memory_object>::make(image, size);
+    if (!object || object->size() != size)
+        return false;
+    handle_control *empty = nullptr;
+    if (!boot_loader_image.compare_exchange_strong(empty, object.get_control(), std::memory_order_release))
+        return false;
+    object.clear_control();
+    return true;
 }
 
 void copy_fd(process_t *new_proc, process_t *old_proc, flag_t flags)
@@ -1344,10 +1490,16 @@ void copy_fd(process_t *new_proc, process_t *old_proc, flag_t flags)
                      new_proc->console_err_handle);
 }
 
-process_t *create_process(handle_t<naos::data_plane::memory_object> object, khandle backing, const char *path,
-                          thread_start_func start_func, const char *const args[], const char *const envp[],
-                          flag_t flags, khandle pager)
+process_t *create_process(handle_t<naos::data_plane::memory_object> object, khandle backing,
+                          thread_start_func start_func, process_args_ptr process_args, flag_t flags, khandle pager)
 {
+    if (!process_args)
+        return nullptr;
+    const bool loader_first = (flags & create_process_flags::loader_first) != 0;
+    auto *const loader_image = loader_first ? boot_loader_image.load(std::memory_order_acquire) : nullptr;
+    if (loader_first && loader_image == nullptr)
+        return nullptr;
+    const char *path = process_args->path();
     auto process = new_process();
     if (!process)
         return nullptr;
@@ -1370,14 +1522,30 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
         abort_unstarted_process(process);
         return nullptr;
     }
-    // read ELF header 128 bytes
+    if (loader_first)
+    {
+        object = handle_t<naos::data_plane::memory_object>(loader_image);
+        backing = khandle(loader_image);
+    }
+    // Only the loader image is inspected on the loader-first path.
     byte *header = (byte *)memory::KernelCommonAllocatorV->allocate(128, 8);
+    if (header == nullptr)
+    {
+        abort_unstarted_process(process);
+        return nullptr;
+    }
     bin_handle::execute_info exec_info;
     bool loaded = false;
     u64 header_read = 0;
-    const auto header_status = object->read(0, header, 128, header_read);
+    const auto header_status = object->read(0, header, 128, header_read, backing);
     if (header_status != NA_STATUS_OK || header_read != 128)
-        KLOG_WARN("read ELF header for {} returned {} object size {}", path, header_read, object->size());
+    {
+        KLOG_WARN("read ELF header for {} failed status={} bytes={} object size={}", path, header_status, header_read,
+                  object->size());
+        memory::KernelCommonAllocatorV->deallocate(header);
+        abort_unstarted_process(process);
+        return nullptr;
+    }
     loaded = bin_handle::load(header, object, backing, mm_info, &exec_info);
     if (!loaded)
     {
@@ -1400,19 +1568,10 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     thd->attributes |= thread_attributes::main;
     thd->state = thread_state::ready;
 
-    auto process_args = copy_args(path, args, envp);
-    if (process_args == nullptr)
-    {
-        KLOG_WARN("Can't copy process arguments for {}.", path);
-        abort_unstarted_process(process);
-        return nullptr;
-    }
     freelibcxx::vector<byte> command_line(memory::KernelCommonAllocatorV);
     if (!build_process_command_line(*process_args, command_line))
     {
         KLOG_WARN("Can't retain process arguments for {}.", path);
-        memory::DeleteArray(memory::KernelCommonAllocatorV, process_args->data_ptr, process_args->size);
-        memory::Delete(memory::KernelCommonAllocatorV, process_args);
         abort_unstarted_process(process);
         return nullptr;
     }
@@ -1426,8 +1585,10 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     process_args->base_address = exec_info.base_address;
     process_args->hwcap = exec_info.hwcap;
 
-    arch::task::create_thread(thd, (void *)befor_run_process, reinterpret_cast<u64>(start_func),
-                              reinterpret_cast<u64>(process_args), 0,
+    thd->pending_start_arguments = process_args.release();
+    const auto start = loader_first ? before_run_loader : befor_run_process;
+    arch::task::create_thread(thd, reinterpret_cast<void *>(start), reinterpret_cast<u64>(start_func),
+                              reinterpret_cast<u64>(thd->pending_start_arguments), 0,
                               reinterpret_cast<u64>(exec_info.entry_start_address));
 
     thd->user_stack_top = exec_info.stack_top;
@@ -1567,7 +1728,13 @@ int fork()
 {
     auto current_thread = current();
     auto *parent = current_process();
+    if (parent->loader_generation.load(std::memory_order_acquire) != 0)
+        return EPERM;
     auto process = copy_process(parent);
+    // copy_process holds process_list_lock while cloning the parent page tables.
+    // Drain the deferred COW shootdown only after that outer uninterruptible
+    // lock is released, or a remote CPU could be unable to acknowledge its IPI.
+    arch::paging::page_table_t::flush_pending_tlb();
     if (!process)
         return -1;
 
@@ -1623,22 +1790,15 @@ int fork()
 }
 
 int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na_handle_t executable_handle,
-           const char *path, thread_start_func start_func, char *const argv[], char *const envp[], khandle pager,
-           na_handle_t pager_handle)
+           thread_start_func start_func, process_args_ptr process_args, khandle pager, na_handle_t pager_handle)
 {
     auto thd = current();
     auto process = thd->process;
-    set_process_name(*process, path);
-    auto process_args = copy_args(path, argv, envp);
-    if (process_args == nullptr)
-        return ENOMEM;
+    if (!process_args)
+        return EINVAL;
     freelibcxx::vector<byte> command_line(memory::KernelCommonAllocatorV);
     if (!build_process_command_line(*process_args, command_line))
-    {
-        memory::DeleteArray(memory::KernelCommonAllocatorV, process_args->data_ptr, process_args->size);
-        memory::Delete(memory::KernelCommonAllocatorV, process_args);
         return ENOMEM;
-    }
 
     // The address space is process-wide. Refuse an in-place exec while a
     // sibling user thread is live; replacing mm_info underneath it would
@@ -1648,28 +1808,18 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
         for (auto *candidate : *(thread_list_t *)process->thread_list)
         {
             if (candidate != thd && candidate->state != thread_state::destroy)
-            {
-                memory::DeleteArray(memory::KernelCommonAllocatorV, process_args->data_ptr, process_args->size);
-                memory::Delete(memory::KernelCommonAllocatorV, process_args);
                 return EBUSY;
-            }
         }
     }
 
     auto *old_mm_info = (mm_info_t *)process->mm_info;
     auto new_mm_info = memory::New<mm_info_t>(mm_info_t_allocator);
     if (new_mm_info == nullptr)
-    {
-        memory::DeleteArray(memory::KernelCommonAllocatorV, process_args->data_ptr, process_args->size);
-        memory::Delete(memory::KernelCommonAllocatorV, process_args);
         return ENOMEM;
-    }
     new_mm_info->paging().map_kernel_space();
     if (pager && object->attach_pager(std::move(pager)) != NA_STATUS_OK)
     {
         memory::Delete(mm_info_t_allocator, new_mm_info);
-        memory::DeleteArray(memory::KernelCommonAllocatorV, process_args->data_ptr, process_args->size);
-        memory::Delete(memory::KernelCommonAllocatorV, process_args);
         return EINVAL;
     }
 
@@ -1678,20 +1828,16 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
     if (header == nullptr)
     {
         memory::Delete(mm_info_t_allocator, new_mm_info);
-        memory::DeleteArray(memory::KernelCommonAllocatorV, process_args->data_ptr, process_args->size);
-        memory::Delete(memory::KernelCommonAllocatorV, process_args);
         return ENOMEM;
     }
     bin_handle::execute_info exec_info;
     u64 header_read = 0;
-    const auto header_status = object->read(0, header, 128, header_read);
+    const auto header_status = object->read(0, header, 128, header_read, backing);
     if (header_status != NA_STATUS_OK || header_read != 128 ||
         !bin_handle::load(header, object, backing, new_mm_info, &exec_info))
     {
         memory::KernelCommonAllocatorV->deallocate(header);
         KLOG_INFO("Can't load execute file.");
-        memory::DeleteArray(memory::KernelCommonAllocatorV, process_args->data_ptr, process_args->size);
-        memory::Delete(memory::KernelCommonAllocatorV, process_args);
         memory::Delete(mm_info_t_allocator, new_mm_info);
         return ENOEXEC;
     }
@@ -1700,7 +1846,7 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
         uctx::RawSpinLockUninterruptibleContext command_line_guard(process->command_line_lock);
         process->command_line = std::move(command_line);
     }
-    set_process_name(*process, path);
+    set_process_name(*process, process_args->path());
     memcpy(thd->name, process->name, sizeof(thd->name));
     process_args->program_header = exec_info.program_header;
     process_args->program_header_entry_size = exec_info.program_header_entry_size;
@@ -1734,7 +1880,7 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
     thd->user_stack_top = exec_info.stack_top;
     thd->user_stack_bottom = exec_info.stack_bottom;
 
-    befor_run_process(start_func, process_args, 0, exec_info.entry_start_address);
+    befor_run_process(start_func, process_args.release(), 0, exec_info.entry_start_address);
     return 0;
 }
 

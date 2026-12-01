@@ -1250,7 +1250,7 @@ async fn native_service(context: Context) -> i64 {
             return 1;
         }
     };
-    let init_object = match MemoryObject::new(init_size) {
+    let init_object = match MemoryObject::new_sealable(init_size) {
         Ok(object) => object,
         Err(error) => {
             log::error!("system init MemoryObject creation failed: {error:?}");
@@ -1279,10 +1279,10 @@ async fn native_service(context: Context) -> i64 {
     }
     drop(init_mapping);
     drop(init_file);
-    let init_image = match init_object.into_read_only() {
+    let init_image = match init_object.into_immutable().await {
         Ok(image) => image,
         Err(error) => {
-            log::error!("system init MemoryObject restriction failed: {error:?}");
+            log::error!("system init MemoryObject sealing failed: {error:?}");
             return 1;
         }
     };

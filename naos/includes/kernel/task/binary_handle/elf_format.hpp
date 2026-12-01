@@ -102,6 +102,16 @@ enum class status
     bad_segment_offset,
     segment_out_of_range,
     bad_segment_order,
+    unsupported_type,
+    unsupported_machine,
+    bad_elf_version,
+    bad_segment_alignment,
+    bad_segment_size,
+    writable_executable_segment,
+    no_load_segments,
+    entry_not_executable,
+    unsupported_interpreter,
+    load_bias_out_of_range,
 };
 
 inline bool is_little_endian()
@@ -125,7 +135,11 @@ inline bool is_valid(const elf_header_64 &elf)
 
 inline bool valid_entry_sizes(const elf_header_64 &elf)
 {
-    return elf.shentsize == sizeof(section_64) && elf.phentsize == sizeof(program_64);
+    if (elf.ehsize != sizeof(elf_header_64) || elf.phentsize != sizeof(program_64))
+        return false;
+    if (elf.shnum == 0)
+        return elf.shentsize == 0 || elf.shentsize == sizeof(section_64);
+    return elf.shentsize == sizeof(section_64);
 }
 
 /// One contiguous PT_LOAD mapping request. data_length bytes starting at
@@ -181,6 +195,11 @@ inline status build_load_ranges(const elf_header_64 &header, const program_64 *p
         if (entry.type != program_type::load)
             continue;
 
+        constexpr uint32_t pf_write = 2;
+        constexpr uint32_t pf_execute = 1;
+        if ((entry.flags & (pf_write | pf_execute)) == (pf_write | pf_execute))
+            return status::writable_executable_segment;
+
         // Overflowing file extents reject the whole image.
         const uint64_t program_file_end = entry.offset + entry.file_size;
         if (program_file_end < entry.offset)
@@ -223,6 +242,9 @@ inline status build_load_ranges(const elf_header_64 &header, const program_64 *p
         segment_range &next = ranges[i + 1];
         if (cur.end <= next.start)
             continue;
+        const uint32_t overlap_flags = cur.p_flags | next.p_flags;
+        if ((overlap_flags & 3u) == 3u)
+            return status::writable_executable_segment;
         const int64_t oversize = static_cast<int64_t>(cur.end - next.start);
         if (cur.start > next.start || cur.end > next.end)
             return status::bad_segment_order;
@@ -234,8 +256,8 @@ inline status build_load_ranges(const elf_header_64 &header, const program_64 *p
             if (next.p_flags & ~cur.p_flags)
             {
                 // Split into three pieces so each range keeps its own rights.
-                const segment_range middle{next.start, cur.end, next.object_offset,
-                                           static_cast<uint64_t>(oversize), cur.p_flags | next.p_flags};
+                const segment_range middle{next.start, cur.end, next.object_offset, static_cast<uint64_t>(oversize),
+                                           cur.p_flags | next.p_flags};
                 cur.move_end(-oversize);
                 cur.data_length = cur.data_length > static_cast<uint64_t>(oversize)
                                       ? cur.data_length - static_cast<uint64_t>(oversize)
@@ -272,6 +294,128 @@ inline status build_load_ranges(const elf_header_64 &header, const program_64 *p
         }
     }
 
+    return status::ok;
+}
+
+/// Checked bounds for a restricted x86-64 ET_DYN image. The plan describes
+/// the link-time PT_LOAD span; callers still must reserve the complete biased
+/// span before installing any segment mappings.
+struct dynamic_image_plan
+{
+    uint64_t image_start; ///< page-aligned lowest PT_LOAD address
+    uint64_t image_end;   ///< page-aligned exclusive highest PT_LOAD address
+    uint64_t entry;       ///< link-time entry point
+    uint64_t max_align;   ///< alignment required of the load bias
+};
+
+/// Validate the admission contract shared by the kernel's future ET_DYN
+/// loader and host tests. This deliberately does not parse PT_DYNAMIC or apply
+/// relocations: those remain the responsibility of ld-naos.
+inline status plan_et_dyn(const elf_header_64 &header, const program_64 *programs, uint64_t file_size,
+                          uint64_t page_size, uint64_t address_limit, dynamic_image_plan &plan)
+{
+    constexpr uint16_t et_dyn = 3;
+    constexpr uint16_t em_x86_64 = 62;
+    constexpr uint32_t pf_execute = 1;
+    constexpr uint32_t pf_write = 2;
+    constexpr uint32_t pf_read = 4;
+
+    if (!is_valid(header))
+        return status::bad_ident;
+    if (header.type != et_dyn)
+        return status::unsupported_type;
+    if (header.machine != em_x86_64)
+        return status::unsupported_machine;
+    if (header.version != 1)
+        return status::bad_elf_version;
+    if (page_size == 0 || (page_size & (page_size - 1)) != 0 || header.ehsize != sizeof(elf_header_64) ||
+        header.phentsize != sizeof(program_64) || header.phnum == 0 || header.phnum > 128 || programs == nullptr)
+        return status::bad_entry_sizes;
+
+    const uint64_t table_size = static_cast<uint64_t>(header.phentsize) * header.phnum;
+    const uint64_t table_end = header.phoff + table_size;
+    if (table_end < header.phoff || table_end > file_size)
+        return status::bad_program_table;
+
+    bool found_load = false;
+    bool entry_executable = false;
+    uint64_t image_start = UINT64_MAX;
+    uint64_t image_end = 0;
+    uint64_t max_align = page_size;
+
+    for (uint16_t index = 0; index < header.phnum; ++index)
+    {
+        const program_64 &segment = programs[index];
+        if (segment.type == program_type::interp)
+            return status::unsupported_interpreter;
+        if (segment.type != program_type::load)
+            continue;
+
+        if ((segment.flags & ~(pf_read | pf_write | pf_execute)) != 0)
+            return status::bad_segment_size;
+        if ((segment.flags & (pf_write | pf_execute)) == (pf_write | pf_execute))
+            return status::writable_executable_segment;
+        if (segment.file_size > segment.mm_size)
+            return status::bad_segment_size;
+
+        const uint64_t file_end = segment.offset + segment.file_size;
+        const uint64_t memory_end = segment.vaddr + segment.mm_size;
+        if (file_end < segment.offset || file_end > file_size || memory_end < segment.vaddr)
+            return status::bad_segment_size;
+        if ((segment.vaddr & (page_size - 1)) != (segment.offset & (page_size - 1)))
+            return status::bad_segment_alignment;
+        if (segment.align > 1)
+        {
+            if ((segment.align & (segment.align - 1)) != 0 ||
+                (segment.vaddr & (segment.align - 1)) != (segment.offset & (segment.align - 1)))
+                return status::bad_segment_alignment;
+            if (max_align < segment.align)
+                max_align = segment.align;
+        }
+
+        uint64_t rounded_end_input = memory_end;
+        if (rounded_end_input > UINT64_MAX - (page_size - 1))
+            return status::bad_segment_size;
+        const uint64_t segment_start = segment.vaddr & ~(page_size - 1);
+        const uint64_t segment_end = (rounded_end_input + page_size - 1) & ~(page_size - 1);
+        if (segment_start >= address_limit || segment_end > address_limit)
+            return status::segment_out_of_range;
+
+        found_load = true;
+        if (segment_start < image_start)
+            image_start = segment_start;
+        if (segment_end > image_end)
+            image_end = segment_end;
+        if ((segment.flags & pf_execute) != 0 && header.entry >= segment.vaddr && header.entry < memory_end)
+            entry_executable = true;
+    }
+
+    if (!found_load)
+        return status::no_load_segments;
+    if (!entry_executable)
+        return status::entry_not_executable;
+
+    plan = dynamic_image_plan{image_start, image_end, header.entry, max_align};
+    return status::ok;
+}
+
+/// Choose a checked, aligned load bias at or above minimum_bias. The caller
+/// must reserve [bias + image_start, bias + image_end) as one indivisible span.
+inline status choose_load_bias(const dynamic_image_plan &plan, uint64_t minimum_bias, uint64_t address_limit,
+                               uint64_t &bias)
+{
+    if (plan.image_start >= plan.image_end || plan.max_align == 0 || (plan.max_align & (plan.max_align - 1)) != 0 ||
+        minimum_bias == 0)
+        return status::load_bias_out_of_range;
+
+    if (minimum_bias > UINT64_MAX - (plan.max_align - 1))
+        return status::load_bias_out_of_range;
+    const uint64_t selected = (minimum_bias + plan.max_align - 1) & ~(plan.max_align - 1);
+    if (selected > UINT64_MAX - plan.image_start || selected > UINT64_MAX - plan.image_end ||
+        selected + plan.image_end > address_limit)
+        return status::load_bias_out_of_range;
+
+    bias = selected;
     return status::ok;
 }
 

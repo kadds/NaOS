@@ -132,6 +132,28 @@ pub unsafe fn discover_static_tls(
     program_header_size: usize,
     program_header_count: usize,
 ) -> Result<Option<TlsTemplate>, TlsError> {
+    unsafe {
+        discover_static_tls_with_bias(
+            program_headers,
+            program_header_size,
+            program_header_count,
+            0,
+        )
+    }
+}
+
+/// Locate the static TLS image of a loaded ELF whose program headers still
+/// contain the link-time virtual addresses.
+///
+/// # Safety
+/// The table must be readable for the supplied number and size of entries,
+/// and its load segments must describe mappings in the current process.
+pub unsafe fn discover_static_tls_with_bias(
+    program_headers: usize,
+    program_header_size: usize,
+    program_header_count: usize,
+    load_bias: usize,
+) -> Result<Option<TlsTemplate>, TlsError> {
     if program_headers == 0
         || program_header_size < size_of::<Elf64ProgramHeader>()
         || program_header_count == 0
@@ -163,7 +185,9 @@ pub unsafe fn discover_static_tls(
             return Err(TlsError::InvalidLayout);
         }
         tls = Some(TlsTemplate {
-            image: header.p_vaddr as *const u8,
+            image: (header.p_vaddr as usize)
+                .checked_add(load_bias)
+                .ok_or(TlsError::InvalidLayout)? as *const u8,
             filesz: header.p_filesz as usize,
             memsz: header.p_memsz as usize,
             align: header.p_align as usize,
@@ -193,7 +217,9 @@ pub unsafe fn discover_static_tls(
         {
             return Err(TlsError::InvalidLayout);
         }
-        let load_start = header.p_vaddr as usize;
+        let load_start = (header.p_vaddr as usize)
+            .checked_add(load_bias)
+            .ok_or(TlsError::InvalidLayout)?;
         let load_end = load_start
             .checked_add(header.p_filesz as usize)
             .ok_or(TlsError::InvalidLayout)?;

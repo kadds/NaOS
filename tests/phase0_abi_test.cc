@@ -14,7 +14,7 @@ namespace
 {
 constexpr bool syscall_numbers_are_dense()
 {
-    constexpr std::array<std::uint32_t, 45> numbers = {
+    constexpr std::array<std::uint32_t, 46> numbers = {
         NA_SYSCALL_LOG,
         NA_SYSCALL_CLOCK_GET,
         NA_SYSCALL_FUTEX,
@@ -60,6 +60,7 @@ constexpr bool syscall_numbers_are_dense()
         NA_SYSCALL_PIPE_CREATE,
         NA_SYSCALL_MEMORY_CREATE,
         NA_SYSCALL_GETRANDOM,
+        NA_SYSCALL_MEMORY_PROTECT,
     };
     for (std::uint32_t index = 0; index < numbers.size(); index++)
     {
@@ -79,9 +80,31 @@ void test_layouts()
     static_assert(sizeof(na_channel_receive_frame_t) == 96);
     static_assert(sizeof(na_result_frame_t) == 96);
     static_assert(sizeof(na_bootstrap_message_t) == 72);
+    static_assert(sizeof(na_process_start_v1_t) == 128);
+    static_assert(offsetof(na_process_start_v1_t, total_size) == 8);
+    static_assert(offsetof(na_process_start_v1_t, loader_generation) == 16);
+    static_assert(offsetof(na_process_start_v1_t, target_image) == 24);
+    static_assert(offsetof(na_process_start_v1_t, argv_offset) == 32);
+    static_assert(offsetof(na_process_start_v1_t, argc) == 48);
+    static_assert(offsetof(na_process_start_v1_t, env_offset) == 56);
+    static_assert(offsetof(na_process_start_v1_t, envc) == 72);
+    static_assert(offsetof(na_process_start_v1_t, root_directory) == 80);
+    static_assert(offsetof(na_process_start_v1_t, stderr_stream) == 120);
+    static_assert(sizeof(na_process_load_result_v1_t) == 24);
+    static_assert(offsetof(na_process_load_result_v1_t, loader_generation) == 8);
+    static_assert(offsetof(na_process_load_result_v1_t, result_state) == 16);
+    static_assert(NA_PROCESS_START_V1_VERSION == 1);
+    static_assert(NA_PROCESS_START_MAX_ARGC == 256);
+    static_assert(NA_PROCESS_START_MAX_ENVC == 256);
+    static_assert(NA_PROCESS_START_MAX_PAYLOAD_BYTES == (1ULL << 20));
     static_assert(sizeof(na_process_spawn_frame_t) == 88);
     static_assert(sizeof(na_fail_frame_t) == 24);
     static_assert(sizeof(na_memory_map_frame_t) == 80);
+    static_assert(sizeof(na_memory_reserve_frame_t) == 56);
+    static_assert(sizeof(na_memory_release_reservation_frame_t) == 32);
+    static_assert(sizeof(na_memory_protect_frame_t) == 40);
+    static_assert(offsetof(na_memory_protect_frame_t, address) == 8);
+    static_assert(offsetof(na_memory_protect_frame_t, length) == 16);
     static_assert(offsetof(na_memory_map_frame_t, data_offset) == 56);
     static_assert(offsetof(na_channel_receive_frame_t, caller_pid) == 88);
     static_assert(offsetof(na_submit_frame_t, method_id) == 8);
@@ -91,7 +114,11 @@ void test_layouts()
     static_assert(NA_CHANNEL_MAX_RESOURCES == 64);
     static_assert(NA_HANDLE_INVALID == 0);
     static_assert(NA_SYSCALL_NONE == 0);
-    static_assert(NA_SYSCALL_COUNT == 46);
+    static_assert(NA_SYSCALL_COUNT == 50);
+    static_assert(NA_SYSCALL_IMAGE_ENTER == 49);
+    static_assert(sizeof(na_image_enter_frame_t) == 56);
+    static_assert(NA_SYSCALL_MEMORY_RESERVE == 47);
+    static_assert(NA_SYSCALL_MEMORY_RELEASE_RESERVATION == 48);
     static_assert(NA_SYSCALL_MEMORY_MAP == 38);
     static_assert(NA_SYSCALL_PROCESS_SPAWN == 42);
     static_assert(syscall_numbers_are_dense());

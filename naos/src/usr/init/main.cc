@@ -63,7 +63,7 @@ bool spawn_ttyd_process(int *pid)
     if (pid == nullptr)
         return false;
 
-    char *ttyd_argv[] = {const_cast<char *>("ttyd"), nullptr};
+    char *ttyd_argv[] = {const_cast<char *>("/bin/sys/ttyd"), nullptr};
     printf("init: spawning ttyd\n");
     const int spawn_error = naos_native_spawn_stdio_with_service_manager(pid, "/bin/sys/ttyd", ttyd_argv, environ);
     {
@@ -169,8 +169,11 @@ bool spawn_consoled_process(pid_t *pid, int *readiness_fd)
     int readiness_pipe[2] = {-1, -1};
     if (pipe(readiness_pipe) != 0)
     {
-        printf("init: consoled readiness pipe unavailable errno=%d; spawning without handshake\n", errno);
-        char *console_argv[] = {const_cast<char *>("consoled"), nullptr};
+        char message[112]{};
+        snprintf(message, sizeof(message),
+                 "init: consoled readiness pipe unavailable errno=%d; spawning without handshake\n", errno);
+        printf("%s", message);
+        char *console_argv[] = {const_cast<char *>("/bin/sys/consoled"), nullptr};
         const int spawn_error = naos_native_spawn_stdio(pid, "/bin/sys/consoled", console_argv, environ, STDIN_FILENO,
                                                         STDOUT_FILENO, STDERR_FILENO);
         if (spawn_error != 0 || *pid <= 0)
@@ -191,7 +194,7 @@ bool spawn_consoled_process(pid_t *pid, int *readiness_fd)
         return false;
     }
 
-    char *console_argv[] = {const_cast<char *>("consoled"), const_cast<char *>("--ready-stdin"), nullptr};
+    char *console_argv[] = {const_cast<char *>("/bin/sys/consoled"), const_cast<char *>("--ready-stdin"), nullptr};
     const int spawn_error = naos_native_spawn_stdio(pid, "/bin/sys/consoled", console_argv, environ, readiness_pipe[1],
                                                     STDOUT_FILENO, STDERR_FILENO);
     close(readiness_pipe[1]);
@@ -661,14 +664,28 @@ void run_user_shell(pid_t initial_console, int initial_readiness_fd)
         }
         if (console > 0 && shell <= 0 && !console_ready)
         {
-            printf("init: waiting for consoled readiness\n");
             bool console_exited = false;
-            if (readiness_fd >= 0 && wait_consoled_ready(console, readiness_fd, console_exited))
+            if (readiness_fd < 0)
             {
-                console_ready = true;
-                printf("init: consoled readiness confirmed\n");
+                int status = 0;
+                const pid_t waited = waitpid(console, &status, WNOHANG);
+                console_exited = waited == console || (waited < 0 && errno != EINTR);
+                if (!console_exited)
+                {
+                    console_ready = true;
+                    printf("init: consoled is running without a readiness channel\n");
+                }
             }
             else
+            {
+                printf("init: waiting for consoled readiness\n");
+                if (wait_consoled_ready(console, readiness_fd, console_exited))
+                {
+                    console_ready = true;
+                    printf("init: consoled readiness confirmed\n");
+                }
+            }
+            if (!console_ready)
             {
                 printf("init: consoled readiness failed; using ttyd-only shell\n");
                 if (readiness_fd >= 0)

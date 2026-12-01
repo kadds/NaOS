@@ -803,7 +803,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                 q --iso --machine q35 -m 512 -n)
     set_tests_properties(q35_pci_msix_route_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 
-    if(NOT NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE)
+    if(NAOS_PACKAGE_SMOKE_ENABLED AND NOT NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE)
         # Exercise the production modern Virtio Block child through its kernel-
         # routed MSI-X vector, isolated DMA domain, catalog lease, and block I/O.
         add_test(NAME q35_virtio_block_msix_io_boot
@@ -813,7 +813,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
         set_tests_properties(q35_virtio_block_msix_io_boot PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE)
     endif()
 
-    if(NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE)
+    if(NAOS_PACKAGE_SMOKE_ENABLED AND NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE)
         # Inject a terminal unmapped DMA read into the real child driver and
         # verify RPC failure, provider removal, and kernel resource teardown.
         add_test(NAME q35_virtio_block_terminal_dma_fault_boot
@@ -917,7 +917,11 @@ add_test(NAME boot_smoke_userland_services
             q --iso -m 512 -n --no-reboot)
 set_tests_properties(boot_smoke_userland_services PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 
-foreach(ROOT_FAILURE missing damaged-fat worker-exit driver-exit)
+set(NAOS_ROOT_FAILURE_CASES missing damaged-fat)
+if(NAOS_PACKAGE_SMOKE_ENABLED)
+    list(APPEND NAOS_ROOT_FAILURE_CASES worker-exit driver-exit)
+endif()
+foreach(ROOT_FAILURE IN LISTS NAOS_ROOT_FAILURE_CASES)
     add_test(NAME boot_root_failure_${ROOT_FAILURE}
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/root_boot_failure_smoke.py
                 --build-dir ${CMAKE_BINARY_DIR} ${ROOT_FAILURE})
@@ -963,6 +967,9 @@ endif()
 # build that provides an already-formatted medium.
 option(NAOS_VFS_DATA_TEST "Run the FAT data-plane boot test on a prepared medium" OFF)
 if(NAOS_VFS_DATA_TEST)
+    if(NOT NAOS_PACKAGE_SMOKE_ENABLED)
+        message(FATAL_ERROR "NAOS_VFS_DATA_TEST requires guest smoke packaging (NAOS_PACKAGE_SMOKE=ON)")
+    endif()
     if(NOT EXISTS "${PROJECT_SOURCE_DIR}/tests/vfs_data_init.sh")
         message(FATAL_ERROR "NAOS_VFS_DATA_TEST requires tests/vfs_data_init.sh")
     endif()
@@ -990,6 +997,9 @@ endif()
 # so this stays opt-in exactly like the FAT data-plane case below.
 option(NAOS_MOBJ_SHARE_TEST "Run the MemoryObject shared-page boot test" OFF)
 if(NAOS_MOBJ_SHARE_TEST)
+    if(NOT NAOS_PACKAGE_SMOKE_ENABLED)
+        message(FATAL_ERROR "NAOS_MOBJ_SHARE_TEST requires guest smoke packaging (NAOS_PACKAGE_SMOKE=ON)")
+    endif()
     if(NOT EXISTS "${PROJECT_SOURCE_DIR}/tests/mobj_share_init.sh" OR
        NOT EXISTS "${PROJECT_SOURCE_DIR}/tests/mobj_share_smoke.py")
         message(FATAL_ERROR "NAOS_MOBJ_SHARE_TEST requires the MemoryObject smoke script and wrapper")
@@ -1032,3 +1042,23 @@ set_tests_properties(boot_smoke_novfsd PROPERTIES
 add_test(NAME idl_fragment_include_test
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/idl_fragment_include_test.py
             ${PROJECT_SOURCE_DIR}/idl)
+
+# These host-only ELF/TLS probes execute ET_DYN binaries and require Linux x86-64.
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    find_program(NAOS_HOST_CC_EXECUTABLE NAMES cc gcc REQUIRED)
+    find_program(NAOS_READELF_EXECUTABLE readelf REQUIRED)
+    add_test(NAME userspace_dynamic_linker_tls_self_relocate
+        COMMAND ${CMAKE_COMMAND} -E env
+                "CC=${NAOS_HOST_CC_EXECUTABLE}"
+                "READELF=${NAOS_READELF_EXECUTABLE}"
+                sh ${PROJECT_SOURCE_DIR}/tests/dynamic_linker/run_self_relocate.sh)
+    add_test(NAME userspace_dynamic_linker_mimalloc_tls_context
+        COMMAND ${CMAKE_COMMAND} -E env
+                "CC=${NAOS_HOST_CC_EXECUTABLE}"
+                "READELF=${NAOS_READELF_EXECUTABLE}"
+                "NAOS_BUILD_DIR=${CMAKE_BINARY_DIR}/dynamic_linker_mimalloc_tls"
+                sh ${PROJECT_SOURCE_DIR}/tests/dynamic_linker/run_mimalloc_tls_context.sh)
+else()
+    message(STATUS "Skipping userspace dynamic-linker TLS probes: requires Linux x86-64 host")
+endif()

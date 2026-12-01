@@ -68,6 +68,9 @@ endjmp:
 	movq %rax, %ds	
 	popq %rax
 	movq %rax, %es
+	# iretq restores RFLAGS/IF; keep interrupts off across the swapgs so an IRQ
+	# cannot be delivered in ring0 with the user GS base loaded.
+	cli
 	testb $3, 0x28(%rsp)
 	je not_need_swaps2
     swapgs

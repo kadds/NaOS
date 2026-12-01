@@ -90,17 +90,18 @@ def main() -> int:
         finally:
             run.subprocess.run = original_subprocess_run
 
-    # Production boot uses five bounded modules and stages the ordinary
-    # userspace tree as the real system root, not as a rootimage module.
+    # Production boot stages the loader and five early modules. Ordinary
+    # userspace files belong to the system disk.
     with tempfile.TemporaryDirectory() as directory:
         module_paths = build_paths(pathlib.Path(directory))
         module_paths.system_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("kernel", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
+        for name in ("kernel", "ld-naos", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
             module_paths.system_dir.joinpath(name).write_bytes(b"ELF")
         module_paths.rootfs_dir.joinpath("etc").mkdir(parents=True, exist_ok=True)
         module_paths.rootfs_dir.joinpath("etc", "hostname").write_text("naos\n", encoding="utf-8")
         module_paths.rootfs_dir.joinpath("bin").mkdir(parents=True, exist_ok=True)
         module_paths.rootfs_dir.joinpath("bin", "init").write_bytes(b"old-init")
+        module_paths.rootfs_dir.joinpath("bin", "ld-naos").write_bytes(b"loader command")
         module_paths.rootfs_dir.joinpath("bin", "busybox").write_bytes(b"busybox")
         module_paths.rootfs_dir.joinpath("bin", "sh").symlink_to("busybox")
         module_paths.rootfs_dir.joinpath("boot").mkdir(parents=True, exist_ok=True)
@@ -115,6 +116,14 @@ def main() -> int:
         else:
             raise AssertionError("missing rootfsd boot module must reject the boot")
         module_paths.system_dir.joinpath("exfatd").write_bytes(b"ELF")
+        module_paths.system_dir.joinpath("ld-naos").unlink()
+        try:
+            run.require_boot_artifacts(module_paths)
+        except run.RunError as error:
+            assert "ld-naos" in str(error)
+        else:
+            raise AssertionError("missing ld-naos boot module must reject the boot")
+        module_paths.system_dir.joinpath("ld-naos").write_bytes(b"ELF")
 
         original_subprocess_run = run.subprocess.run
         try:
@@ -124,18 +133,19 @@ def main() -> int:
             run.prepare_iso(module_paths)
         finally:
             run.subprocess.run = original_subprocess_run
-        for path in ("bin/sys/kernel", "bin/sys/platformd", "bin/sys/pcied", "bin/sys/vfsd",
+        for path in ("bin/sys/kernel", "bin/sys/ld-naos", "bin/sys/platformd", "bin/sys/pcied", "bin/sys/vfsd",
                      "bin/sys/exfatd", "bin/drive/virtioblkd"):
             assert module_paths.iso_dir.joinpath(path).is_file(), path
         grub_config = module_paths.iso_dir / "boot" / "grub" / "grub.cfg"
         config_text = grub_config.read_text(encoding="utf-8")
+        assert config_text.count("module2 /bin/sys/ld-naos ld-naos\n") == 2
         assert "module2 /bin/drive/virtioblkd pdrv-vblk" in config_text
         assert "module2 /bin/sys/exfatd rootfsd" in config_text
         assert "blockd" not in config_text
         assert "rootimage" not in config_text
         assert "module2 /bin/sys/init init" not in config_text
         assert "pdrv-edud" not in config_text
-        for path in ("bin/init", "bin/sys/init", "bin/sys/rootfsd", "boot/kernel",
+        for path in ("bin/init", "bin/ld-naos", "bin/sys/init", "bin/sys/rootfsd", "boot/kernel",
                      "bin/busybox", "bin/sh", "boot/user-data", "etc/hostname"):
             assert not module_paths.iso_dir.joinpath(path).exists(), path
 
@@ -193,7 +203,9 @@ def main() -> int:
         disk_paths.rootfs_dir.joinpath("etc", "hostname").write_text("naos\n", encoding="utf-8")
         disk_paths.rootfs_dir.joinpath("bin").mkdir(parents=True, exist_ok=True)
         disk_paths.rootfs_dir.joinpath("bin", "consoled").write_bytes(b"stale build artifact")
-        for name in ("kernel", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
+        disk_paths.rootfs_dir.joinpath("bin", "ld-naos").write_bytes(b"loader command")
+        disk_paths.rootfs_dir.joinpath("bin", "naos-smoke-suite").write_bytes(b"enabled smoke")
+        for name in ("kernel", "ld-naos", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
             disk_paths.system_dir.joinpath(name).write_bytes(b"ELF")
         original_disk_functions = {
             name: getattr(run.disk, name)
@@ -221,14 +233,20 @@ def main() -> int:
             added = {event[1] for event in disk_events if isinstance(event, tuple) and event[0] == "add"}
             assert "/etc/hostname" in added
             assert "/bin/sys/kernel" in added
+            assert "/bin/ld-naos" in added
+            assert "/bin/naos-smoke-suite" in added
+            assert "/bin/sys/ld-naos" in added
             assert "/bin/sys/exfatd" in added
             assert "/bin/sys/rootfsd" not in added
             assert "/bin/drive/virtioblkd" in added
             assert "/bin/consoled" not in added
             removed = {event[1] for event in disk_events if isinstance(event, tuple) and event[0] == "remove"}
             assert "/bin/init" in removed and "/boot/kernel" in removed
+            assert "/bin/naos-smoke-suite" not in removed
+            assert "/bin/rust-smoke-suite" in removed and "/bin/virtio-block-smoke" in removed
             assert disk_events.index(("remove", "/bin/consoled")) < disk_events.index(("add", "/etc/hostname"))
             grub = next(event[1] for event in disk_events if isinstance(event, tuple) and event[0] == "grub")
+            assert grub.count("module2 /bin/sys/ld-naos ld-naos\n") == 2
             assert "module2 /bin/sys/exfatd rootfsd" in grub
             assert "module2 /bin/drive/virtioblkd pdrv-vblk" in grub
             assert "rootimage" not in grub

@@ -1,4 +1,3 @@
-#include "kernel/task/binary_handle/elf.hpp"
 #include "freelibcxx/vector.hpp"
 #include "kernel/arch/mm.hpp"
 #include "kernel/arch/paging.hpp"
@@ -10,6 +9,7 @@
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/vm.hpp"
 #include "kernel/task.hpp"
+#include "kernel/task/binary_handle/bin_handle.hpp"
 #include "kernel/task/binary_handle/elf_format.hpp"
 #include <cstdint>
 #include <utility>
@@ -22,53 +22,6 @@ namespace
 
 using elf_format::elf_header_64;
 using elf_format::program_64;
-
-/// Byte source plus mapping strategy for one executable image.
-class exec_image
-{
-  public:
-    virtual ~exec_image() = default;
-    /// Read up to count bytes at offset; returns the number of bytes read.
-    virtual u64 read(u64 offset, byte *buffer, u64 count) = 0;
-    /// Map [start, start + map_length) backed by data_length image bytes.
-    virtual const memory::vm::vm_t *map(u64 start, u64 object_offset, u64 data_length, u64 map_length,
-                                        flag_t flags) = 0;
-};
-
-class object_image final : public exec_image
-{
-  public:
-    object_image(const handle_t<naos::data_plane::memory_object> &object, const khandle &backing,
-                 memory::vm::info_t *info)
-        : object_(object)
-        , backing_(backing)
-        , info_(info)
-    {
-    }
-
-    u64 read(u64 offset, byte *buffer, u64 count) override
-    {
-        u64 actual = 0;
-        return object_->read(offset, buffer, count, actual) == NA_STATUS_OK ? actual : 0;
-    }
-
-    const memory::vm::vm_t *map(u64 start, u64 object_offset, u64 data_length, u64 map_length, flag_t flags) override
-    {
-        // Every mapping holds its own reference on the backing capability so
-        // the creator may drop its handle immediately after spawn.
-        // Read-only ELF segments can alias the immutable MemoryObject pages;
-        // writable segments remain private and are populated through the
-        // normal fault-and-copy path.
-        if ((flags & memory::vm::flags::writeable) == 0)
-            flags |= memory::vm::flags::shared;
-        return info_->map_memory_object(start, backing_, &object_, object_offset, 0, data_length, map_length, flags);
-    }
-
-  private:
-    handle_t<naos::data_plane::memory_object> object_;
-    khandle backing_;
-    memory::vm::info_t *info_;
-};
 
 flag_t paging_flags_of(u32 p_flags)
 {
@@ -101,22 +54,53 @@ const char *admission_status_name(elf_format::status status)
             return "segment outside user range";
         case elf_format::status::bad_segment_order:
             return "overlapping segments cannot merge";
+        case elf_format::status::unsupported_type:
+            return "unsupported ELF type";
+        case elf_format::status::unsupported_machine:
+            return "unsupported ELF machine";
+        case elf_format::status::bad_elf_version:
+            return "unsupported ELF version";
+        case elf_format::status::bad_segment_alignment:
+            return "invalid segment alignment";
+        case elf_format::status::bad_segment_size:
+            return "invalid segment sizes";
+        case elf_format::status::writable_executable_segment:
+            return "writable executable segment";
+        case elf_format::status::no_load_segments:
+            return "no loadable segments";
+        case elf_format::status::entry_not_executable:
+            return "entry is not executable";
+        case elf_format::status::unsupported_interpreter:
+            return "PT_INTERP is unsupported";
+        case elf_format::status::load_bias_out_of_range:
+            return "load bias is out of range";
     }
     return "unknown";
 }
 
-/// Shared ELF loading for every byte source. Returns false on any admission
-/// failure; nothing is mapped until the first successful segment mapping.
-bool load_common(const byte *header, exec_image &image, memory::vm::info_t *new_mm_info, execute_info *info)
+} // namespace
+
+bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object, const khandle &backing,
+          memory::vm::info_t *new_mm_info, execute_info *info)
 {
     auto &vma = new_mm_info->vma();
     const auto *elf = reinterpret_cast<const elf_header_64 *>(header);
 
+    constexpr u16 et_exec = 2;
+    constexpr u16 et_dyn = 3;
+    constexpr u16 em_x86_64 = 62;
+
     auto admission = elf_format::status::ok;
     if (!elf_format::is_valid(*elf))
         admission = elf_format::status::bad_ident;
-    else if (!elf_format::valid_entry_sizes(*elf))
+    else if (!elf_format::valid_entry_sizes(*elf) || elf->phnum == 0 || elf->phnum > 128)
         admission = elf_format::status::bad_entry_sizes;
+    else if (elf->type != et_exec && elf->type != et_dyn)
+        admission = elf_format::status::unsupported_type;
+    else if (elf->machine != em_x86_64)
+        admission = elf_format::status::unsupported_machine;
+    else if (elf->version != 1)
+        admission = elf_format::status::bad_elf_version;
     if (admission != elf_format::status::ok)
     {
         KLOG_WARN("invalid ELF {}: {:x} {:x} {:x} {:x}", admission_status_name(admission), elf->ident[0], elf->ident[1],
@@ -129,7 +113,10 @@ bool load_common(const byte *header, exec_image &image, memory::vm::info_t *new_
         static_cast<program_64 *>(memory::MemoryAllocatorV->allocate(program_table_bytes, alignof(program_64)));
     if (programs == nullptr)
         return false;
-    if (image.read(elf->phoff, reinterpret_cast<byte *>(programs), program_table_bytes) != program_table_bytes)
+    u64 actual = 0;
+    if (object->read(elf->phoff, reinterpret_cast<byte *>(programs), program_table_bytes, actual, backing) !=
+            NA_STATUS_OK ||
+        actual != program_table_bytes)
     {
         memory::MemoryAllocatorV->deallocate(programs);
         return false;
@@ -140,8 +127,51 @@ bool load_common(const byte *header, exec_image &image, memory::vm::info_t *new_
     u64 loaded_max_address = 0;
     u64 program_header_vaddr = 0;
     bool program_header_found = false;
+    auto mapping_header = *elf;
+    memory::vm::vm_allocator::span_reservation_t reservation;
+    bool has_reservation = false;
+
+    if (elf->type == et_dyn)
+    {
+        elf_format::dynamic_image_plan plan{};
+        auto range_status = elf_format::plan_et_dyn(*elf, programs, object->size(), memory::page_size,
+                                                    memory::user_mmap_top_address, plan);
+        constexpr u64 minimum_et_dyn_bias = 0x40000000;
+        u64 load_bias = 0;
+        if (range_status == elf_format::status::ok)
+            range_status =
+                elf_format::choose_load_bias(plan, minimum_et_dyn_bias, memory::user_mmap_top_address, load_bias);
+        if (range_status != elf_format::status::ok)
+        {
+            KLOG_WARN("ET_DYN image rejected: {}", admission_status_name(range_status));
+            memory::MemoryAllocatorV->deallocate(programs);
+            return false;
+        }
+        const u64 image_start = load_bias + plan.image_start;
+        const u64 image_end = load_bias + plan.image_end;
+        if (!vma.reserve_span(image_start, image_end, reservation))
+        {
+            KLOG_WARN("ET_DYN image span {}-{} is unavailable", log::hex(image_start), log::hex(image_end));
+            memory::MemoryAllocatorV->deallocate(programs);
+            return false;
+        }
+        has_reservation = true;
+
+        // This is the unpublished address space for a new process/exec. It has
+        // no user mappings yet; every exact PT_LOAD placement is completed
+        // before the address space is installed on a runnable process. A failed
+        // load discards this entire mm_info in the caller.
+        for (uint16_t index = 0; index < elf->phnum; ++index)
+        {
+            if (programs[index].type != elf_format::program_type::load)
+                continue;
+            programs[index].vaddr += load_bias;
+        }
+        mapping_header.entry += load_bias;
+    }
+
     const auto range_status =
-        elf_format::build_load_ranges(*elf, programs, ranges, loaded_max_address, &program_header_vaddr,
+        elf_format::build_load_ranges(mapping_header, programs, ranges, loaded_max_address, &program_header_vaddr,
                                       &program_header_found, memory::page_size, memory::user_mmap_top_address);
     if (range_status != elf_format::status::ok)
     {
@@ -149,12 +179,18 @@ bool load_common(const byte *header, exec_image &image, memory::vm::info_t *new_
         memory::MemoryAllocatorV->deallocate(programs);
         return false;
     }
+    if (elf->type == et_dyn && !program_header_found)
+    {
+        KLOG_WARN("ET_DYN program header table is not mapped");
+        memory::MemoryAllocatorV->deallocate(programs);
+        return false;
+    }
 
     info->program_header = program_header_found ? reinterpret_cast<void *>(program_header_vaddr) : nullptr;
     info->program_header_entry_size = elf->phentsize;
     info->program_header_count = elf->phnum;
-    // NaOS currently loads the executable at its linked address and does not
-    // load a separate ELF interpreter, so both values are zero for now.
+    // This image is the initial executable, not a separate PT_INTERP image;
+    // AT_BASE therefore remains zero even when the ET_DYN main image is biased.
     info->base_address = 0;
     info->hwcap = 0;
 
@@ -163,13 +199,27 @@ bool load_common(const byte *header, exec_image &image, memory::vm::info_t *new_
     {
         if (!mapped_all)
             break;
-        auto vm = image.map(item.start, item.object_offset, item.data_length, item.map_length(),
-                            paging_flags_of(item.p_flags));
-        if (vm == nullptr)
+        // Each mapping retains its own backing reference. Writable segments
+        // use private pages, while eligible read-only ranges can share frames.
+        auto flags = paging_flags_of(item.p_flags);
+        if ((flags & memory::vm::flags::writeable) == 0)
+            flags |= memory::vm::flags::shared;
+        const bool mapped =
+            has_reservation
+                ? new_mm_info->map_memory_object_reserved(item.start, backing, &*object, item.object_offset, 0,
+                                                          item.data_length, item.map_length(), flags, reservation)
+                : new_mm_info->map_memory_object(item.start, backing, &*object, item.object_offset, 0, item.data_length,
+                                                 item.map_length(), flags) != nullptr;
+        if (!mapped)
         {
             KLOG_WARN("map {}-{} fail", log::hex(item.start), log::hex(item.end));
             mapped_all = false;
         }
+    }
+    if (has_reservation && !vma.finish_reservation(reservation))
+    {
+        KLOG_WARN("ET_DYN image span reservation could not be finalized");
+        mapped_all = false;
     }
     memory::MemoryAllocatorV->deallocate(programs);
     if (!mapped_all)
@@ -189,11 +239,11 @@ bool load_common(const byte *header, exec_image &image, memory::vm::info_t *new_
     }
 
     // stack mapping, stack size 8MB
-    auto stack_vm = vma.allocate_map(memory::user_stack_maximum_size,
-                                     memory::vm::flags::readable | memory::vm::flags::writeable |
-                                         memory::vm::flags::expand | memory::vm::flags::user_mode |
-                                         memory::vm::flags::user_stack,
-                                     memory::vm::page_fault_method::common, 0);
+    auto stack_vm =
+        vma.allocate_map(memory::user_stack_maximum_size,
+                         memory::vm::flags::readable | memory::vm::flags::writeable | memory::vm::flags::expand |
+                             memory::vm::flags::user_mode | memory::vm::flags::user_stack,
+                         memory::vm::page_fault_method::common, 0);
 
     if (stack_vm == nullptr)
     {
@@ -203,18 +253,9 @@ bool load_common(const byte *header, exec_image &image, memory::vm::info_t *new_
 
     info->stack_top = (void *)stack_vm->end;
     info->stack_bottom = (void *)stack_vm->start;
-    info->entry_start_address = (void *)elf->entry;
+    info->entry_start_address = (void *)mapping_header.entry;
 
     return true;
-}
-
-} // namespace
-
-bool elf_handle::load(byte *header, const handle_t<naos::data_plane::memory_object> &object, const khandle &backing,
-                      memory::vm::info_t *new_mm_info, execute_info *info)
-{
-    object_image image(object, backing, new_mm_info);
-    return load_common(header, image, new_mm_info, info);
 }
 
 } // namespace bin_handle

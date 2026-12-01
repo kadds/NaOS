@@ -1,0 +1,15 @@
+[package]
+name = "ld-naos"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ld-naos"
+path = "src/main.rs"
+
+[dependencies]
+naos-elf-loader-core = { path = "../naos-elf-loader-core" }
+naos-idl = { path = "../naos-idl" }
+servicekit = { path = "../servicekit" }
+log = { version = "0.4.34", default-features = false }

@@ -71,17 +71,15 @@ endjmp:
 	movq %rax, %ds	
 	popq %rax
 	movq %rax, %es
-	pushf
-	pop %rax
+	# Interrupts must stay disabled from the swapgs to the iretq. Re-enabling
+	# them after swapgs lets a timer IRQ arrive in ring0 with the user GS base
+	# loaded, so the IRQ entry (which only swaps GS on a user CS) would run
+	# with a zero GS base. iretq restores RFLAGS/IF from the frame anyway.
 	cli
 	testb $3, 0x28(%rsp)
 	je not_need_swaps2
     swapgs
  not_need_swaps2:
-	test $0x200, %eax
-	je not_need_enable2
-	sti
-not_need_enable2:
  	addq $0x8, %rsp # func addr
 	popq %rax # rax
 	addq $0x10, %rsp # error code & vector

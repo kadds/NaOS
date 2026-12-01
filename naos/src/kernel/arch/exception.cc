@@ -233,7 +233,13 @@ ExportC _ctx_interrupt_ void entry_undefined_opcode(regs_t *regs) { KLOG_DEBUG("
 
 ExportC _ctx_interrupt_ void entry_dev_not_available(regs_t *regs) { KLOG_DEBUG("dev not available error. "); }
 
-ExportC _ctx_interrupt_ void entry_double_fault(regs_t *regs) { KLOG_DEBUG("double abort. "); }
+ExportC _ctx_interrupt_ void entry_double_fault(regs_t *regs)
+{
+    // Returning through iretq re-executes the faulting instruction, which
+    // double faults again: the machine spins forever with interrupts disabled
+    // and no output. A double fault is not recoverable, so report and halt.
+    KLOG_PANIC_STACK(regs, "double fault");
+}
 
 ExportC _ctx_interrupt_ void entry_coprocessor_segment_overrun(regs_t *regs)
 {

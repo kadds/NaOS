@@ -231,6 +231,7 @@ void local_init()
         paging.map_to(reinterpret_cast<void *>(map_base), 1, local_apic_page_base,
                       paging::flags::cache_disable | paging::flags::writable | paging::flags::write_through, 0);
         paging.reload();
+        paging::page_table_t::flush_pending_tlb();
 
         apic_base_addr = reinterpret_cast<void *>(map_base + local_apic_page_offset);
     }

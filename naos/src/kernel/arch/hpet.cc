@@ -23,6 +23,7 @@ bool clock::start_cpu() noexcept
         reinterpret_cast<void *>(map_start), 1, *physical_base,
         paging::flags::cache_disable | paging::flags::writable | paging::flags::write_through, 0);
     memory::kernel_vm_info->paging().reload();
+    paging::page_table_t::flush_pending_tlb();
     base_ = reinterpret_cast<volatile u64 *>(map_start);
 
     const u64 capabilities = base_[0];

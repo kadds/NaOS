@@ -54,3 +54,7 @@ naos_syscall _na_memory_map, 38
 naos_syscall _na_process_spawn, 42
 naos_syscall _na_memory_create, 44
 naos_syscall _na_memory_unmap, 39
+naos_syscall _na_memory_protect, 46
+naos_syscall _na_memory_reserve, 47
+naos_syscall _na_memory_release_reservation, 48
+naos_syscall _na_image_enter, 49

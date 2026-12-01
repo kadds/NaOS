@@ -1756,6 +1756,8 @@ bool prepare_vmalloc_shadow(void *address, u64 mapped_size, u64 requested_size)
 
         auto &paging = memory::kernel_vm_info->paging();
         map_shadow_range_runtime(paging, shadow_begin, shadow_end);
+        // vmalloc owns the outer lock here and drains pending TLB work after
+        // releasing it; never wait for shootdowns from this helper.
         auto *shadow = reinterpret_cast<u8 *>(shadow_begin);
         for (u64 offset = 0; offset < new_shadow_bytes; ++offset)
             store_shadow_byte(shadow + offset, static_cast<u8>(poison_reason::redzone));

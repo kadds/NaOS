@@ -28,13 +28,16 @@ Service Multiboot modules declare their authority token in the module command
 line. The kernel preserves every module's physical range in
 `kernel_start_args::boot_modules`; an empty or unknown token grants no service
 authority but remains reserved from the allocator and firmware mappings. The
-production early set contains `platformd`, `pcied`, `vfsd`, `rootfsd` (the
-FAT-backed worker), and the `pdrv-vblk` VirtIO block driver. It does not contain
+production early service set contains `platformd`, `pcied`, `vfsd`, `rootfsd`
+(the FAT-backed worker), and the `pdrv-vblk` VirtIO block driver. The kernel also
+checks the separate `ld-naos` module as an ET_DYN image at boot. The set excludes
 `init`, `ramdiskd`, `blockd`, or a root-image module. `rootfsd` mounts the real
 FAT32 system volume; after that mount commits, `vfsd` opens `/bin/sys/init` from
 the disk and starts the ordinary system manager. Filesystem workers resolve
 the block factory and VFS mount authority through ServiceDirectory. The early
 services are Rust implementations, as assigned by the VFS/BlockDevice ADR r7.
+See the [userspace dynamic linker ADR](USERSPACE_DYNAMIC_LINKER_ADR.md) for the
+loader-first path and the migration of default spawn and exec.
 
 ServiceDirectory URIs are hierarchical and shared by NaOS and Linux. `kernel/...`
 names kernel-published typed endpoints, `system/...` names stable machine-wide

@@ -98,6 +98,14 @@ pub(crate) struct LinuxMemoryObject {
 
 impl LinuxMemoryObject {
     pub fn new(length: usize) -> io::Result<Self> {
+        Self::create(length, false)
+    }
+
+    pub fn new_sealable(length: usize) -> io::Result<Self> {
+        Self::create(length, true)
+    }
+
+    fn create(length: usize, sealable: bool) -> io::Result<Self> {
         if length == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -105,12 +113,16 @@ impl LinuxMemoryObject {
             ));
         }
         let name = CString::new("naos-bulk").expect("static memfd name contains no NUL byte");
-        let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        let flags = libc::MFD_CLOEXEC | if sealable { libc::MFD_ALLOW_SEALING } else { 0 };
+        let raw = unsafe { libc::memfd_create(name.as_ptr(), flags) };
         if raw < 0 {
             return Err(io::Error::last_os_error());
         }
         let file = unsafe { File::from_raw_fd(raw) };
         file.set_len(length as u64)?;
+        if sealable {
+            add_seals(&file, libc::F_SEAL_GROW | libc::F_SEAL_SHRINK)?;
+        }
         let counter = NEXT_REGION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let region_id = (u64::from(std::process::id()) << 32) | (counter & u32::MAX as u64);
         Ok(Self {
@@ -124,6 +136,20 @@ impl LinuxMemoryObject {
     /// Extent of the region in bytes.
     pub fn length(&self) -> u64 {
         self.length
+    }
+
+    pub fn seal(&self) -> io::Result<()> {
+        if write_sealed(&self.file) {
+            return Ok(());
+        }
+        // F_SEAL_WRITE blocks writes through every fd and refuses existing
+        // shared writable mappings. FUTURE_WRITE would leave those mappings live.
+        match add_seals(&self.file, libc::F_SEAL_WRITE | libc::F_SEAL_SEAL) {
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) && write_sealed(&self.file) => {
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     pub fn descriptor(
@@ -189,6 +215,54 @@ impl LinuxMemoryObject {
             Err(TransportError::Bulk)
         }
     }
+}
+
+fn add_seals(file: &File, seals: libc::c_int) -> io::Result<()> {
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn write_sealed(file: &File) -> bool {
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    seals >= 0 && seals & libc::F_SEAL_WRITE != 0
+}
+
+#[cfg(test)]
+#[test]
+fn seal_waits_for_writer_and_freezes_every_fd_alias() {
+    let _accounting = lock_region_accounting();
+    let object = LinuxMemoryObject::new_sealable(4096).unwrap();
+    let alias = object.clone();
+    let address = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            alias.file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(address, libc::MAP_FAILED);
+    assert_eq!(object.seal().unwrap_err().raw_os_error(), Some(libc::EBUSY));
+    unsafe { address.cast::<u8>().write(42) };
+    assert_eq!(unsafe { libc::munmap(address, 4096) }, 0);
+    object.seal().unwrap();
+    alias.seal().unwrap();
+    assert_eq!(
+        alias.write_at(0, &[0]).unwrap_err().raw_os_error(),
+        Some(libc::EPERM)
+    );
+    assert_eq!(
+        alias.file.set_len(8192).unwrap_err().raw_os_error(),
+        Some(libc::EPERM)
+    );
+    let mut bytes = [0];
+    alias.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [42]);
 }
 
 fn check_local_range(offset: u64, length: u64, capacity: u64) -> io::Result<()> {
@@ -477,7 +551,10 @@ pub fn write_for(
         let count = region
             .file
             .write_at(data, descriptor.offset + written as u64)
-            .map_err(|_| BulkAccessError::Io)?;
+            .map_err(|error| match error.raw_os_error() {
+                Some(libc::EPERM | libc::EACCES) => BulkAccessError::WrongDirection,
+                _ => BulkAccessError::Io,
+            })?;
         if count == 0 {
             return Err(BulkAccessError::Io);
         }
@@ -488,8 +565,8 @@ pub fn write_for(
 
 /// Check that the descriptor refers to a region whose fd was transferred to
 /// this service. The caller still has to enforce the operation-specific
-/// rights and direction; this function only checks identity, generation, and
-/// bounds at the transport admission boundary.
+/// rights and direction. Also reject write access to sealed backing at
+/// admission. The actual write remains subject to the memfd seal.
 pub(crate) fn is_registered_for(endpoint: &Path, owner: u64, descriptor: BulkBuffer) -> bool {
     if !descriptor.is_valid() {
         return false;
@@ -504,6 +581,7 @@ pub(crate) fn is_registered_for(endpoint: &Path, owner: u64, descriptor: BulkBuf
     region.endpoint == endpoint
         && region.owner == owner
         && region.generation == descriptor.generation
+        && (descriptor.rights & BULK_RIGHT_WRITE == 0 || !write_sealed(&region.file))
         && descriptor
             .offset
             .checked_add(descriptor.length)

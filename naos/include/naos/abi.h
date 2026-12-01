@@ -27,6 +27,80 @@ typedef uint64_t na_handle_t;
 #define NA_PROTOCOL_METHOD_BITMAP_WORDS 4
 #define NA_PROTOCOL_MAX_METHOD_ID ((uint64_t)(NA_PROTOCOL_METHOD_BITMAP_WORDS * 64))
 
+/* ProcessStart v1 is an immutable, fixed-layout, kernel-built, read-only
+ * snapshot passed in RDI at the initial user entry point. argv/env are
+ * NUL-terminated byte strings concatenated in the payload; offsets are from
+ * the record base and counts are the number of strings (not bytes). Payload
+ * ranges must begin at
+ * or after sizeof(na_process_start_v1_t), fit within total_size without
+ * integer overflow, and not overlap. total_size is the complete startup
+ * allocation size and may not exceed sizeof(record)+MAX_PAYLOAD_BYTES; the
+ * sum of argv_bytes and env_bytes is also bounded by MAX_PAYLOAD_BYTES. Each
+ * counted string must terminate within its byte range; empty lists use zero
+ * offset and bytes.
+ * Consumers should reject counts above the public maxima, malformed ranges,
+ * and unterminated strings. These are contract rules, not runtime validation
+ * implemented by this declaration. Resource handles
+ * are already installed in the child's local handle table. */
+#define NA_PROCESS_START_V1_VERSION ((uint32_t)1)
+#define NA_PROCESS_START_MAX_ARGC ((uint64_t)256)
+#define NA_PROCESS_START_MAX_ENVC ((uint64_t)256)
+#define NA_PROCESS_START_MAX_PAYLOAD_BYTES ((uint64_t)(1ULL << 20))
+#define NA_AUXV_PROCESS_START ((uint64_t)0x60000001)
+
+/* Load results are reported separately from immutable ProcessStart snapshots.
+ * Consumers correlate a result with the loader_generation in the snapshot. */
+typedef enum na_process_load_result_state
+{
+    NA_PROCESS_LOAD_RESULT_PENDING = 0,
+    NA_PROCESS_LOAD_RESULT_SUCCEEDED = 1,
+    NA_PROCESS_LOAD_RESULT_FAILED = 2,
+} na_process_load_result_state_t;
+
+typedef struct na_process_load_result_v1
+{
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t loader_generation;
+    uint32_t result_state;
+    uint32_t reserved0;
+} na_process_load_result_v1_t;
+
+typedef struct na_process_start_v1
+{
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t total_size;
+    uint64_t loader_generation;
+    na_handle_t target_image;
+    uint64_t argv_offset;
+    uint64_t argv_bytes;
+    uint64_t argc;
+    uint64_t env_offset;
+    uint64_t env_bytes;
+    uint64_t envc;
+    na_handle_t root_directory;
+    na_handle_t current_directory;
+    na_handle_t service_directory;
+    na_handle_t stdin_stream;
+    na_handle_t stdout_stream;
+    na_handle_t stderr_stream;
+} na_process_start_v1_t;
+
+/* Complete the current loader generation. Success enters the target and
+ * never returns. A zero thread pointer is required for TLS-free images. */
+typedef struct na_image_enter_frame
+{
+    uint32_t struct_size;
+    uint32_t flags;
+    uint64_t loader_generation;
+    uint64_t entry;
+    uint64_t stack_pointer;
+    uint64_t stack_base;
+    uint64_t stack_size;
+    uint64_t thread_pointer;
+} na_image_enter_frame_t;
+
 /* getrandom() flags. Hardware random sources are always non-blocking, so the
  * standard blocking/source flags do not change the hardware source. The
  * NaOS extension forces the use of RDSEED instead of the default fallback. */
@@ -195,6 +269,9 @@ enum
     NA_PROCESS_SPAWN_DEFERRED_START = ((uint32_t)1 << 0),
     /* Replace child stdout/stderr with the kernel klog stream on bootstrap. */
     NA_PROCESS_SPAWN_KLOG_STDIO = ((uint32_t)1 << 1),
+    /* Map the boot loader and give it an immutable, shared-mappable
+     * ProcessStart target image view. The pager argument must be invalid. */
+    NA_PROCESS_SPAWN_LOADER_FIRST = ((uint32_t)1 << 2),
 };
 
 enum
@@ -254,6 +331,10 @@ enum
     NA_MEMORY_FLAG_READ_ONLY = ((uint32_t)1 << 0),
     NA_MEMORY_FLAG_ZEROED = ((uint32_t)1 << 1),
     NA_MEMORY_FLAG_DEVICE_MMIO = ((uint32_t)1 << 2),
+    /* Create owned RAM that supports sealing. Ineligible for pager and DMA. */
+    NA_MEMORY_FLAG_SEALABLE = ((uint32_t)1 << 3),
+    /* Object state, reported by get_info. Cannot be set at creation. */
+    NA_MEMORY_FLAG_IMMUTABLE = ((uint32_t)1 << 4),
 };
 
 enum
@@ -262,6 +343,7 @@ enum
     NA_MEMORY_RIGHT_WRITE = ((uint64_t)1 << 1),
     NA_MEMORY_RIGHT_MAP = ((uint64_t)1 << 2),
     NA_MEMORY_RIGHT_INFO = ((uint64_t)1 << 3),
+    NA_MEMORY_RIGHT_SEAL = ((uint64_t)1 << 4),
 };
 
 /* Canonical File/Stream request flags.  POSIX O_NONBLOCK is translated by
@@ -595,7 +677,34 @@ enum
     NA_MEMORY_MAP_SHARED = ((uint32_t)1 << 3),
     /* Re-commit pages in an existing anonymous VMA at `hint`. */
     NA_MEMORY_MAP_COMMIT = ((uint32_t)1 << 4),
+    /* Map an object at exact `hint` inside the reservation token in `reserved0`. */
+    NA_MEMORY_MAP_RESERVED = ((uint32_t)1 << 5),
+    /* Require immutable object storage and a direct shared mapping. */
+    NA_MEMORY_MAP_IMMUTABLE = ((uint32_t)1 << 6),
 };
+
+/* Reserve an address span for a multi-segment user-space image mapping.
+ * A nonzero hint requests that exact base; zero lets the kernel choose. */
+typedef struct na_memory_reserve_frame
+{
+    uint32_t struct_size;
+    uint32_t flags;
+    uint64_t hint;
+    uint64_t length;
+    uint64_t address;
+    uint64_t token;
+    uint64_t reserved0;
+    uint64_t reserved1;
+} na_memory_reserve_frame_t;
+
+typedef struct na_memory_release_reservation_frame
+{
+    uint32_t struct_size;
+    uint32_t flags;
+    uint64_t token;
+    uint64_t reserved0;
+    uint64_t reserved1;
+} na_memory_release_reservation_frame_t;
 
 typedef struct na_memory_map_frame
 {
@@ -610,6 +719,7 @@ typedef struct na_memory_map_frame
     uint64_t address;
     /* Output: logical bytes begin at this offset within the page-rounded VMA. */
     uint64_t data_offset;
+    /* Reservation token when NA_MEMORY_MAP_RESERVED is set; otherwise zero. */
     uint64_t reserved0;
     uint64_t reserved1;
 } na_memory_map_frame_t;
@@ -623,6 +733,26 @@ typedef struct na_memory_unmap_frame
     uint64_t reserved0;
     uint64_t reserved1;
 } na_memory_unmap_frame_t;
+
+enum
+{
+    NA_MEMORY_PROTECT_READ = ((uint32_t)1 << 0),
+    NA_MEMORY_PROTECT_WRITE = ((uint32_t)1 << 1),
+    NA_MEMORY_PROTECT_EXEC = ((uint32_t)1 << 2),
+    /* Require `reserved0` to name the reservation owning this range. */
+    NA_MEMORY_PROTECT_RESERVED = ((uint32_t)1 << 3),
+};
+
+typedef struct na_memory_protect_frame
+{
+    uint32_t struct_size;
+    uint32_t flags;
+    uint64_t address;
+    uint64_t length;
+    /* Reservation token when NA_MEMORY_PROTECT_RESERVED is set; otherwise zero. */
+    uint64_t reserved0;
+    uint64_t reserved1;
+} na_memory_protect_frame_t;
 
 enum
 {
@@ -695,7 +825,11 @@ enum
     NA_SYSCALL_MEMORY_CREATE = 44,
     /* Fill a user buffer with hardware-generated random bytes. */
     NA_SYSCALL_GETRANDOM = 45,
-    NA_SYSCALL_COUNT = 46,
+    NA_SYSCALL_MEMORY_PROTECT = 46,
+    NA_SYSCALL_MEMORY_RESERVE = 47,
+    NA_SYSCALL_MEMORY_RELEASE_RESERVATION = 48,
+    NA_SYSCALL_IMAGE_ENTER = 49,
+    NA_SYSCALL_COUNT = 50,
 };
 
 #ifdef __cplusplus

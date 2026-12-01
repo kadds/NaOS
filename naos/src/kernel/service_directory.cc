@@ -4,10 +4,13 @@
 #include "kernel/errno.hpp"
 #include "kernel/ipc/channel.hpp"
 #include "kernel/ipc/invocation.hpp"
+#include "kernel/log.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/task.hpp"
 #include "kernel/ucontext.hpp"
+
+KLOG_MODULE(ipc);
 
 namespace service
 {
@@ -365,11 +368,20 @@ i64 directory::resolve_service_inner(const char *uri, u64 uri_size, capability::
     if (view_parent_)
     {
         if (!permits(uri, uri_size))
+        {
+            char uri_debug[256]{};
+            memcpy(uri_debug, uri, static_cast<size_t>(uri_size));
+            KLOG_WARN("ServiceDirectory scoped resolve denied (uri='{}', uri_size={}, allowed={})", uri_debug, uri_size,
+                      view_uris_.size());
             return EACCES;
+        }
         return view_parent_->resolve_service_inner(uri, uri_size, resource, true);
     }
     if (!resolve_uri_allowed(uri, uri_size, scoped_view))
+    {
+        KLOG_WARN("ServiceDirectory unscoped sensitive resolve denied (uri_size={})", uri_size);
         return EACCES;
+    }
 
     khandle object;
     capability::metadata metadata{};

@@ -161,6 +161,8 @@ na_status_t memory_object::attach_pager(khandle pager)
     u64 size = 0;
     {
         uctx::RawSpinLockUninterruptibleContext context(lock_);
+        if ((flags() & NA_MEMORY_FLAG_SEALABLE) != 0)
+            return NA_STATUS_NOT_SUPPORTED;
         if (view_ != nullptr || physical_.get() != nullptr || !pages_.empty())
             return NA_STATUS_INVALID_ARGUMENT;
         if (pager_)
@@ -341,12 +343,55 @@ bool memory_object::readable_locked(u64 offset, u64 size) const
 
 bool memory_object::writable_locked(u64 offset, u64 size) const
 {
-    if ((flags_ & NA_MEMORY_FLAG_READ_ONLY) != 0 || !valid_extent(offset, size, owned_size_locked()))
+    if ((flags() & NA_MEMORY_FLAG_READ_ONLY) != 0 || !valid_extent(offset, size, owned_size_locked()))
         return false;
     // Direct-mapped device memory is written through its kernel view; heap
     // objects write into the owned byte vector or its published page frames.
     // Immutable external views (view_ without physical_) stay read-only.
     return physical_.get() != nullptr || view_ == nullptr;
+}
+
+na_status_t memory_object::acquire_writable_mapping()
+{
+    uctx::RawSpinLockUninterruptibleContext context(lock_);
+    if (!writable_locked(0, owned_size_locked()))
+        return NA_STATUS_ACCESS_DENIED;
+    ++writable_mappings_;
+    return NA_STATUS_OK;
+}
+
+void memory_object::release_writable_mapping()
+{
+    uctx::RawSpinLockUninterruptibleContext context(lock_);
+    --writable_mappings_;
+}
+
+na_status_t memory_object::seal()
+{
+    if ((flags() & NA_MEMORY_FLAG_SEALABLE) == 0)
+        return NA_STATUS_NOT_SUPPORTED;
+    // Publish the backing before the transition, so an immutable mapping can
+    // always use object frames. A writer may still win until the lock below.
+    {
+        uctx::RawSpinLockUninterruptibleContext context(lock_);
+        if (immutable())
+            return NA_STATUS_OK;
+        if (writable_mappings_ != 0)
+            return NA_STATUS_WOULD_BLOCK;
+    }
+    const auto status = publish_shared_pages();
+    if (status != NA_STATUS_OK)
+        return status;
+    uctx::RawSpinLockUninterruptibleContext context(lock_);
+    if (immutable())
+        return NA_STATUS_OK;
+    if (writable_mappings_ != 0)
+        return NA_STATUS_WOULD_BLOCK;
+    const u64 tail = pages_size_ % memory::page_size;
+    if (tail != 0)
+        memset(page_at(page_count() - 1) + tail, 0, memory::page_size - tail);
+    flags_.fetch_or(NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_IMMUTABLE, std::memory_order_release);
+    return NA_STATUS_OK;
 }
 
 void memory_object::read_locked(u64 offset, byte *destination, u64 size) const
@@ -477,6 +522,8 @@ na_status_t memory_object::dma_page_frame(u64 object_offset, dma_direction direc
 {
     frame = nullptr;
     uctx::RawSpinLockUninterruptibleContext context(lock_);
+    if ((flags() & NA_MEMORY_FLAG_SEALABLE) != 0)
+        return NA_STATUS_NOT_SUPPORTED;
 
     dma_page_policy_input input{};
     input.size = owned_size_locked();
@@ -485,7 +532,7 @@ na_status_t memory_object::dma_page_frame(u64 object_offset, dma_direction direc
     input.owns_frames = pages_owned_;
     input.external_view = view_ != nullptr;
     input.direct_physical = physical_.get() != nullptr;
-    input.read_only = (flags_ & NA_MEMORY_FLAG_READ_ONLY) != 0;
+    input.read_only = (flags() & NA_MEMORY_FLAG_READ_ONLY) != 0;
 
     // The range policy rejects malformed offsets before this method indexes
     // the page-state arrays. A not-ready result is deferred until the actual
@@ -621,7 +668,17 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
         auto buffer = handle_t<memory_object>::make(pages.data() + chunk_first, chunk_pages, chunk_bytes,
                                                     memory_object::page_alias_tag{});
         bool chunk_loaded = false;
-        if (buffer && buffer->page_backed())
+        if (!buffer)
+        {
+            KLOG_WARN("pager pread could not create buffer object={} offset={} bytes={}", self->object_id(),
+                      chunk_offset, chunk_bytes);
+        }
+        else if (!buffer->page_backed())
+        {
+            KLOG_WARN("pager pread buffer is not page-backed object={} offset={} bytes={}", self->object_id(),
+                      chunk_offset, chunk_bytes);
+        }
+        else
         {
             freelibcxx::vector<byte> request(memory::MemoryAllocatorV);
             request.resize(naos::system::File::pread_request_header_bytes, byte{});
@@ -650,12 +707,19 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
                     capability::transferred_resource(khandle(buffer.get_control()), buffer_metadata)));
                 auto invocation = ipc::submit_kernel_invocation(pager, NA_METHOD_FILE_PREAD, std::move(request),
                                                                 std::move(resources));
-                if (invocation)
+                if (!invocation)
+                {
+                    KLOG_WARN("pager pread invocation failed object={} offset={} bytes={}", self->object_id(),
+                              chunk_offset, chunk_bytes);
+                }
+                else
                 {
                     const auto wait_result = invocation->wait_queue().do_wait_result(
                         [&invocation] { return (invocation->signals() & NA_SIGNAL_COMPLETED) != 0; });
                     if (wait_result == task::wait_result::process_exit)
                     {
+                        KLOG_WARN("pager exited during pread object={} offset={} bytes={}", self->object_id(),
+                                  chunk_offset, chunk_bytes);
                         invocation.reset();
                         buffer.reset();
                     }
@@ -675,11 +739,26 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
                                 reinterpret_cast<const std::uint8_t *>(response.data()), response.size(), decoded);
                             chunk_loaded = result.protocol_error == 0 && result.actual_resources == 0 && decoded_ok &&
                                            decoded.count == chunk_bytes;
+                            if (!chunk_loaded)
+                                KLOG_WARN("pager pread response invalid object={} offset={} bytes={} protocol_error={} "
+                                          "resources={} decoded={} count={}",
+                                          self->object_id(), chunk_offset, chunk_bytes, result.protocol_error,
+                                          result.actual_resources, decoded_ok, decoded.count);
                             response_resources.clear();
                             (void)invocation->commit_result();
                         }
+                        else
+                        {
+                            KLOG_WARN("pager pread result claim failed object={} offset={} bytes={} status={}",
+                                      self->object_id(), chunk_offset, chunk_bytes, claim);
+                        }
                     }
                 }
+            }
+            else
+            {
+                KLOG_WARN("pager pread request encoding failed object={} offset={} bytes={}", self->object_id(),
+                          chunk_offset, chunk_bytes);
             }
         }
         if (!chunk_loaded)
@@ -913,7 +992,7 @@ bool memory_object::writable(u64 offset, u64 size) const
     return writable_locked(offset, size);
 }
 
-na_status_t memory_object::read(u64 offset, byte *destination, u64 size, u64 &actual) const
+na_status_t memory_object::read(u64 offset, byte *destination, u64 size, u64 &actual, const khandle &backing) const
 {
     actual = 0;
     if (size != 0 && destination == nullptr)
@@ -928,8 +1007,14 @@ na_status_t memory_object::read(u64 offset, byte *destination, u64 size, u64 &ac
     for (u64 done = 0; pager_backed && done < size;)
     {
         const u64 page_offset = (offset + done) & ~(memory::page_size - 1);
-        if (fault_page(page_offset) != page_fault_result::ready)
+        const auto fault_result = fault_page(page_offset, backing);
+        if (fault_result != page_fault_result::ready)
+        {
+            KLOG_WARN("MemoryObject read page fault failed object={} offset={} result={} interrupt={} exception={}",
+                      object_id(), page_offset, static_cast<u32>(fault_result),
+                      arch::cpu::current().is_in_interrupt_context(), arch::cpu::current().is_in_exception_context());
             return NA_STATUS_IO_ERROR;
+        }
         const u64 chunk = memory::page_size - ((offset + done) & (memory::page_size - 1)) < size - done
                               ? memory::page_size - ((offset + done) & (memory::page_size - 1))
                               : size - done;
@@ -948,7 +1033,7 @@ na_status_t memory_object::write(u64 offset, const byte *source, u64 size, u64 &
         return NA_STATUS_INVALID_ARGUMENT;
     uctx::RawSpinLockUninterruptibleContext context(lock_);
     if (!writable_locked(offset, size))
-        return (flags_ & NA_MEMORY_FLAG_READ_ONLY) != 0 ? NA_STATUS_ACCESS_DENIED : NA_STATUS_INVALID_ARGUMENT;
+        return (flags() & NA_MEMORY_FLAG_READ_ONLY) != 0 ? NA_STATUS_ACCESS_DENIED : NA_STATUS_INVALID_ARGUMENT;
     write_locked(offset, source, size);
     actual = size;
     return NA_STATUS_OK;

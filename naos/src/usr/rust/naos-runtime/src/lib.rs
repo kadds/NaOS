@@ -34,7 +34,7 @@ pub use wait::{ReadyEvent, wait_for_completion, wait_ready};
 #[cfg(feature = "alloc")]
 pub use thread::{
     JoinHandle, ThreadError, ThreadLocal, TlsError, TlsTcbPrefix, TlsTemplate, discover_static_tls,
-    initialize_main_tls, spawn,
+    discover_static_tls_with_bias, initialize_main_tls, spawn,
 };
 
 #[cfg(feature = "alloc")]
@@ -530,16 +530,17 @@ unsafe extern "C" {
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __naos_runtime_start(stack: *const usize) -> ! {
+pub unsafe extern "C" fn __naos_runtime_start(stack: *const usize, load_bias: usize) -> ! {
     let status = match unsafe { InitialStack::parse(stack) } {
         Ok(parsed) => {
             #[cfg(feature = "alloc")]
             {
                 let template = match unsafe {
-                    discover_static_tls(
+                    thread::discover_static_tls_with_bias(
                         parsed.auxv_value(AT_PHDR).unwrap_or(0),
                         parsed.auxv_value(AT_PHENT).unwrap_or(0),
                         parsed.auxv_value(AT_PHNUM).unwrap_or(0),
+                        load_bias,
                     )
                 } {
                     Ok(template) => template,

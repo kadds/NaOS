@@ -1473,6 +1473,7 @@ mod platform {
             crate::memory::MemoryError::InvalidArgument => sys::STATUS_INVALID_ARGUMENT,
             crate::memory::MemoryError::AccessDenied => sys::STATUS_ACCESS_DENIED,
             crate::memory::MemoryError::Unsupported => sys::STATUS_NOT_SUPPORTED,
+            crate::memory::MemoryError::WouldBlock => sys::STATUS_WOULD_BLOCK,
             crate::memory::MemoryError::Io => sys::STATUS_IO_ERROR,
         }
     }

@@ -13,6 +13,7 @@ pub fn create_and_fill_read_only(bytes: &[u8]) -> Result<OwnedHandle, Errno> {
         servicekit::memory::MemoryError::InvalidArgument => Errno::EInval,
         servicekit::memory::MemoryError::AccessDenied => Errno::EAccess,
         servicekit::memory::MemoryError::Unsupported => Errno::EInval,
+        servicekit::memory::MemoryError::WouldBlock => Errno::EIo,
         servicekit::memory::MemoryError::Io => Errno::EIo,
     })
 }

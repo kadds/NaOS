@@ -466,6 +466,7 @@ async fn grant_pci_driver_with_bar_mask(
         ),
     }
     let prepared = servicekit::boot::prepare_early_service(image, driver.executable_path)
+        .await
         .map_err(|error| format!("prepare PCI driver process: {error:?}"))?;
     let target = prepared
         .process_capability()

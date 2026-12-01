@@ -4,7 +4,7 @@
 - 日期：2026-11-30
 - 负责人：NaOS kernel / userland 维护者
 - 适用范围：NaOS x86-64、GRUB、Multiboot2、QEMU Q35、MBR/FAT32 系统分区
-- 相关文档：[总体架构](ARCHITECTURE.md)、[用户态文件系统 ADR](USERSPACE_FILESYSTEM_ADR.md)、[Capability 与 Invocation ADR](OBJECT_CALL_ADR.md)
+- 相关文档：[总体架构](ARCHITECTURE.md)、[用户态文件系统 ADR](USERSPACE_FILESYSTEM_ADR.md)、[Capability 与 Invocation ADR](OBJECT_CALL_ADR.md)、[用户态动态链接器 ADR](USERSPACE_DYNAMIC_LINKER_ADR.md)
 
 ## 1. 背景
 
@@ -16,7 +16,7 @@
 
 ### 2.1 早期模块和磁盘文件布局
 
-GRUB 从选中的系统分区加载挂载真实根所需的 ELF，并通过已有 Multiboot2 module token 交接。生产 profile 包含五个早期模块：`vfsd`、`platformd`、`pcied`、`pdrv-vblk` 和 `rootfsd`。`rootfsd` token 指向 `/bin/sys/exfatd`，不要求再复制一份同内容文件。
+GRUB 从选中的系统分区加载挂载真实根所需的 ELF，并通过已有 Multiboot2 module token 交接。挂根需要五个早期服务模块：`vfsd`、`platformd`、`pcied`、`pdrv-vblk` 和 `rootfsd`。`rootfsd` token 指向 `/bin/sys/exfatd`，不要求再复制一份同内容文件。启动集合另含 `ld-naos`，内核在启动早期服务前校验它的 ET_DYN 布局。
 
 系统 ELF 放在 `/bin/sys/`，硬件驱动放在 `/bin/drive/`，普通命令放在 `/bin/`。init、ttyd、consoled、BusyBox 和 shell 不属于早期模块，根挂载后从磁盘加载。GRUB token 继续表示既有启动角色，文件路径只供 GRUB 读取。
 
@@ -48,7 +48,7 @@ CMake 生成系统树，启动器把它 staging 到 build-local FAT32 分区，�
 
 GRUB 只需提前驻留挂根依赖闭包。系统 init 和常规程序从唯一的磁盘系统树加载，不再需要完整 root image、ramdisk boot path 或 init module。kernel 与文件系统 worker 继续通过现有 capability 和协议边界协作。
 
-早期模块物理页仍在启动期间保留。五个模块 ELF 总计 3,826,704 字节，按页预留 3,842,048 字节。pcied 为可服务多个设备的驱动启动路径复制 ELF 时，模块原始页仍保留。MemoryObject 内容通过映射直接访问。
+早期模块物理页仍在启动期间保留。此前测得五个挂根服务的 ELF 总计 3,826,704 字节，按页预留 3,842,048 字节。pcied 为可服务多个设备的驱动启动路径复制 ELF 时，模块原始页仍保留。MemoryObject 内容通过映射直接访问。
 
 当前根介质范围限定为 QEMU Q35 下的 MBR/FAT32 系统盘。设备 BAR 使用对应 Q35 固件资源配置。根路由生命周期故障会停止系统服务，系统不尝试从另一份隐藏根继续运行。
 

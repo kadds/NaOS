@@ -8,14 +8,16 @@ add_subdirectory(ttyd)
 add_subdirectory(consoled)
 add_subdirectory(bin)
 add_subdirectory(rust)
-add_subdirectory(smoke)
+if(NAOS_PACKAGE_SMOKE_ENABLED)
+    add_subdirectory(smoke)
+    set(NAOS_GUEST_SMOKE_TARGETS virtio-block-smoke naos_rust_smoke naos_smoke_suite)
+endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/busybox-build.cmake)
 
 add_custom_target(make-rfs-symbol ALL
     COMMAND ${UTIL_LN} ${ROOT_FS_DIR}
     DEPENDS kernel nanobox init ttyd consoled busybox vfsd exfatd platformd pcied edud virtioblkd
-            virtio-block-smoke naos_rust_smoke
-            naos_smoke_suite reboot make-kernel-symbol ${UTIL_LN}
+            ld-naos reboot make-kernel-symbol ${UTIL_LN} ${NAOS_GUEST_SMOKE_TARGETS}
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
 add_custom_target(update-fake-resource ALL
@@ -29,3 +31,12 @@ add_custom_target(update-fake-resource ALL
             ${ROOT_FS_DIR}/bin/sys/exfatd
     DEPENDS make-rfs-symbol
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
+if(NOT NAOS_PACKAGE_SMOKE_ENABLED)
+    add_custom_command(TARGET update-fake-resource POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E rm -f
+                ${ROOT_FS_DIR}/bin/naos-smoke-suite
+                ${ROOT_FS_DIR}/bin/rust-smoke-suite
+                ${ROOT_FS_DIR}/bin/virtio-block-smoke
+        VERBATIM)
+endif()

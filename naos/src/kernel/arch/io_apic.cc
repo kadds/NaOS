@@ -413,6 +413,7 @@ void io_init()
                                0);
 
         paging.reload();
+        paging::page_table_t::flush_pending_tlb();
         io_map.update_base_addr(reinterpret_cast<void *>(map_base));
 
         // Keep the hardware ID consistent with the MADT value. Interrupt

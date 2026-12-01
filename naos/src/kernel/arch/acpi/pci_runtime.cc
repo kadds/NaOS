@@ -2,8 +2,8 @@
 #include "freelibcxx/hash_map.hpp"
 #include "freelibcxx/optional.hpp"
 #include "freelibcxx/vector.hpp"
-#include "kernel/acpi/resource_authority.hpp"
 #include "kernel/acpi/fixed_hardware.hpp"
+#include "kernel/acpi/resource_authority.hpp"
 #include "kernel/arch/acpi/acpi.hpp"
 #include "kernel/arch/acpi/boot_tables.hpp"
 #include "kernel/arch/acpi/facs_reservation.hpp"
@@ -116,6 +116,10 @@ struct pci_dma_domain_backend_state
     void *backend_state = nullptr;
 };
 lock::spinlock_t pci_dma_config_lock;
+struct flush_pending_tlb_after_config_unlock
+{
+    ~flush_pending_tlb_after_config_unlock() { arch::paging::page_table_t::flush_pending_tlb(); }
+};
 bool pci_dma_quiescence_verified = false;
 u64 pci_dma_config_virtual_base = 0;
 iommu::provider_initialization_report provider_initialization_reports[3]{};
@@ -733,6 +737,7 @@ bool read_iommu_bridge_info(void *, u16 segment, u8 bus, u8 device, u8 function,
 {
     if (pci_inventory.mcfg_regions == nullptr)
         return false;
+    flush_pending_tlb_after_config_unlock flush_tlb_after_unlock;
     uctx::RawSpinLockUninterruptibleContext config_guard(pci_dma_config_lock);
 
     const acpi_boot::mcfg_region *region = nullptr;
@@ -916,6 +921,7 @@ bool pci_requester_present(void *, u16 segment, u16 requester_id, bool &present)
         region->resource_lease_id == 0)
         return false;
 
+    flush_pending_tlb_after_config_unlock flush_tlb_after_unlock;
     uctx::RawSpinLockUninterruptibleContext guard(pci_dma_config_lock);
     ecam_bus_session session{};
     if (!session.open(*region, bus))
@@ -945,6 +951,7 @@ bool pci_requester_bus_master_enabled(void *, u16 segment, u16 requester_id, boo
         region->resource_lease_id == 0)
         return false;
 
+    flush_pending_tlb_after_config_unlock flush_tlb_after_unlock;
     uctx::RawSpinLockUninterruptibleContext guard(pci_dma_config_lock);
     ecam_bus_session session{};
     if (!session.open(*region, bus))
@@ -1066,6 +1073,7 @@ bool read_pci_config32(void *, u16 segment, u8 bus, u8 device, u8 function, u16 
         ecam_lease.generation != pci_inventory.firmware_generation)
         return false;
 
+    flush_pending_tlb_after_config_unlock flush_tlb_after_unlock;
     uctx::RawSpinLockUninterruptibleContext guard(pci_dma_config_lock);
     ecam_bus_session session{};
     if (!session.open(*region, bus))
@@ -1130,6 +1138,7 @@ na_status_t set_pci_dma_bus_master(const pci::function_identity &identity, bool 
                     authority->device() != identity.device || authority->function() != identity.function))
         return NA_STATUS_ACCESS_DENIED;
 
+    flush_pending_tlb_after_config_unlock flush_tlb_after_unlock;
     uctx::RawSpinLockUninterruptibleContext config_guard(pci_dma_config_lock);
     const acpi_boot::mcfg_region *region = nullptr;
     if (!pci::find_ecam_region_for_requester(pci_inventory.mcfg_regions, pci_inventory.mcfg_region_count,
@@ -1600,6 +1609,7 @@ static bool prepare_pci_msi_route(const pci::function &function, u8 vector, pci_
         failure = pci::msi_config_error::resource_unavailable;
     else
     {
+        flush_pending_tlb_after_config_unlock flush_tlb_after_unlock;
         uctx::RawSpinLockUninterruptibleContext config_guard(pci_dma_config_lock);
         ecam_bus_session session;
         if (!session.open(*region, static_cast<u8>(identity.bus)))
@@ -1716,6 +1726,7 @@ static bool set_pci_msi_route_enabled(const pci::function_identity &identity, co
         return false;
     }
 
+    flush_pending_tlb_after_config_unlock flush_tlb_after_unlock;
     uctx::RawSpinLockUninterruptibleContext config_guard(pci_dma_config_lock);
     ecam_bus_session session;
     if (!session.open(*region, static_cast<u8>(identity.bus)))
@@ -1768,6 +1779,7 @@ static bool restore_pci_msi_route_configuration(const pci::function_identity &id
         return false;
     }
 
+    flush_pending_tlb_after_config_unlock flush_tlb_after_unlock;
     uctx::RawSpinLockUninterruptibleContext config_guard(pci_dma_config_lock);
     ecam_bus_session session;
     if (!session.open(*region, static_cast<u8>(identity.bus)))
@@ -1914,6 +1926,7 @@ static bool read_pci_config(const pci::root_binding &binding, const pci::functio
                                        identity.device, identity.function, function_page))
         return false;
 
+    flush_pending_tlb_after_config_unlock flush_tlb_after_unlock;
     uctx::RawSpinLockUninterruptibleContext guard(pci_dma_config_lock);
     ecam_bus_session session;
     if (!session.open(region, static_cast<u8>(identity.bus)))

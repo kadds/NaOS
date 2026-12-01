@@ -213,6 +213,9 @@ _sys_ret:
     popq %rax
     addq $0x28, %rsp
     popq %rsp
+    # No interrupts between swapgs and sysretq: an IRQ taken here runs in ring0
+    # with the user GS base. sysretq reloads RFLAGS from %r11.
+    cli
     swapgs
     sysretq
 

@@ -1715,7 +1715,7 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             // Fill the final MemoryObject directly.  The old path held a
             // complete file snapshot, then a second MemoryObject copy, and
             // then a read-back verification buffer during every exec.
-            let object = servicekit::memory::MemoryObject::new(length)
+            let object = servicekit::memory::MemoryObject::new_sealable(length)
                 .map_err(|_| fail(FsError::new(Errno::EIo)))?;
             let mut mapping = servicekit::memory::map_write(object.as_handle(), length)
                 .map_err(|_| fail(FsError::new(Errno::EIo)))?;
@@ -1737,7 +1737,7 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             }
             drop(mapping);
             object
-                .into_read_only()
+                .into_immutable_blocking()
                 .map_err(|_| fail(FsError::new(Errno::EIo)))?
         };
         #[cfg(not(target_os = "naos"))]

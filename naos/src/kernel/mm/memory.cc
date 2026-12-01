@@ -16,7 +16,6 @@
 #include "kernel/mm/slab.hpp"
 #include "kernel/mm/vm.hpp"
 #include "kernel/mm/zone.hpp"
-#include "kernel/smp.hpp"
 #include "kernel/task.hpp"
 #include "kernel/ucontext.hpp"
 #include "memory_internal.hpp"
@@ -156,37 +155,40 @@ void *vmalloc(u64 size, u64 align)
     const u64 mapped_size = size;
 #endif
 
-    // Keep VMA reservation and page-table installation atomic with respect to
-    // vfree().  Releasing the VMA before unmapping the pages lets another CPU
-    // reserve the same range while the old PTEs are still present.
-    uctx::RawSpinLockUninterruptibleContext icu(kernel_vmalloc_paging_lock);
-    auto vm = kernel_vm_info->vma().allocate_map(mapped_size, 0, vm::page_fault_method::none, 0, alignment);
-    if (vm == nullptr)
-        KLOG_PANIC("vmalloc exhausted");
+    u64 vm_start = 0;
+    {
+        // Keep VMA reservation and page-table installation atomic with respect
+        // to vfree(). Releasing the VMA before unmapping the pages lets another
+        // CPU reserve the same range while the old PTEs are still present.
+        uctx::RawSpinLockUninterruptibleContext icu(kernel_vmalloc_paging_lock);
+        auto vm = kernel_vm_info->vma().allocate_map(mapped_size, 0, vm::page_fault_method::none, 0, alignment);
+        if (vm == nullptr)
+            KLOG_PANIC("vmalloc exhausted");
+        vm_start = vm->start;
 
 #if defined(NAOS_KASAN_SHADOW)
-    if (!kasan::is_ready())
-    {
-        KLOG_PANIC("vmalloc used before KASAN shadow is ready");
-        return nullptr;
-    }
-    if (!kasan::prepare_vmalloc_shadow(reinterpret_cast<void *>(vm->start), vm->end - vm->start, size))
-    {
-        const u64 failed_start = vm->start;
-        const u64 failed_size = vm->end - vm->start;
-        kernel_vm_info->vma().deallocate_map(vm);
-        KLOG_PANIC("KASAN vmalloc shadow budget or range failure address={} size={} mapped={}", log::hex(failed_start),
-                   size, failed_size);
-        return nullptr;
-    }
+        if (!kasan::is_ready())
+        {
+            KLOG_PANIC("vmalloc used before KASAN shadow is ready");
+            return nullptr;
+        }
+        if (!kasan::prepare_vmalloc_shadow(reinterpret_cast<void *>(vm_start), vm->end - vm_start, size))
+        {
+            const u64 failed_size = vm->end - vm_start;
+            kernel_vm_info->vma().deallocate_map(vm);
+            KLOG_PANIC("KASAN vmalloc shadow budget or range failure address={} size={} mapped={}", log::hex(vm_start),
+                       size, failed_size);
+            return nullptr;
+        }
 #endif
 
-    kernel_vm_info->paging().map(reinterpret_cast<void *>(vm->start), (vm->end - vm->start) / page_size,
-                                 arch::paging::flags::writable, 0);
-    task::sync_current_kernel_space();
-
-    arch::paging::page_table_t::reload();
-    return (void *)vm->start;
+        kernel_vm_info->paging().map(reinterpret_cast<void *>(vm_start), (vm->end - vm_start) / page_size,
+                                     arch::paging::flags::writable, 0);
+        task::sync_current_kernel_space();
+        arch::paging::page_table_t::reload();
+    }
+    arch::paging::page_table_t::flush_pending_tlb();
+    return reinterpret_cast<void *>(vm_start);
 }
 
 void vfree(void *addr)
@@ -226,12 +228,11 @@ void vfree(void *addr)
 #endif
         kernel_vm_info->paging().unmap_deferred_reclaim(reinterpret_cast<void *>(start), pages);
         task::sync_current_kernel_space();
-        arch::paging::page_table_t::reload();
     }
 
     // The VMA remains marked unmapping, so a new allocation cannot reuse its
     // address while the remote CPUs discard stale translations.
-    SMP::flush_all_tlb();
+    arch::paging::page_table_t::flush_tlb();
 
     {
         uctx::RawSpinLockUninterruptibleContext icu(kernel_vmalloc_paging_lock);

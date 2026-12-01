@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod process_start;
+
 pub type Handle = u64;
 pub type Status = u32;
 
@@ -69,13 +71,27 @@ pub const MEMORY_MAP_READ: u32 = 1 << 0;
 pub const MEMORY_MAP_WRITE: u32 = 1 << 1;
 pub const MEMORY_MAP_EXEC: u32 = 1 << 2;
 pub const MEMORY_MAP_SHARED: u32 = 1 << 3;
+pub const MEMORY_MAP_COMMIT: u32 = 1 << 4;
+pub const MEMORY_MAP_RESERVED: u32 = 1 << 5;
+pub const MEMORY_PROTECT_READ: u32 = 1 << 0;
+pub const MEMORY_PROTECT_WRITE: u32 = 1 << 1;
+pub const MEMORY_PROTECT_EXEC: u32 = 1 << 2;
+pub const MEMORY_PROTECT_RESERVED: u32 = 1 << 3;
+pub const SYSCALL_MEMORY_PROTECT: u64 = 46;
+pub const SYSCALL_MEMORY_RESERVE: u64 = 47;
+pub const SYSCALL_MEMORY_RELEASE_RESERVATION: u64 = 48;
+pub const SYSCALL_IMAGE_ENTER: u64 = 49;
+pub const SYSCALL_COUNT: u64 = 50;
 pub const MEMORY_MAP_MAX_BYTES: u64 = 1 << 30;
 pub const MEMORY_RIGHT_READ: u64 = 1 << 0;
 pub const MEMORY_RIGHT_WRITE: u64 = 1 << 1;
 pub const MEMORY_RIGHT_MAP: u64 = 1 << 2;
 pub const MEMORY_RIGHT_INFO: u64 = 1 << 3;
-/// `na_memory_create` flags: only this bit is accepted (abi.h).
 pub const MEMORY_FLAG_READ_ONLY: u32 = 1 << 0;
+pub const MEMORY_FLAG_SEALABLE: u32 = 1 << 3;
+pub const MEMORY_FLAG_IMMUTABLE: u32 = 1 << 4;
+pub const MEMORY_RIGHT_SEAL: u64 = 1 << 4;
+pub const MEMORY_MAP_IMMUTABLE: u32 = 1 << 6;
 /// `na_handle_restriction_t.flags`: attenuate protocol rights and MemoryObject
 /// view ranges.
 pub const RESTRICTION_META_RIGHTS: u32 = 1 << 3;
@@ -95,6 +111,10 @@ pub const BOOTSTRAP_FLAG_REBIND_CONSOLE: u32 = 1;
 pub const BOOTSTRAP_FLAG_EARLY_SERVICE: u32 = 2;
 pub const PROCESS_SPAWN_DEFERRED_START: u32 = 1 << 0;
 pub const PROCESS_SPAWN_KLOG_STDIO: u32 = 1 << 1;
+pub const PROCESS_SPAWN_LOADER_FIRST: u32 = 1 << 2;
+
+/// Auxv pointer to the immutable ProcessStart snapshot.
+pub const AT_NAOS_PROCESS_START: u64 = 0x6000_0001;
 pub const BOOTSTRAP_RESOURCE_NONE: u32 = u32::MAX;
 pub const BOOTSTRAP_EARLY_MIN_RESOURCE_COUNT: u32 = 4;
 
@@ -377,6 +397,46 @@ pub struct FailFrame {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct MemoryReserveFrame {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub hint: u64,
+    pub length: u64,
+    pub address: u64,
+    pub token: u64,
+    pub reserved0: u64,
+    pub reserved1: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MemoryReleaseReservationFrame {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub token: u64,
+    pub reserved0: u64,
+    pub reserved1: u64,
+}
+
+/// Final loader-to-image handoff. On success the syscall enters the image
+/// with the requested registers and never returns to the caller.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageEnterFrame {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub loader_generation: u64,
+    pub entry: u64,
+    pub stack_pointer: u64,
+    pub stack_base: u64,
+    pub stack_size: u64,
+    pub thread_pointer: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ImageEnterFrame>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct MemoryMapFrame {
     pub struct_size: u32,
     pub flags: u32,
@@ -394,6 +454,17 @@ pub struct MemoryMapFrame {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct MemoryUnmapFrame {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub address: u64,
+    pub length: u64,
+    pub reserved0: u64,
+    pub reserved1: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MemoryProtectFrame {
     pub struct_size: u32,
     pub flags: u32,
     pub address: u64,
@@ -478,6 +549,53 @@ unsafe extern "C" {
     pub fn _na_bootstrap(frame: *mut BootstrapFrame) -> Status;
     pub fn _na_memory_map(frame: *mut MemoryMapFrame) -> Status;
     pub fn _na_memory_unmap(frame: *mut MemoryUnmapFrame) -> Status;
+    pub fn _na_memory_protect(frame: *mut MemoryProtectFrame) -> Status;
+    pub fn _na_memory_reserve(frame: *mut MemoryReserveFrame) -> Status;
+    pub fn _na_memory_release_reservation(frame: *mut MemoryReleaseReservationFrame) -> Status;
+    pub fn _na_image_enter(frame: *const ImageEnterFrame) -> Status;
 }
 
 core::arch::global_asm!(include_str!("syscalls.S"), options(att_syntax));
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MemoryProtectFrame, MemoryReleaseReservationFrame, MemoryReserveFrame, SYSCALL_COUNT,
+        SYSCALL_IMAGE_ENTER, SYSCALL_MEMORY_PROTECT, SYSCALL_MEMORY_RELEASE_RESERVATION,
+        SYSCALL_MEMORY_RESERVE,
+    };
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn memory_protect_frame_matches_native_abi_layout() {
+        assert_eq!(size_of::<MemoryProtectFrame>(), 40);
+        assert_eq!(offset_of!(MemoryProtectFrame, struct_size), 0);
+        assert_eq!(offset_of!(MemoryProtectFrame, flags), 4);
+        assert_eq!(offset_of!(MemoryProtectFrame, address), 8);
+        assert_eq!(offset_of!(MemoryProtectFrame, length), 16);
+        assert_eq!(offset_of!(MemoryProtectFrame, reserved0), 24);
+        assert_eq!(offset_of!(MemoryProtectFrame, reserved1), 32);
+    }
+
+    #[test]
+    fn memory_protect_syscall_number_extends_table() {
+        assert_eq!(SYSCALL_MEMORY_PROTECT, 46);
+        assert_eq!(SYSCALL_MEMORY_RESERVE, 47);
+        assert_eq!(SYSCALL_MEMORY_RELEASE_RESERVATION, 48);
+        assert_eq!(SYSCALL_IMAGE_ENTER, 49);
+        assert_eq!(SYSCALL_COUNT, 50);
+    }
+
+    #[test]
+    fn memory_reservation_frames_match_native_abi_layout() {
+        assert_eq!(size_of::<MemoryReserveFrame>(), 56);
+        assert_eq!(offset_of!(MemoryReserveFrame, hint), 8);
+        assert_eq!(offset_of!(MemoryReserveFrame, length), 16);
+        assert_eq!(offset_of!(MemoryReserveFrame, address), 24);
+        assert_eq!(offset_of!(MemoryReserveFrame, token), 32);
+        assert_eq!(offset_of!(MemoryReserveFrame, reserved0), 40);
+        assert_eq!(offset_of!(MemoryReserveFrame, reserved1), 48);
+        assert_eq!(size_of::<MemoryReleaseReservationFrame>(), 32);
+        assert_eq!(offset_of!(MemoryReleaseReservationFrame, token), 8);
+    }
+}

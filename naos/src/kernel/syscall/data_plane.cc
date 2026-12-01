@@ -32,15 +32,25 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
     if (status != NA_STATUS_OK)
         return status;
     constexpr u32 normal_flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC | NA_MEMORY_MAP_SHARED;
-    constexpr u32 supported_flags = normal_flags | NA_MEMORY_MAP_COMMIT;
+    constexpr u32 supported_flags =
+        normal_flags | NA_MEMORY_MAP_COMMIT | NA_MEMORY_MAP_RESERVED | NA_MEMORY_MAP_IMMUTABLE;
+    const bool reserved_map = (values.flags & NA_MEMORY_MAP_RESERVED) != 0;
+    const bool immutable_map = (values.flags & NA_MEMORY_MAP_IMMUTABLE) != 0;
     if (values.struct_size != sizeof(values) || values.flags & ~supported_flags ||
+        (values.flags & (NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC)) == (NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC) ||
         (values.object == NA_HANDLE_INVALID && values.offset != 0) || values.length == 0 || values.address != 0 ||
-        values.data_offset != 0 || values.reserved0 != 0 || values.reserved1 != 0 ||
+        values.data_offset != 0 || (!reserved_map && values.reserved0 != 0) || values.reserved1 != 0 ||
+        (reserved_map && (values.reserved0 == 0 || values.hint == 0)) ||
         (values.hint != 0 && (!is_user_space_pointer(values.hint) || (values.hint & (memory::page_size - 1)) != 0)) ||
         values.length > NA_MEMORY_MAP_MAX_BYTES)
         return NA_STATUS_INVALID_ARGUMENT;
+    if (immutable_map && (values.object == NA_HANDLE_INVALID || values.pager != NA_HANDLE_INVALID ||
+                          (values.flags & (NA_MEMORY_MAP_SHARED | NA_MEMORY_MAP_WRITE)) != NA_MEMORY_MAP_SHARED))
+        return NA_STATUS_INVALID_ARGUMENT;
 
     const bool commit = (values.flags & NA_MEMORY_MAP_COMMIT) != 0;
+    if (reserved_map && (commit || values.object == NA_HANDLE_INVALID))
+        return NA_STATUS_INVALID_ARGUMENT;
     if (commit)
     {
         if (values.flags != NA_MEMORY_MAP_COMMIT || values.object != NA_HANDLE_INVALID || values.offset != 0 ||
@@ -67,7 +77,8 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         {
             if ((entry.meta.protocol_rights & NA_MEMORY_RIGHT_MAP) == 0)
                 return NA_STATUS_ACCESS_DENIED;
-            if ((values.flags & NA_MEMORY_MAP_READ) != 0 && (entry.meta.protocol_rights & NA_MEMORY_RIGHT_READ) == 0)
+            if (((values.flags & NA_MEMORY_MAP_READ) != 0 || immutable_map) &&
+                (entry.meta.protocol_rights & NA_MEMORY_RIGHT_READ) == 0)
                 return NA_STATUS_ACCESS_DENIED;
             if ((values.flags & NA_MEMORY_MAP_WRITE) != 0 && (entry.meta.protocol_rights & NA_MEMORY_RIGHT_WRITE) == 0)
                 return NA_STATUS_ACCESS_DENIED;
@@ -76,6 +87,9 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
                 values.length > entry.meta.view_length - values.offset)
                 return NA_STATUS_INVALID_ARGUMENT;
             if (!naos::data_plane::memory_object_device_mmio_mapping_is_allowed(memory_object->flags(), values.flags))
+                return NA_STATUS_ACCESS_DENIED;
+            if ((immutable_map && !memory_object->immutable()) ||
+                ((values.flags & NA_MEMORY_MAP_WRITE) != 0 && memory_object->immutable()))
                 return NA_STATUS_ACCESS_DENIED;
             backing = entry.object;
         }
@@ -121,31 +135,85 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         object_offset += object_meta.view_offset;
         const u64 aligned_offset = object_offset & ~(memory::page_size - 1);
         const u64 delta = object_offset - aligned_offset;
+        if (immutable_map && (delta != 0 || ((values.length & (memory::page_size - 1)) != 0 &&
+                                             values.length != memory_object->size() - object_offset)))
+            return NA_STATUS_INVALID_ARGUMENT;
         if (values.length > std::numeric_limits<u64>::max() - delta)
             return NA_STATUS_INVALID_ARGUMENT;
         map_length = values.length + delta;
         data_offset = delta;
         object_offset = aligned_offset;
     }
-    const auto *vm =
-        memory_object != nullptr
-            ? vm_info->map_memory_object(values.hint, std::move(backing), memory_object, object_offset, data_offset,
-                                         values.length, map_length, vm_flags)
-            : vm_info->vma().allocate_map((values.length + memory::page_size - 1) & ~(memory::page_size - 1),
-                                          vm_flags | memory::vm::flags::lock | memory::vm::flags::user_mode |
-                                              memory::vm::flags::expand,
-                                          memory::vm::page_fault_method::common, 0);
-    if (vm == nullptr)
-        return NA_STATUS_RESOURCE_EXHAUSTED;
-    values.address = vm->start;
+    const memory::vm::vm_t *vm = nullptr;
+    na_status_t map_failure = reserved_map ? NA_STATUS_INVALID_ARGUMENT : NA_STATUS_RESOURCE_EXHAUSTED;
+    if (reserved_map)
+    {
+        if (memory_object == nullptr ||
+            !vm_info->map_memory_object_reserved(values.reserved0, values.hint, std::move(backing), memory_object,
+                                                 object_offset, data_offset, values.length, map_length, vm_flags,
+                                                 &map_failure))
+            return map_failure;
+        values.address = values.hint;
+    }
+    else
+    {
+        vm = memory_object != nullptr
+                 ? vm_info->map_memory_object(values.hint, std::move(backing), memory_object, object_offset,
+                                              data_offset, values.length, map_length, vm_flags, &map_failure)
+                 : vm_info->vma().allocate_map((values.length + memory::page_size - 1) & ~(memory::page_size - 1),
+                                               vm_flags | memory::vm::flags::lock | memory::vm::flags::user_mode |
+                                                   memory::vm::flags::expand,
+                                               memory::vm::page_fault_method::common, 0);
+        if (vm == nullptr)
+            return map_failure;
+        values.address = vm->start;
+    }
     values.data_offset = data_offset;
     status = usercopy::copy_to(reinterpret_cast<u64>(frame), &values, sizeof(values));
     if (status != NA_STATUS_OK)
     {
-        vm_info->unmap(vm->start, vm->end - vm->start);
+        if (reserved_map)
+            vm_info->release_span_persistent(values.reserved0);
+        else
+            vm_info->unmap(vm->start, vm->end - vm->start);
         return status;
     }
     return NA_STATUS_OK;
+}
+
+na_status_t memory_reserve(na_memory_reserve_frame_t *frame)
+{
+    na_memory_reserve_frame_t values{};
+    auto status = copy_in(frame, values);
+    if (status != NA_STATUS_OK)
+        return status;
+    if (values.struct_size != sizeof(values) || values.flags != 0 || values.length == 0 ||
+        (values.length & (memory::page_size - 1)) != 0 || values.length > NA_MEMORY_MAP_MAX_BYTES ||
+        values.address != 0 || values.token != 0 || values.reserved0 != 0 || values.reserved1 != 0 ||
+        (values.hint != 0 && ((values.hint & (memory::page_size - 1)) != 0 ||
+                              !is_user_space_range(reinterpret_cast<const void *>(values.hint), values.length))))
+        return NA_STATUS_INVALID_ARGUMENT;
+
+    auto *vm_info = reinterpret_cast<memory::vm::info_t *>(task::current_process()->mm_info);
+    if (!vm_info->vma().reserve_span_persistent(values.hint, values.length, values.address, values.token))
+        return values.hint == 0 ? NA_STATUS_RESOURCE_EXHAUSTED : NA_STATUS_INVALID_ARGUMENT;
+    status = usercopy::copy_to(reinterpret_cast<u64>(frame), &values, sizeof(values));
+    if (status != NA_STATUS_OK)
+        vm_info->release_span_persistent(values.token);
+    return status;
+}
+
+na_status_t memory_release_reservation(na_memory_release_reservation_frame_t *frame)
+{
+    na_memory_release_reservation_frame_t values{};
+    auto status = copy_in(frame, values);
+    if (status != NA_STATUS_OK)
+        return status;
+    if (values.struct_size != sizeof(values) || values.flags != 0 || values.token == 0 || values.reserved0 != 0 ||
+        values.reserved1 != 0)
+        return NA_STATUS_INVALID_ARGUMENT;
+    auto *vm_info = reinterpret_cast<memory::vm::info_t *>(task::current_process()->mm_info);
+    return vm_info->release_span_persistent(values.token) ? NA_STATUS_OK : NA_STATUS_INVALID_ARGUMENT;
 }
 
 na_status_t memory_unmap(na_memory_unmap_frame_t *frame)
@@ -173,12 +241,49 @@ na_status_t memory_unmap(na_memory_unmap_frame_t *frame)
     return unmapped ? NA_STATUS_OK : NA_STATUS_INVALID_ARGUMENT;
 }
 
+na_status_t memory_protect(na_memory_protect_frame_t *frame)
+{
+    na_memory_protect_frame_t values{};
+    auto status = copy_in(frame, values);
+    if (status != NA_STATUS_OK)
+        return status;
+    constexpr u32 permission_flags = NA_MEMORY_PROTECT_READ | NA_MEMORY_PROTECT_WRITE | NA_MEMORY_PROTECT_EXEC;
+    constexpr u32 supported_flags = permission_flags | NA_MEMORY_PROTECT_RESERVED;
+    const bool reserved_protect = (values.flags & NA_MEMORY_PROTECT_RESERVED) != 0;
+    if (values.struct_size != sizeof(values) || (values.flags & ~supported_flags) != 0 || values.address == 0 ||
+        values.length == 0 || values.length > NA_MEMORY_MAP_MAX_BYTES || (!reserved_protect && values.reserved0 != 0) ||
+        (reserved_protect && values.reserved0 == 0) || values.reserved1 != 0 ||
+        (values.address & (memory::page_size - 1)) != 0 ||
+        (values.flags & (NA_MEMORY_PROTECT_WRITE | NA_MEMORY_PROTECT_EXEC)) ==
+            (NA_MEMORY_PROTECT_WRITE | NA_MEMORY_PROTECT_EXEC))
+        return NA_STATUS_INVALID_ARGUMENT;
+
+    if (values.length > std::numeric_limits<u64>::max() - (memory::page_size - 1))
+        return NA_STATUS_INVALID_ARGUMENT;
+    const auto rounded = (values.length + memory::page_size - 1) & ~(memory::page_size - 1);
+    if (!is_user_space_range(reinterpret_cast<const void *>(values.address), rounded))
+        return NA_STATUS_INVALID_ARGUMENT;
+
+    flag_t access = 0;
+    if ((values.flags & NA_MEMORY_PROTECT_READ) != 0)
+        access |= memory::vm::flags::readable;
+    if ((values.flags & NA_MEMORY_PROTECT_WRITE) != 0)
+        access |= memory::vm::flags::writeable;
+    if ((values.flags & NA_MEMORY_PROTECT_EXEC) != 0)
+        access |= memory::vm::flags::executeable;
+    auto *vm_info = reinterpret_cast<memory::vm::info_t *>(task::current_process()->mm_info);
+    const bool protected_range = reserved_protect
+                                     ? vm_info->protect_reserved(values.reserved0, values.address, rounded, access)
+                                     : vm_info->protect(values.address, rounded, access);
+    return protected_range ? NA_STATUS_OK : NA_STATUS_INVALID_ARGUMENT;
+}
+
 na_status_t memory_create(u64 size, u64 flags, na_handle_t *result)
 {
     if (result == nullptr || !is_user_space_range(result, sizeof(*result)))
         return NA_STATUS_FAULT;
 
-    if ((flags & ~(u64)NA_MEMORY_FLAG_READ_ONLY) != 0)
+    if ((flags & ~static_cast<u64>(NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_SEALABLE)) != 0)
         return NA_STATUS_INVALID_ARGUMENT;
     // Oversized requests are the EFBIG-equivalent negative path
     // (USERSPACE_FILESYSTEM_ADR §5.3.2); the global cap is never raised here.
@@ -203,6 +308,8 @@ na_status_t memory_create(u64 size, u64 flags, na_handle_t *result)
     metadata.protocol_rights = NA_PROTOCOL_RIGHT_INVOKE | NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_MAP |
                                NA_MEMORY_RIGHT_INFO |
                                ((flags & NA_MEMORY_FLAG_READ_ONLY) != 0 ? 0 : NA_MEMORY_RIGHT_WRITE);
+    if ((flags & NA_MEMORY_FLAG_SEALABLE) != 0)
+        metadata.protocol_rights |= NA_MEMORY_RIGHT_SEAL;
 
     auto &resources = task::current_process()->resource;
     const auto handle_out = resources.install_native(std::move(object), metadata);
@@ -222,5 +329,8 @@ BEGIN_SYSCALL
 SYSCALL(NA_SYSCALL_MEMORY_MAP, memory_map)
 SYSCALL(NA_SYSCALL_MEMORY_UNMAP, memory_unmap)
 SYSCALL(NA_SYSCALL_MEMORY_CREATE, memory_create)
+SYSCALL(NA_SYSCALL_MEMORY_PROTECT, memory_protect)
+SYSCALL(NA_SYSCALL_MEMORY_RESERVE, memory_reserve)
+SYSCALL(NA_SYSCALL_MEMORY_RELEASE_RESERVATION, memory_release_reservation)
 END_SYSCALL
 } // namespace naos::syscall

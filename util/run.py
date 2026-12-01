@@ -30,9 +30,10 @@ QEMU_GRAPHIC_ARGS = ["-display", "gtk"]
 VBOX_COMMAND = "VBoxManage startvm boot"
 KVM_DEVICE = Path("/dev/kvm")
 
-# Fixed Multiboot authority tokens. The early set contains only the services
-# required to mount the real system disk; init is loaded from that disk later.
+# Fixed Multiboot authority tokens for the loader and the early services
+# required to mount the system disk. Init is loaded from the disk later.
 BOOT_MODULE_SOURCES = (
+    ("ld-naos", "ld-naos"),
     ("platformd", "platformd"),
     ("pcied", "pcied"),
     ("vfsd", "vfsd"),
@@ -50,6 +51,11 @@ Q35_TEST_ROOT_LAYOUTS = {
     "edu-multi": ("NAOS_EXTRA_PCI", "NAOS_EDU", "NAOS_EDU_MULTI"),
     "rocker": ("NAOS_EXTRA_PCI", "NAOS_ROCKER"),
 }
+OPTIONAL_SMOKE_PATHS = (
+    "/bin/naos-smoke-suite",
+    "/bin/rust-smoke-suite",
+    "/bin/virtio-block-smoke",
+)
 # Exact paths owned by the former initramfs/root-image boot layout. Reconcile
 # only these paths so existing user files elsewhere on a persistent volume stay
 # untouched when a build directory or image is reused.
@@ -390,7 +396,7 @@ def _stage_system_files(
 def prepare_iso(
     paths: BuildPaths, allow_missing: tuple[str, ...] = (), *, include_edu: bool = False
 ) -> None:
-    """Stage just GRUB, the kernel and early services on the ISO."""
+    """Stage GRUB, the kernel, the loader and early services on the ISO."""
     if paths.iso_dir.is_symlink():
         raise RunError(f"refusing to replace symlinked ISO staging directory: {paths.iso_dir}")
     if paths.iso_dir.is_dir():
@@ -425,6 +431,9 @@ def prepare_iso(
 def _stage_rootfs_on_disk(paths: BuildPaths) -> None:
     if not paths.rootfs_dir.is_dir():
         raise FileNotFoundError(f"{paths.rootfs_dir} does not exist; build the system root first")
+    for guest in OPTIONAL_SMOKE_PATHS:
+        if not (paths.rootfs_dir / guest.lstrip("/")).is_file():
+            disk.remove_file(paths.disk_image, guest)
     for source in sorted(paths.rootfs_dir.rglob("*")):
         relative = source.relative_to(paths.rootfs_dir).as_posix()
         guest = f"/{relative}"

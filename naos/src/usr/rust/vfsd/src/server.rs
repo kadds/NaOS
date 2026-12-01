@@ -2119,12 +2119,38 @@ impl FileHandler for FileContext<'_> {
         if bytes == 0 {
             return Ok(MethodReply::new(file::pread_response { count: 0 }));
         }
-        let handle = region_handle(self.region)?;
-        let count = servicekit::memory::with_region_write(handle, 0, bytes, |out| {
+        let handle = match region_handle(self.region) {
+            Ok(handle) => handle,
+            Err(error) => {
+                log::warn!("pread request missing its transferred memory region");
+                return Err(error);
+            }
+        };
+        let count = match servicekit::memory::with_region_write(handle, 0, bytes, |out| {
             self.fs.pread(self.fd, request.offset.max(0) as u64, out)
-        })
-        .map_err(|_| fail(Errno::EInval))?
-        .map_err(fail)?;
+        }) {
+            Ok(Ok(count)) => count,
+            Ok(Err(error)) => {
+                log::warn!(
+                    "pread backend failed fd={} offset={} bytes={} error={:?}",
+                    self.fd,
+                    request.offset,
+                    bytes,
+                    error
+                );
+                return Err(fail(error));
+            }
+            Err(error) => {
+                log::warn!(
+                    "pread could not map transferred memory region fd={} offset={} bytes={} error={:?}",
+                    self.fd,
+                    request.offset,
+                    bytes,
+                    error
+                );
+                return Err(fail(Errno::EInval));
+            }
+        };
         Ok(MethodReply::new(file::pread_response {
             count: count as u64,
         }))

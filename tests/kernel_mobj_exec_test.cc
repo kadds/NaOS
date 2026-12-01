@@ -1,5 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "kernel/mm/vm.hpp"
+#undef Section // Avoid colliding with Catch2's SECTION macro.
 #include "kernel/task/binary_handle/elf_format.hpp"
 #include <cstring>
 #include <malloc.h>
@@ -56,6 +58,17 @@ bin_handle::elf_format::program_64 make_load(uint64_t vaddr, uint64_t offset, ui
 constexpr uint32_t kRx = 5; // R|X
 constexpr uint32_t kW = 2;  // W
 
+bin_handle::elf_format::elf_header_64 make_dyn_header(uint16_t phnum)
+{
+    auto header = make_header(phnum);
+    header.type = 3;     // ET_DYN
+    header.machine = 62; // EM_X86_64
+    header.version = 1;
+    header.entry = 0x1100;
+    header.phoff = sizeof(header);
+    return header;
+}
+
 } // namespace
 
 TEST_CASE("ELF header validation", "[mobj]")
@@ -64,6 +77,9 @@ TEST_CASE("ELF header validation", "[mobj]")
     const auto header = make_header(1);
     REQUIRE(is_valid(header));
     REQUIRE(valid_entry_sizes(header));
+    auto stripped = header;
+    stripped.shentsize = 0;
+    REQUIRE(valid_entry_sizes(stripped));
 
     auto broken = header;
     SECTION("bad magic")
@@ -93,6 +109,131 @@ TEST_CASE("ELF header validation", "[mobj]")
         broken = header;
         broken.shentsize = 32;
         REQUIRE_FALSE(valid_entry_sizes(broken));
+    }
+}
+
+TEST_CASE("restricted x86-64 ET_DYN admission and bias planning", "[mobj][dynamic-linker]")
+{
+    using namespace bin_handle::elf_format;
+    auto header = make_dyn_header(2);
+    const program_64 programs[] = {make_load(0x1000, 0x1000, 0x1000, 0x1000, kRx),
+                                   make_load(0x3000, 0x3000, 0x400, 0x1000, kW)};
+    dynamic_image_plan plan{};
+
+    REQUIRE(plan_et_dyn(header, programs, 0x4000, 0x1000, 0x800000000000ULL, plan) == status::ok);
+    CHECK(plan.image_start == 0x1000);
+    CHECK(plan.image_end == 0x4000);
+    CHECK(plan.entry == 0x1100);
+    CHECK(plan.max_align == 0x1000);
+
+    uint64_t bias = 0;
+    REQUIRE(choose_load_bias(plan, 0x400001, 0x800000000000ULL, bias) == status::ok);
+    CHECK(bias == 0x401000);
+    CHECK(bias + plan.image_start == 0x402000);
+    CHECK(bias + plan.image_end == 0x405000);
+
+    SECTION("distinct biases produce distinct PT_LOAD map plans")
+    {
+        uint64_t first_bias = 0;
+        uint64_t second_bias = 0;
+        REQUIRE(choose_load_bias(plan, 0x500000, 0x800000000000ULL, first_bias) == status::ok);
+        REQUIRE(choose_load_bias(plan, 0x700000, 0x800000000000ULL, second_bias) == status::ok);
+        CHECK(first_bias != second_bias);
+
+        auto first_header = header;
+        first_header.entry += first_bias;
+        program_64 first_programs[] = {programs[0], programs[1]};
+        first_programs[0].vaddr += first_bias;
+        first_programs[1].vaddr += first_bias;
+        range_vector_t first_ranges(&allocator);
+        first_ranges.ensure(2);
+        uint64_t first_max_address = 0;
+        REQUIRE(build_load_ranges(first_header, first_programs, first_ranges, first_max_address, nullptr, nullptr,
+                                  0x1000, 0x800000000000ULL) == status::ok);
+        CHECK(first_ranges.size() == 2);
+        CHECK(first_ranges[0].start == first_bias + 0x1000);
+        CHECK(first_ranges[1].start == first_bias + 0x3000);
+
+        auto second_header = header;
+        second_header.entry += second_bias;
+        program_64 second_programs[] = {programs[0], programs[1]};
+        second_programs[0].vaddr += second_bias;
+        second_programs[1].vaddr += second_bias;
+        range_vector_t second_ranges(&allocator);
+        second_ranges.ensure(2);
+        uint64_t second_max_address = 0;
+        REQUIRE(build_load_ranges(second_header, second_programs, second_ranges, second_max_address, nullptr, nullptr,
+                                  0x1000, 0x800000000000ULL) == status::ok);
+        CHECK(second_ranges.size() == 2);
+        CHECK(second_ranges[0].start == second_bias + 0x1000);
+        CHECK(second_ranges[1].start == second_bias + 0x3000);
+        CHECK(first_ranges[1].end < second_ranges[0].start);
+    }
+    SECTION("accepts only the x86-64 ET_DYN ABI")
+    {
+        auto invalid_header = header;
+        invalid_header.type = 2;
+        CHECK(plan_et_dyn(invalid_header, programs, 0x4000, 0x1000, 0x800000000000ULL, plan) ==
+              status::unsupported_type);
+        invalid_header = header;
+        invalid_header.machine = 3;
+        CHECK(plan_et_dyn(invalid_header, programs, 0x4000, 0x1000, 0x800000000000ULL, plan) ==
+              status::unsupported_machine);
+        invalid_header = header;
+        invalid_header.version = 0;
+        CHECK(plan_et_dyn(invalid_header, programs, 0x4000, 0x1000, 0x800000000000ULL, plan) ==
+              status::bad_elf_version);
+    }
+    SECTION("rejects a truncated program header table")
+    {
+        auto invalid_header = header;
+        invalid_header.phoff = 0x4000;
+        CHECK(plan_et_dyn(invalid_header, programs, 0x4000, 0x1000, 0x800000000000ULL, plan) ==
+              status::bad_program_table);
+    }
+    SECTION("rejects an image without PT_LOAD")
+    {
+        const program_64 non_loads[] = {{}, {}};
+        CHECK(plan_et_dyn(header, non_loads, 0x4000, 0x1000, 0x800000000000ULL, plan) == status::no_load_segments);
+    }
+    SECTION("rejects writable executable segments")
+    {
+        auto invalid = programs[0];
+        invalid.flags = kRx | kW;
+        CHECK(plan_et_dyn(header, &invalid, 0x4000, 0x1000, 0x800000000000ULL, plan) ==
+              status::writable_executable_segment);
+    }
+    SECTION("rejects malformed segment alignment")
+    {
+        auto invalid = programs[0];
+        invalid.align = 3;
+        CHECK(plan_et_dyn(header, &invalid, 0x4000, 0x1000, 0x800000000000ULL, plan) == status::bad_segment_alignment);
+    }
+    SECTION("rejects segment data outside the image")
+    {
+        auto invalid = programs[0];
+        invalid.offset = 0x4000;
+        CHECK(plan_et_dyn(header, &invalid, 0x4000, 0x1000, 0x800000000000ULL, plan) == status::bad_segment_size);
+    }
+    SECTION("entry must be executable")
+    {
+        header.entry = 0x3100;
+        CHECK(plan_et_dyn(header, programs, 0x4000, 0x1000, 0x800000000000ULL, plan) == status::entry_not_executable);
+    }
+    SECTION("interpreter is not supported")
+    {
+        auto invalid = programs[0];
+        invalid.type = program_type::interp;
+        CHECK(plan_et_dyn(header, &invalid, 0x4000, 0x1000, 0x800000000000ULL, plan) ==
+              status::unsupported_interpreter);
+    }
+    SECTION("load bias honors segment alignment and address limit")
+    {
+        auto aligned = plan;
+        aligned.max_align = 0x200000;
+        REQUIRE(choose_load_bias(aligned, 0x400001, 0x800000000000ULL, bias) == status::ok);
+        CHECK(bias == 0x600000);
+        CHECK(choose_load_bias(aligned, 0x400001, 0x600000, bias) == status::load_bias_out_of_range);
     }
 }
 
@@ -140,42 +281,37 @@ TEST_CASE("program header table inside a load segment is located", "[mobj]")
     CHECK(phdr_vaddr == 0x200040);
 }
 
-TEST_CASE("touching segments with extended rights are shrunk", "[mobj]")
+TEST_CASE("overlapping non-executable segments preserve stricter page rights", "[mobj]")
 {
     using namespace bin_handle::elf_format;
+    constexpr uint32_t kRead = 4;
     const auto header = make_header(2);
-    // RX text window overlaps an RW data segment whose rights are a superset;
-    // the loader keeps two mappings and shrinks the first to its own page.
+    // A read-only range overlaps a read-write data segment. The shared page
+    // remains writable but never executable.
     const program_64 programs[] = {
-        make_load(0x200000, 0x1000, 0x1800, 0x1800, kRx),
-        make_load(0x201800, 0x2800, 0x800, 0x800, kRx | kW),
+        make_load(0x200000, 0x1000, 0x1800, 0x1800, kRead),
+        make_load(0x201800, 0x2800, 0x800, 0x800, kW | kRead),
     };
 
     range_vector_t ranges(&allocator);
     uint64_t max_address = 0;
-    const auto status = build_load_ranges(header, programs, ranges, max_address, nullptr, nullptr, 0x1000,
-                                          0x800000000000UL);
+    const auto status =
+        build_load_ranges(header, programs, ranges, max_address, nullptr, nullptr, 0x1000, 0x800000000000UL);
     REQUIRE(status == status::ok);
     REQUIRE(ranges.size() == 2);
     CHECK(ranges[0].start == 0x200000);
     CHECK(ranges[0].end == 0x201000);
-    CHECK(ranges[0].object_offset == 0x1000);
-    CHECK(ranges[0].data_length == 0x800);
-    CHECK(ranges[0].p_flags == kRx);
+    CHECK(ranges[0].p_flags == kRead);
     CHECK(ranges[1].start == 0x201000);
     CHECK(ranges[1].end == 0x202000);
-    CHECK(ranges[1].object_offset == 0x2000);
-    CHECK((ranges[1].p_flags & 1) != 0); // exec preserved on the shared page
+    CHECK(ranges[1].p_flags == (kW | kRead));
     CHECK(max_address == 0x202000);
 }
 
-TEST_CASE("overlapping segments with incomparable rights are split in three", "[mobj]")
+TEST_CASE("overlapping segment rights cannot create a writable executable page", "[mobj]")
 {
     using namespace bin_handle::elf_format;
     const auto header = make_header(2);
-    // RW segment [0x200000, 0x203000) overlaps an RX segment starting at
-    // 0x201000; neither rights set is a subset of the other, so the shared
-    // page must carry the union while both tails keep their own rights.
     const program_64 programs[] = {
         make_load(0x200000, 0x1000, 0x2000, 0x2800, kW | 4),
         make_load(0x201000, 0x2000, 0x2800, 0x2800, kRx),
@@ -183,26 +319,15 @@ TEST_CASE("overlapping segments with incomparable rights are split in three", "[
 
     range_vector_t ranges(&allocator);
     uint64_t max_address = 0;
-    const auto status = build_load_ranges(header, programs, ranges, max_address, nullptr, nullptr, 0x1000,
-                                          0x800000000000UL);
-    REQUIRE(status == status::ok);
-    REQUIRE(ranges.size() == 3);
-    CHECK(ranges[0].start == 0x200000);
-    CHECK(ranges[0].end == 0x201000);
-    CHECK(ranges[0].object_offset == 0x1000);
-    CHECK(ranges[0].data_length == 0x1000);
-    CHECK(ranges[0].p_flags == (kW | 4));
-    CHECK(ranges[1].start == 0x201000);
-    CHECK(ranges[1].end == 0x203000);
-    CHECK(ranges[1].object_offset == 0x2000);
-    CHECK(ranges[1].data_length == 0x2000);
-    CHECK(((ranges[1].p_flags & kW) != 0 && (ranges[1].p_flags & 1) != 0));
-    CHECK(ranges[2].start == 0x203000);
-    CHECK(ranges[2].end == 0x204000);
-    CHECK(ranges[2].object_offset == 0x4000);
-    CHECK(ranges[2].data_length == 0x800);
-    CHECK(ranges[2].p_flags == kRx);
-    CHECK(max_address == 0x204000);
+    CHECK(build_load_ranges(header, programs, ranges, max_address, nullptr, nullptr, 0x1000, 0x800000000000UL) ==
+          status::writable_executable_segment);
+
+    program_64 writable_executable[] = {programs[0], programs[1]};
+    writable_executable[0].flags |= kRx;
+    range_vector_t invalid_ranges(&allocator);
+    uint64_t invalid_max_address = 0;
+    CHECK(build_load_ranges(header, writable_executable, invalid_ranges, invalid_max_address, nullptr, nullptr, 0x1000,
+                            0x800000000000UL) == status::writable_executable_segment);
 }
 
 TEST_CASE("misaligned segment offsets are rejected", "[mobj]")
@@ -214,8 +339,8 @@ TEST_CASE("misaligned segment offsets are rejected", "[mobj]")
 
     range_vector_t ranges(&allocator);
     uint64_t max_address = 0;
-    REQUIRE(build_load_ranges(header, programs, ranges, max_address, nullptr, nullptr, 0x1000,
-                              0x800000000000UL) == status::bad_segment_offset);
+    REQUIRE(build_load_ranges(header, programs, ranges, max_address, nullptr, nullptr, 0x1000, 0x800000000000UL) ==
+            status::bad_segment_offset);
 }
 
 TEST_CASE("segments beyond the address limit are rejected", "[mobj]")
@@ -226,6 +351,19 @@ TEST_CASE("segments beyond the address limit are rejected", "[mobj]")
 
     range_vector_t ranges(&allocator);
     uint64_t max_address = 0;
-    REQUIRE(build_load_ranges(header, programs, ranges, max_address, nullptr, nullptr, 0x1000,
-                              0x800000000000UL) == status::segment_out_of_range);
+    REQUIRE(build_load_ranges(header, programs, ranges, max_address, nullptr, nullptr, 0x1000, 0x800000000000UL) ==
+            status::segment_out_of_range);
+}
+
+TEST_CASE("user VM mappings default to non-executable", "[mobj]")
+{
+    using namespace memory::vm;
+    const u64 user_read_write = to_paging_flags(flags::user_mode | flags::readable | flags::writeable);
+    CHECK((user_read_write & arch::paging::flags::user_mode) != 0);
+    CHECK((user_read_write & arch::paging::flags::writable) != 0);
+    CHECK((user_read_write & arch::paging::flags::no_execute) != 0);
+
+    const u64 user_read_execute = to_paging_flags(flags::user_mode | flags::readable | flags::executeable);
+    CHECK((user_read_execute & arch::paging::flags::writable) == 0);
+    CHECK((user_read_execute & arch::paging::flags::no_execute) == 0);
 }

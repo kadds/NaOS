@@ -10,6 +10,7 @@
 #include "kernel/service_directory_policy.hpp"
 #include "kernel/smp.hpp"
 #include "kernel/task.hpp"
+#include "kernel/task/binary_handle/elf_format.hpp"
 #include "kernel/task/builtin/input_task.hpp"
 #include "kernel/task/builtin/soft_irq_task.hpp"
 #include "naos/generated/system/MemoryObject.hpp"
@@ -45,6 +46,22 @@ const boot_module *find_boot_module(kernel_start_args *boot_args, const char *na
     return nullptr;
 }
 
+bool valid_boot_loader(const boot_module &module)
+{
+    namespace elf = bin_handle::elf_format;
+    const u64 size = module.size;
+    const auto *image = memory::pa2va<const byte *>(phy_addr_t::from(module.start));
+    if (image == nullptr || size < sizeof(elf::elf_header_64))
+        return false;
+    const auto &header = *reinterpret_cast<const elf::elf_header_64 *>(image);
+    if (header.phoff > size)
+        return false;
+    const auto *programs = reinterpret_cast<const elf::program_64 *>(image + header.phoff);
+    elf::dynamic_image_plan plan{};
+    return elf::plan_et_dyn(header, programs, size, memory::page_size, memory::user_mmap_top_address, plan) ==
+           elf::status::ok;
+}
+
 task::process_t *create_early_module(const boot_module &module, const char *path, task::thread_start_func entry)
 {
     // kernel_start_args is packed: copy fields before binding them.
@@ -61,8 +78,8 @@ task::process_t *create_early_module(const boot_module &module, const char *path
         KLOG_PANIC("Can't create exec image for boot module {}", path);
     khandle image_backing(image_object.get_control());
 
-    auto *process = task::create_process(std::move(image_object), std::move(image_backing), path, entry, nullptr,
-                                         nullptr, create_process_flags::deferred_start);
+    auto *process = task::create_process(std::move(image_object), std::move(image_backing), entry,
+                                         task::make_boot_process_args(path), create_process_flags::deferred_start);
     if (process == nullptr)
         KLOG_PANIC("Can't load ELF of boot module {}", path);
     return process;
@@ -265,7 +282,7 @@ void main(void *arg)
                 auto &module = boot_args->boot_modules[i];
                 if (strcmp(module.name, "vfsd") != 0 && strcmp(module.name, "rootfsd") != 0 &&
                     strcmp(module.name, "platformd") != 0 && strcmp(module.name, "pcied") != 0 &&
-                    !is_pci_driver_boot_module(module))
+                    strcmp(module.name, "ld-naos") != 0 && !is_pci_driver_boot_module(module))
                     KLOG_DEBUG("ignoring unknown boot module '{}'", module.name);
             }
         }
@@ -301,6 +318,13 @@ void main(void *arg)
                                                                                           : "rootfsd");
         if (find_boot_module(boot_args, "pdrv-vblk") == nullptr)
             KLOG_PANIC("system-root boot module missing: pdrv-vblk");
+        const boot_module *loader_module = find_boot_module(boot_args, "ld-naos");
+        if (loader_module == nullptr || !valid_boot_loader(*loader_module))
+            KLOG_PANIC("ld-naos boot module missing or invalid");
+        auto *loader_bytes = memory::pa2va<byte *>(phy_addr_t::from(loader_module->start));
+        if (!task::install_boot_loader(loader_bytes, loader_module->size))
+            KLOG_PANIC("ld-naos boot image backing unavailable");
+        KLOG_INFO("ld-naos boot module admitted");
 
         publish_pci_driver_boot_modules(boot_args);
         publish_boot_module(*rootfsd_module, service::boot_module_rootfsd_uri,

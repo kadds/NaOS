@@ -130,8 +130,13 @@ mod naos_boot {
     /// such as the prepared root image; executable boot modules still use
     /// `read_module` because their child loader needs an owned byte slice.
     pub fn open_module(context: &Context, uri: &str) -> Result<memory::MemoryObject, BootError> {
-        let module = crate::naos::resolve_resource(context.service_directory_handle(), uri)
-            .map_err(|_| BootError::Unavailable)?;
+        let module = match crate::naos::resolve_resource(context.service_directory_handle(), uri) {
+            Ok(module) => module,
+            Err(error) => {
+                log::warn!("boot module resolve failed uri={uri} error={error:?}");
+                return Err(BootError::Unavailable);
+            }
+        };
         let object = memory::MemoryObject::from_owned(module);
         let size = object.size().ok_or(BootError::Invalid)?;
         if size == 0 || size > BOOT_MODULE_MAX_BYTES as u64 {
@@ -559,15 +564,16 @@ mod naos_boot {
 
     /// Prepare a deferred child without sending bootstrap or starting it.
     /// This creates the insertion point for process-scoped grants.
-    pub fn prepare_early_service(
+    pub async fn prepare_early_service(
         executable_bytes: &[u8],
         path: &str,
     ) -> Result<PreparedEarlyService, SpawnError> {
         if executable_bytes.is_empty() {
             return Err(SpawnError::Invalid);
         }
-        let executable =
-            memory::create_and_fill_read_only(executable_bytes).map_err(|_| SpawnError::Io)?;
+        let executable = memory::create_and_fill_read_only_async(executable_bytes)
+            .await
+            .map_err(|_| SpawnError::Io)?;
         prepare_early_service_image(executable, path)
     }
 

@@ -312,6 +312,25 @@ struct memory_object_kernel_handler
 
     na_status_t invalid_request() { return NA_STATUS_INVALID_MESSAGE; }
 
+    kernel_dispatch::method_result seal(const naos::system::MemoryObject::seal_request &,
+                                        naos::system::MemoryObject::seal_response &,
+                                        const capability::transfer_record_list &, capability::transfer_record_list &)
+    {
+        if (object_meta.view_offset != 0 || object_meta.view_length != object.size())
+            return kernel_dispatch::method_result::error(EACCES);
+        switch (object.seal())
+        {
+            case NA_STATUS_OK:
+                return kernel_dispatch::method_result::success();
+            case NA_STATUS_WOULD_BLOCK:
+                return kernel_dispatch::method_result::error(EBUSY);
+            case NA_STATUS_RESOURCE_EXHAUSTED:
+                return kernel_dispatch::method_result::error(ENOMEM);
+            default:
+                return kernel_dispatch::method_result::error(ENOTSUP);
+        }
+    }
+
     bool resolve_object_offset(u64 offset, u64 length, u64 &absolute) const
     {
         if (length == 0 || offset > object_meta.view_length || length > object_meta.view_length - offset ||

@@ -54,6 +54,7 @@ bool clock::start_cpu() noexcept
             reinterpret_cast<void *>(map), 1, phy_addr_t::from(base_info.xblock_base),
             paging::flags::writable | paging::flags::write_through | paging::flags::cache_disable, 0);
         memory::kernel_vm_info->paging().reload();
+        paging::page_table_t::flush_pending_tlb();
         address_ = map;
         read_register_ = &read_register_mm;
     }
