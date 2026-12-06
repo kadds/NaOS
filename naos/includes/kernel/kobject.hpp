@@ -85,6 +85,8 @@ class kobject
         pci_device_resource_attestation,
         interrupt_source,
         pci_dma_fault_source,
+        boot_launch_control,
+        pipe_stream,
     };
 
     explicit kobject(type_e ty);
@@ -102,7 +104,7 @@ class kobject
     bool add_readiness_watcher(readiness_sink *sink, u64 token);
     void remove_readiness_watcher(readiness_sink *sink, u64 token);
     void notify_readiness();
-    u64 readiness_epoch() const { return readiness_epoch_.load(std::memory_order_acquire); }
+    u64 readiness_epoch() const { return readiness_source().readiness_epoch_.load(std::memory_order_acquire); }
     u64 object_id() const { return object_id_; }
 
     template <typename T> T *get()
@@ -122,6 +124,9 @@ class kobject
 
     template <typename T> T *get_unsafe() { return (T *)this; }
     template <typename T> const T *get_unsafe() const { return (const T *)this; }
+
+  protected:
+    virtual const kobject &readiness_source() const noexcept { return *this; }
 
   private:
     type_e ty;

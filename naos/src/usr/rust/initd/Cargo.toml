@@ -1,0 +1,25 @@
+[package]
+name = "initd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "initd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "initd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+initd-config = { path = "../initd-config" }
+servicekit = { path = "../servicekit" }
+naos-idl = { path = "../naos-idl", features = ["alloc"] }
+log = { version = "0.4.34", default-features = false }
+tokio = { version = "1.47", default-features = false, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.47", default-features = false, features = ["macros", "rt", "sync", "time", "test-util"] }

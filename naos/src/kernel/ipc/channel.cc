@@ -447,7 +447,73 @@ void channel_state::kernel_owner_acquired(u8 side)
 void channel_state::kernel_owner_released(u8 side)
 {
     if (side <= 1)
+    {
         naos_ipc_channel_side_reference_released(channel_, side);
+        dispatch_peer_closed(side);
+    }
+}
+
+bool channel_state::register_peer_closed_callback(u8 watched_side, void *context, u64 token,
+                                                  peer_closed_callback callback)
+{
+    if (watched_side > 1 || context == nullptr || callback == nullptr || channel_ == nullptr)
+        return false;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+        auto &registration = peer_closed_[watched_side];
+        if (registration.active || registration.in_flight.load(std::memory_order_acquire) != 0)
+            return false;
+        registration.context = context;
+        registration.token = token;
+        registration.callback = callback;
+        registration.dispatched = false;
+        registration.active = true;
+    }
+    dispatch_peer_closed(watched_side);
+    return true;
+}
+
+void channel_state::unregister_peer_closed_callback(u8 watched_side, void *context, u64 token)
+{
+    if (watched_side > 1)
+        return;
+    auto &registration = peer_closed_[watched_side];
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+        if (registration.active && registration.context == context && registration.token == token)
+        {
+            registration.active = false;
+            registration.context = nullptr;
+            registration.token = 0;
+            registration.callback = nullptr;
+        }
+    }
+    while (registration.in_flight.load(std::memory_order_acquire) != 0)
+        cpu_pause();
+}
+
+void channel_state::dispatch_peer_closed(u8 watched_side)
+{
+    if (watched_side > 1 || channel_ == nullptr ||
+        (naos_ipc_channel_signals(channel_, static_cast<u8>(1 - watched_side)) & NA_SIGNAL_PEER_CLOSED) == 0)
+        return;
+
+    void *context = nullptr;
+    u64 token = 0;
+    peer_closed_callback callback = nullptr;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+        auto &registration = peer_closed_[watched_side];
+        if (!registration.active || registration.dispatched || registration.callback == nullptr)
+            return;
+        registration.dispatched = true;
+        registration.in_flight.fetch_add(1, std::memory_order_acq_rel);
+        context = registration.context;
+        token = registration.token;
+        callback = registration.callback;
+    }
+    callback(context, token);
+    peer_closed_[watched_side].in_flight.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 void channel_state::capability_acquired(u8 side, capability::location where)
@@ -473,6 +539,7 @@ void channel_state::capability_released(u8 side, capability::location where)
             roots_[side]--;
     }
     naos_ipc_channel_side_reference_released(channel_, side);
+    dispatch_peer_closed(side);
 }
 
 void channel_state::begin_operation()
@@ -1114,25 +1181,30 @@ na_status_t wait_for_condition(task::wait_queue_t &queue, freelibcxx::function_r
         if (waiter != nullptr && waiter->wait_timeout_watcher == watcher)
             waiter->wait_timeout_watcher = timer::invalid_watcher_id;
     };
-    if (deadline != std::numeric_limits<u64>::max())
+    const bool bounded = deadline != std::numeric_limits<u64>::max();
+    const auto expired = [&]() { return bounded && timer::get_high_resolution_time() >= deadline; };
+    if (bounded)
     {
-        if (timer::get_high_resolution_time() >= deadline)
+        if (expired())
             return NA_STATUS_WAIT_TIMED_OUT;
         deadline_watcher = timer::schedule_at(deadline, timer::timer_handler::bind<&deadline_wakeup::wake>(wake));
-        if (deadline_watcher != timer::invalid_watcher_id && waiter != nullptr)
+        if (deadline_watcher == timer::invalid_watcher_id)
+            return NA_STATUS_RESOURCE_EXHAUSTED;
+        if (waiter != nullptr)
             waiter->wait_timeout_watcher = deadline_watcher;
     }
 
+    const auto ready_or_expired = [&]() { return condition() || expired(); };
     for (;;)
     {
         if (condition())
             break;
-        if (deadline != std::numeric_limits<u64>::max() && timer::get_high_resolution_time() >= deadline)
+        if (expired())
         {
             disarm_deadline();
             return NA_STATUS_WAIT_TIMED_OUT;
         }
-        const auto result = queue.do_wait_result(condition);
+        const auto result = queue.do_wait_result(ready_or_expired);
         if (result == task::wait_result::process_exit)
         {
             disarm_deadline();

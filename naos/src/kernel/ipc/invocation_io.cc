@@ -10,6 +10,7 @@
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
+#include "kernel/pipe.hpp"
 #include "kernel/task.hpp"
 #include "kernel/terminal.hpp"
 #include "kernel/terminal_views.hpp"
@@ -31,7 +32,9 @@
 #include "naos/generated/system/TerminalJobControl.hpp"
 #include "naos/generated/system/TerminalJobControl_kernel_dispatch.hpp"
 #include "naos/generated/system_uapi.h"
+#include <atomic>
 #include <limits>
+#include <type_traits>
 
 KLOG_MODULE(ipc);
 
@@ -62,6 +65,17 @@ template <typename Layout> bool valid_iov_layout(const Layout &layout, u64 size)
 }
 
 constexpr u64 region_copy_chunk = 4096;
+constexpr u64 max_pipe_io_continuations = 128;
+std::atomic_uint64_t active_pipe_io_continuations{0};
+
+i64 stream_read_data(dev::pipe::stream_endpoint &stream, byte *data, u64 size, u64 flags, invocation_state &state);
+i64 stream_write_data(dev::pipe::stream_endpoint &stream, const byte *data, u64 size, const char *process_name,
+                      u64 flags, invocation_state &state);
+
+template <typename Stream> i64 stream_read_data(Stream &stream, byte *data, u64 size, u64, invocation_state &)
+{
+    return stream.read(data, size);
+}
 
 /// Resolve the bulk region a migrated method names with `buffer`.  A region
 /// travels as an argument resource of the invocation, so the decoded index
@@ -100,7 +114,8 @@ na_status_t copy_object_span(data_plane::memory_object &source, u64 source_offse
 /// contiguous there; `error` receives the stream's negative errno when it
 /// fails mid-transfer, and the returned count is what was written.
 template <typename Stream>
-u64 fill_region_from_stream(Stream &stream, data_plane::memory_object &region, u64 region_offset, u64 size, i64 &error)
+u64 fill_region_from_stream(Stream &stream, data_plane::memory_object &region, u64 region_offset, u64 size, i64 &error,
+                            u64 flags, invocation_state &state)
 {
     u64 count = 0;
     byte bounce[region_copy_chunk];
@@ -108,7 +123,7 @@ u64 fill_region_from_stream(Stream &stream, data_plane::memory_object &region, u
     {
         const u64 remaining = size - count;
         const u64 chunk = remaining < region_copy_chunk ? remaining : region_copy_chunk;
-        const auto produced = stream.read(bounce, chunk);
+        const auto produced = stream_read_data(stream, bounce, chunk, flags, state);
         if (produced < 0)
         {
             error = produced;
@@ -125,6 +140,8 @@ u64 fill_region_from_stream(Stream &stream, data_plane::memory_object &region, u
         }
         count += written_bytes;
         if (written_bytes != static_cast<u64>(produced))
+            break;
+        if constexpr (requires { Stream::read_once; })
             break;
     }
     return count;
@@ -144,8 +161,14 @@ i64 write_to_stream(dev::tty::klog_stream &stream, const byte *data, u64 size, c
 }
 
 template <typename Stream>
+i64 stream_write_data(Stream &stream, const byte *data, u64 size, const char *process_name, u64, invocation_state &)
+{
+    return write_to_stream(stream, data, size, process_name);
+}
+
+template <typename Stream>
 u64 drain_region_to_stream(Stream &stream, data_plane::memory_object &region, u64 region_offset, u64 size,
-                           const char *process_name, i64 &error)
+                           const char *process_name, i64 &error, u64 flags, invocation_state &state)
 {
     u64 consumed = 0;
     byte bounce[region_copy_chunk];
@@ -160,7 +183,7 @@ u64 drain_region_to_stream(Stream &stream, data_plane::memory_object &region, u6
             error = EINVAL;
             break;
         }
-        const auto written = write_to_stream(stream, bounce, read_bytes, process_name);
+        const auto written = stream_write_data(stream, bounce, read_bytes, process_name, flags, state);
         if (written < 0)
         {
             error = written;
@@ -203,11 +226,213 @@ class file_call_wait_registration
     task::wait_queue_t *queue_ = nullptr;
 };
 
+i64 stream_read_data(dev::pipe::stream_endpoint &stream, byte *data, u64 size, u64 flags, invocation_state &state)
+{
+    if (!stream.reader())
+        return EBADF;
+    if (data == nullptr)
+        return EFAULT;
+
+    file_call_wait_registration wait(state);
+    for (;;)
+    {
+        const auto count = stream.shared().try_read(data, size);
+        if (count != EAGAIN || (flags & 1) != 0)
+            return count;
+
+        auto &queue = stream.shared().readable_waiters();
+        wait.register_queue(&queue);
+        const auto result = queue.do_wait_result([&] { return stream.shared().readable(); }, nullptr, nullptr, nullptr,
+                                                 true, [&] { return wait.interrupted(); });
+        if (result != task::wait_result::condition_met)
+            return EINTR;
+    }
+}
+
+i64 stream_write_data(dev::pipe::stream_endpoint &stream, const byte *data, u64 size, const char *, u64 flags,
+                      invocation_state &state)
+{
+    if (stream.reader())
+        return EBADF;
+    if (data == nullptr)
+        return EFAULT;
+
+    file_call_wait_registration wait(state);
+    for (;;)
+    {
+        const auto count = stream.shared().try_write(data, size);
+        if (count != EAGAIN || (flags & 1) != 0)
+            return count;
+
+        auto &queue = stream.shared().writable_waiters();
+        wait.register_queue(&queue);
+        const auto result = queue.do_wait_result([&] { return stream.shared().write_ready(size); }, nullptr, nullptr,
+                                                 nullptr, true, [&] { return wait.interrupted(); });
+        if (result != task::wait_result::condition_met)
+            return EINTR;
+    }
+}
+
+struct pipe_io_continuation
+{
+    handle_t<invocation_state> state;
+    handle_t<dev::pipe::stream_endpoint> stream;
+    handle_t<data_plane::memory_object> region;
+    u64 region_offset;
+    u64 remaining;
+    u64 initial_count;
+    u64 flags;
+    bool reading;
+    char process_name[32]{};
+
+    pipe_io_continuation(handle_t<invocation_state> state, handle_t<dev::pipe::stream_endpoint> stream,
+                         handle_t<data_plane::memory_object> region, u64 region_offset, u64 remaining,
+                         u64 initial_count, u64 flags, bool reading, const char *process_name)
+        : state(std::move(state))
+        , stream(std::move(stream))
+        , region(std::move(region))
+        , region_offset(region_offset)
+        , remaining(remaining)
+        , initial_count(initial_count)
+        , flags(flags)
+        , reading(reading)
+    {
+        if (process_name != nullptr)
+        {
+            u64 index = 0;
+            for (; index + 1 < sizeof(this->process_name) && process_name[index] != '\0'; ++index)
+                this->process_name[index] = process_name[index];
+            this->process_name[index] = '\0';
+        }
+    }
+
+    void run()
+    {
+        i64 error = 0;
+        const u64 transferred =
+            reading ? fill_region_from_stream(*stream, *region, region_offset, remaining, error, flags, *state)
+                    : drain_region_to_stream(*stream, *region, region_offset, remaining, process_name, error, flags,
+                                             *state);
+        const u64 total = initial_count + transferred;
+
+        if (state->cancellation_requested())
+        {
+            state->complete_failure(NA_EXECUTION_OUTCOME_UNKNOWN, NA_OUTCOME_REASON_CANCEL_REQUESTED);
+        }
+        else if (state->execution_interrupted())
+        {
+            // The deadline/cancellation path owns completion after waking this
+            // continuation from the pipe wait queue.
+        }
+        else
+        {
+            // POSIX read/write returns a committed prefix even if a later
+            // chunk observes an error (notably EAGAIN for nonblocking writes).
+            if (total != 0)
+                error = 0;
+            freelibcxx::vector<byte> response(memory::MemoryAllocatorV);
+            bool encoded = false;
+            if (error == 0)
+            {
+                if (reading)
+                {
+                    naos::system::Stream::read_response value{};
+                    value.count = total;
+                    encoded = encode_message(response, value, naos::system::Stream::encode_read_response);
+                }
+                else
+                {
+                    naos::system::Stream::write_response value{};
+                    value.count = total;
+                    encoded = encode_message(response, value, naos::system::Stream::encode_write_response);
+                }
+                if (!encoded)
+                    error = ENOMEM;
+            }
+            auto resources = empty_resources();
+            state->complete_reply(std::move(response), std::move(resources), error);
+        }
+        state->clear_dispatch_deferred();
+        active_pipe_io_continuations.fetch_sub(1, std::memory_order_release);
+    }
+};
+
+struct pipe_io_thread_start
+{
+    handle_t<pipe_io_continuation> continuation;
+};
+
+void pipe_io_continuation_worker(task::thread_start_info_t *info)
+{
+    auto *start = static_cast<pipe_io_thread_start *>(info->args);
+    memory::Delete<>(memory::KernelCommonAllocatorV, info);
+    auto continuation = std::move(start->continuation);
+    memory::Delete<>(memory::KernelCommonAllocatorV, start);
+    continuation->run();
+    task::do_exit_thread(0);
+}
+
+bool start_pipe_io_continuation(invocation_state &state, const khandle &stream_owner,
+                                capability::transfer_record_list &resources, u64 buffer_index,
+                                data_plane::memory_object &region, u64 region_offset, u64 remaining, u64 initial_count,
+                                u64 flags, bool reading, const char *process_name)
+{
+    auto active = active_pipe_io_continuations.load(std::memory_order_acquire);
+    for (;;)
+    {
+        if (active >= max_pipe_io_continuations)
+            return false;
+        if (active_pipe_io_continuations.compare_exchange_weak(active, active + 1, std::memory_order_acq_rel))
+            break;
+    }
+
+    auto state_handle = state.retain_self();
+    if (!state_handle)
+    {
+        active_pipe_io_continuations.fetch_sub(1, std::memory_order_release);
+        return false;
+    }
+    auto &record = resources.at(buffer_index);
+    handle_t<dev::pipe::stream_endpoint> stream_handle(stream_owner.get_control());
+    handle_t<data_plane::memory_object> region_handle(record.resource.object().get_control());
+    if (!stream_handle || !region_handle)
+    {
+        active_pipe_io_continuations.fetch_sub(1, std::memory_order_release);
+        return false;
+    }
+    auto continuation = handle_t<pipe_io_continuation>::make(std::move(state_handle), std::move(stream_handle),
+                                                             std::move(region_handle), region_offset, remaining,
+                                                             initial_count, flags, reading, process_name);
+    if (!continuation)
+    {
+        active_pipe_io_continuations.fetch_sub(1, std::memory_order_release);
+        return false;
+    }
+    auto *start = memory::New<pipe_io_thread_start>(memory::KernelCommonAllocatorV, std::move(continuation));
+    if (start == nullptr)
+    {
+        active_pipe_io_continuations.fetch_sub(1, std::memory_order_release);
+        return false;
+    }
+
+    state.mark_dispatch_deferred();
+    if (task::create_thread(task::current_process(), pipe_io_continuation_worker, nullptr, start, 0, nullptr) ==
+        nullptr)
+    {
+        state.clear_dispatch_deferred();
+        memory::Delete<>(memory::KernelCommonAllocatorV, start);
+        active_pipe_io_continuations.fetch_sub(1, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
 template <typename Stream> struct stream_kernel_handler
 {
     invocation_state &state;
     Stream &stream;
     const char *process_name;
+    khandle stream_owner;
 
     na_status_t invalid_request()
     {
@@ -227,7 +452,22 @@ template <typename Stream> struct stream_kernel_handler
         if (region == nullptr || !region->writable(region_offset, request.size))
             return kernel_dispatch::method_result::error(EINVAL);
         i64 error = 0;
-        const u64 count = fill_region_from_stream(stream, *region, region_offset, request.size, error);
+        constexpr bool is_pipe = std::is_same_v<Stream, dev::pipe::stream_endpoint>;
+        const u64 transfer_flags = is_pipe ? request.flags | 1 : request.flags;
+        const u64 count =
+            fill_region_from_stream(stream, *region, region_offset, request.size, error, transfer_flags, state);
+        if constexpr (is_pipe)
+        {
+            if (error == EAGAIN && count == 0 && (request.flags & 1) == 0)
+            {
+                if (start_pipe_io_continuation(state, stream_owner, resources, request.buffer.value, *region,
+                                               region_offset, request.size, 0, request.flags, true, process_name))
+                    return kernel_dispatch::method_result::deferred_reply();
+                return kernel_dispatch::method_result::error(ENOMEM);
+            }
+        }
+        if (count != 0)
+            error = 0;
         response.count = error < 0 ? static_cast<u64>(-error) : count;
         return error == 0 ? kernel_dispatch::method_result::success()
                           : kernel_dispatch::method_result::error_reply(error);
@@ -245,7 +485,23 @@ template <typename Stream> struct stream_kernel_handler
         if (region == nullptr || !region->readable(region_offset, request.size))
             return kernel_dispatch::method_result::error(EINVAL);
         i64 error = 0;
-        const u64 consumed = drain_region_to_stream(stream, *region, region_offset, request.size, process_name, error);
+        constexpr bool is_pipe = std::is_same_v<Stream, dev::pipe::stream_endpoint>;
+        const u64 transfer_flags = is_pipe ? request.flags | 1 : request.flags;
+        const u64 consumed = drain_region_to_stream(stream, *region, region_offset, request.size, process_name, error,
+                                                    transfer_flags, state);
+        if constexpr (is_pipe)
+        {
+            if (error == EAGAIN && consumed < request.size && (request.flags & 1) == 0)
+            {
+                if (start_pipe_io_continuation(state, stream_owner, resources, request.buffer.value, *region,
+                                               region_offset + consumed, request.size - consumed, consumed,
+                                               request.flags, false, process_name))
+                    return kernel_dispatch::method_result::deferred_reply();
+                return kernel_dispatch::method_result::error(ENOMEM);
+            }
+        }
+        if (consumed != 0)
+            error = 0;
         response.count = error < 0 ? static_cast<u64>(-error) : consumed;
         return error == 0 ? kernel_dispatch::method_result::success()
                           : kernel_dispatch::method_result::error_reply(error);
@@ -266,7 +522,22 @@ template <typename Stream> struct stream_kernel_handler
         if (region == nullptr || !region->writable(region_offset, request.size))
             return kernel_dispatch::method_result::error(EINVAL);
         i64 error = 0;
-        const u64 count = fill_region_from_stream(stream, *region, region_offset, request.size, error);
+        constexpr bool is_pipe = std::is_same_v<Stream, dev::pipe::stream_endpoint>;
+        const u64 transfer_flags = is_pipe ? request.flags | 1 : request.flags;
+        const u64 count =
+            fill_region_from_stream(stream, *region, region_offset, request.size, error, transfer_flags, state);
+        if constexpr (is_pipe)
+        {
+            if (error == EAGAIN && count == 0 && (request.flags & 1) == 0)
+            {
+                if (start_pipe_io_continuation(state, stream_owner, resources, request.buffer.value, *region,
+                                               region_offset, request.size, 0, request.flags, true, process_name))
+                    return kernel_dispatch::method_result::deferred_reply();
+                return kernel_dispatch::method_result::error(ENOMEM);
+            }
+        }
+        if (count != 0)
+            error = 0;
         response.count = error < 0 ? static_cast<u64>(-error) : count;
         return error == 0 ? kernel_dispatch::method_result::success()
                           : kernel_dispatch::method_result::error_reply(error);
@@ -287,7 +558,23 @@ template <typename Stream> struct stream_kernel_handler
         if (region == nullptr || !region->readable(region_offset, request.size))
             return kernel_dispatch::method_result::error(EINVAL);
         i64 error = 0;
-        const u64 consumed = drain_region_to_stream(stream, *region, region_offset, request.size, process_name, error);
+        constexpr bool is_pipe = std::is_same_v<Stream, dev::pipe::stream_endpoint>;
+        const u64 transfer_flags = is_pipe ? request.flags | 1 : request.flags;
+        const u64 consumed = drain_region_to_stream(stream, *region, region_offset, request.size, process_name, error,
+                                                    transfer_flags, state);
+        if constexpr (is_pipe)
+        {
+            if (error == EAGAIN && consumed < request.size && (request.flags & 1) == 0)
+            {
+                if (start_pipe_io_continuation(state, stream_owner, resources, request.buffer.value, *region,
+                                               region_offset + consumed, request.size - consumed, consumed,
+                                               request.flags, false, process_name))
+                    return kernel_dispatch::method_result::deferred_reply();
+                return kernel_dispatch::method_result::error(ENOMEM);
+            }
+        }
+        if (consumed != 0)
+            error = 0;
         response.count = error < 0 ? static_cast<u64>(-error) : consumed;
         return error == 0 ? kernel_dispatch::method_result::success()
                           : kernel_dispatch::method_result::error_reply(error);
@@ -297,11 +584,11 @@ template <typename Stream> struct stream_kernel_handler
 template <typename Stream>
 na_status_t publish_stream_call(invocation_state &state, Stream &stream, u64 method_id,
                                 const freelibcxx::vector<byte> &request, capability::transfer_record_list &resources,
-                                task::process_t *caller)
+                                task::process_t *caller, khandle stream_owner = khandle{})
 {
     state.mark_dispatched();
     const char *process_name = caller == nullptr || caller->name[0] == '\0' ? "process" : caller->name;
-    stream_kernel_handler<Stream> handler{state, stream, process_name};
+    stream_kernel_handler<Stream> handler{state, stream, process_name, std::move(stream_owner)};
     return naos::system::Stream::StreamKernelDispatcher::dispatch(handler, state, method_id, request, resources);
 }
 
@@ -802,6 +1089,12 @@ na_status_t dispatch_klog_stream(kernel_dispatch::kernel_view_context &context, 
                                context.caller);
 }
 
+na_status_t dispatch_pipe_stream(kernel_dispatch::kernel_view_context &context, dev::pipe::stream_endpoint &object)
+{
+    return publish_stream_call(context.state, object, context.method_id, context.request, context.resources,
+                               context.caller, context.target.object);
+}
+
 na_status_t dispatch_memory_object(kernel_dispatch::kernel_view_context &context, data_plane::memory_object &object)
 {
     auto &target = context.target;
@@ -848,6 +1141,8 @@ constexpr kernel_dispatch::kernel_view_route io_kernel_view_route_entries[] = {
     kernel_dispatch::make_kernel_view_route<dev::tty::console_stream, dispatch_console_stream>(
         NA_SCOPE_STREAM, naos::system::Stream::descriptor),
     kernel_dispatch::make_kernel_view_route<dev::tty::klog_stream, dispatch_klog_stream>(
+        NA_SCOPE_STREAM, naos::system::Stream::descriptor),
+    kernel_dispatch::make_kernel_view_route<dev::pipe::stream_endpoint, dispatch_pipe_stream>(
         NA_SCOPE_STREAM, naos::system::Stream::descriptor),
     kernel_dispatch::make_kernel_view_route<data_plane::memory_object, dispatch_memory_object>(
         NA_SCOPE_MEMORY_OBJECT, naos::system::MemoryObject::descriptor),

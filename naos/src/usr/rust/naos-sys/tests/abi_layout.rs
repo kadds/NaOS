@@ -9,7 +9,7 @@ use std::mem::{align_of, size_of};
 fn public_abi_layout_matches_naos_headers() {
     assert_eq!(size_of::<Status>(), 4);
     assert_eq!(size_of::<Handle>(), 8);
-    assert_eq!(size_of::<BootstrapFrame>(), 64);
+    assert_eq!(size_of::<BootstrapFrame>(), 80);
     assert_eq!(align_of::<BootstrapFrame>(), 8);
     assert_eq!(size_of::<ChannelOptions>(), 40);
     assert_eq!(size_of::<HandleInfo>(), 112);

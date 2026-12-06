@@ -1,5 +1,7 @@
 #include "kernel/task/builtin/idle_task.hpp"
 #include "kernel/arch/idt.hpp"
+#include "kernel/boot_launch_control.hpp"
+#include "kernel/boot_managed.hpp"
 #include "kernel/ipc/invocation.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/log.hpp"
@@ -13,37 +15,30 @@
 #include "kernel/task/binary_handle/elf_format.hpp"
 #include "kernel/task/builtin/input_task.hpp"
 #include "kernel/task/builtin/soft_irq_task.hpp"
+#include "naos/generated/system/BootLaunchControl.hpp"
 #include "naos/generated/system/MemoryObject.hpp"
 #include "naos/generated/system/ServiceDirectory.hpp"
-
-namespace task::builtin::vfsd
-{
-void main(task::thread_start_info_t *info);
-}
-
-namespace task::builtin::ramdiskd
-{
-void main(task::thread_start_info_t *info);
-}
 
 KLOG_MODULE(task);
 namespace task::builtin::idle
 {
 namespace
 {
-/// Look up a boot module by its fixed authority token; returns
-/// nullptr when the module was not provided at boot.
-const boot_module *find_boot_module(kernel_start_args *boot_args, const char *name)
+const boot_module *find_unique_boot_module(kernel_start_args *boot_args, const char *name)
 {
     if (boot_args == nullptr)
         return nullptr;
+    const boot_module *found = nullptr;
     for (u64 i = 0; i < boot_args->boot_module_count; i++)
     {
-        auto &module = boot_args->boot_modules[i];
-        if (module.size != 0 && strcmp(module.name, name) == 0)
-            return &module;
+        const auto &module = boot_args->boot_modules[i];
+        if (strcmp(module.name, name) != 0)
+            continue;
+        if (found != nullptr)
+            KLOG_PANIC("duplicate boot module '{}'", name);
+        found = &module;
     }
-    return nullptr;
+    return found;
 }
 
 bool valid_boot_loader(const boot_module &module)
@@ -62,7 +57,7 @@ bool valid_boot_loader(const boot_module &module)
            elf::status::ok;
 }
 
-task::process_t *create_early_module(const boot_module &module, const char *path, task::thread_start_func entry)
+task::process_t *create_early_module(const boot_module &module, const char *path)
 {
     // kernel_start_args is packed: copy fields before binding them.
     const u64 image_addr = module.start;
@@ -78,16 +73,18 @@ task::process_t *create_early_module(const boot_module &module, const char *path
         KLOG_PANIC("Can't create exec image for boot module {}", path);
     khandle image_backing(image_object.get_control());
 
-    auto *process = task::create_process(std::move(image_object), std::move(image_backing), entry,
-                                         task::make_boot_process_args(path), create_process_flags::deferred_start);
+    const auto flags = create_process_flags::deferred_start | create_process_flags::no_shared_files |
+                       create_process_flags::no_shared_stdin | create_process_flags::no_shared_stdout |
+                       create_process_flags::no_shared_stderror;
+    auto *process = task::create_process(std::move(image_object), std::move(image_backing),
+                                         task::make_boot_process_args(path), flags);
     if (process == nullptr)
         KLOG_PANIC("Can't load ELF of boot module {}", path);
     return process;
 }
 
-/// Publish a boot module as a one-shot, read-only MemoryObject for the
-/// userland boot manager.  The kernel owns the initial module bytes, but does
-/// not decide when the filesystem worker or init process is created.
+/// Publish a read-only MemoryObject for a boot module. Consumers get access
+/// only through the URI grants in the boot manifest.
 void publish_boot_module(const boot_module &module, const char *uri, u64 uri_size)
 {
     const u64 image_addr = module.start;
@@ -110,7 +107,7 @@ void publish_boot_module(const boot_module &module, const char *uri, u64 uri_siz
     metadata.protocol_rights = NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_INFO;
     metadata.view_offset = 0;
     metadata.view_length = image_size;
-    const auto status = service::register_kernel_service(uri, uri_size, std::move(service_object), metadata, true);
+    const auto status = service::register_kernel_service(uri, uri_size, std::move(service_object), metadata, false);
     if (status != 0)
         KLOG_PANIC("Unable to publish boot module {} (status {})", module.name, status);
     KLOG_INFO("boot module {} published service={}", module.name, uri);
@@ -124,29 +121,21 @@ u64 boot_module_token_size(const boot_module &module)
     return size;
 }
 
-bool is_pci_driver_boot_module(const boot_module &module)
-{
-    constexpr char prefix[] = "pdrv-";
-    constexpr u64 prefix_size = sizeof(prefix) - 1;
-    const u64 name_size = boot_module_token_size(module);
-    if (name_size <= prefix_size || name_size == sizeof(module.name) || memcmp(module.name, prefix, prefix_size) != 0)
-        return false;
-    for (u64 index = prefix_size; index < name_size; index++)
-    {
-        const auto value = static_cast<unsigned char>(module.name[index]);
-        if (!(value >= 'a' && value <= 'z') && !(value >= '0' && value <= '9') && value != '-' && value != '_')
-            return false;
-    }
-    return true;
-}
-
-u64 make_pci_driver_boot_module_uri(const boot_module &module, char *uri, u64 capacity)
+u64 make_boot_module_uri(const boot_module &module, char *uri, u64 capacity)
 {
     constexpr char prefix[] = "naos://service/boot/module/";
     constexpr u64 prefix_size = sizeof(prefix) - 1;
-    if (uri == nullptr || !is_pci_driver_boot_module(module))
+    if (uri == nullptr)
         return 0;
     const u64 name_size = boot_module_token_size(module);
+    if (name_size == 0 || name_size == sizeof(module.name))
+        return 0;
+    for (u64 index = 0; index < name_size; index++)
+    {
+        const auto value = static_cast<unsigned char>(module.name[index]);
+        if (!(value >= 'a' && value <= 'z') && !(value >= '0' && value <= '9') && value != '-' && value != '_')
+            return 0;
+    }
     const u64 total_size = prefix_size + name_size;
     if (total_size >= capacity)
         return 0;
@@ -156,17 +145,20 @@ u64 make_pci_driver_boot_module_uri(const boot_module &module, char *uri, u64 ca
     return total_size;
 }
 
-void publish_pci_driver_boot_modules(kernel_start_args *boot_args)
+void publish_boot_modules(kernel_start_args *boot_args)
 {
     if (boot_args == nullptr)
         return;
     for (u64 index = 0; index < boot_args->boot_module_count; index++)
     {
         const auto &module = boot_args->boot_modules[index];
+        if (module.size == 0)
+            continue;
         char uri[64]{};
-        const u64 uri_size = make_pci_driver_boot_module_uri(module, uri, sizeof(uri));
-        if (uri_size != 0)
-            publish_boot_module(module, uri, uri_size);
+        const u64 uri_size = make_boot_module_uri(module, uri, sizeof(uri));
+        if (uri_size == 0)
+            KLOG_PANIC("boot module token cannot form a service URI");
+        publish_boot_module(module, uri, uri_size);
     }
 }
 
@@ -182,70 +174,43 @@ void start_early_module(task::process_t *process)
 
 /// Launch the early service from its dedicated Multiboot module
 /// (USERSPACE_FILESYSTEM_ADR §5.1.1-§5.1.4). The kernel neither opens
-/// /bin/init nor resolves filesystem data; any module failure stops the boot
+/// disk system executables nor resolves filesystem data; any module failure stops the boot
 /// instead of falling back to kernel VFS.
 task::process_t *launch_vfsd(const boot_module &module)
 {
-    auto *vfsd_process = create_early_module(module, "/bin/sys/vfsd", builtin::vfsd::main);
-    return vfsd_process;
-}
-
-void launch_platform_service(const boot_module &module, const char *path, task::thread_start_func entry)
-{
-    auto *process = create_early_module(module, path, entry);
-    const bool is_platformd = strcmp(module.name, "platformd") == 0;
-    const bool is_pcied = strcmp(module.name, "pcied") == 0;
-    const char *allowed_uris[] = {service::firmware_root_uri, service::acpi_fixed_hardware_uri,
-                                  service::acpi_resource_authority_uri, service::platform_pci_topology_uri};
-    const char *pci_uris[max_boot_modules + 2] = {service::pci_discovery_uri, service::platform_pci_topology_uri};
-    char pci_driver_uris[max_boot_modules][64]{};
-    u64 pci_uri_count = 2;
-    if (is_pcied && ::kernel_args != nullptr)
-    {
-        if (::kernel_args->boot_module_count > max_boot_modules)
-            KLOG_PANIC("boot module count exceeds the kernel table capacity");
-        for (u64 index = 0; index < ::kernel_args->boot_module_count; index++)
-        {
-            const auto &driver_module = ::kernel_args->boot_modules[index];
-            const u64 uri_size =
-                make_pci_driver_boot_module_uri(driver_module, pci_driver_uris[index], sizeof(pci_driver_uris[index]));
-            if (uri_size != 0)
-                pci_uris[pci_uri_count++] = pci_driver_uris[index];
-        }
-    }
-    const char *const *view_uris = is_platformd ? allowed_uris : pci_uris;
-    const u64 view_uri_count = is_platformd ? 4 : pci_uri_count;
-    auto global_directory = service::get_global_service_directory();
-    const char *platform_publish_uris[] = {service::platform_pci_topology_uri, service::platform_power_control_uri};
-    const char *pci_publish_uris[] = {service::pci_block_device_catalog_uri};
-    auto scoped_directory =
-        is_platformd ? service::directory::make_scoped_provider_view(global_directory, view_uris, view_uri_count,
-                                                                     platform_publish_uris, 2)
-        : is_pcied   ? service::directory::make_scoped_provider_view(global_directory, view_uris, view_uri_count,
-                                                                     pci_publish_uris, 1)
-                     : service::directory::make_scoped_view(global_directory, view_uris, view_uri_count);
+    auto *vfsd_process = create_early_module(module, "/bin/sys/vfsd");
+    auto parent = service::directory::make_boot_manager_view(service::get_global_service_directory());
+    freelibcxx::vector<service::directory::typed_grant> grants(memory::MemoryAllocatorV);
+    if (!parent || !grants.ensure(2) || grants.capacity() < 2)
+        KLOG_PANIC("unable to allocate vfsd bootstrap ServiceDirectory grants");
+    freelibcxx::string configset_uri(memory::KernelCommonAllocatorV, service::boot_configset_uri,
+                                     sizeof(service::boot_configset_uri) - 1);
+    freelibcxx::string launch_uri(memory::KernelCommonAllocatorV, service::boot_launch_control_uri,
+                                  sizeof(service::boot_launch_control_uri) - 1);
+    if (configset_uri.size() != sizeof(service::boot_configset_uri) - 1 ||
+        launch_uri.size() != sizeof(service::boot_launch_control_uri) - 1)
+        KLOG_PANIC("unable to allocate vfsd bootstrap URI grants");
+    grants.push_back(std::move(configset_uri), service::directory::grant_operation::resolve, NA_BINDING_MEMORY_OBJECT,
+                     naos::system::MemoryObject::protocol_uuid, naos::system::MemoryObject::revision,
+                     naos::system::MemoryObject::revision, naos::system::MemoryObject::features,
+                     NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_INFO, NA_RIGHT_INSPECT);
+    grants.push_back(std::move(launch_uri), service::directory::grant_operation::resolve, NA_BINDING_KERNEL_VIEW,
+                     naos::system::BootLaunchControl::protocol_uuid, naos::system::BootLaunchControl::revision,
+                     naos::system::BootLaunchControl::revision, naos::system::BootLaunchControl::features,
+                     NA_PROTOCOL_RIGHT_INVOKE, NA_RIGHT_INSPECT);
+    if (grants.size() != 2)
+        KLOG_PANIC("unable to populate vfsd bootstrap ServiceDirectory grants");
+    auto scoped_directory = service::directory::make_typed_view(parent, std::move(grants));
     if (!scoped_directory)
-        KLOG_PANIC("unable to create scoped ServiceDirectory for {}", path);
-    capability::metadata metadata;
-    metadata.binding = NA_BINDING_KERNEL_VIEW;
-    metadata.protocol_uuid = naos::system::ServiceDirectory::protocol_uuid;
-    metadata.scope = NA_SCOPE_SERVICE_DIRECTORY;
-    metadata.revision = naos::system::ServiceDirectory::revision;
-    // pcied mints narrower views for its driver children, so its parent view
-    // needs TRANSFER for that constrained delegation. platformd consumes its
-    // scoped view directly and does not need TRANSFER.
-    metadata.meta_rights = service::bootstrap_service_directory_meta_rights(is_pcied);
-    metadata.protocol_rights = NA_PROTOCOL_RIGHT_INVOKE;
-    if (!is_platformd)
-        metadata.protocol_rights |= NA_SERVICE_DIRECTORY_RIGHT_CREATE_VIEW;
-    if (is_platformd)
-        metadata.protocol_rights |= NA_SERVICE_DIRECTORY_RIGHT_SYSTEM_MANAGER;
-    if (is_pcied)
-        metadata.protocol_rights |= NA_SERVICE_DIRECTORY_RIGHT_PROVIDER;
-    process->early_service_directory_handle = process->resource.install_native(std::move(scoped_directory), metadata);
-    if (process->early_service_directory_handle == NA_HANDLE_INVALID)
-        KLOG_PANIC("unable to install scoped ServiceDirectory for {}", path);
-    start_early_module(process);
+        KLOG_PANIC("unable to create vfsd bootstrap ServiceDirectory view");
+    boot::fixed_stdio owned_stdio;
+    boot::bootstrap_resources stdio;
+    if (boot::choose_stdio(1, 1, 1, {}, owned_stdio, stdio) != NA_STATUS_OK ||
+        boot::install_managed_bootstrap(*vfsd_process, std::move(scoped_directory),
+                                        service::bootstrap_service_directory_rights(0),
+                                        service::bootstrap_service_directory_meta_rights(false), stdio) != NA_STATUS_OK)
+        KLOG_PANIC("unable to install vfsd boot resources");
+    return vfsd_process;
 }
 
 } // namespace
@@ -272,20 +237,6 @@ void main(void *arg)
         auto *boot_args = ::kernel_args;
         if (boot_args == nullptr)
             KLOG_PANIC("kernel boot arguments missing; vfsd is required");
-        // Unknown self-declared boot modules are ignored but logged so new
-        // tokens are diagnosable at debug level. The fixed authorities are
-        // the only modules that participate in the boot contract.
-        if (boot_args != nullptr)
-        {
-            for (u64 i = 0; i < boot_args->boot_module_count; i++)
-            {
-                auto &module = boot_args->boot_modules[i];
-                if (strcmp(module.name, "vfsd") != 0 && strcmp(module.name, "rootfsd") != 0 &&
-                    strcmp(module.name, "platformd") != 0 && strcmp(module.name, "pcied") != 0 &&
-                    strcmp(module.name, "ld-naos") != 0 && !is_pci_driver_boot_module(module))
-                    KLOG_DEBUG("ignoring unknown boot module '{}'", module.name);
-            }
-        }
         u64 total_module_bytes = 0;
         u64 reserved_module_bytes = 0;
         for (u64 i = 0; i < boot_args->boot_module_count; i++)
@@ -306,19 +257,10 @@ void main(void *arg)
         }
         KLOG_INFO("boot modules count={} image_bytes={} reserved_bytes={}",
                   static_cast<u64>(boot_args->boot_module_count), total_module_bytes, reserved_module_bytes);
-        const boot_module *vfsd_module = find_boot_module(boot_args, "vfsd");
+        const boot_module *vfsd_module = find_unique_boot_module(boot_args, "vfsd");
         if (vfsd_module == nullptr)
             KLOG_PANIC("vfsd boot module missing; kernel VFS fallback disabled");
-        const boot_module *platformd_module = find_boot_module(boot_args, "platformd");
-        const boot_module *pcied_module = find_boot_module(boot_args, "pcied");
-        const boot_module *rootfsd_module = find_boot_module(boot_args, "rootfsd");
-        if (platformd_module == nullptr || pcied_module == nullptr || rootfsd_module == nullptr)
-            KLOG_PANIC("system-root boot module missing: {}", platformd_module == nullptr ? "platformd"
-                                                              : pcied_module == nullptr   ? "pcied"
-                                                                                          : "rootfsd");
-        if (find_boot_module(boot_args, "pdrv-vblk") == nullptr)
-            KLOG_PANIC("system-root boot module missing: pdrv-vblk");
-        const boot_module *loader_module = find_boot_module(boot_args, "ld-naos");
+        const boot_module *loader_module = find_unique_boot_module(boot_args, "ld-naos");
         if (loader_module == nullptr || !valid_boot_loader(*loader_module))
             KLOG_PANIC("ld-naos boot module missing or invalid");
         auto *loader_bytes = memory::pa2va<byte *>(phy_addr_t::from(loader_module->start));
@@ -326,13 +268,11 @@ void main(void *arg)
             KLOG_PANIC("ld-naos boot image backing unavailable");
         KLOG_INFO("ld-naos boot module admitted");
 
-        publish_pci_driver_boot_modules(boot_args);
-        publish_boot_module(*rootfsd_module, service::boot_module_rootfsd_uri,
-                            sizeof(service::boot_module_rootfsd_uri) - 1);
-        launch_platform_service(*platformd_module, "/bin/sys/platformd", builtin::vfsd::main);
-        launch_platform_service(*pcied_module, "/bin/sys/pcied", builtin::vfsd::main);
+        publish_boot_modules(boot_args);
         KLOG_INFO("starting vfsd early module");
         auto *vfsd_process = launch_vfsd(*vfsd_module);
+        if (!boot::publish_launch_control(vfsd_process))
+            KLOG_PANIC("unable to publish BootLaunchControl for vfsd");
         // vfsd is the trusted userland boot manager in both modes.  It owns
         // the decision to create the filesystem worker and the eventual init;
         // the kernel only treats the manager as the root process for fatal

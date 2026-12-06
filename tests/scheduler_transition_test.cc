@@ -89,6 +89,13 @@ void get_task_id(u64 &pid, u64 &tid)
     tid = thread == nullptr ? 0 : thread->tid;
 }
 
+kobject::kobject(type_e object_type)
+    : ty(object_type)
+    , object_id_(0)
+    , readiness_watchers_(memory::KernelCommonAllocatorV)
+{
+}
+
 namespace task
 {
 // These objects supply identity and storage only; process creation, capability
@@ -103,6 +110,7 @@ resource_table_t::~resource_table_t() = default;
 process_t::process_t()
     : command_line(memory::KernelCommonAllocatorV)
     , attributes(0)
+    , exec_inherited_fds(memory::KernelCommonAllocatorV)
 {
 }
 thread_t::thread_t()

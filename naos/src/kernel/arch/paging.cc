@@ -745,21 +745,26 @@ void page_table_t::map_kernel_space()
 
 void page_table_t::unmap(void *virt_start, size_t pages, bool release_frames)
 {
-    unmap_impl(virt_start, pages, release_frames, false, false);
+    unmap_impl(virt_start, pages, release_frames, false, false, false);
+}
+
+void page_table_t::unmap_preserve_page_tables(void *virt_start, size_t pages, bool release_frames)
+{
+    unmap_impl(virt_start, pages, release_frames, false, false, true);
 }
 
 void page_table_t::unmap_deferred_reclaim(void *virt_start, size_t pages)
 {
-    unmap_impl(virt_start, pages, false, true, false);
+    unmap_impl(virt_start, pages, false, true, false, false);
 }
 
 void page_table_t::reclaim_unmapped(void *virt_start, size_t pages, bool release_frames)
 {
-    unmap_impl(virt_start, pages, release_frames, false, true);
+    unmap_impl(virt_start, pages, release_frames, false, true, false);
 }
 
 void page_table_t::unmap_impl(void *virt_start, size_t pages, bool release_frames, bool defer_reclaim,
-                              bool reclaim_deferred)
+                              bool reclaim_deferred, bool preserve_page_tables)
 {
     auto p = reinterpret_cast<uintptr_t>(virt_start);
     if (p & (frame_size::size_4kb - 1))
@@ -902,7 +907,7 @@ void page_table_t::unmap_impl(void *virt_start, size_t pages, bool release_frame
 
                     kassert(pde_page->page_table_counter() > 0, "invalid status");
                     pde_page->sub_page_table_counter();
-                    if (pde_page->page_table_counter() == 0)
+                    if (!preserve_page_tables && pde_page->page_table_counter() == 0)
                     {
                         delete_page_table(&pde->next());
                         pde->set_flags(0);

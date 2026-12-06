@@ -499,9 +499,8 @@ async fn grant_pci_driver_with_bar_mask(
     let service_directory = resources
         .take(response.service_directory)
         .ok_or_else(|| "grant_driver omitted the private ServiceDirectory".to_string())?;
-    let manager_directory = service_directory
-        .duplicate(0)
-        .map_err(|error| format!("duplicate private driver ServiceDirectory: {error:?}"))?;
+    let (service_directory, manager_directory) =
+        narrow_driver_directory(service_directory, driver, bar_mask).await?;
     log::info!("PCI driver PciFunction grant returned private ServiceDirectory");
 
     let wait_capability = prepared
@@ -517,6 +516,64 @@ async fn grant_pci_driver_with_bar_mask(
     })
 }
 
+async fn narrow_driver_directory(
+    private_directory: OwnedHandle,
+    driver: &DriverBinding,
+    bar_mask: u32,
+) -> Result<(OwnedHandle, OwnedHandle), String> {
+    use servicekit::managed_boot::{self as boot, Grant, GrantOperation};
+    use servicekit::sys;
+
+    let mut rights = sys::PROTOCOL_RIGHT_INVOKE;
+    for (profile, right) in [
+        (PCI_DRIVER_PROFILE_READ_CONFIG, 1_u64 << 33),
+        (PCI_DRIVER_PROFILE_DMA_DOMAIN, 1_u64 << 36),
+        (PCI_DRIVER_PROFILE_ROUTE_INTERRUPT, 1_u64 << 28),
+    ] {
+        if driver.profile_rights & profile != 0 {
+            rights |= right;
+        }
+    }
+    if bar_mask != 0 {
+        rights |= 1 << 35;
+    }
+    let mut grants = vec![Grant {
+        uri: servicekit::PCI_FUNCTION_URI.into(),
+        operation: GrantOperation::Resolve,
+        binding: sys::BINDING_KERNEL_VIEW as u8,
+        protocol_uuid: pci_function::PROTOCOL_UUID,
+        min_revision: pci_function::PROTOCOL_REVISION,
+        max_revision: pci_function::PROTOCOL_REVISION,
+        features: pci_function::PROTOCOL_FEATURES,
+        protocol_rights: rights,
+        meta_rights: sys::RIGHT_WAIT | sys::RIGHT_INSPECT | sys::RIGHT_TRANSFER,
+    }];
+    if driver.image_uri == VIRTIO_BLK_DRIVER_IMAGE_URI {
+        use naos_idl::block_device_factory as factory;
+        grants.push(Grant {
+            uri: crate::block_catalog::DRIVER_BLOCK_DEVICE_FACTORY_URI.into(),
+            operation: GrantOperation::Listen,
+            binding: sys::BINDING_SERVER_END as u8,
+            protocol_uuid: factory::PROTOCOL_UUID,
+            min_revision: factory::PROTOCOL_REVISION,
+            max_revision: factory::PROTOCOL_REVISION,
+            features: factory::PROTOCOL_FEATURES,
+            protocol_rights: sys::PROTOCOL_RIGHT_INVOKE,
+            meta_rights: 0,
+        });
+    }
+    let source = boot::endpoint(
+        private_directory
+            .duplicate(0)
+            .map_err(|error| format!("duplicate private driver ServiceDirectory: {error:?}"))?,
+    );
+    let deadline = tokio::time::Instant::now() + core::time::Duration::from_secs(10);
+    let driver_directory = boot::derive_view(&source, &grants, deadline)
+        .await
+        .map_err(|error| format!("derive private PCI driver ServiceDirectory: {error:?}"))?;
+    Ok((driver_directory, private_directory))
+}
+
 async fn start_pci_driver(
     context: &Context,
     prepared: PreparedPciDriver,
@@ -528,22 +585,65 @@ async fn start_pci_driver(
         manager_directory,
         wait_capability,
     } = prepared;
-    let pid = process
-        .start_confirmed(context, service_directory)
+    let process_endpoint_handle = wait_capability
+        .duplicate(0)
+        .map_err(|error| format!("duplicate PCI driver Process endpoint: {error:?}"))?;
+    let process_endpoint =
+        unsafe { ProtocolClientEndpoint::from_raw(process_endpoint_handle.into_raw()) };
+    let pid = match process
+        .start_confirmed(
+            context,
+            service_directory,
+            tokio::time::Instant::now() + core::time::Duration::from_secs(5),
+        )
         .await
-        .map_err(|error| format!("start granted PCI driver {address}: {error:?}"))?;
+    {
+        Ok(pid) => pid,
+        Err(error) => {
+            terminate_and_reap_pci_driver(&process_endpoint, address, error).await;
+            return Err(format!(
+                "start granted PCI driver {address}: {error:?}; failed child was terminated and reaped"
+            ));
+        }
+    };
     if let Err(error) = verify_process_start_is_idempotent(&wait_capability, address, pid).await {
         log::warn!(
             "PCI driver Process.start idempotence probe failed after confirmed start address={address} pid={pid}: {error}"
         );
     }
-    let process = unsafe { ProtocolClientEndpoint::from_raw(wait_capability.into_raw()) };
     Ok(StartedPciDriver {
         address,
         pid,
-        process,
+        process: process_endpoint,
         manager_directory,
     })
+}
+
+async fn terminate_and_reap_pci_driver(
+    process: &ProtocolClientEndpoint,
+    address: PciAddress,
+    start_error: servicekit::boot::SpawnError,
+) {
+    use servicekit::managed_boot;
+
+    loop {
+        let deadline = tokio::time::Instant::now() + core::time::Duration::from_secs(5);
+        if let Err(error) = managed_boot::terminate(process, true, deadline).await {
+            log::error!(
+                "PCI driver force terminate retry address={address} start={start_error:?} error={error:?}"
+            );
+        }
+        match tokio::time::timeout_at(deadline, managed_boot::wait_exit(process)).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => log::error!(
+                "PCI driver exit reap retry address={address} start={start_error:?} error={error:?}"
+            ),
+            Err(_) => log::error!(
+                "PCI driver exit reap timed out address={address} start={start_error:?}"
+            ),
+        }
+        tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+    }
 }
 
 async fn start_virtio_block_drivers(
@@ -777,21 +877,10 @@ async fn wait_for_pci_driver_exit(
     address: PciAddress,
     process: &ProtocolClientEndpoint,
 ) -> Result<i64, String> {
-    let request = process_idl::wait_request { flags: 0 };
-    let mut request_wire = [0_u8; process_idl::WAIT_REQUEST_HEADER_BYTES];
-    let mut invocation = process_idl::submit_wait(
-        process,
-        &request,
-        ResourceTransferBuilder::new(),
-        &mut request_wire,
-        0,
-    )
-    .map_err(|error| format!("wait for PCI driver {address} submit: {error:?}"))?;
-    wait_for_call(invocation.get(), "wait for PCI driver exit").await?;
-    let mut response_wire = [0_u8; process_idl::WAIT_RESPONSE_HEADER_BYTES];
-    let response = process_idl::take_wait(&mut invocation, &mut response_wire)
-        .map_err(|error| format!("wait for PCI driver {address} take: {error:?}"))?;
-    Ok(response.status)
+    servicekit::managed_boot::wait_exit(process)
+        .await
+        .map(|outcome| outcome.status)
+        .map_err(|error| format!("wait for PCI driver {address}: {error:?}"))
 }
 
 async fn verify_process_start_is_idempotent(
@@ -1402,10 +1491,27 @@ async fn discover_tree(
 pub async fn run(context: Context) -> i64 {
     #[cfg(feature = "pci-msi-route-smoke")]
     {
-        let scoped_view = match servicekit::create_service_directory_view(
-            context.service_directory_handle(),
-            PCI_DISCOVERY_URI,
-        ) {
+        use servicekit::managed_boot::{self as boot, Grant, GrantOperation};
+        let source = match boot::duplicate(context.service_directory_handle()) {
+            Ok(handle) => boot::endpoint(handle),
+            Err(error) => {
+                log::error!("duplicate scoped PCI directory failed: {error:?}");
+                return 1;
+            }
+        };
+        let deadline = tokio::time::Instant::now() + core::time::Duration::from_secs(10);
+        let grant = Grant {
+            uri: PCI_DISCOVERY_URI.to_string(),
+            operation: GrantOperation::Resolve,
+            binding: servicekit::sys::BINDING_KERNEL_VIEW as u8,
+            protocol_uuid: naos_idl::pci_discovery_fabric::PROTOCOL_UUID,
+            min_revision: naos_idl::pci_discovery_fabric::PROTOCOL_REVISION,
+            max_revision: naos_idl::pci_discovery_fabric::PROTOCOL_REVISION,
+            features: naos_idl::pci_discovery_fabric::PROTOCOL_FEATURES,
+            protocol_rights: servicekit::sys::PROTOCOL_RIGHT_INVOKE,
+            meta_rights: servicekit::sys::RIGHT_WAIT | servicekit::sys::RIGHT_INSPECT,
+        };
+        let scoped_view = match boot::derive_view(&source, &[grant.clone()], deadline).await {
             Ok(view) => view,
             Err(error) => {
                 log::error!("create scoped PCI ServiceDirectory view failed: {error:?}");
@@ -1421,10 +1527,18 @@ pub async fn run(context: Context) -> i64 {
         }
         log::info!("scoped PCI ServiceDirectory view resolved PciDiscoveryFabric");
 
-        match servicekit::create_service_directory_view(
-            scoped_view.get(),
-            PLATFORM_PCI_TOPOLOGY_URI,
-        ) {
+        let scoped_source = match boot::duplicate(scoped_view.get()) {
+            Ok(view) => boot::endpoint(view),
+            Err(error) => {
+                log::error!("duplicate typed PCI directory failed: {error:?}");
+                return 1;
+            }
+        };
+        let widened = Grant {
+            uri: PLATFORM_PCI_TOPOLOGY_URI.to_string(),
+            ..grant
+        };
+        match boot::derive_view(&scoped_source, &[widened], deadline).await {
             Err(CallError::Status(status)) if status == servicekit::sys::STATUS_ACCESS_DENIED => {}
             Err(CallError::Outcome {
                 protocol_error: -13 | 13,

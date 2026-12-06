@@ -96,9 +96,17 @@ class invocation_state
     bool finish_dispatch();
     void mark_dispatched();
     void set_queue_owner(const handle_t<protocol_state> &owner);
+    void bind_self_control(handle_control *control);
+    handle_t<invocation_state> retain_self();
+    using deferred_cancel_callback = void (*)(void *context, u64 token);
+    bool set_deferred_cancel(void *context, u64 token, deferred_cancel_callback callback, const khandle &owner);
+    void clear_deferred_cancel(void *context, u64 token);
     void clear_queue_owner();
     bool cancellation_requested() const;
     bool execution_interrupted() const;
+    void mark_dispatch_deferred();
+    void clear_dispatch_deferred();
+    bool dispatch_deferred() const;
     void set_execution_wait_queue(task::wait_queue_t *queue);
     void clear_execution_wait_queue(task::wait_queue_t *queue);
     bool cancel(protocol_state *queue_owner);
@@ -141,6 +149,12 @@ class invocation_state
     task::wait_queue_t wait_queue_;
     task::wait_queue_t *execution_wait_queue_ = nullptr;
     handle_t<protocol_state> queue_owner_;
+    handle_control *self_control_ = nullptr;
+    void *deferred_cancel_context_ = nullptr;
+    u64 deferred_cancel_token_ = 0;
+    deferred_cancel_callback deferred_cancel_callback_ = nullptr;
+    khandle deferred_cancel_owner_;
+    bool dispatch_deferred_ = false;
     core_lock core_lock_;
     naos_ipc_lock_t core_lock_api_{};
     naos_ipc_wait_notifier_t core_notifier_api_{};
@@ -153,6 +167,7 @@ class invocation_state
     responder_object *responder_object_ = nullptr;
 
     void disarm_deadline();
+    void cancel_deferred_watch();
 };
 
 class invocation_object final : public kobject

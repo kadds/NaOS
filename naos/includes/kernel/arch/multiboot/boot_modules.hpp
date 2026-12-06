@@ -8,8 +8,11 @@ namespace arch::multiboot
 /// Append one Multiboot module's physical extent and optional service token.
 /// `command_line_size` is the byte count available in the validated tag.
 NAOS_ALWAYS_INLINE bool append_boot_module(boot_module *modules, u64 capacity, u64 &count, u64 start, u64 end,
-                                           const char *command_line, u64 command_line_size) noexcept
+                                           const char *command_line, u64 command_line_size,
+                                           bool *duplicate_token = nullptr) noexcept
 {
+    if (duplicate_token != nullptr)
+        *duplicate_token = false;
     if (modules == nullptr || count >= capacity || end <= start || command_line == nullptr || command_line_size == 0)
         return false;
 
@@ -25,8 +28,6 @@ NAOS_ALWAYS_INLINE bool append_boot_module(boot_module *modules, u64 capacity, u
     for (u64 existing = 0; existing < count; existing++)
     {
         const auto &previous = modules[existing];
-        if (start < previous.start + previous.size && previous.start < end)
-            return false;
         if (token_length != 0)
         {
             u64 existing_length = 0;
@@ -38,9 +39,15 @@ NAOS_ALWAYS_INLINE bool append_boot_module(boot_module *modules, u64 capacity, u
                 for (u64 index = 0; index < token_length; index++)
                     same = same && previous.name[index] == command_line[index];
                 if (same)
+                {
+                    if (duplicate_token != nullptr)
+                        *duplicate_token = true;
                     return false;
+                }
             }
         }
+        if (start < previous.start + previous.size && previous.start < end)
+            return false;
     }
 
     auto &module = modules[count];

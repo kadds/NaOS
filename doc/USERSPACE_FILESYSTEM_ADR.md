@@ -6,7 +6,7 @@
 - 关联：[总体架构](ARCHITECTURE.md)、[Capability 与 Invocation ADR](OBJECT_CALL_ADR.md)
 - 本文对应基线：2026-09-12；当前启动架构以 `INITRAMFS_BOOT_ADR.md` 为准。
 
-> Historical design record: the boot/archive and `root.img` passages below describe the earlier proposal, not the current production boot flow. Current boot mounts the build-local FAT32 VirtIO system disk and loads `/bin/sys/init` through vfsd.
+> Historical design record: references below to `/bin/init`, boot archives, and `root.img` describe earlier proposals, not the current production flow. Current boot mounts the build-local FAT32 VirtIO system disk and loads `/bin/sys/initd` through vfsd.
 
 ## 1. 摘要
 
@@ -66,11 +66,11 @@ NaOS 的目录树、路径解析、inode/dentry、具体文件系统、挂载策
 
 在 `python3 util/run.py --build-dir build-debug q --iso -n` 的干净启动中：
 
-1. kernel 日志显示 boot module 启动 `vfsd`，随后 `vfsd` 注册 filesystem listener 并启动 init；没有 `Root file system init`、`VFS init` 或 kernel TAR 解包路径。
-2. init 和 BusyBox 能完成 `pwd`、`ls`、`cat /data/banner.txt`、`mkdir`、创建/读取/删除普通文件、`readlink`、`chdir`、`exec /bin/sh`。
+1. kernel 日志显示 boot module 启动 `vfsd`，随后 `vfsd` 注册 filesystem listener 并启动 initd；没有 `Root file system init`、`VFS init` 或 kernel TAR 解包路径。
+2. 交互 shell 和 BusyBox 能完成 `pwd`、`ls`、`cat /data/banner.txt`、`mkdir`、创建/读取/删除普通文件、`readlink`、`chdir`、`exec /bin/sh`。
 3. 新启动的子进程从 bootstrap channel 获得 `CLIENT_END` root/cwd，而不是 `KERNEL_VIEW Directory`；`dup` 后共享 file offset 的行为维持现有 POSIX 兼容承诺。
 4. 文件服务崩溃时，已持有 endpoint 的调用以 peer-closed/I/O error 失败，系统不发生 kernel panic、UAF 或无限缺页循环；不自动重绑旧 fd。
-5. 无 VFS kernel source 后，kernel、`vfsd`、mlibc、init、BusyBox 均能编译，ISO 能启动并留下可核查 serial log。
+5. 无 VFS kernel source 后，kernel、`vfsd`、mlibc、initd、BusyBox 均能编译，ISO 能启动并留下可核查 serial log。
 
 ## 4. 产品边界与总体架构
 

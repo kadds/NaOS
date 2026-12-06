@@ -697,7 +697,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
             --expect-marker "edud: INFO: QEMU EDU DMA domain closed after missing fault report"
             --expect-marker "edud: INFO: QEMU EDU MSI route source closed after missing fault report"
             --expect-marker "pcied: ERROR: PCI driver child outcome failed: granted PCI driver 0000:00:03.0 pid="
-            --forbid-marker "vfsd: INFO: init spawned pid=")
+            --forbid-marker "vfsd: INFO: initd started pid=")
     endif()
     add_test(NAME q35_pci_amd_vi_dma_msi_fault_trace_boot
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
@@ -908,7 +908,7 @@ if(NAOS_TEST_ACPI_INIT_CAPABILITY_ROLLBACK)
 endif()
 
 # The FAT filesystem worker mounts the prepared VirtIO system disk before
-# vfsd launches init and starts the shell.
+# vfsd starts initd and its managed services.
 add_test(NAME boot_smoke_userland_services
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
             --build-dir ${CMAKE_BINARY_DIR}
@@ -916,6 +916,46 @@ add_test(NAME boot_smoke_userland_services
             --check-boot
             q --iso -m 512 -n --no-reboot)
 set_tests_properties(boot_smoke_userland_services PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+
+foreach(INITD_CONFIG_CASE valid missing duplicate malformed-utf8 malformed-toml)
+    add_test(NAME boot_initd_config_${INITD_CONFIG_CASE}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/initd_config_boot_smoke.py
+                --build-dir ${CMAKE_BINARY_DIR} ${INITD_CONFIG_CASE})
+    set_tests_properties(boot_initd_config_${INITD_CONFIG_CASE} PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+endforeach()
+
+if(NAOS_PACKAGE_SMOKE_ENABLED)
+    add_test(NAME boot_smoke_initd_prototype
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
+                --build-dir ${CMAKE_BINARY_DIR}
+                --timeout 45
+                --no-gdb
+                --check-boot
+                --init-script ${PROJECT_SOURCE_DIR}/tests/initd_prototype_init.sh
+                --expect-marker "initd prototype sealed BusyBox bytes="
+                --expect-marker "initd prototype foreground shell pid="
+                --expect-marker "initd prototype shell reaped status=0"
+                --expect-marker "initd prototype timed-out shell killed and reaped"
+                --expect-marker "initd prototype ConsoleFrontend get_status rows="
+                --expect-marker "initd prototype passed"
+                --forbid-marker "initd prototype failed"
+                q --iso -m 512 -n --no-reboot)
+    set_tests_properties(boot_smoke_initd_prototype PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+
+    add_test(NAME boot_initd_early_authority
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/initd_config_boot_smoke.py
+                --build-dir ${CMAKE_BINARY_DIR} early-authority)
+    set_tests_properties(boot_initd_early_authority PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+
+    foreach(INITD_SESSION_CASE directory publication no-framebuffer hook-missing hook-no-shell hook-invalid-shell
+                               hook-error hook-timeout
+                               shell-contract ttyd-restart consoled-restart initd-exit)
+        add_test(NAME boot_initd_session_${INITD_SESSION_CASE}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/initd_session_boot_smoke.py
+                    --build-dir ${CMAKE_BINARY_DIR} ${INITD_SESSION_CASE})
+        set_tests_properties(boot_initd_session_${INITD_SESSION_CASE} PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+    endforeach()
+endif()
 
 set(NAOS_ROOT_FAILURE_CASES missing damaged-fat)
 if(NAOS_PACKAGE_SMOKE_ENABLED)
@@ -955,8 +995,8 @@ if(EXISTS "/dev/kvm")
                 --expect-marker "event-clock=kvm-pvclock"
                 --expect-marker "event-source=local-apic"
                 --expect-marker "vfsd: INFO: ready service="
-                --expect-marker "init: committed root route ready"
-                --expect-marker "init: user shell started"
+                --expect-marker "initd: INFO: configset bytes="
+                --expect-marker "initd: INFO: shell started"
                 q --iso -m 512 -n --no-reboot)
     set_tests_properties(kvm_pvclock_boot PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 endif()
@@ -1022,7 +1062,7 @@ endif()
 
 # Phase 4 intentionally has no root image path. If a build is assembled
 # without the vfsd module, verify that the kernel stops with an explicit
-# configuration error instead of silently opening /bin/init through global_root.
+# configuration error instead of silently opening initd through global_root.
 # Do not mutate build/bin/system from a test just to manufacture that
 # configuration. The helper checks the artifact at test runtime, after the
 # build has produced it, so configure-time file existence cannot select a

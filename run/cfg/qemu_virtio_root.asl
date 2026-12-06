@@ -17,6 +17,12 @@ DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
 #define MSIX_BAR_MIN   0x81089000
 #define MSIX_BAR_MAX   0x81089FFF
 #else
+#ifdef NAOS_NO_VGA
+#define VIRTIO_BAR_MIN 0xFEBFC000
+#define VIRTIO_BAR_MAX 0xFEBFFFFF
+#define MSIX_BAR_MIN   0xFEBC4000
+#define MSIX_BAR_MAX   0xFEBC4FFF
+#else
 #define VIRTIO_BAR_MIN 0xFE000000
 #define VIRTIO_BAR_MAX 0xFE003FFF
 #ifdef NAOS_EDU
@@ -29,6 +35,7 @@ DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
 #else
 #define MSIX_BAR_MIN   0xFEBD5000
 #define MSIX_BAR_MAX   0xFEBD5FFF
+#endif
 #endif
 #endif
 #endif

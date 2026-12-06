@@ -17,6 +17,7 @@ class console_stream final : public kobject
 {
   public:
     static constexpr kobject::type_e type_of() { return kobject::type_e::console_stream; }
+    static constexpr int eof_index = -1;
 
     explicit console_stream(int terminal_index)
         : kobject(kobject::type_e::console_stream)
@@ -25,6 +26,7 @@ class console_stream final : public kobject
     }
 
     bool capability_is_unique() const override { return false; }
+    na_signal_t capability_signals() const override { return terminal_index_ == eof_index ? NA_SIGNAL_READABLE : 0; }
     i64 read(byte *data, u64 size);
     i64 write(const byte *data, u64 size);
 

@@ -657,6 +657,7 @@ void remove_endpoint(service_state &state, na_handle_t endpoint)
     uint64_t removed_open_description = invalid_open_description;
     bool removed_master = false;
     bool removed_binding = false;
+    bool revoke_console_slaves = false;
     for (uint64_t i = 0; i < state.endpoint_count; i++)
     {
         if (state.endpoints[i] == endpoint)
@@ -704,6 +705,12 @@ void remove_endpoint(service_state &state, na_handle_t endpoint)
             {
                 pair.core.hangup_master();
                 pair.revoked = true;
+                // A physical console pair belongs to the console driver
+                // process. Once its last master closes, every slave binding
+                // refers to a dead console generation. Revoke those server
+                // endpoints now so a replacement consoled can allocate a new
+                // id-0 pair even if a client has not yet observed peer close.
+                revoke_console_slaves = pair.id == 0;
                 if (!queue_driver_action(pair, driver_action_kind::hangup, 0))
                     log_to_stdout("ttyd: unable to queue driver hangup\n");
             }
@@ -729,6 +736,20 @@ void remove_endpoint(service_state &state, na_handle_t endpoint)
                 finalize_pair(state, pair);
         }
         break;
+    }
+    if (revoke_console_slaves)
+    {
+        for (uint64_t i = 0; i < state.binding_count;)
+        {
+            const auto binding = state.bindings[i];
+            if (binding.pair_id != 0 || binding.master)
+            {
+                i++;
+                continue;
+            }
+            (void)naos_handle_close(binding.endpoint);
+            remove_endpoint(state, binding.endpoint);
+        }
     }
     flush_pending_reads(state);
     drop_pending_writes(state, endpoint);
@@ -3342,6 +3363,19 @@ int main()
         std::printf("ttyd: terminal factory bootstrap missing (%d)\n", factory_error);
         return 1;
     }
+
+    static na_handle_t wait_handles[max_wait_items]{};
+    static na_epoll_event_t wait_registrations[max_wait_items]{};
+    static na_epoll_event_t returned_events[max_wait_items]{};
+    auto *request_bytes = static_cast<std::uint8_t *>(malloc(NA_CHANNEL_MAX_MESSAGE_BYTES));
+    auto *response_bytes = static_cast<std::uint8_t *>(malloc(NA_CHANNEL_MAX_MESSAGE_BYTES));
+    auto *request_resources = static_cast<na_handle_t *>(malloc(sizeof(na_handle_t) * NA_CHANNEL_MAX_RESOURCES));
+    if (request_bytes == nullptr || response_bytes == nullptr || request_resources == nullptr)
+    {
+        log_to_stdout("ttyd: buffer allocation failed\n");
+        return 1;
+    }
+
     na_handle_t provider_endpoint = NA_HANDLE_INVALID;
     na_handle_t listener_peer = NA_HANDLE_INVALID;
     if (_na_channel_create(nullptr, &provider_endpoint, &listener_peer) != NA_STATUS_OK)
@@ -3365,18 +3399,6 @@ int main()
     std::printf("ttyd: listener registered; waiting for clients\n");
 
     log_to_stdout("ttyd: factory ready\n");
-
-    static na_handle_t wait_handles[max_wait_items]{};
-    static na_epoll_event_t wait_registrations[max_wait_items]{};
-    static na_epoll_event_t returned_events[max_wait_items]{};
-    auto *request_bytes = static_cast<std::uint8_t *>(malloc(NA_CHANNEL_MAX_MESSAGE_BYTES));
-    auto *response_bytes = static_cast<std::uint8_t *>(malloc(NA_CHANNEL_MAX_MESSAGE_BYTES));
-    auto *request_resources = static_cast<na_handle_t *>(malloc(sizeof(na_handle_t) * NA_CHANNEL_MAX_RESOURCES));
-    if (request_bytes == nullptr || response_bytes == nullptr || request_resources == nullptr)
-    {
-        log_to_stdout("ttyd: buffer allocation failed\n");
-        return 1;
-    }
 
     for (;;)
     {

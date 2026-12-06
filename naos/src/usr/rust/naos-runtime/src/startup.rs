@@ -117,7 +117,7 @@ pub unsafe extern "C" fn __naos_runtime_env(index: usize) -> SnapshotSlice {
 
 #[cfg(test)]
 mod tests {
-    use super::{InitialStack, SnapshotSlice, capture, get};
+    use super::{capture, get, InitialStack, SnapshotSlice};
 
     #[test]
     fn rejects_environment_without_separator() {

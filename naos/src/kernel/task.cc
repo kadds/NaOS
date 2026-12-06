@@ -7,6 +7,9 @@
 #include "kernel/arch/paging.hpp"
 #include "kernel/arch/task.hpp"
 #include "kernel/arch/tss.hpp"
+#include "kernel/boot_launch_control.hpp"
+#include "kernel/boot_managed.hpp"
+#include "kernel/errno.hpp"
 #include "kernel/firmware_root.hpp"
 #include "kernel/pci/discovery_fabric.hpp"
 #include "kernel/pci/platform.hpp"
@@ -598,7 +601,8 @@ inline thread_t *new_thread(process_t *p)
     uctx::RawSpinLockUninterruptibleContext icu(p->thread_list_lock);
 
     const auto process_flags = p->attributes.load(std::memory_order_acquire);
-    if (process_flags & (process_attributes::destroy | process_attributes::no_thread | process_attributes::exiting))
+    if (process_flags & (process_attributes::destroy | process_attributes::no_thread | process_attributes::exiting |
+                         process_attributes::exec_in_progress))
         return nullptr;
 
     auto id = ((thread_id_generator_t *)p->thread_id_gen)->next();
@@ -711,6 +715,7 @@ void delete_thread(thread_t *thd)
 
 process_t::process_t()
     : command_line(memory::KernelCommonAllocatorV)
+    , exec_inherited_fds(memory::KernelCommonAllocatorV)
     , wait_counter(0)
     , wait_claimed(false)
     , child_wait_generation(0)
@@ -818,6 +823,11 @@ na_signal_t process_object::capability_signals() const
 }
 
 u64 process_object::capability_state() const { return process_ == nullptr ? 0 : static_cast<u64>(process_->ret_val); }
+
+const kobject &process_object::readiness_source() const noexcept
+{
+    return process_ == nullptr ? static_cast<const kobject &>(*this) : process_->completion_readiness;
+}
 
 thread_t::thread_t()
     : state(thread_state::destroy)
@@ -946,35 +956,42 @@ void init()
                 "unable to install terminal driver factory capability");
 
         auto *framebuffer_backend = term::get_framebuffer_backend();
-        kassert(framebuffer_backend != nullptr, "unable to access early framebuffer backend");
-        const auto &framebuffer = framebuffer_backend->fb();
-        const u64 page_mask = memory::page_size - 1;
-        const u64 physical_offset = reinterpret_cast<uintptr_t>(framebuffer.physical_addr()) & page_mask;
-        const auto physical_base = phy_addr_t::from(memory::align_down(framebuffer.physical_addr(), memory::page_size));
-        auto *kernel_view = memory::align_down(static_cast<byte *>(framebuffer.ptr), memory::page_size);
-        const u64 framebuffer_bytes =
-            memory::align_up(framebuffer_backend->frame_bytes() + physical_offset, memory::page_size);
-        auto framebuffer_handle = handle_t<dev::framebuffer::framebuffer_service>::make(
-            physical_base, kernel_view, framebuffer_bytes, framebuffer.width, framebuffer.height, framebuffer.pitch,
-            framebuffer.bbp, framebuffer.bbp == 32 ? 0 : 1);
-        kassert(framebuffer_handle, "unable to create framebuffer service");
-        capability::metadata framebuffer_meta;
-        framebuffer_meta.binding = NA_BINDING_KERNEL_VIEW;
-        framebuffer_meta.protocol_uuid = naos::system::Framebuffer::protocol_uuid;
-        framebuffer_meta.scope = NA_SCOPE_FRAMEBUFFER;
-        framebuffer_meta.revision = naos::system::Framebuffer::revision;
-        framebuffer_meta.features = naos::system::Framebuffer::features;
-        framebuffer_meta.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
-        framebuffer_meta.protocol_rights = NA_DISPLAY_RIGHT_WRITER | NA_PROTOCOL_RIGHT_INVOKE;
-        const auto framebuffer_register_status =
-            service::register_kernel_service(service::framebuffer_uri, sizeof(service::framebuffer_uri) - 1,
-                                             handle_t<kobject>(framebuffer_handle.get_control()), framebuffer_meta);
-        KLOG_INFO("framebuffer service registration status {}", framebuffer_register_status);
-        if (framebuffer_register_status != 0)
-            KLOG_PANIC("unable to publish framebuffer service");
-        const auto framebuffer_capability =
-            init_process->resource.install_native(std::move(framebuffer_handle), framebuffer_meta);
-        kassert(framebuffer_capability != NA_HANDLE_INVALID, "unable to install framebuffer capability");
+        if (framebuffer_backend != nullptr)
+        {
+            const auto &framebuffer = framebuffer_backend->fb();
+            const u64 page_mask = memory::page_size - 1;
+            const u64 physical_offset = reinterpret_cast<uintptr_t>(framebuffer.physical_addr()) & page_mask;
+            const auto physical_base =
+                phy_addr_t::from(memory::align_down(framebuffer.physical_addr(), memory::page_size));
+            auto *kernel_view = memory::align_down(static_cast<byte *>(framebuffer.ptr), memory::page_size);
+            const u64 framebuffer_bytes =
+                memory::align_up(framebuffer_backend->frame_bytes() + physical_offset, memory::page_size);
+            auto framebuffer_handle = handle_t<dev::framebuffer::framebuffer_service>::make(
+                physical_base, kernel_view, framebuffer_bytes, framebuffer.width, framebuffer.height, framebuffer.pitch,
+                framebuffer.bbp, framebuffer.bbp == 32 ? 0 : 1);
+            kassert(framebuffer_handle, "unable to create framebuffer service");
+            capability::metadata framebuffer_meta;
+            framebuffer_meta.binding = NA_BINDING_KERNEL_VIEW;
+            framebuffer_meta.protocol_uuid = naos::system::Framebuffer::protocol_uuid;
+            framebuffer_meta.scope = NA_SCOPE_FRAMEBUFFER;
+            framebuffer_meta.revision = naos::system::Framebuffer::revision;
+            framebuffer_meta.features = naos::system::Framebuffer::features;
+            framebuffer_meta.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+            framebuffer_meta.protocol_rights = NA_DISPLAY_RIGHT_WRITER | NA_PROTOCOL_RIGHT_INVOKE;
+            const auto framebuffer_register_status =
+                service::register_kernel_service(service::framebuffer_uri, sizeof(service::framebuffer_uri) - 1,
+                                                 handle_t<kobject>(framebuffer_handle.get_control()), framebuffer_meta);
+            KLOG_INFO("framebuffer service registration status {}", framebuffer_register_status);
+            if (framebuffer_register_status != 0)
+                KLOG_PANIC("unable to publish framebuffer service");
+            const auto framebuffer_capability =
+                init_process->resource.install_native(std::move(framebuffer_handle), framebuffer_meta);
+            kassert(framebuffer_capability != NA_HANDLE_INVALID, "unable to install framebuffer capability");
+        }
+        else
+        {
+            KLOG_INFO("framebuffer unavailable; omitting framebuffer service");
+        }
 
         auto system_status_handle = handle_t<system_status_service::object>::make();
         kassert(system_status_handle, "unable to create system status service");
@@ -1084,7 +1101,8 @@ void init()
         (void)input_event_source_handle;
         (void)terminal_driver_factory_handle;
         is_init = true;
-        term::get_terms()->switch_term(term::terminal_manager::user_terminal_index);
+        if (auto *terminals = term::get_terms(); terminals != nullptr)
+            terminals->switch_term(term::terminal_manager::user_terminal_index);
 
         init_ok = true;
     }
@@ -1172,7 +1190,27 @@ thread_t *create_thread(process_t *process, thread_start_func start_func, void *
     return thd;
 }
 
-void befor_run_process(thread_start_func start_func, process_args_t *initial_args, u64 none, void *entry)
+NoReturn void enter_userland(thread_t *thread, u64 stack_offset, void *entry, u64 args, void *tcb)
+{
+    if (thread == nullptr || entry == nullptr)
+        KLOG_PANIC("invalid userland entry state");
+    if (tcb != nullptr)
+        set_tcb(thread, tcb);
+    arch::task::enter_userland(thread, stack_offset, entry, args, 0);
+    __builtin_unreachable();
+}
+
+NoReturn void enter_userland_start(thread_start_info_t *info)
+{
+    if (info == nullptr)
+        KLOG_PANIC("missing userland thread start info");
+    const thread_start_info_t start = *info;
+    memory::Delete(memory::KernelCommonAllocatorV, info);
+    enter_userland(current(), start.userland_stack_offset, start.userland_entry, reinterpret_cast<u64>(start.args),
+                   start.tcb);
+}
+
+void before_run_process(process_args_t *initial_args, void *entry)
 {
     thread_t *thd = current();
     process_args_ptr args(initial_args);
@@ -1235,17 +1273,9 @@ void befor_run_process(thread_start_func start_func, process_args_t *initial_arg
 
     args.reset();
 
-    thread_start_info_t *info = memory::New<thread_start_info_t>(memory::KernelCommonAllocatorV);
-    info->userland_entry = entry;
-    info->userland_stack_offset = size + base_bytes;
-    info->args = nullptr;
     // An exec replaces the address space and must let the new runtime build a
-    // fresh TLS/TCB.  Do not pass an uninitialised pointer through
-    // before_user_thread(), which would install arbitrary FS base state in a
-    // forked child and make the first userland call fail nondeterministically.
-    info->tcb = nullptr;
-
-    start_func(info);
+    // fresh TLS/TCB. Do not carry an old TCB into this image.
+    enter_userland(thd, size + base_bytes, entry, 0, nullptr);
 }
 
 void process_args_deleter::operator()(process_args_t *args) const
@@ -1419,7 +1449,7 @@ na_status_t map_process_start(process_t &process, const process_args_t &args, co
     return NA_STATUS_OK;
 }
 
-void before_run_loader(thread_start_func, process_args_t *, u64, void *entry)
+void before_run_loader(void *entry)
 {
     auto *thread = current();
     auto &process = *thread->process;
@@ -1446,7 +1476,7 @@ void before_run_loader(thread_start_func, process_args_t *, u64, void *entry)
     }
     process.pending_loader_target = NA_HANDLE_INVALID;
     process.loader_generation.store(generation, std::memory_order_release);
-    arch::task::enter_userland(thread, 0, entry, start_address, 0);
+    enter_userland(thread, 0, entry, start_address, nullptr);
 }
 } // namespace
 
@@ -1491,7 +1521,7 @@ void copy_fd(process_t *new_proc, process_t *old_proc, flag_t flags)
 }
 
 process_t *create_process(handle_t<naos::data_plane::memory_object> object, khandle backing,
-                          thread_start_func start_func, process_args_ptr process_args, flag_t flags, khandle pager)
+                          process_args_ptr process_args, flag_t flags, khandle pager, process_t *parent_override)
 {
     if (!process_args)
         return nullptr;
@@ -1504,7 +1534,7 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     if (!process)
         return nullptr;
 
-    auto *parent = current_process();
+    auto *parent = parent_override == nullptr ? current_process() : parent_override;
     {
         uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
         process->parent_pid = parent->pid;
@@ -1586,10 +1616,13 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     process_args->hwcap = exec_info.hwcap;
 
     thd->pending_start_arguments = process_args.release();
-    const auto start = loader_first ? before_run_loader : befor_run_process;
-    arch::task::create_thread(thd, reinterpret_cast<void *>(start), reinterpret_cast<u64>(start_func),
-                              reinterpret_cast<u64>(thd->pending_start_arguments), 0,
-                              reinterpret_cast<u64>(exec_info.entry_start_address));
+    if (loader_first)
+        arch::task::create_thread(thd, reinterpret_cast<void *>(before_run_loader),
+                                  reinterpret_cast<u64>(exec_info.entry_start_address), 0, 0, 0);
+    else
+        arch::task::create_thread(thd, reinterpret_cast<void *>(before_run_process),
+                                  reinterpret_cast<u64>(thd->pending_start_arguments),
+                                  reinterpret_cast<u64>(exec_info.entry_start_address), 0, 0);
 
     thd->user_stack_top = exec_info.stack_top;
     thd->user_stack_bottom = exec_info.stack_bottom;
@@ -1603,35 +1636,69 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     return process;
 }
 
-bool start_process(process_t *process)
+bool start_process(process_t *process, i64 *start_error)
 {
+    if (start_error != nullptr)
+        *start_error = 0;
     if (process == nullptr || process->main_thread == nullptr)
         return false;
 
     bool abort_unstarted = false;
+    bool process_exiting = false;
+    auto commit_start = [&]() -> i64 {
+        uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
+        if (process->attributes.load(std::memory_order_acquire) & process_attributes::exiting)
+        {
+            process_exiting = true;
+            abort_unstarted = process->start_state.load(std::memory_order_acquire) == process_start_state::unstarted;
+            return EBUSY;
+        }
+        if (!claim_process_start(process->start_state))
+            return EBUSY;
+
+        auto *thread = process->main_thread;
+        if (thread->attributes & thread_attributes::real_time)
+            scheduler::add(thread, scheduler::scheduler_class::round_robin);
+        else
+            scheduler::add(thread, scheduler::scheduler_class::cfs);
+        return 0;
+    };
+
+    const bool has_dependencies = static_cast<bool>(process->managed_dependencies);
+    i64 result = 0;
+    if (has_dependencies)
+    {
+        auto directory = service::get_global_service_directory();
+        result =
+            directory ? directory->with_expected_publications(process->managed_dependencies->items, commit_start) : EIO;
+    }
+    else
+    {
+        result = commit_start();
+    }
+    if (result == 0)
+        return true;
+    if (!process_exiting)
     {
         uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
         if (process->attributes.load(std::memory_order_acquire) & process_attributes::exiting)
         {
+            process_exiting = true;
             abort_unstarted = process->start_state.load(std::memory_order_acquire) == process_start_state::unstarted;
         }
-        else
-        {
-            if (!claim_process_start(process->start_state))
-                return false;
-
-            auto *thread = process->main_thread;
-            if (thread->attributes & thread_attributes::real_time)
-                scheduler::add(thread, scheduler::scheduler_class::round_robin);
-            else
-                scheduler::add(thread, scheduler::scheduler_class::cfs);
-            return true;
-        }
     }
-
+    if (has_dependencies && start_error != nullptr && !process_exiting)
+        *start_error = result;
     if (abort_unstarted)
         abort_unstarted_process(process);
     return false;
+}
+
+static void release_managed_slot(process_t *process, bool started)
+{
+    const auto callback = std::exchange(process->managed_slot_release, nullptr);
+    if (callback != nullptr)
+        callback(process->managed_slot_context, process->managed_policy_id, process->pid, started);
 }
 
 void abort_unstarted_process(process_t *process)
@@ -1660,6 +1727,8 @@ void abort_unstarted_process(process_t *process)
     if (!abort_claimed)
         return;
 
+    boot::release_early_role(process->managed_boot_role, process->pid);
+    release_managed_slot(process, false);
     retain_process_internal(process);
     process->resource.clear();
     if (process->main_thread != nullptr)
@@ -1671,9 +1740,40 @@ void abort_unstarted_process(process_t *process)
         process->main_thread = nullptr;
     }
     process->attributes |= process_attributes::no_thread;
+    process->completion_readiness.notify_readiness();
     process->wait_queue.do_wake_up();
     delete_process(process);
     release_process_internal(process);
+}
+
+exec_admission_t::exec_admission_t(process_t *process)
+{
+    auto *thread = current();
+    if (process == nullptr || thread == nullptr || thread->process != process || process->thread_list == nullptr)
+        return;
+
+    uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
+    const auto process_flags = process->attributes.load(std::memory_order_acquire);
+    if (process_flags &
+        (process_attributes::destroy | process_attributes::exiting | process_attributes::exec_in_progress))
+        return;
+    for (auto *candidate : *(thread_list_t *)process->thread_list)
+    {
+        if (candidate != thread && candidate->state != thread_state::destroy)
+            return;
+    }
+    process->attributes.fetch_or(process_attributes::exec_in_progress, std::memory_order_release);
+    process_ = process;
+}
+
+exec_admission_t::~exec_admission_t() { release(); }
+
+void exec_admission_t::release()
+{
+    if (process_ == nullptr)
+        return;
+    process_->attributes.fetch_and(~static_cast<u64>(process_attributes::exec_in_progress), std::memory_order_release);
+    process_ = nullptr;
 }
 
 process_t *create_kernel_process(thread_start_func start_func, void *arg, flag_t flags)
@@ -1790,27 +1890,18 @@ int fork()
 }
 
 int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na_handle_t executable_handle,
-           thread_start_func start_func, process_args_ptr process_args, khandle pager, na_handle_t pager_handle)
+           process_args_ptr process_args, exec_admission_t &admission, khandle pager, na_handle_t pager_handle,
+           na_handle_t root_directory, na_handle_t current_directory, na_handle_t service_directory,
+           freelibcxx::vector<na_process_fd_entry_t> &&inherited_fds,
+           freelibcxx::vector<na_handle_t> &&close_on_exec_handles)
 {
     auto thd = current();
     auto process = thd->process;
-    if (!process_args)
+    if (!process_args || !admission.owns(process))
         return EINVAL;
     freelibcxx::vector<byte> command_line(memory::KernelCommonAllocatorV);
     if (!build_process_command_line(*process_args, command_line))
         return ENOMEM;
-
-    // The address space is process-wide. Refuse an in-place exec while a
-    // sibling user thread is live; replacing mm_info underneath it would
-    // leave the sibling executing on freed stacks and mappings.
-    {
-        uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
-        for (auto *candidate : *(thread_list_t *)process->thread_list)
-        {
-            if (candidate != thd && candidate->state != thread_state::destroy)
-                return EBUSY;
-        }
-    }
 
     auto *old_mm_info = (mm_info_t *)process->mm_info;
     auto new_mm_info = memory::New<mm_info_t>(mm_info_t_allocator);
@@ -1842,6 +1933,26 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
         return ENOEXEC;
     }
     memory::KernelCommonAllocatorV->deallocate(header);
+
+    const bool has_exec_namespace = root_directory != NA_HANDLE_INVALID || current_directory != NA_HANDLE_INVALID ||
+                                    service_directory != NA_HANDLE_INVALID;
+    if (has_exec_namespace || !inherited_fds.empty())
+    {
+        process->exec_bootstrap_lock.lock();
+        if (process->exec_bootstrap_pending.load(std::memory_order_acquire))
+        {
+            process->exec_bootstrap_lock.unlock();
+            memory::Delete(mm_info_t_allocator, new_mm_info);
+            return EBUSY;
+        }
+        process->exec_root_directory = root_directory;
+        process->exec_current_directory = current_directory;
+        process->exec_service_directory = service_directory;
+        process->exec_inherited_fds = std::move(inherited_fds);
+        process->exec_bootstrap_pending.store(true, std::memory_order_release);
+        process->exec_bootstrap_lock.unlock();
+    }
+
     {
         uctx::RawSpinLockUninterruptibleContext command_line_guard(process->command_line_lock);
         process->command_line = std::move(command_line);
@@ -1853,6 +1964,11 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
     process_args->program_header_count = exec_info.program_header_count;
     process_args->base_address = exec_info.base_address;
     process_args->hwcap = exec_info.hwcap;
+    // CLOEXEC descriptors are kept intact on every failed exec path.  This
+    // point is after image validation and snapshot preparation, so the new
+    // image is committed and the spawn error channel can safely observe EOF.
+    for (const auto handle : close_on_exec_handles)
+        (void)process->resource.close_native(handle);
     // A successful exec replaces the code running on this execution thread.
     // Revoke its thread-bound port authority and advance the generation before
     // switching address spaces so queued authorization from the old image
@@ -1880,7 +1996,9 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
     thd->user_stack_top = exec_info.stack_top;
     thd->user_stack_bottom = exec_info.stack_bottom;
 
-    befor_run_process(start_func, process_args.release(), 0, exec_info.entry_start_address);
+    admission.release();
+
+    before_run_process(process_args.release(), exec_info.entry_start_address);
     return 0;
 }
 
@@ -1938,19 +2056,22 @@ void complete_process_exit_if_threads_gone(process_t *process)
     auto services = service::get_global_service_directory();
     if (services)
         services->cleanup_owner(process->pid);
+    boot::close_launch_owner(process->pid);
     // Drop user capability entries and revoke process-owned mappings only
     // after every thread has left its syscall stack and scheduler state.
     process->resource.clear();
     revoke_process_physical_mappings(process);
     naos::ipc::collect_orphaned_channels();
     if (process == get_init_process())
-        KLOG_PANIC("init process startup fail");
+        KLOG_PANIC("init process startup fail name={} pid={} status={}", static_cast<const char *>(process->name),
+                   process->pid, process->ret_val);
 
     // The last child-wait wake can let a parent reap this process immediately.
     // Hold an internal reference until all exit notifications finish using
     // the process object and its embedded wait queues.
     retain_process_internal(process);
     process->attributes.fetch_or(process_attributes::no_thread, std::memory_order_release);
+    process->completion_readiness.notify_readiness();
     notify_parent_of_child_state_change(process);
     process->wait_queue.do_wake_up();
     release_process_internal(process);
@@ -2054,7 +2175,7 @@ void exit_process_thread(process_t *process)
 }
 } // namespace
 
-void exit_process(process_t *process, i64 ret, flag_t flags)
+void exit_process(process_t *process, i64 ret, flag_t flags, signal_num_t exit_signal)
 {
     if (process == nullptr)
         return;
@@ -2073,6 +2194,7 @@ void exit_process(process_t *process, i64 ret, flag_t flags)
         KLOG_DEBUG("process {} exit with code {}", process->pid, ret);
     }
     process->ret_val = ret;
+    process->exit_signal = exit_signal;
     cleanup_process_job_control(process);
     request_process_thread_exit(process);
     exit_process_thread(process);
@@ -2210,7 +2332,8 @@ void notify_parent_of_child_state_change(process_t *process)
 
 u64 reap_waited_child(process_t *process, i64 &ret, process_id &waited_pid, statistics_t &statistics)
 {
-    ret = static_cast<i64>(na_process_wait_status_exit(static_cast<i64>(process->ret_val)));
+    ret = process->exit_signal == 0 ? static_cast<i64>(na_process_wait_status_exit(static_cast<i64>(process->ret_val)))
+                                    : static_cast<i64>(process->exit_signal & 0x7f);
     waited_pid = process->pid;
     statistics = process->statistics;
     if (process->mm_info != nullptr)
@@ -2225,6 +2348,7 @@ u64 reap_waited_child(process_t *process, i64 &ret, process_id &waited_pid, stat
     statistics.file_inputs = process->file_inputs.load(std::memory_order_relaxed);
     statistics.file_outputs = process->file_outputs.load(std::memory_order_relaxed);
     statistics.signals_delivered = process->signals_delivered.load(std::memory_order_relaxed);
+    release_managed_slot(process, true);
     if (--process->wait_counter == 0)
     {
         notify_parent_of_child_state_change(process);

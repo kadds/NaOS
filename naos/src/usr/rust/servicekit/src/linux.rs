@@ -936,8 +936,9 @@ pub type ServiceDirectoryError = LinuxServiceDirectoryError;
 /// Linux implementation of the NaOS service-directory locator contract.
 ///
 /// The default root is fixed so independently started daemons can discover
-/// one another. Tests may use a different root to isolate parallel runs; the
-/// URI and endpoint mapping remain unchanged.
+/// one another. Tests may use a different root to isolate parallel runs.
+/// Service URIs keep their root-relative socket layout. System URIs use a
+/// reserved `@system` directory so they cannot alias `service/system/...`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinuxServiceDirectory {
     root: Arc<PathBuf>,
@@ -958,8 +959,11 @@ impl LinuxServiceDirectory {
     }
 
     pub fn endpoint_for(&self, uri: &str) -> Result<LinuxEndpoint, LinuxServiceDirectoryError> {
-        let segments = service_segments(uri, false)?;
+        let (namespace, segments) = parse_directory_uri(uri, false)?;
         let mut path = self.root.as_ref().clone();
+        if let Some(namespace_directory) = namespace.directory() {
+            path.push(namespace_directory);
+        }
         for segment in segments {
             path.push(segment);
         }
@@ -979,19 +983,23 @@ impl LinuxServiceDirectory {
         prefix: &str,
         endpoints: &mut [LinuxEndpoint],
     ) -> Result<usize, LinuxServiceDirectoryError> {
-        let segments = service_segments(prefix, true)?;
+        let (namespace, segments) = parse_directory_uri(prefix, true)?;
         let canonical_prefix = if segments.is_empty() {
-            SERVICE_PREFIX.to_owned()
+            namespace.root().to_owned()
         } else {
-            std::format!("{SERVICE_PREFIX}{}", segments.join("/"))
+            std::format!("{}/{}", namespace.root(), segments.join("/"))
         };
-        if !self.root.exists() {
+        let mut namespace_path = self.root.as_ref().clone();
+        if let Some(namespace_directory) = namespace.directory() {
+            namespace_path.push(namespace_directory);
+        }
+        if !namespace_path.exists() {
             return Ok(0);
         }
         let mut matches = Vec::with_capacity(endpoints.len());
         collect_services(
-            self.root.as_ref(),
-            SERVICE_PREFIX,
+            &namespace_path,
+            namespace.prefix(),
             &canonical_prefix,
             endpoints.len(),
             &mut matches,
@@ -1026,21 +1034,54 @@ impl LinuxServiceDirectory {
     }
 }
 
-const SERVICE_PREFIX: &str = crate::uri::SERVICE_PREFIX;
-const SERVICE_ROOT: &str = crate::uri::SERVICE_ROOT;
+#[derive(Clone, Copy)]
+enum ServiceUriNamespace {
+    Service,
+    System,
+}
 
-fn service_segments(
+impl ServiceUriNamespace {
+    fn root(self) -> &'static str {
+        match self {
+            Self::Service => crate::uri::SERVICE_ROOT,
+            Self::System => crate::uri::SYSTEM_ROOT,
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Service => crate::uri::SERVICE_PREFIX,
+            Self::System => crate::uri::SYSTEM_PREFIX,
+        }
+    }
+
+    fn directory(self) -> Option<&'static str> {
+        match self {
+            Self::Service => None,
+            // '@' is excluded by parse_directory_uri(), so this private backing
+            // directory cannot alias a valid naos://service URI.
+            Self::System => Some("@system"),
+        }
+    }
+}
+
+fn parse_directory_uri(
     uri: &str,
     allow_prefix: bool,
-) -> Result<Vec<&str>, LinuxServiceDirectoryError> {
+) -> Result<(ServiceUriNamespace, Vec<&str>), LinuxServiceDirectoryError> {
     if uri.len() > 255 {
         return Err(LinuxServiceDirectoryError::InvalidUri);
     }
-    let suffix = if allow_prefix && uri == SERVICE_ROOT {
-        ""
+    let (namespace, suffix) = if allow_prefix && uri == crate::uri::SERVICE_ROOT {
+        (ServiceUriNamespace::Service, "")
+    } else if allow_prefix && uri == crate::uri::SYSTEM_ROOT {
+        (ServiceUriNamespace::System, "")
+    } else if let Some(suffix) = uri.strip_prefix(crate::uri::SERVICE_PREFIX) {
+        (ServiceUriNamespace::Service, suffix)
+    } else if let Some(suffix) = uri.strip_prefix(crate::uri::SYSTEM_PREFIX) {
+        (ServiceUriNamespace::System, suffix)
     } else {
-        uri.strip_prefix(SERVICE_PREFIX)
-            .ok_or(LinuxServiceDirectoryError::InvalidUri)?
+        return Err(LinuxServiceDirectoryError::InvalidUri);
     };
     let trailing_slash = suffix.ends_with('/');
     if !allow_prefix && trailing_slash {
@@ -1070,7 +1111,7 @@ fn service_segments(
     }) {
         return Err(LinuxServiceDirectoryError::InvalidUri);
     }
-    Ok(segments)
+    Ok((namespace, segments))
 }
 
 fn collect_services(
@@ -1090,7 +1131,7 @@ fn collect_services(
             .to_str()
             .ok_or(LinuxServiceDirectoryError::InvalidUri)?
             .to_owned();
-        if name == "." || name == ".." || name.contains('\0') {
+        if name == "." || name == ".." || name == "@system" || name.contains('\0') {
             continue;
         }
         let file_type = entry
@@ -1104,9 +1145,7 @@ fn collect_services(
             && !name.ends_with(".bulk")
             && !name.ends_with(".release")
             && is_live_service(&path)
-            && (filter_prefix == SERVICE_PREFIX
-                || uri == filter_prefix
-                || uri.starts_with(&std::format!("{filter_prefix}/")))
+            && (uri == filter_prefix || uri.starts_with(&std::format!("{filter_prefix}/")))
         {
             if matches.len() >= capacity {
                 return Err(LinuxServiceDirectoryError::Capacity);
@@ -2087,6 +2126,12 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             listeners.push(std::os::unix::net::UnixListener::bind(path).unwrap());
         }
+        let system_catalog_path = root.join("@system/pci/block-device-catalog/0");
+        std::fs::create_dir_all(system_catalog_path.parent().unwrap()).unwrap();
+        listeners.push(std::os::unix::net::UnixListener::bind(&system_catalog_path).unwrap());
+        let service_system_path = root.join("system/pci/block-device-catalog/0");
+        std::fs::create_dir_all(service_system_path.parent().unwrap()).unwrap();
+        listeners.push(std::os::unix::net::UnixListener::bind(&service_system_path).unwrap());
         let bulk_sidecar = root.join("block/ramdiskd/0.bulk");
         listeners.push(std::os::unix::net::UnixListener::bind(bulk_sidecar).unwrap());
         let stale_path = root.join("block/stale/0");
@@ -2098,6 +2143,20 @@ mod tests {
         assert_eq!(
             services.endpoint_for(crate::uri::FS_EXFAT).unwrap().path(),
             root.join("fs/exfat/0").as_path()
+        );
+        assert_eq!(
+            services
+                .endpoint_for(crate::uri::PCI_BLOCK_DEVICE_CATALOG)
+                .unwrap()
+                .path(),
+            system_catalog_path.as_path()
+        );
+        assert_eq!(
+            services
+                .endpoint_for("naos://service/system/pci/block-device-catalog")
+                .unwrap()
+                .path(),
+            service_system_path.as_path()
         );
         let mut endpoints = [
             LinuxEndpoint::new("unused-0"),
@@ -2115,6 +2174,14 @@ mod tests {
             services.list_prefix(crate::uri::BLOCK_PREFIX, &mut one_endpoint),
             Err(LinuxServiceDirectoryError::Capacity)
         );
+        let mut system_endpoints = [LinuxEndpoint::new("unused")];
+        assert_eq!(
+            services
+                .list_prefix(crate::uri::SYSTEM_ROOT, &mut system_endpoints)
+                .unwrap(),
+            1
+        );
+        assert_eq!(system_endpoints[0].path(), system_catalog_path.as_path());
         drop(listeners);
         let _ = std::fs::remove_dir_all(root);
     }

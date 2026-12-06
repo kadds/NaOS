@@ -25,6 +25,7 @@ naos_syscall _s_exit_thread, 5
 naos_syscall _s_sleep, 6
 naos_syscall _s_current_pid, 7
 naos_syscall _s_current_tid, 8
+naos_syscall _s_sigsend, 9
 naos_syscall _s_futex, 3
 naos_syscall _s_tcb_set, 11
 naos_syscall _s_clone, 13
@@ -51,6 +52,7 @@ naos_syscall _na_responder_reply, 34
 naos_syscall _na_responder_fail, 35
 naos_syscall _na_bootstrap, 36
 naos_syscall _na_memory_map, 38
+naos_syscall _na_process_handle_open, 41
 naos_syscall _na_process_spawn, 42
 naos_syscall _na_memory_create, 44
 naos_syscall _na_memory_unmap, 39

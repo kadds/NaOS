@@ -11,13 +11,13 @@ void sig_ignore(process_t *proc, signal_info_t *info) {}
 void sig_kill(process_t *proc, signal_info_t *info)
 {
     KLOG_INFO("signal {}: kill process {}", info->number, proc->pid);
-    task::exit_process(proc, 0, 0);
+    task::exit_process(proc, 0, 0, info->number);
 }
 
 void sig_kill_dump(process_t *proc, signal_info_t *info)
 {
     KLOG_INFO("signal {}: dump process {}", info->number, proc->pid);
-    task::exit_process(proc, 0, task::exit_control_flags::core_dump);
+    task::exit_process(proc, 0, task::exit_control_flags::core_dump, info->number);
 }
 
 void sig_stop(process_t *proc, signal_info_t *info)

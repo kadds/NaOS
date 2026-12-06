@@ -76,7 +76,7 @@ def main() -> int:
                 test_device,
                 "--expect-qemu-exit",
                 "--expect-marker",
-                "init: ttyd ready",
+                "initd: INFO: service=ttyd ready",
                 "--expect-marker",
                 "PCI device resource attestation bound address=0000:00:03.0",
                 "--expect-marker",

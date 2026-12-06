@@ -29,12 +29,12 @@ mod startup;
 
 mod wait;
 
-pub use wait::{ReadyEvent, wait_for_completion, wait_ready};
+pub use wait::{wait_for_completion, wait_ready, ReadyEvent};
 
 #[cfg(feature = "alloc")]
 pub use thread::{
-    JoinHandle, ThreadError, ThreadLocal, TlsError, TlsTcbPrefix, TlsTemplate, discover_static_tls,
-    discover_static_tls_with_bias, initialize_main_tls, spawn,
+    discover_static_tls, discover_static_tls_with_bias, initialize_main_tls, spawn, JoinHandle,
+    ThreadError, ThreadLocal, TlsError, TlsTcbPrefix, TlsTemplate,
 };
 
 #[cfg(feature = "alloc")]
@@ -445,12 +445,17 @@ fn validate_bootstrap(frame: &sys::BootstrapFrame) -> bool {
     if frame.struct_size < size_of::<sys::BootstrapFrame>() as u32 || frame.reserved0 != 0 {
         return false;
     }
+    if frame.inherited_fd_capacity == 0 && frame.inherited_fd_count != 0 {
+        return false;
+    }
 
     // Early-service bootstrap (USERSPACE_FILESYSTEM_ADR §5.3.5): the kernel
     // reports the absent root/cwd slots as invalid handles; everything else
     // keeps the regular shape.
-    let early_service = frame.flags == sys::BOOTSTRAP_FLAG_EARLY_SERVICE;
-    if frame.flags != 0 && !early_service {
+    let early_service = frame.flags & sys::BOOTSTRAP_FLAG_EARLY_SERVICE != 0;
+    let exec_fd_snapshot = frame.flags & sys::BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT != 0;
+    let known_flags = sys::BOOTSTRAP_FLAG_EARLY_SERVICE | sys::BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT;
+    if frame.flags & !known_flags != 0 || (early_service && exec_fd_snapshot) {
         return false;
     }
 
@@ -480,7 +485,7 @@ fn validate_bootstrap(frame: &sys::BootstrapFrame) -> bool {
     }
 
     let streams = [frame.stdin_stream, frame.stdout_stream, frame.stderr_stream];
-    if streams.iter().any(|handle| *handle == sys::HANDLE_INVALID) {
+    if !exec_fd_snapshot && streams.iter().any(|handle| *handle == sys::HANDLE_INVALID) {
         return false;
     }
 
@@ -592,7 +597,7 @@ core::arch::global_asm!(include_str!("start.S"), options(att_syntax));
 
 #[cfg(test)]
 mod tests {
-    use super::{InitialStack, MAX_ARGUMENTS, validate_bootstrap};
+    use super::{validate_bootstrap, InitialStack, MAX_ARGUMENTS};
     use naos_sys as sys;
 
     #[test]
@@ -645,6 +650,15 @@ mod tests {
         };
         assert!(validate_bootstrap(&frame));
 
+        let mut exec_snapshot = frame;
+        exec_snapshot.flags = sys::BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT;
+        assert!(validate_bootstrap(&exec_snapshot));
+
+        exec_snapshot.stdin_stream = sys::HANDLE_INVALID;
+        exec_snapshot.stdout_stream = sys::HANDLE_INVALID;
+        exec_snapshot.stderr_stream = sys::HANDLE_INVALID;
+        assert!(validate_bootstrap(&exec_snapshot));
+
         let mut duplicate = frame;
         duplicate.current_directory = duplicate.root_directory;
         assert!(!validate_bootstrap(&duplicate));
@@ -667,6 +681,10 @@ mod tests {
         let mut seeded_root = frame;
         seeded_root.root_directory = 1;
         assert!(!validate_bootstrap(&seeded_root));
+
+        let mut incompatible_flags = frame;
+        incompatible_flags.flags |= sys::BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT;
+        assert!(!validate_bootstrap(&incompatible_flags));
 
         // Unknown flags remain rejected.
         let mut unknown_flag = frame;

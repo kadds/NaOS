@@ -31,9 +31,10 @@ VBOX_COMMAND = "VBoxManage startvm boot"
 KVM_DEVICE = Path("/dev/kvm")
 
 # Fixed Multiboot authority tokens for the loader and the early services
-# required to mount the system disk. Init is loaded from the disk later.
+# required to mount the system disk. initd is loaded from the disk later.
 BOOT_MODULE_SOURCES = (
     ("ld-naos", "ld-naos"),
+    ("configset", "services.toml"),
     ("platformd", "platformd"),
     ("pcied", "pcied"),
     ("vfsd", "vfsd"),
@@ -61,7 +62,6 @@ OPTIONAL_SMOKE_PATHS = (
 # untouched when a build directory or image is reused.
 LEGACY_BOOT_PATHS = (
     "/bin/kernel",
-    "/bin/init",
     "/bin/ttyd",
     "/bin/consoled",
     "/bin/platformd",
@@ -118,6 +118,8 @@ def boot_module_sources(include_edu: bool = False) -> tuple[tuple[str, str], ...
 
 def module_guest_path(source_name: str) -> str:
     """Return the canonical path used by GRUB and the system-root layout."""
+    if source_name == "services.toml":
+        return "/etc/service/boot.toml"
     directory = "drive" if source_name in {"virtioblkd", "edud"} else "sys"
     return f"/bin/{directory}/{source_name}"
 
@@ -288,6 +290,8 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
         argv.extend(["-display", "none", "-monitor", "none"])
     else:
         argv.extend(QEMU_GRAPHIC_ARGS)
+    if getattr(args, "no_vga", False):
+        argv.extend(["-vga", "none"])
     if args.iso:
         # A prepared system disk also contains BIOS GRUB. Select the DVD
         # explicitly so the ISO's module list is the one that runs.
@@ -298,6 +302,10 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
             root_drive += ",readonly=on"
         argv.extend(["-drive", root_drive])
         root_device = "virtio-blk-pci,drive=naos-root,id=naos-root-device"
+        if getattr(args, "no_vga", False):
+            # Keep the root disk on the ACPI-described Q35 root function when
+            # removing VGA would otherwise shift QEMU's automatic placement.
+            root_device += ",addr=0x3"
         if not args.iso:
             root_device += ",bootindex=1"
         amd_iommu = any(
@@ -345,6 +353,19 @@ def require_boot_artifacts(
     if missing:
         joined = ", ".join(str(path) for path in missing)
         raise RunError(f"missing NaOS build artifact(s): {joined}; build the system first")
+
+
+def validate_configset(paths: BuildPaths, modules: tuple[tuple[str, str], ...]) -> None:
+    validator = paths.build_dir / "bin" / "host" / "initd-config-host"
+    command = [
+        str(validator),
+        "--manifest", str(paths.system_dir / "services.toml"),
+        "--system-root", str(paths.rootfs_dir),
+    ]
+    for token, source_name in modules:
+        command.extend(("--module", f"{token}={paths.system_dir / source_name}"))
+    if subprocess.run(command, check=False).returncode != 0:
+        raise RunError("invalid boot configset")
 
 
 def _reject_symlink_path_components(root: Path, path: Path) -> None:
@@ -483,7 +504,7 @@ def prepare_disk_image(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -
         raise FileNotFoundError(
             f"{paths.system_dir / source_name} does not exist; build NaOS before starting QEMU"
         )
-    # Stage system ELF files via the direct image API after ensuring their dirs.
+    # Stage system boot files via the direct image API after ensuring their dirs.
     for source_name in ("kernel",) + tuple(source_name for _, source_name in modules):
         source = paths.system_dir / source_name
         if not source.is_file():
@@ -577,6 +598,8 @@ def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> No
     prefix = paths.build_dir / "qemu-virtio-root"
     source = REPOSITORY_ROOT / "run" / "cfg" / "qemu_virtio_root.asl"
     command = ["iasl", "-p", str(prefix)]
+    if getattr(args, "no_vga", False):
+        command.extend(["-D", "NAOS_NO_VGA"])
     if args.uefi:
         command.extend(["-D", "NAOS_OVMF"])
     for define in Q35_TEST_ROOT_LAYOUTS.get(layout, ()):
@@ -591,7 +614,7 @@ def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> No
     args.root_virtio_profile = True
 
 
-def parse_arguments() -> argparse.Namespace:
+def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--build-dir",
@@ -653,6 +676,7 @@ def parse_arguments() -> argparse.Namespace:
         help="include the opt-in EDU driver in the QEMU ISO",
     )
     parser.add_argument("-n", "--nographic", action="store_true", help="run without a graphical display")
+    parser.add_argument("--no-vga", action="store_true", help="disable the guest VGA device")
     parser.add_argument("-u", "--uefi", action="store_true", help="boot QEMU with UEFI firmware")
     parser.add_argument("--iso", action="store_true", help="build and boot an ISO from this build")
     parser.add_argument(
@@ -688,7 +712,7 @@ def parse_arguments() -> argparse.Namespace:
         help="allow a named boot module to be absent (for a test-specific negative boot)",
     )
     parser.add_argument("emulator_name", choices=["q", "b", "v"], help="q: QEMU, b: Bochs, v: VirtualBox")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.no_gdb and args.wait_gdb:
         parser.error("--no-gdb cannot be combined with --wait-gdb")
     if args.no_system_disk and (
@@ -798,8 +822,8 @@ def run_with_init_script(args: argparse.Namespace, paths: BuildPaths) -> int:
                         disk.remove_file(paths.disk_image, "/bin/sh")
 
 
-def main() -> int:
-    args = parse_arguments()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_arguments(argv)
     try:
         paths = build_paths(resolve_build_directory(args.build_dir))
         if args.init_script is not None and args.emulator_name != "q":
@@ -816,6 +840,8 @@ def main() -> int:
                 raise RunError(f"unknown boot module in --allow-missing-artifact: {', '.join(unknown)}")
             require_boot_artifacts(paths, allowed_missing, include_edu=args.boot_edu_driver)
             with exclusive_boot(paths):
+                if not allowed_missing:
+                    validate_configset(paths, modules)
                 prepare_qemu_root_profile(args, paths)
                 if args.init_script is not None:
                     return run_with_init_script(args, paths)

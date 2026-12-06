@@ -9,6 +9,8 @@ use std::vec::Vec;
 use naos_idl::ResourceSlot;
 use naos_idl::block_device as device_idl;
 use naos_idl::block_device_factory as factory_idl;
+#[cfg(target_os = "linux")]
+use naos_idl::pci_block_device_catalog as catalog_idl;
 use naos_idl::transport::{RpcDispatchResult, RpcMethodReply, RpcOutcome};
 use ramdiskd::core::{
     BLOCK_SIZE, DeviceLease, MAX_IN_FLIGHT, MAX_TRANSFER_BLOCKS, RIGHT_BLOCK_DISCARD,
@@ -22,9 +24,27 @@ use servicekit::server::{EndpointResource, Request, Response, ServeHandler, Serv
 
 #[cfg(target_os = "linux")]
 const DEFAULT_BYTES: usize = 69_632 * 512;
+#[cfg(target_os = "linux")]
+const HOST_TEST_ROOT_PARTITION_FLAG: &str = "--host-test-root-partition";
+#[cfg(target_os = "linux")]
+const HOST_TEST_PARTITION_START_LBA: u32 = 2048;
 const ERR_EINVAL: i64 = -22;
 const ERR_EIO: i64 = -5;
 const ERR_EACCES: i64 = -13;
+
+#[cfg(target_os = "linux")]
+fn host_test_root_image() -> Vec<u8> {
+    let mut image = vec![0; DEFAULT_BYTES];
+    let total_sectors = image.len() / 512;
+    let partition_sectors = total_sectors - HOST_TEST_PARTITION_START_LBA as usize;
+    let entry = &mut image[446..462];
+    entry[4] = 0x0c;
+    entry[8..12].copy_from_slice(&HOST_TEST_PARTITION_START_LBA.to_le_bytes());
+    entry[12..16].copy_from_slice(&(partition_sectors as u32).to_le_bytes());
+    image[510] = 0x55;
+    image[511] = 0xaa;
+    image
+}
 
 struct DeviceLeaseBinding {
     target_id: u64,
@@ -838,7 +858,12 @@ async fn service(context: Context) -> i64 {
             // Linux's host service runner has no Multiboot image.  Keep the
             // in-memory fixture for its transport tests; NaOS mounted-root
             // boot requires the published prepared image above.
-            RamDisk::new(DEFAULT_BYTES, false)
+            if context.has_flag(HOST_TEST_ROOT_PARTITION_FLAG) {
+                RamDisk::from_bytes(host_test_root_image(), false)
+                    .expect("host test root image has valid block geometry")
+            } else {
+                RamDisk::new(DEFAULT_BYTES, false)
+            }
         }
         Err(error) => {
             log::error!("prepared root image unavailable: {error:?}");
@@ -867,10 +892,156 @@ async fn service(context: Context) -> i64 {
 
     let manager = Manager::new(disk);
     let mut handler = BlockHandler { manager };
+    #[cfg(target_os = "linux")]
+    {
+        let catalog_directory = directory.clone();
+        let catalog_manager = handler.manager.clone();
+        tokio::spawn(async move { host_catalog_service(catalog_directory, catalog_manager).await });
+    }
     // The loop, admission and peer-fault policy come from servicekit; the
     // handler adds only what is specific to block I/O.
     let status = server.serve(&mut handler).await;
     status as i64
+}
+
+/// Linux's host process-boundary fixture has no PCI discovery daemon. Expose
+/// the same catalog contract there and route its factory endpoint to this
+/// ramdisk's normal block service state machine.
+#[cfg(target_os = "linux")]
+async fn host_catalog_service(
+    directory: servicekit::server::ServiceDirectory,
+    manager: Manager,
+) -> i64 {
+    let mut server = match Server::publish(
+        &directory,
+        servicekit::uri::PCI_BLOCK_DEVICE_CATALOG,
+        &catalog_idl::protocol_descriptor(),
+        catalog_idl::validate_request_transport_resources,
+    )
+    .await
+    {
+        Ok(server) => server,
+        Err(error) => {
+            log::error!("publish host block catalog failed: {error:?}");
+            return 1;
+        }
+    };
+    let mut handler = HostCatalogHandler { manager };
+    server.serve(&mut handler).await as i64
+}
+
+#[cfg(target_os = "linux")]
+struct HostCatalogContext<'a> {
+    server: &'a mut Server,
+}
+
+#[cfg(target_os = "linux")]
+struct HostCatalogHandler {
+    manager: Manager,
+}
+
+#[cfg(target_os = "linux")]
+impl ServeHandler for HostCatalogHandler {
+    async fn handle(&mut self, server: &mut Server, request: Request) {
+        if request.protocol_uuid != catalog_idl::PROTOCOL_UUID {
+            let mut request = request;
+            // The test catalog returns a target-bound factory endpoint, while
+            // the existing ramdisk state machine exposes its factory as the
+            // service root. The catalog has already admitted this target and
+            // checked its protocol contract, so normalize only this factory
+            // request before reusing that state machine.
+            if request.protocol_uuid == factory_idl::PROTOCOL_UUID {
+                request.target = None;
+            }
+            let mut block = BlockHandler {
+                manager: self.manager.clone(),
+            };
+            block.handle(server, request).await;
+            return;
+        }
+        let dispatched = {
+            let rpc_request = request.rpc_request();
+            let mut context = HostCatalogContext { server };
+            catalog_idl::dispatch_servicekit(&rpc_request, &mut context, self).await
+        };
+        if let Err(error) = server.respond_dispatch(request, dispatched).await {
+            log::debug!("host block catalog response failed: {error:?}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl catalog_idl::PciBlockDeviceCatalogServiceKitHandler<HostCatalogContext<'_>>
+    for HostCatalogHandler
+{
+    type Resource = EndpointResource;
+
+    async fn list<'s>(
+        &'s mut self,
+        _context: &mut HostCatalogContext<'_>,
+        value: catalog_idl::list_request<'_>,
+    ) -> Result<RpcMethodReply<catalog_idl::list_response, Self::Resource>, RpcOutcome> {
+        const FIRMWARE: &str = "host-ramdisk";
+        const GENERATION: u64 = 1;
+        if value.firmware_version.is_empty() {
+            if value.pci_fabric_generation != 0 || value.cursor != 0 {
+                return Err(service_outcome(ERR_EINVAL));
+            }
+        } else if value.firmware_version != FIRMWARE || value.pci_fabric_generation != GENERATION {
+            return Err(service_outcome(catalog_idl::LIST_ERROR_ESTALE));
+        }
+        if value.cursor != 0 {
+            return Err(service_outcome(ERR_EINVAL));
+        }
+        let mut factories = [catalog_idl::PciBlockFactoryIdentity::default(); 16];
+        factories[0] = catalog_idl::PciBlockFactoryIdentity {
+            factory_id: 1,
+            segment: 0,
+            bus: 0,
+            device: 1,
+            function: 0,
+            vendor_id: 0x1af4,
+            pci_device_id: 0x1001,
+        };
+        Ok(RpcMethodReply::new(catalog_idl::list_response {
+            value: catalog_idl::PciBlockFactoryPage {
+                pci_fabric_generation: GENERATION,
+                next_cursor: 0,
+                count: 1,
+                factories,
+            },
+            firmware_version: FIRMWARE,
+        }))
+    }
+
+    async fn open_factory<'s>(
+        &'s mut self,
+        context: &mut HostCatalogContext<'_>,
+        value: catalog_idl::open_factory_request<'_>,
+    ) -> Result<RpcMethodReply<catalog_idl::open_factory_response, Self::Resource>, RpcOutcome>
+    {
+        if value.factory_id != 1 {
+            return Err(service_outcome(catalog_idl::OPEN_FACTORY_ERROR_ENODEV));
+        }
+        if value.firmware_version != "host-ramdisk" || value.pci_fabric_generation != 1 {
+            return Err(service_outcome(catalog_idl::OPEN_FACTORY_ERROR_ESTALE));
+        }
+        let factory = context
+            .server
+            .create_endpoint(
+                &factory_idl::protocol_descriptor(),
+                servicekit::sys::BINDING_CLIENT_END,
+                factory_idl::PROTOCOL_SCOPE,
+                factory_idl::PROTOCOL_RIGHTS,
+                factory_idl::validate_request_transport_resources,
+            )
+            .map_err(|_| service_outcome(ERR_EIO))?;
+        let mut reply = RpcMethodReply::new(catalog_idl::open_factory_response {
+            factory: ResourceSlot::new(0).ok_or_else(|| service_outcome(ERR_EIO))?,
+        });
+        reply.resources.push(factory);
+        Ok(reply)
+    }
 }
 
 /// ramdiskd's per-request work.

@@ -8,17 +8,23 @@
 pub const SERVICE_ROOT: &str = "naos://service";
 /// Prefix accepted by the service-directory locator.
 pub const SERVICE_PREFIX: &str = "naos://service/";
+/// Root of the machine-wide system namespace.
+pub const SYSTEM_ROOT: &str = "naos://system";
+/// Prefix accepted by the service-directory locator for machine-wide services.
+pub const SYSTEM_PREFIX: &str = "naos://system/";
+/// PCI block-device catalog shared by the PCI manager and root filesystem worker.
+pub const PCI_BLOCK_DEVICE_CATALOG: &str = "naos://system/pci/block-device-catalog";
 /// Kernel-published one-shot executable image consumed by the boot manager.
 pub const BOOT_MODULE_ROOTFSD: &str = "naos://service/boot/module/rootfsd";
-/// Disk-root executable copied by rootfsd for the boot manager.
-pub const SYSTEM_INIT_IMAGE: &str = "naos://service/system/boot/init-image";
+pub const BOOT_CONFIGSET: &str = "naos://service/boot/configset";
+pub const BOOT_LAUNCH_CONTROL: &str = "naos://service/boot/launch-control";
 /// Kernel-published one-shot prepared block image consumed by blockd.
 pub const BOOT_ROOT_IMAGE: &str = "naos://service/boot/root-image";
 pub const SYSTEM_STATUS: &str = "naos://service/system/status";
 /// Kernel-owned terminal-driver factory.
 pub const TERMINAL_DRIVER_FACTORY: &str = "naos://service/terminal/driver";
 /// Kernel-owned console frontend capability.
-pub const CONSOLE_FRONTEND: &str = "naos://service/console";
+pub const CONSOLE_FRONTEND: &str = "naos://system/console";
 /// Kernel-owned input event source capability.
 pub const INPUT_EVENT_SOURCE: &str = "naos://service/input";
 /// Prefix for block-device providers.
@@ -31,5 +37,6 @@ pub const BLOCK_RAMDISK: &str = "naos://service/block/ramdiskd";
 pub const FS_VFS: &str = "naos://service/fs/vfs";
 /// The VFS administrative endpoint used by mount managers.
 pub const FS_VFS_ADMIN: &str = "naos://service/fs/vfs/admin";
+pub const MANAGED_SERVICE_LAUNCHER: &str = "naos://service/fs/vfs/managed-launch";
 /// The FAT-family filesystem endpoint.
 pub const FS_EXFAT: &str = "naos://service/fs/exfat";

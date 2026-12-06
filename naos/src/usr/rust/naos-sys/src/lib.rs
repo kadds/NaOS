@@ -24,6 +24,7 @@ pub const STATUS_PEER_CLOSED: Status = 13;
 pub const STATUS_ALREADY_CONSUMED: Status = 14;
 pub const STATUS_NOT_SUPPORTED: Status = 15;
 pub const STATUS_IO_ERROR: Status = 16;
+pub const OUTCOME_REASON_OPERATION_DEADLINE: u32 = 3;
 pub const RESOURCE_MOVE: u32 = 1;
 pub const RESOURCE_DUPLICATE: u32 = 2;
 pub const BINDING_NONE: u32 = 0;
@@ -61,11 +62,13 @@ pub const SERVICE_DIRECTORY_RIGHT_SYSTEM_MANAGER: u64 = 1 << 3;
 pub const SERVICE_DIRECTORY_RIGHT_CREATE_VIEW: u64 = 1 << 4;
 pub const SERVICE_DIRECTORY_RIGHT_LOCAL_REGISTER: u64 = 1 << 5;
 pub const SERVICE_DIRECTORY_RIGHT_PROVIDER: u64 = 1 << 6;
+pub const SERVICE_DIRECTORY_RIGHT_OBSERVE: u64 = 1 << 7;
 pub const TERMINAL_RIGHT_READ: u64 = 1 << 8;
 pub const TERMINAL_RIGHT_WRITE: u64 = 1 << 9;
 pub const TERMINAL_RIGHT_CONTROL: u64 = 1 << 10;
 pub const TERMINAL_RIGHT_WATCH: u64 = 1 << 11;
 pub const TERMINAL_RIGHT_ADMIN: u64 = 1 << 12;
+pub const TERMINAL_RIGHT_CONSOLE_MASTER: u64 = 1 << 13;
 
 pub const MEMORY_MAP_READ: u32 = 1 << 0;
 pub const MEMORY_MAP_WRITE: u32 = 1 << 1;
@@ -91,6 +94,10 @@ pub const MEMORY_FLAG_READ_ONLY: u32 = 1 << 0;
 pub const MEMORY_FLAG_SEALABLE: u32 = 1 << 3;
 pub const MEMORY_FLAG_IMMUTABLE: u32 = 1 << 4;
 pub const MEMORY_RIGHT_SEAL: u64 = 1 << 4;
+/// IDL-defined protocol rights used by the system boot manifest.
+pub const VFS_RIGHT_MOUNT: u64 = 1 << 19;
+pub const PCI_BLOCK_CATALOG_RIGHT_LIST: u64 = 1 << 38;
+pub const PCI_BLOCK_CATALOG_RIGHT_OPEN: u64 = 1 << 39;
 pub const MEMORY_MAP_IMMUTABLE: u32 = 1 << 6;
 /// `na_handle_restriction_t.flags`: attenuate protocol rights and MemoryObject
 /// view ranges.
@@ -109,14 +116,18 @@ pub const TLS_MAX_ALIGN: usize = 1 << 20;
 
 pub const BOOTSTRAP_FLAG_REBIND_CONSOLE: u32 = 1;
 pub const BOOTSTRAP_FLAG_EARLY_SERVICE: u32 = 2;
+pub const BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT: u32 = 4;
 pub const PROCESS_SPAWN_DEFERRED_START: u32 = 1 << 0;
 pub const PROCESS_SPAWN_KLOG_STDIO: u32 = 1 << 1;
 pub const PROCESS_SPAWN_LOADER_FIRST: u32 = 1 << 2;
+pub const PROCESS_WAIT_FLAG_NOHANG: u64 = 1;
 
 /// Auxv pointer to the immutable ProcessStart snapshot.
 pub const AT_NAOS_PROCESS_START: u64 = 0x6000_0001;
 pub const BOOTSTRAP_RESOURCE_NONE: u32 = u32::MAX;
 pub const BOOTSTRAP_EARLY_MIN_RESOURCE_COUNT: u32 = 4;
+pub const SIGNAL_TARGET_PROCESS: i64 = 1;
+pub const SIGKILL: i32 = 9;
 
 pub const SYSCALL_LOG: u64 = 1;
 pub const SYSCALL_EXIT: u64 = 4;
@@ -166,6 +177,12 @@ pub struct BootstrapFrame {
     pub stdout_stream: Handle,
     pub stderr_stream: Handle,
     pub reserved0: u64,
+    /// Optional output buffer for the complete POSIX descriptor table retained
+    /// by an in-place exec, including fd 0-2. A zero capacity opts out: bootstrap
+    /// succeeds and discards the fd-number mapping.
+    pub inherited_fds: u64,
+    pub inherited_fd_capacity: u32,
+    pub inherited_fd_count: u32,
 }
 
 #[repr(C)]
@@ -480,6 +497,23 @@ pub struct TimeClock {
     pub tv_nsec: i64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SignalTarget {
+    pub id: i64,
+    pub flags: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SignalInfo {
+    pub error: i64,
+    pub code: i64,
+    pub status: i64,
+    pub pid: i64,
+    pub tid: i64,
+}
+
 unsafe extern "C" {
     pub fn _s_log(message: *const u8);
     pub fn _s_exit(status: i64) -> !;
@@ -489,6 +523,7 @@ unsafe extern "C" {
     pub fn _s_sleep(clock: *const TimeClock) -> i32;
     pub fn _s_current_pid() -> i64;
     pub fn _s_current_tid() -> i64;
+    pub fn _s_sigsend(target: *const SignalTarget, signal: i32, info: *const SignalInfo) -> i32;
     pub fn _s_yield() -> i32;
     pub fn _s_tcb_set(pointer: *mut u8) -> i32;
     pub fn _s_clone(entry: *mut u8, argument: *mut u8, tcb: *mut u8) -> i32;
@@ -545,6 +580,7 @@ unsafe extern "C" {
     pub fn _na_responder_reply(responder: Handle, frame: *const ReplyFrame) -> Status;
     pub fn _na_responder_fail(responder: Handle, frame: *const FailFrame) -> Status;
     pub fn _na_memory_create(size: u64, flags: u64, result: *mut Handle) -> Status;
+    pub fn _na_process_handle_open(pid: i64, result: *mut Handle) -> Status;
     pub fn _na_process_spawn(frame: *mut ProcessSpawnFrame) -> Status;
     pub fn _na_bootstrap(frame: *mut BootstrapFrame) -> Status;
     pub fn _na_memory_map(frame: *mut MemoryMapFrame) -> Status;

@@ -20,6 +20,8 @@ extern crate alloc;
 pub mod admission;
 pub mod boot;
 pub mod client;
+#[cfg(target_os = "naos")]
+pub mod managed_boot;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

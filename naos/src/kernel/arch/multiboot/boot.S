@@ -42,7 +42,7 @@ _entry_end:
 // video info
 _frame_buffer_start:
 .short MULTIBOOT_HEADER_TAG_FRAMEBUFFER
-.short 0
+.short 1 // Optional: serial-only boot is valid when no framebuffer is available.
 .long _frame_buffer_end-_frame_buffer_start
 .long 800
 .long 600
@@ -83,4 +83,3 @@ _multiboot_start:
 jmp_label:
     pause
     jmp  jmp_label
-    

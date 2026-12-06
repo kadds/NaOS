@@ -1,0 +1,20 @@
+[package]
+name = "initd-config"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "initd_config"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "initd-config-host"
+path = "src/bin/host.rs"
+
+[dependencies]
+naos-idl = { path = "../naos-idl", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.11.3", default-features = false }
+serde = { version = "1.0.229", default-features = false, features = ["alloc", "derive"] }
+toml = { version = "0.8.23", default-features = false, features = ["display", "parse"] }

@@ -18,6 +18,7 @@ use naos_idl::block_device_factory;
 use naos_idl::directory;
 use naos_idl::directory::DirectoryClient;
 use naos_idl::file;
+use naos_idl::pci_block_device_catalog as catalog_idl;
 use naos_idl::transport::{
     BulkBuffer, BulkDirection, ResourceDescriptor, RpcRequest, RpcResponse, RpcResponseOwned,
     ServiceLocator,
@@ -395,6 +396,9 @@ async fn run_smoke(ramdiskd: PathBuf, exfatd: PathBuf, vfsd: PathBuf, root: Path
     let transport = UdsTransport::new();
     let block_endpoint = services.endpoint_for(BLOCK_SERVICE_URI).unwrap();
     let exfat_endpoint = services.endpoint_for(EXFATD_SERVICE_URI).unwrap();
+    let catalog_endpoint = services
+        .endpoint_for(servicekit::uri::PCI_BLOCK_DEVICE_CATALOG)
+        .unwrap();
     let vfs_endpoint = services.endpoint_for(VFSD_SERVICE_URI).unwrap();
 
     let mut children = Children(Vec::new());
@@ -407,6 +411,7 @@ async fn run_smoke(ramdiskd: PathBuf, exfatd: PathBuf, vfsd: PathBuf, root: Path
                 "--log",
                 log_dir.join("ramdiskd.log").to_string_lossy().into_owned(),
             ),
+            ("--host-test-root-partition", String::new()),
         ],
     ));
     let get_info = encode(|wire| directory::encode_stat_request(&directory::stat_request {}, wire));
@@ -425,6 +430,27 @@ async fn run_smoke(ramdiskd: PathBuf, exfatd: PathBuf, vfsd: PathBuf, root: Path
             request_id: 0,
             target: None,
             payload: &factory_payload,
+            resources: &[],
+            bulk: &[],
+        },
+    )
+    .await;
+    let catalog_probe = catalog_idl::list_request {
+        firmware_version: "",
+        pci_fabric_generation: 0,
+        cursor: 0,
+    };
+    let catalog_payload = encode(|wire| catalog_idl::encode_list_request(&catalog_probe, wire));
+    wait_for_socket(
+        &transport,
+        &catalog_endpoint,
+        RpcRequest {
+            protocol_uuid: catalog_idl::PROTOCOL_UUID,
+            revision: catalog_idl::PROTOCOL_REVISION,
+            method_id: catalog_idl::METHOD_LIST,
+            request_id: 0,
+            target: None,
+            payload: &catalog_payload,
             resources: &[],
             bulk: &[],
         },

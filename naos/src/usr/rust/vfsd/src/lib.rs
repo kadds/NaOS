@@ -15,7 +15,11 @@ extern crate alloc;
 
 pub mod backend;
 pub mod errno;
+#[cfg(any(target_os = "naos", test))]
+mod hook_elf;
 pub mod internal;
+#[cfg(target_os = "naos")]
+pub mod managed;
 pub mod mobj;
 pub mod mount;
 pub mod mount_admin;

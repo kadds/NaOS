@@ -692,6 +692,13 @@ bool framebuffer_user_enabled() { return framebuffer_user_enabled_state.load(std
 
 NAOS_KASAN_NOSAN void early_init(kernel_start_args *args)
 {
+    if (args->fb_addr == 0 || args->fb_type != 1 || args->fb_bbp != 32 || args->fb_width == 0 || args->fb_height == 0 ||
+        args->fb_pitch == 0)
+    {
+        early_terminal = nullptr;
+        return;
+    }
+
     fb::framebuffer_t fb{
         reinterpret_cast<void *>(args->fb_addr),
         phy_addr_t::from(args->fb_addr),
@@ -710,6 +717,9 @@ NAOS_KASAN_NOSAN void reset_early_paging()
         {
         }
     }
+    if (early_terminal == nullptr)
+        return;
+
     auto fb = early_terminal->backend()->fb();
 
     u64 bytes = early_terminal->backend()->frame_bytes();
@@ -754,6 +764,9 @@ void reset_panic_term()
 
 void init()
 {
+    if (early_terminal == nullptr)
+        return;
+
     manager = memory::MemoryAllocatorV->New<terminal_manager>(terminal_manager::default_terminal_count,
                                                               *early_terminal->backend());
     // Runtime VT emulation belongs to consoled. Retain this manager only for
@@ -771,7 +784,8 @@ void write_to(freelibcxx::const_string_view sv, int index)
     }
     else
     {
-        early_terminal->push_string(sv);
+        if (early_terminal != nullptr)
+            early_terminal->push_string(sv);
     }
 }
 

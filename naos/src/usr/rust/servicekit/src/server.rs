@@ -1253,6 +1253,7 @@ mod platform {
         pub payload: Vec<u8>,
         pub resources: Vec<ResourceDescriptor>,
         pub bulk: Vec<BulkBuffer>,
+        pub caller_instance: u64,
         state: Option<RequestState>,
     }
 
@@ -1983,6 +1984,7 @@ mod platform {
             payload: incoming.wire.to_vec(),
             resources,
             bulk: Vec::new(),
+            caller_instance: incoming.caller_instance,
             state: Some(RequestState {
                 responder: incoming.responder,
                 resources: incoming.resources,

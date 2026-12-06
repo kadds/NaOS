@@ -7,50 +7,35 @@
 
 use servicekit::Context;
 
+#[cfg(target_os = "naos")]
+use servicekit::boot;
+
 #[cfg(target_os = "linux")]
 #[path = "host.rs"]
 mod host;
 
 #[cfg(target_os = "naos")]
-use servicekit::boot;
-
-#[cfg(target_os = "naos")]
-use naos_idl::{
-    CallError, OwnedHandle, ProtocolClientEndpoint, ResourceTransferBuilder, process, vfs,
-};
+use naos_idl::{CallError, OwnedHandle, ProtocolClientEndpoint, vfs};
 #[cfg(target_os = "naos")]
 use servicekit::publish_listener;
 #[cfg(target_os = "naos")]
-use servicekit::server::EndpointResource;
-#[cfg(target_os = "naos")]
-use vfsd::backend::RamFs;
-#[cfg(target_os = "naos")]
 use vfsd::server::VfsServer;
+#[cfg(target_os = "naos")]
+use vfsd::{backend::RamFs, managed};
 
 #[cfg(target_os = "naos")]
 const FS_BYTE_BUDGET: u64 = 64 << 20;
 #[cfg(target_os = "naos")]
 const ROOT_MOUNT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(30);
+#[cfg(target_os = "naos")]
+const INITD_IMAGE_PATH: &str = "/bin/sys/initd";
+#[cfg(target_os = "naos")]
+const INITD_IMAGE_MAX_BYTES: u64 = 64 << 20;
 
 #[cfg(target_os = "naos")]
 async fn wait_worker_exit(handle: OwnedHandle) -> Result<i64, CallError> {
     let endpoint = unsafe { ProtocolClientEndpoint::from_raw(handle.into_raw()) };
-    let mut request_wire = [0; process::WAIT_REQUEST_HEADER_BYTES];
-    let mut invocation = process::submit_wait(
-        &endpoint,
-        &process::wait_request { flags: 0 },
-        ResourceTransferBuilder::new(),
-        &mut request_wire,
-        0,
-    )?;
-    let ready = servicekit::wait_ready_async(&[invocation.get()], None)
-        .await
-        .map_err(CallError::Status)?;
-    if !ready.readable {
-        return Err(CallError::Status(servicekit::sys::STATUS_IO_ERROR));
-    }
-    let mut reply_wire = [0; process::WAIT_RESPONSE_HEADER_BYTES];
-    Ok(process::take_wait(&mut invocation, &mut reply_wire)?.status)
+    Ok(servicekit::managed_boot::wait_exit(&endpoint).await?.status)
 }
 
 #[cfg(target_os = "linux")]
@@ -60,7 +45,36 @@ pub async fn run(context: Context) -> i64 {
 
 #[cfg(target_os = "naos")]
 pub async fn run(context: Context) -> i64 {
+    let boot_started = tokio::time::Instant::now();
+    let config_deadline = boot_started + ROOT_MOUNT_TIMEOUT;
     let mut vfs_server = VfsServer::new_external(RamFs::new(FS_BYTE_BUDGET));
+    let bootstrap_context = context;
+    let config_bytes = match managed::read_configset(&bootstrap_context, config_deadline).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            log::error!("boot configset unavailable: {error:?}");
+            return 1;
+        }
+    };
+    let plan = match managed::parse_config(&config_bytes) {
+        Ok(plan) => plan,
+        Err(error) => {
+            log::error!("boot config invalid: {error}");
+            return 1;
+        }
+    };
+    let manager_directory =
+        match managed::activate_boot_manager_view(&bootstrap_context, &plan, config_deadline).await
+        {
+            Ok(directory) => directory,
+            Err(error) => {
+                log::error!("boot manager ServiceDirectory activation failed: {error:?}");
+                return 1;
+            }
+        };
+    let context = bootstrap_context.with_service_directory(manager_directory.get());
+    let boot_timeout = core::time::Duration::from_millis(u64::from(plan.manifest.root_timeout_ms));
+    let boot_deadline = boot_started + boot_timeout;
     let admin_listener = match publish_listener(
         context.service_directory_handle(),
         servicekit::uri::FS_VFS_ADMIN,
@@ -76,79 +90,57 @@ pub async fn run(context: Context) -> i64 {
         "mount authority ready service={}",
         servicekit::uri::FS_VFS_ADMIN
     );
-
-    // The kernel publishes only the filesystem worker as an early module.
-    // vfsd creates it after its mount authority is ready and receives the
-    // executable image from rootfsd only after the disk root is mounted.
-    let rootfsd = match boot::open_executable_module(&context, servicekit::uri::BOOT_MODULE_ROOTFSD)
-    {
-        Ok(image) => image,
-        Err(error) => {
-            log::error!("rootfsd boot module unavailable: {error:?}");
-            return 1;
-        }
-    };
-    let (worker_pid, worker_process) =
-        match boot::spawn_early_service(&context, rootfsd, "/bin/sys/exfatd") {
-            Ok(worker) => worker,
-            Err(error) => {
-                log::error!("rootfsd worker bootstrap failed: {error:?}");
-                return 1;
-            }
-        };
-    log::info!("rootfsd worker bootstrap requested pid={worker_pid}");
-    let worker_exit = wait_worker_exit(worker_process);
-    tokio::pin!(worker_exit);
+    if let Err(error) = managed::precheck_required_modules(&context, &plan, boot_deadline).await {
+        log::error!("required boot module precheck failed: {error:?}");
+        return 1;
+    }
+    let early_start = managed::start_early(&context, &plan, boot_deadline);
+    tokio::pin!(early_start);
 
     let mut request_wire = vec![0_u8; 65_536];
     let mut reply_wire = vec![0_u8; 65_536];
     let admin_listeners = [(admin_listener.get(), true)];
-    let mount_deadline = tokio::time::Instant::now() + ROOT_MOUNT_TIMEOUT;
-    while !vfs_server.root_route_ready() {
-        let step = vfs_server.serve_once_async_with_listeners(
-            &admin_listeners,
-            &mut request_wire,
-            &mut reply_wire,
-        );
-        let result = tokio::select! {
+    let mut early_startup: Option<managed::EarlyStartup> = None;
+    while !vfs_server.root_route_ready() || early_startup.is_none() {
+        tokio::select! {
             biased;
-            exit = &mut worker_exit => {
-                log::error!("rootfsd worker stopped before root commit pid={worker_pid} outcome={exit:?}");
+            exit = async { early_startup.as_mut().unwrap().monitors.join_next().await }, if early_startup.is_some() => {
+                log::error!("rootfsd worker stopped before root commit, early process outcome={exit:?}");
                 return 1;
             }
-            result = tokio::time::timeout_at(mount_deadline, step) => match result {
-                Ok(result) => result,
+            result = &mut early_start, if early_startup.is_none() => match result {
+                Ok(startup) => {
+                    log::info!("early roles ready count={}", startup.monitors.len());
+                    early_startup = Some(startup);
+                }
+                Err(error) => {
+                    log::error!("early role launch failed: {error:?}");
+                    return 1;
+                }
+            },
+            result = tokio::time::timeout_at(boot_deadline,
+                vfs_server.serve_once_async_with_listeners(
+                    &admin_listeners, &mut request_wire, &mut reply_wire,
+                )
+            ) => match result {
+                Ok(Ok(())) => {}
+                Ok(Err(status)) if status == servicekit::sys::STATUS_WAIT_TIMED_OUT
+                    || status == servicekit::sys::STATUS_WOULD_BLOCK => {}
+                Ok(Err(status)) => {
+                    log::error!("vfs mount manager stopped before root commit: {status}");
+                    return 1;
+                }
                 Err(_) => {
-                    log::error!("system root did not commit within {ROOT_MOUNT_TIMEOUT:?}");
+                    log::error!("system root did not commit within {boot_timeout:?}");
                     return 1;
                 }
             }
-        };
-        if let Err(status) = result {
-            if status != servicekit::sys::STATUS_WAIT_TIMED_OUT
-                && status != servicekit::sys::STATUS_WOULD_BLOCK
-            {
-                log::error!("vfs mount manager stopped before root commit: {status}");
-                return 1;
-            }
         }
-        tokio::task::yield_now().await;
     }
+    let mut early_startup = early_startup.unwrap();
 
-    // The worker registered a bounded read-only image copied from
-    // /bin/sys/init on the selected system volume. Resolve it only after the
-    // worker's root binding has committed.
-    let init = match boot::open_executable_module(&context, servicekit::uri::SYSTEM_INIT_IMAGE) {
-        Ok(image) => image,
-        Err(error) => {
-            log::error!("disk system init image unavailable: {error:?}");
-            return 1;
-        }
-    };
-
-    // This is the only publication point for the root Directory route in the
-    // mounted-root boot. init cannot obtain a placeholder namespace before
-    // the worker bind handshake has completed.
+    // The root Directory route is published only after the worker's root
+    // binding has committed, so consumers cannot obtain a placeholder root.
     let data_listener = match publish_listener(
         context.service_directory_handle(),
         servicekit::uri::FS_VFS,
@@ -162,6 +154,65 @@ pub async fn run(context: Context) -> i64 {
     };
     log::info!("root route ready service={}", servicekit::uri::FS_VFS);
     log::info!("ready service={}", servicekit::uri::FS_VFS);
+
+    // Materialize the supervisor from the committed root through the same
+    // File API used for managed system images. The vfs server must continue
+    // servicing requests while this self-client is waiting for File RPCs.
+    let vfs_listeners = [(data_listener.get(), false), (admin_listener.get(), true)];
+    let init_materialize = managed::materialize_path(&context, INITD_IMAGE_PATH, boot_deadline);
+    tokio::pin!(init_materialize);
+    let init = loop {
+        tokio::select! {
+            biased;
+            exit = early_startup.monitors.join_next() => {
+                log::error!("early role exited while materializing initd outcome={exit:?}");
+                return 1;
+            }
+            result = &mut init_materialize => match result {
+                Ok((image, size)) if size > 0 && size <= INITD_IMAGE_MAX_BYTES => {
+                    break servicekit::memory::MemoryObject::from_owned(image);
+                }
+                Ok((_, size)) => {
+                    log::error!("system initd has invalid size: {size}");
+                    return 1;
+                }
+                Err(error) => {
+                    log::error!("system initd materialization failed path={INITD_IMAGE_PATH}: {error:?}");
+                    return 1;
+                }
+            },
+            result = tokio::time::timeout_at(
+                boot_deadline,
+                vfs_server.serve_once_async_with_listeners(
+                    &vfs_listeners, &mut request_wire, &mut reply_wire,
+                ),
+            ) => match result {
+                Ok(Ok(())) => {}
+                Ok(Err(status)) if status == servicekit::sys::STATUS_WAIT_TIMED_OUT
+                    || status == servicekit::sys::STATUS_WOULD_BLOCK => {}
+                Ok(Err(status)) => {
+                    log::error!("vfs stopped while materializing initd: {status}");
+                    return 1;
+                }
+                Err(_) => {
+                    log::error!("system initd materialization timed out");
+                    return 1;
+                }
+            }
+        }
+    };
+
+    let launcher_listener = match publish_listener(
+        context.service_directory_handle(),
+        servicekit::uri::MANAGED_SERVICE_LAUNCHER,
+        &naos_idl::managed_service_launcher::protocol_descriptor(),
+    ) {
+        Ok(listener) => listener,
+        Err(status) => {
+            log::error!("publish managed launcher failed: {status}");
+            return 1;
+        }
+    };
 
     let root = vfs_server.backend().root();
     let root_handle = match vfs_server.new_directory_binding(root, root) {
@@ -178,42 +229,158 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    let mut root_endpoint = match EndpointResource::from_owned(
-        root_handle,
-        &naos_idl::directory::protocol_descriptor(),
-    ) {
-        Ok(endpoint) => endpoint,
-        Err(error) => {
-            log::error!("root endpoint descriptor failed: {error:?}");
+    let broker_root = match vfs_server.new_directory_binding(root, root) {
+        Ok(handle) => handle,
+        Err(status) => {
+            log::error!("broker root endpoint creation failed: {status}");
             return 1;
         }
     };
-    let mut cwd_endpoint =
-        match EndpointResource::from_owned(cwd_handle, &naos_idl::directory::protocol_descriptor())
-        {
-            Ok(endpoint) => endpoint,
+    let broker_cwd = match vfs_server.new_directory_binding(root, root) {
+        Ok(handle) => handle,
+        Err(status) => {
+            log::error!("broker cwd endpoint creation failed: {status}");
+            return 1;
+        }
+    };
+    let service_directory = match managed::derive_initd_view(&context, &plan, boot_deadline).await {
+        Ok(directory) => directory,
+        Err(error) => {
+            log::error!("initd service directory view failed: {error:?}");
+            return 1;
+        }
+    };
+    let (init_pid, init_process) =
+        match boot::prepare_init(&context, init, root_handle, cwd_handle, service_directory) {
+            Ok(process) => process,
             Err(error) => {
-                log::error!("cwd endpoint descriptor failed: {error:?}");
+                log::error!("initd preparation failed: {error:?}");
                 return 1;
             }
         };
-    match boot::spawn_init(&context, init, &mut root_endpoint, &mut cwd_endpoint) {
-        Ok(pid) => log::info!("init spawned pid={pid}"),
+    let launch_control = match managed::open_launch_control(&context, boot_deadline).await {
+        Ok(endpoint) => endpoint,
         Err(error) => {
-            log::error!("init spawn failed: {error:?}");
+            log::error!("boot launch control unavailable: {error:?}");
             return 1;
         }
+    };
+    {
+        let profiles = managed::commit_init_profiles(
+            &context,
+            &launch_control,
+            &plan,
+            &init_process,
+            boot_deadline,
+        );
+        tokio::pin!(profiles);
+        loop {
+            tokio::select! {
+                biased;
+                exit = early_startup.monitors.join_next() => {
+                    log::error!("early role exited before profile commit outcome={exit:?}");
+                    return 1;
+                }
+                result = &mut profiles => match result {
+                    Ok(()) => break,
+                    Err(error) => {
+                        log::error!("managed profile commit failed: {error:?}");
+                        return 1;
+                    }
+                },
+                result = tokio::time::timeout_at(boot_deadline,
+                    vfs_server.serve_once_async_with_listeners(
+                        &vfs_listeners,
+                        &mut request_wire, &mut reply_wire)) => match result {
+                    Ok(Ok(())) => {},
+                    Ok(Err(status)) if status == servicekit::sys::STATUS_WAIT_TIMED_OUT
+                        || status == servicekit::sys::STATUS_WOULD_BLOCK => {},
+                    Ok(Err(status)) => {
+                        log::error!("vfs stopped while materializing managed images: {status}");
+                        return 1;
+                    }
+                    Err(_) => {
+                        log::error!("managed profile materialization timed out");
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    let init_endpoint = match servicekit::managed_boot::duplicate(init_process.get()) {
+        Ok(handle) => servicekit::managed_boot::endpoint(handle),
+        Err(error) => {
+            log::error!("initd process endpoint failed: {error:?}");
+            return 1;
+        }
+    };
+    let init_identity =
+        match servicekit::managed_boot::process_identity(&init_endpoint, boot_deadline).await {
+            Ok(identity) => identity,
+            Err(error) => {
+                log::error!("initd process identity unavailable for managed launcher: {error:?}");
+                return 1;
+            }
+        };
+    tokio::select! {
+        biased;
+        exit = early_startup.monitors.join_next() => {
+            log::error!("early role exited before initd handoff outcome={exit:?}");
+            return 1;
+        }
+        result = servicekit::managed_boot::start(&init_endpoint, boot_deadline) => match result {
+            Ok(()) => log::info!("initd started pid={init_pid}"),
+            Err(error) => {
+                log::error!("initd spawn failed: {error:?}");
+                return 1;
+            }
+        },
     }
 
-    let listeners = [(data_listener.get(), false), (admin_listener.get(), true)];
+    let broker = managed::serve_managed_launcher(
+        launcher_listener,
+        context,
+        plan.clone(),
+        launch_control,
+        match servicekit::managed_boot::duplicate(init_process.get()) {
+            Ok(handle) => handle,
+            Err(error) => {
+                log::error!("managed initd process clone failed: {error:?}");
+                return 1;
+            }
+        },
+        broker_root,
+        broker_cwd,
+        init_identity.instance_id,
+        core::mem::take(&mut early_startup.instances),
+    );
+    let mut broker_task = tokio::spawn(async move {
+        if let Err(error) = broker.await {
+            log::error!("managed launcher stopped: {error:?}");
+            return Err(error);
+        }
+        Ok::<(), CallError>(())
+    });
+
+    let init_wait = wait_worker_exit(init_process);
+    tokio::pin!(init_wait);
     loop {
         let result = tokio::select! {
             biased;
-            exit = &mut worker_exit => {
-                log::error!("committed system root is unavailable: rootfsd stopped pid={worker_pid} outcome={exit:?}");
+            exit = &mut init_wait => {
+                log::error!("initd exited pid={init_pid} outcome={exit:?}");
                 return 1;
             }
-            result = vfs_server.serve_once_async_with_listeners(&listeners, &mut request_wire, &mut reply_wire) => result,
+            exit = early_startup.monitors.join_next(), if !early_startup.monitors.is_empty() => {
+                log::error!("early role exited unexpectedly outcome={exit:?}");
+                log::error!("committed system root is unavailable");
+                return 1;
+            }
+            result = &mut broker_task => {
+                log::error!("managed launcher actor exited: {result:?}");
+                return 1;
+            }
+            result = vfs_server.serve_once_async_with_listeners(&vfs_listeners, &mut request_wire, &mut reply_wire) => result,
         };
         if let Err(status) = result {
             if status != servicekit::sys::STATUS_WAIT_TIMED_OUT

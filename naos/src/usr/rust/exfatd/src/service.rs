@@ -104,7 +104,7 @@ struct RemoteBlockIo {
 
 impl RemoteBlockIo {
     async fn acquire(directory: &servicekit::server::ServiceDirectory) -> Result<Self, BlockError> {
-        const CATALOG_URI: &str = "naos://system/pci/block-device-catalog";
+        const CATALOG_URI: &str = servicekit::uri::PCI_BLOCK_DEVICE_CATALOG;
         let catalog_descriptor = catalog_idl::protocol_descriptor();
         let catalog = Client::connect(directory, CATALOG_URI, &catalog_descriptor)
             .await
@@ -1217,83 +1217,6 @@ async fn native_service(context: Context) -> i64 {
     };
     if !worker.is_fat32() {
         log::error!("system root must be FAT32; refusing non-FAT32 media");
-        return 1;
-    }
-
-    // Load the boot executable from the mounted system volume. The init image
-    // is exposed as a read-only MemoryObject so vfsd can start it only after
-    // the root mount transaction commits; it is not an early boot module.
-    const INIT_PATH: &str = "bin/sys/init";
-    const INIT_MAX_BYTES: u64 = 64 << 20;
-    let mut init_file = match worker.open_file(INIT_PATH) {
-        Ok(file) => file,
-        Err(error) => {
-            log::error!("system init is absent at /{INIT_PATH}: {error:?}");
-            return 1;
-        }
-    };
-    let init_size = match init_file.size() {
-        Ok(size) if size != 0 && size <= INIT_MAX_BYTES => size,
-        Ok(size) => {
-            log::error!("system init has invalid size: {size}");
-            return 1;
-        }
-        Err(error) => {
-            log::error!("system init size lookup failed: {error:?}");
-            return 1;
-        }
-    };
-    let init_size = match usize::try_from(init_size) {
-        Ok(size) => size,
-        Err(_) => {
-            log::error!("system init size does not fit address space");
-            return 1;
-        }
-    };
-    let init_object = match MemoryObject::new_sealable(init_size) {
-        Ok(object) => object,
-        Err(error) => {
-            log::error!("system init MemoryObject creation failed: {error:?}");
-            return 1;
-        }
-    };
-    let mut init_mapping = match init_object
-        .map_all(sys::MEMORY_MAP_READ | sys::MEMORY_MAP_WRITE | sys::MEMORY_MAP_SHARED)
-    {
-        Ok(mapping) => mapping,
-        Err(error) => {
-            log::error!("system init MemoryObject mapping failed: {error:?}");
-            return 1;
-        }
-    };
-    match init_file.read_at(0, init_mapping.as_mut_slice()) {
-        Ok(read) if read == init_size => {}
-        Ok(read) => {
-            log::error!("short system init read: {read}/{init_size}");
-            return 1;
-        }
-        Err(error) => {
-            log::error!("system init read failed: {error:?}");
-            return 1;
-        }
-    }
-    drop(init_mapping);
-    drop(init_file);
-    let init_image = match init_object.into_immutable().await {
-        Ok(image) => image,
-        Err(error) => {
-            log::error!("system init MemoryObject sealing failed: {error:?}");
-            return 1;
-        }
-    };
-    if let Err(error) = servicekit::register_service_async(
-        context.service_directory_handle(),
-        servicekit::uri::SYSTEM_INIT_IMAGE,
-        init_image,
-    )
-    .await
-    {
-        log::error!("system init image publication failed: {error:?}");
         return 1;
     }
 

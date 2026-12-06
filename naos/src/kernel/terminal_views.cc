@@ -2,8 +2,8 @@
 
 #include "kernel/errno.hpp"
 #include "kernel/log.hpp"
-#include "kernel/terminal.hpp"
 #include "kernel/task.hpp"
+#include "kernel/terminal.hpp"
 
 namespace dev::tty
 {
@@ -16,6 +16,8 @@ i64 console_stream::read(byte *data, u64 size)
 
 i64 console_stream::write(const byte *data, u64 size)
 {
+    if (terminal_index_ == eof_index)
+        return EACCES;
     if (data == nullptr)
         return -EINVAL;
     term::write_to(freelibcxx::const_string_view(reinterpret_cast<const char *>(data), size), terminal_index_);

@@ -256,9 +256,9 @@ na_status_t dispatch_kernel_view(capability::entry &target, invocation_state &st
     kernel_dispatch::kernel_view_context context{target,    state,  method_id,  request,
                                                  resources, caller, caller_tid, caller_io_lease_generation};
     const kernel_dispatch::kernel_view_route_table routes[] = {
-        io_kernel_view_routes(),      process_kernel_view_routes(),
-        service_kernel_view_routes(), firmware_root_kernel_view_routes(),
-        acpi_kernel_view_routes(),    pci_kernel_view_routes(),
+        io_kernel_view_routes(),      process_kernel_view_routes(),       boot_launch_control_kernel_view_routes(),
+        service_kernel_view_routes(), firmware_root_kernel_view_routes(), acpi_kernel_view_routes(),
+        pci_kernel_view_routes(),
     };
     return kernel_dispatch::dispatch_kernel_view(context, routes);
 }
@@ -296,6 +296,8 @@ void execute_kernel_dispatch(kernel_dispatch_request &request)
         return;
     }
     if (state.execution_interrupted())
+        return;
+    if (state.dispatch_deferred())
         return;
 
     if (status == NA_STATUS_NOT_SUPPORTED)
@@ -1159,6 +1161,7 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
                                                                         max_response_bytes, max_response_resources);
     if (!state)
         return NA_STATUS_RESOURCE_EXHAUSTED;
+    state->bind_self_control(state.get_control());
     if (!oneway && !state->reserve_result_budget())
         return NA_STATUS_RESOURCE_EXHAUSTED;
     status = state->arm_deadline(state);

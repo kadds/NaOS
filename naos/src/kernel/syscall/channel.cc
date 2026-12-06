@@ -138,12 +138,19 @@ struct bootstrap_contract
     na_handle_t stderr_stream;
 };
 
-bool valid_bootstrap_contract(task::resource_table_t &resources, const bootstrap_contract &contract)
+bool valid_bootstrap_contract(task::resource_table_t &resources, const bootstrap_contract &contract,
+                              bool exec_fd_snapshot = false)
 {
-    if (!valid_bootstrap_service_directory(resources, contract.service_directory) ||
-        !valid_bootstrap_stream(resources, contract.stdin_stream) ||
-        !valid_bootstrap_stream(resources, contract.stdout_stream) ||
-        !valid_bootstrap_stream(resources, contract.stderr_stream))
+    if (!valid_bootstrap_service_directory(resources, contract.service_directory))
+        return false;
+
+    // The exec descriptor snapshot is the complete post-exec fd table. Its
+    // stdio entries may be pipes, files, or closed, so the process-level
+    // console handles are neither required nor installed as fd 0-2.
+    if (!exec_fd_snapshot &&
+        (!valid_bootstrap_stream(resources, contract.stdin_stream) ||
+         !valid_bootstrap_stream(resources, contract.stdout_stream) ||
+         !valid_bootstrap_stream(resources, contract.stderr_stream)))
         return false;
 
     if (contract.kind == bootstrap_kind::early_service)
@@ -161,9 +168,12 @@ bool valid_bootstrap_contract(task::resource_table_t &resources, const bootstrap
            contract.current_directory != contract.service_directory;
 }
 
-void apply_bootstrap_contract(na_bootstrap_frame_t &frame, const bootstrap_contract &contract)
+void apply_bootstrap_contract(na_bootstrap_frame_t &frame, const bootstrap_contract &contract,
+                              bool exec_fd_snapshot = false)
 {
     frame.flags = contract.kind == bootstrap_kind::early_service ? NA_BOOTSTRAP_FLAG_EARLY_SERVICE : 0;
+    if (exec_fd_snapshot)
+        frame.flags |= NA_BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT;
     frame.root_directory = contract.root_directory;
     frame.current_directory = contract.current_directory;
     frame.service_directory = contract.service_directory;
@@ -173,10 +183,64 @@ void apply_bootstrap_contract(na_bootstrap_frame_t &frame, const bootstrap_contr
 }
 
 na_status_t deliver_bootstrap_contract(na_bootstrap_frame_t *frame, na_bootstrap_frame_t values,
-                                       const bootstrap_contract &contract)
+                                       const bootstrap_contract &contract, bool exec_fd_snapshot = false)
 {
-    apply_bootstrap_contract(values, contract);
+    apply_bootstrap_contract(values, contract, exec_fd_snapshot);
     return naos::usercopy::copy_to(reinterpret_cast<u64>(frame), &values, sizeof(values));
+}
+
+na_status_t report_required_inherited_fd_count(na_bootstrap_frame_t *frame, u32 count)
+{
+    return naos::usercopy::copy_to(reinterpret_cast<u64>(&frame->inherited_fd_count), &count, sizeof(count));
+}
+
+bool bootstrap_contract_uses_handle(const task::process_t &process, const bootstrap_contract &contract,
+                                    na_handle_t handle)
+{
+    return handle == contract.root_directory || handle == contract.current_directory ||
+           handle == contract.service_directory || handle == contract.stdin_stream ||
+           handle == contract.stdout_stream || handle == contract.stderr_stream ||
+           handle == process.console_in_handle || handle == process.console_out_handle ||
+           handle == process.console_err_handle || handle == process.early_service_directory_handle ||
+           handle == process.bootstrap_channel_handle;
+}
+
+void discard_unreceived_exec_fds(task::process_t &process, const bootstrap_contract &contract)
+{
+    for (const auto &descriptor : process.exec_inherited_fds)
+    {
+        if (!bootstrap_contract_uses_handle(process, contract, descriptor.handle))
+            (void)process.resource.close_native(descriptor.handle);
+        if (!bootstrap_contract_uses_handle(process, contract, descriptor.job_control))
+            (void)process.resource.close_native(descriptor.job_control);
+    }
+}
+
+na_status_t deliver_exec_bootstrap_contract_locked(na_bootstrap_frame_t *frame, na_bootstrap_frame_t values,
+                                                   const bootstrap_contract &contract, task::process_t &process)
+{
+    const auto inherited_count = process.exec_inherited_fds.size();
+    const bool discard_fd_mapping = values.inherited_fd_capacity == 0;
+    if (!discard_fd_mapping && inherited_count > values.inherited_fd_capacity)
+    {
+        const auto report_status = report_required_inherited_fd_count(frame, static_cast<u32>(inherited_count));
+        return report_status == NA_STATUS_OK ? NA_STATUS_BUFFER_TOO_SMALL : report_status;
+    }
+    if (!discard_fd_mapping && inherited_count != 0 &&
+        naos::usercopy::copy_to(values.inherited_fds, process.exec_inherited_fds.data(),
+                                inherited_count * sizeof(na_process_fd_entry_t)) != NA_STATUS_OK)
+        return NA_STATUS_FAULT;
+
+    values.inherited_fd_count = discard_fd_mapping ? 0 : static_cast<u32>(inherited_count);
+    const auto status = deliver_bootstrap_contract(frame, values, contract, true);
+    if (status == NA_STATUS_OK)
+    {
+        if (discard_fd_mapping)
+            discard_unreceived_exec_fds(process, contract);
+        process.exec_inherited_fds.clear();
+        process.exec_bootstrap_pending.store(false, std::memory_order_release);
+    }
+    return status;
 }
 
 __attribute__((noinline)) na_status_t bootstrap_kernel_early_service(na_bootstrap_frame_t *frame,
@@ -260,22 +324,37 @@ __attribute__((noinline)) na_status_t bootstrap_kernel_early_service(na_bootstra
         resources.close_native(stdin_handle);
         resources.close_native(stdout_handle);
         resources.close_native(stderr_handle);
+        process.bootstrap_consumed.store(false, std::memory_order_release);
     }
     return status;
 }
 
 na_status_t bootstrap_exec_image(na_bootstrap_frame_t *frame, na_bootstrap_frame_t values, task::process_t &process)
 {
+    process.exec_bootstrap_lock.lock();
+    if (!process.exec_bootstrap_pending.load(std::memory_order_acquire))
+    {
+        process.exec_bootstrap_lock.unlock();
+        return NA_STATUS_ALREADY_CONSUMED;
+    }
+    if (process.exec_root_directory == NA_HANDLE_INVALID)
+    {
+        process.exec_bootstrap_lock.unlock();
+        return NA_STATUS_ACCESS_DENIED;
+    }
+
     const bootstrap_contract contract{bootstrap_kind::namespace_view, process.exec_root_directory,
                                       process.exec_current_directory, process.exec_service_directory,
                                       process.console_in_handle,      process.console_out_handle,
                                       process.console_err_handle};
-    if (!valid_bootstrap_contract(process.resource, contract))
+    if (!valid_bootstrap_contract(process.resource, contract, true))
+    {
+        process.exec_bootstrap_lock.unlock();
         return NA_STATUS_INVALID_MESSAGE;
+    }
 
-    const auto status = deliver_bootstrap_contract(frame, values, contract);
-    if (status == NA_STATUS_OK)
-        process.exec_bootstrap_pending.store(false, std::memory_order_release);
+    const auto status = deliver_exec_bootstrap_contract_locked(frame, values, contract, process);
+    process.exec_bootstrap_lock.unlock();
     return status;
 }
 
@@ -725,11 +804,37 @@ na_status_t bootstrap(na_bootstrap_frame_t *frame)
     auto status = naos::usercopy::copy_versioned(values, frame);
     if (status != NA_STATUS_OK)
         return status;
-    if (values.struct_size != sizeof(values) || values.reserved0 != 0)
+    if (values.struct_size != sizeof(values) || values.reserved0 != 0 || values.inherited_fd_count != 0 ||
+        values.inherited_fd_capacity > NA_PROCESS_FD_MAX ||
+        (values.inherited_fd_capacity != 0 && values.inherited_fds == 0))
         return NA_STATUS_INVALID_ARGUMENT;
 
     auto *process = task::current_process();
     auto &resources = process->resource;
+    if (values.flags != NA_BOOTSTRAP_FLAG_REBIND_CONSOLE &&
+        process->managed_bootstrap_pending.load(std::memory_order_acquire))
+    {
+        if (values.flags != 0 && values.flags != NA_BOOTSTRAP_FLAG_EARLY_SERVICE)
+            return NA_STATUS_INVALID_ARGUMENT;
+        if (process->bootstrap_consumed.exchange(true, std::memory_order_acq_rel))
+            return NA_STATUS_ALREADY_CONSUMED;
+        const auto kind = process->exec_root_directory == NA_HANDLE_INVALID ? bootstrap_kind::early_service
+                                                                            : bootstrap_kind::namespace_view;
+        const bootstrap_contract contract{kind,
+                                          process->exec_root_directory,
+                                          process->exec_current_directory,
+                                          process->exec_service_directory,
+                                          process->console_in_handle,
+                                          process->console_out_handle,
+                                          process->console_err_handle};
+        status = valid_bootstrap_contract(resources, contract) ? deliver_bootstrap_contract(frame, values, contract)
+                                                               : NA_STATUS_INVALID_MESSAGE;
+        if (status == NA_STATUS_OK)
+            process->managed_bootstrap_pending.store(false, std::memory_order_release);
+        else
+            process->bootstrap_consumed.store(false, std::memory_order_release);
+        return status;
+    }
     switch (values.flags)
     {
         case NA_BOOTSTRAP_FLAG_REBIND_CONSOLE:

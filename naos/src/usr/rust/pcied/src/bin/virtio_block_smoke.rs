@@ -30,7 +30,7 @@ async fn run_smoke(context: servicekit::Context) -> Result<(), String> {
     use servicekit::memory::MemoryObject;
     use std::time::Duration;
 
-    const CATALOG_URI: &str = "naos://system/pci/block-device-catalog";
+    const CATALOG_URI: &str = servicekit::uri::PCI_BLOCK_DEVICE_CATALOG;
     const TEST_VENDOR: u16 = 0x1af4;
     const TEST_DEVICE: u16 = 0x1042;
     const TEST_LBA: u64 = 8;

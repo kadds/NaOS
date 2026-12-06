@@ -56,6 +56,15 @@ impl Context {
         self.service_directory
     }
 
+    /// Copy this bootstrap context while replacing its borrowed directory
+    /// capability. The owner of `service_directory` must outlive the copy.
+    pub const fn with_service_directory(self, service_directory: sys::Handle) -> Self {
+        Self {
+            service_directory,
+            ..self
+        }
+    }
+
     pub const fn stdin_stream(self) -> sys::Handle {
         self.stdin_stream
     }

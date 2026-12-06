@@ -89,16 +89,20 @@ def main() -> int:
             )
             command.extend(("--init-script", str(script)))
             command.extend((
-                "--expect-marker-order", "init: committed root route ready",
+                "--expect-marker-order", "initd: INFO: configset bytes=",
                 f"root fault injection stopping {daemon}", "committed system root is unavailable",
-                "--forbid-marker", "init: user shell started",
                 "--forbid-marker", "schedule no preemptible",
             ))
             if args.case == "driver-exit":
                 expect("system block lease lost with an active mount")
         if early_failure:
-            expect("rootfsd worker stopped before root commit")
-            command.extend(("--forbid-marker", "vfsd: INFO: init spawned pid="))
+            # `start_early` can observe the service process exiting while it is
+            # still waiting for readiness, before the worker monitor set has
+            # been returned. In that race vfsd reports the concrete early-role
+            # exit from `wait_early_ready` instead of the post-start monitor
+            # wording used by the later exit path.
+            expect("vfsd: ERROR: early role exited before readiness outcome=")
+            command.extend(("--forbid-marker", "vfsd: INFO: initd started pid="))
         command.extend(("q", "--iso", "-n"))
         result = subprocess.run(command, cwd=ROOT, check=False)
         if image is not None and digest(image) != initial_digest:

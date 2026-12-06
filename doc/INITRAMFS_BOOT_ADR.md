@@ -30,11 +30,11 @@ GRUB 从选中的系统分区加载挂载真实根所需的 ELF，并通过已�
 
 ### 2.3 system root 交接
 
-依赖顺序为 platformd、pcied、获准的根盘驱动、block catalog、文件系统 worker、挂载事务、磁盘 init。vfsd 只有在 system root 完成挂载提交与绑定后才发布根路由，并从 `/bin/sys/init` 启动 init，传入对应的 root/cwd。
+依赖顺序为 platformd、pcied、获准的根盘驱动、block catalog、文件系统 worker、挂载事务、磁盘 initd。vfsd 只有在 system root 完成挂载提交与绑定后才发布根路由，并从 `/bin/sys/initd` 启动 initd，传入对应的 root/cwd。
 
 启动文件路径不授予设备访问权。pcied 保留 per-function grant 和进程生命周期监管，vfsd 不绕过 pcied 授予硬件资源。普通用户进程与服务继续使用既有 capability 权限。
 
-根挂载前的 worker 失败会阻止 init 启动。交接后的 worker 退出或块设备 lease 关闭会使 vfsd 报告 system root 失效并停止服务。该路径不执行隐式回退或自动重启。
+根挂载前的 worker 失败会阻止 initd 启动。交接后的 worker 退出或块设备 lease 关闭会使 vfsd 报告 system root 失效并停止服务。该路径不执行隐式回退或自动重启。
 
 ### 2.4 启动工具和运行时文件
 
@@ -61,3 +61,7 @@ Debug 验证使用 Q35、512 MiB 内存和两颗 vCPU。BIOS 磁盘、BIOS ISO �
 Q35 PCI 回归覆盖 PCI 枚举、无 IOMMU 时的 bus mastering 禁用、VT-d 中断重映射、EDU 单设备和双设备授权、Rocker MSI-X、ACPI Global Lock 与 SCI/GPE 热插拔。VirtIO block 测试覆盖 MSI-X、数据读写和 opt-in DMA 故障后的资源清理。AMD-Vi 不属于本 ADR 的决策或验收范围。
 
 Linux Rust workspace 测试、完整 Debug 构建及 14 项定向 CTest 通过。buddy 物理页分配器启动高水位测量为 9,731 至 17,487 页，约 38.0 至 68.3 MiB，guest 配置为 512 MiB。该数值统计 buddy 管理页，不包含固件与 MMIO 区域。
+
+## 5. initd 启动交接决策
+
+启动配置以受限 `configset` 交付。内核启动 `vfsd`，由其准备 early roles、提交挂根事务，并在真实根挂载后准备绑定到密封映像的 system launch profiles。`vfsd` 通过受限 `ManagedServiceLauncher` 向 initd 返回 deferred Process；`initd` 自己调用 `Process.start` 并负责就绪、依赖和进程生命周期监督。内核的 `BootLaunchControl` 保留映像、调用者实例、profile 授权和启动依赖的最终校验。具体职责边界、替代方案及后果见[initd 服务治理 ADR](USERSPACE_INITD_ADR.md)。

@@ -10,6 +10,7 @@
 #include "kernel/time.hpp"
 #include "kernel/wait.hpp"
 #include "naos/ipc_core.h"
+#include <atomic>
 
 namespace naos::ipc
 {
@@ -68,6 +69,7 @@ class raw_channel_endpoint : public kobject
 class channel_state
 {
   public:
+    using peer_closed_callback = void (*)(void *context, u64 token);
     channel_state(u64 max_messages, u64 max_bytes, u64 max_resources);
     ~channel_state();
 
@@ -88,6 +90,8 @@ class channel_state
     void endpoint_object_destroyed(raw_channel_endpoint *endpoint);
     void kernel_owner_acquired(u8 side);
     void kernel_owner_released(u8 side);
+    bool register_peer_closed_callback(u8 watched_side, void *context, u64 token, peer_closed_callback callback);
+    void unregister_peer_closed_callback(u8 watched_side, void *context, u64 token);
     void capability_acquired(u8 side, capability::location where);
     void capability_released(u8 side, capability::location where);
     void begin_operation();
@@ -124,8 +128,19 @@ class channel_state
     u64 roots_[2] = {};
     naos_ipc_wait_notifier_t core_notifier_api_;
     naos_ipc_channel_t *channel_;
+    struct peer_closed_registration
+    {
+        void *context = nullptr;
+        u64 token = 0;
+        peer_closed_callback callback = nullptr;
+        bool active = false;
+        bool dispatched = false;
+        std::atomic<u64> in_flight{0};
+    } peer_closed_[2];
     channel_state *registry_next_ = nullptr;
     bool registry_linked_ = false;
+
+    void dispatch_peer_closed(u8 watched_side);
 
   public:
     bool valid() const;

@@ -7,6 +7,55 @@
 Unpaged_Bss_Section u32 data_offset;
 Unpaged_Bss_Section void *max_boot_tag_ptr;
 
+Unpaged_Data_Section(0) const char duplicate_module_prefix[] = "PANIC: duplicate boot module '";
+Unpaged_Data_Section(0) const char duplicate_module_suffix[] = "'\r\n";
+
+namespace
+{
+NAOS_ALWAYS_INLINE Unpaged_Text_Section void early_serial_out8(u16 port, u8 value)
+{
+    __asm__ __volatile__("outb %%al, %%dx" : : "a"(value), "d"(port) : "memory");
+}
+
+Unpaged_Text_Section void early_serial_write_byte(u8 value)
+{
+    constexpr u16 data_port = 0x3f8;
+    constexpr u16 line_status_port = data_port + 5;
+    for (u32 attempt = 0; attempt < 100000; ++attempt)
+    {
+        u8 line_status;
+        __asm__ __volatile__("inb %%dx, %%al" : "=a"(line_status) : "d"(line_status_port));
+        if ((line_status & 0x20) == 0)
+            continue;
+        early_serial_out8(data_port, value);
+        return;
+    }
+}
+
+Unpaged_Text_Section void early_serial_write(const char *data, u64 length)
+{
+    for (u64 index = 0; index < length; ++index)
+        early_serial_write_byte(static_cast<u8>(data[index]));
+}
+
+Unpaged_Text_Section void report_duplicate_module(const char *token, u64 token_size)
+{
+    constexpr u16 data_port = 0x3f8;
+    early_serial_out8(data_port + 1, 0);
+    early_serial_out8(data_port + 3, 0x80);
+    early_serial_out8(data_port, 0x01);
+    early_serial_out8(data_port + 1, 0x00);
+    early_serial_out8(data_port + 3, 0x03);
+
+    early_serial_write(duplicate_module_prefix, sizeof(duplicate_module_prefix) - 1);
+    u64 token_length = 0;
+    while (token_length < token_size && token[token_length] != '\0')
+        ++token_length;
+    early_serial_write(token, token_length);
+    early_serial_write(duplicate_module_suffix, sizeof(duplicate_module_suffix) - 1);
+}
+} // namespace
+
 void *Unpaged_Text_Section alloca_data(u32 size, u32 align)
 {
     u32 start = (data_offset + align - 1) & ~(align - 1);
@@ -64,10 +113,17 @@ bool Unpaged_Text_Section find_boot_modules(multiboot_tag *tags, boot_module *mo
         if (tags->type == MULTIBOOT_TAG_TYPE_MODULE)
         {
             multiboot_tag_module *md = (multiboot_tag_module *)tags;
-            if (tags->size < sizeof(multiboot_tag_module) + 1 ||
-                !arch::multiboot::append_boot_module(modules, max_boot_modules, count, md->mod_start, md->mod_end,
-                                                     md->cmdline, tags->size - sizeof(multiboot_tag_module)))
+            if (tags->size < sizeof(multiboot_tag_module) + 1)
                 return false;
+            bool duplicate_token = false;
+            if (!arch::multiboot::append_boot_module(modules, max_boot_modules, count, md->mod_start, md->mod_end,
+                                                     md->cmdline, tags->size - sizeof(multiboot_tag_module),
+                                                     &duplicate_token))
+            {
+                if (duplicate_token)
+                    report_duplicate_module(md->cmdline, tags->size - sizeof(multiboot_tag_module));
+                return false;
+            }
         }
         next_size = ((tags->size + 7) & ~7);
     }

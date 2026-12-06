@@ -1211,8 +1211,8 @@ fn service_directory_create_view_schema_round_trips_a_single_uri_scope() {
     let decoded =
         service_directory::decode_create_view_response(&response_wire[..written]).unwrap();
     assert_eq!(decoded.view.index(), 0);
-    assert_eq!(service_directory::protocol_descriptor().revision, 1);
-    assert_eq!(service_directory::protocol_descriptor().method_count, 8);
+    assert_eq!(service_directory::protocol_descriptor().revision, 2);
+    assert_eq!(service_directory::protocol_descriptor().method_count, 13);
     assert_ne!(
         service_directory::protocol_descriptor().method_rights[7]
             & naos_sys::SERVICE_DIRECTORY_RIGHT_CREATE_VIEW,

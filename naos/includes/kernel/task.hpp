@@ -3,6 +3,7 @@
 #include "cpu.hpp"
 #include "freelibcxx/allocator.hpp"
 #include "freelibcxx/vector.hpp"
+#include "kernel/boot_dependency.hpp"
 #include "kernel/common.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mutex.hpp"
@@ -70,6 +71,7 @@ enum attributes : flag_t
     job_control_cleanup_done = 8,
     job_control_stopped = 16,
     exiting = 32,
+    exec_in_progress = 64,
 };
 } // namespace process_attributes
 
@@ -154,7 +156,19 @@ struct process_t
     na_handle_t exec_root_directory = NA_HANDLE_INVALID;
     na_handle_t exec_current_directory = NA_HANDLE_INVALID;
     na_handle_t exec_service_directory = NA_HANDLE_INVALID;
+    lock::mutex_t exec_bootstrap_lock;
+    freelibcxx::vector<na_process_fd_entry_t> exec_inherited_fds;
     std::atomic_bool exec_bootstrap_pending{false};
+    std::atomic_bool managed_bootstrap_pending{false};
+    u8 managed_boot_role = 0;
+    bool managed_daemon = false;
+    bool managed_process_spawn = false;
+    handle_t<boot::expected_dependencies> managed_dependencies;
+    void (*managed_slot_release)(void *, u32, process_id, bool started) = nullptr;
+    void *managed_slot_context = nullptr;
+    u32 managed_policy_id = 0;
+    /// Exact sealed main image authorized for a managed loader-first handoff.
+    khandle managed_main_image;
     std::atomic_bool bootstrap_consumed{false};
     /// The nonzero generation authorizes one image_enter by the main thread.
     std::atomic_uint64_t loader_generation{0};
@@ -163,6 +177,7 @@ struct process_t
     void *thread_id_gen;
     wait_queue_t wait_queue;
     wait_queue_t child_wait_queue;
+    kobject completion_readiness{kobject::type_e::unknown};
     std::atomic_int wait_counter;
     std::atomic_bool wait_claimed;
     std::atomic_bool wait_stop_reported{false};
@@ -179,6 +194,7 @@ struct process_t
 
     thread_t *main_thread;
     u64 ret_val;
+    signal_num_t exit_signal = 0;
     statistics_t statistics{};
 
     lock::spinlock_t thread_list_lock;
@@ -199,6 +215,26 @@ struct process_t
     group_id foreground_process_group = 0;
     process_t();
     bool reaped() const { return (attributes.load(std::memory_order_acquire) & process_attributes::destroy) != 0; }
+};
+
+/// Marks the current process as exclusively preparing an in-place exec.
+/// Construct this before reading the exec fd snapshot so sibling threads
+/// cannot close descriptors between validation and the address-space switch.
+class exec_admission_t
+{
+  public:
+    explicit exec_admission_t(process_t *process);
+    ~exec_admission_t();
+
+    exec_admission_t(const exec_admission_t &) = delete;
+    exec_admission_t &operator=(const exec_admission_t &) = delete;
+
+    bool acquired() const { return process_ != nullptr; }
+    bool owns(const process_t *process) const { return process_ == process; }
+    void release();
+
+  private:
+    process_t *process_ = nullptr;
 };
 
 struct job_control_info
@@ -225,6 +261,7 @@ class process_object final : public kobject
     u64 capability_state() const override;
 
   private:
+    const kobject &readiness_source() const noexcept override;
     process_t *process_;
 };
 
@@ -476,6 +513,8 @@ using process_args_ptr = std::unique_ptr<process_args_t, process_args_deleter>;
 
 thread_t *create_thread(process_t *process, thread_start_func start_func, void *userland_entry, void *arg, flag_t flags,
                         void *tcb = nullptr);
+NoReturn void enter_userland(thread_t *thread, u64 stack_offset, void *entry, u64 args, void *tcb = nullptr);
+NoReturn void enter_userland_start(thread_start_info_t *info);
 
 na_status_t capture_process_args(u64 path, u64 argv, u64 envp, process_args_ptr &result);
 process_args_ptr make_boot_process_args(const char *path);
@@ -483,11 +522,11 @@ bool install_boot_loader(byte *image, u64 size);
 na_status_t image_enter(const na_image_enter_frame_t &frame);
 
 process_t *create_process(handle_t<naos::data_plane::memory_object> object, khandle backing,
-                          thread_start_func start_func, process_args_ptr process_args, flag_t flags,
-                          khandle pager = {});
+                          process_args_ptr process_args, flag_t flags, khandle pager = {},
+                          process_t *parent_override = nullptr);
 
 /// Publish a process created with create_process_flags::deferred_start.
-bool start_process(process_t *process);
+bool start_process(process_t *process, i64 *start_error = nullptr);
 
 /// Tear down a process that has a prepared but never scheduled main thread.
 void abort_unstarted_process(process_t *process);
@@ -497,8 +536,10 @@ process_t *create_kernel_process(thread_start_func start_func, void *arg, flag_t
 int fork();
 
 int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na_handle_t executable_handle,
-           thread_start_func start_func, process_args_ptr process_args, khandle pager = {},
-           na_handle_t pager_handle = NA_HANDLE_INVALID);
+           process_args_ptr process_args, exec_admission_t &admission, khandle pager, na_handle_t pager_handle,
+           na_handle_t root_directory, na_handle_t current_directory, na_handle_t service_directory,
+           freelibcxx::vector<na_process_fd_entry_t> &&inherited_fds,
+           freelibcxx::vector<na_handle_t> &&close_on_exec_handles);
 
 NoReturn void do_exit(i64 value);
 
@@ -576,7 +617,7 @@ i64 check_terminal_job_control(process_t *process, dev::tty::terminal_identity *
                                bool tostop = false, bool acquire_io_lease = false);
 dev::tty::terminal_identity *get_controlling_terminal(process_t *process);
 
-void exit_process(process_t *process, i64 ret, flag_t flags);
+void exit_process(process_t *process, i64 ret, flag_t flags, signal_num_t exit_signal = 0);
 
 process_t *get_init_process();
 

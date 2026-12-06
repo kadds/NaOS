@@ -16,6 +16,8 @@ members = [
     "naos/src/usr/rust/rust-acpi-naos",
     "naos/src/usr/rust/pcied",
     "naos/src/usr/rust/servicekit",
+    "naos/src/usr/rust/initd-config",
+    "naos/src/usr/rust/initd",
     "tests/host-smoke",
     "tests/rust-interop-fixture",
 ]

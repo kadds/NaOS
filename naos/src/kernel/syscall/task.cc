@@ -3,6 +3,7 @@
 #include "kernel/errno.hpp"
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/new.hpp"
+#include "kernel/pipe.hpp"
 #include "kernel/syscall.hpp"
 #include "kernel/time.hpp"
 #include "kernel/timer.hpp"
@@ -13,7 +14,9 @@
 #include "naos/generated/system/File.hpp"
 #include "naos/generated/system/Process.hpp"
 #include "naos/generated/system/ServiceDirectory.hpp"
+#include "naos/generated/system/Stream.hpp"
 #include "naos/generated/system_uapi.h"
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <utility>
@@ -76,6 +79,18 @@ bool valid_exec_service_directory(task::resource_table_t &resources, na_handle_t
            entry.meta.revision == naos::system::ServiceDirectory::revision &&
            memcmp(entry.meta.protocol_uuid.bytes, naos::system::ServiceDirectory::protocol_uuid.bytes,
                   sizeof(entry.meta.protocol_uuid.bytes)) == 0;
+}
+
+capability::metadata pipe_stream_metadata()
+{
+    capability::metadata metadata;
+    metadata.binding = NA_BINDING_KERNEL_VIEW;
+    metadata.protocol_uuid = naos::system::Stream::protocol_uuid;
+    metadata.scope = NA_SCOPE_STREAM;
+    metadata.revision = naos::system::Stream::revision;
+    metadata.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+    metadata.protocol_rights = NA_PROTOCOL_RIGHT_INVOKE;
+    return metadata;
 }
 } // namespace
 
@@ -249,19 +264,6 @@ thread_id current_tid() { return task::current()->tid; }
 
 process_id current_pid() { return task::current_process()->pid; }
 
-void before_user_thread(task::thread_start_info_t *info)
-{
-    u64 offset = info->userland_stack_offset;
-    void *entry = info->userland_entry;
-    u64 args = reinterpret_cast<u64>(info->args);
-    void *tcb = info->tcb;
-    memory::Delete(memory::KernelCommonAllocatorV, info);
-
-    if (tcb != nullptr)
-        task::set_tcb(task::current(), tcb);
-    arch::task::enter_userland(task::current(), offset, entry, args, 0);
-}
-
 na_status_t process_handle_open(i64 pid, na_handle_t *output)
 {
     if (output == nullptr || !is_user_space_range(output, sizeof(*output)))
@@ -304,7 +306,7 @@ capability::metadata process_capability_metadata()
     metadata.protocol_rights = static_cast<u64>(NA_PROTOCOL_RIGHT_INVOKE) | static_cast<u64>(NA_PROCESS_RIGHT_WAIT) |
                                static_cast<u64>(NA_PROCESS_RIGHT_INSPECT) |
                                static_cast<u64>(NA_PROCESS_RIGHT_JOB_CONTROL) |
-                               static_cast<u64>(NA_PROCESS_RIGHT_START);
+                               static_cast<u64>(NA_PROCESS_RIGHT_START) | static_cast<u64>(NA_PROCESS_RIGHT_TERMINATE);
     return metadata;
 }
 
@@ -510,7 +512,7 @@ int set_tcb(void *p)
     return 0;
 }
 
-int fork() { return task::fork(); }
+int fork() { return task::current_process()->managed_daemon ? EACCES : task::fork(); }
 
 int clone(void *entry, void *arg, void *tcb)
 {
@@ -522,7 +524,7 @@ int clone(void *entry, void *arg, void *tcb)
     if (tcb_validation != 0)
         return tcb_validation;
 
-    auto t = task::create_thread(task::current_process(), before_user_thread, entry, arg, 0, tcb);
+    auto t = task::create_thread(task::current_process(), task::enter_userland_start, entry, arg, 0, tcb);
     if (t)
     {
         // Native and mlibc join state is maintained in user space with
@@ -544,17 +546,28 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
     const auto copy_status = naos::usercopy::copy_versioned(values, frame);
     if (copy_status != NA_STATUS_OK)
         return copy_status;
-    if (values.flags != 0 || values.reserved0 != 0 || values.reserved1 != 0 || values.executable == NA_HANDLE_INVALID)
+    if (values.flags != 0 || values.reserved0 != 0 || values.reserved1 != 0 || values.reserved2 != 0 ||
+        values.reserved3 != 0 || values.close_on_exec_count > NA_PROCESS_EXEC_MAX_CLOSE_HANDLES ||
+        (values.close_on_exec_count != 0 && values.close_on_exec_handles == 0) ||
+        values.executable == NA_HANDLE_INVALID || values.inherited_fd_count > NA_PROCESS_FD_MAX_INHERITED ||
+        (values.inherited_fd_count != 0 && values.inherited_fds == 0))
         return NA_STATUS_INVALID_ARGUMENT;
 
     auto *process = task::current_process();
     if (process == nullptr)
         return NA_STATUS_INVALID_HANDLE;
+    if (process->managed_daemon)
+        return NA_STATUS_ACCESS_DENIED;
     if (process->loader_generation.load(std::memory_order_acquire) != 0)
         return NA_STATUS_ACCESS_DENIED;
+    task::exec_admission_t admission(process);
+    if (!admission.acquired())
+        return NA_STATUS_WOULD_BLOCK;
     const bool has_exec_namespace = values.root_directory != NA_HANDLE_INVALID ||
                                     values.current_directory != NA_HANDLE_INVALID ||
                                     values.service_directory != NA_HANDLE_INVALID;
+    if (!has_exec_namespace && values.inherited_fd_count != 0)
+        return NA_STATUS_INVALID_ARGUMENT;
     if (has_exec_namespace &&
         (values.root_directory == NA_HANDLE_INVALID || values.current_directory == NA_HANDLE_INVALID ||
          values.service_directory == NA_HANDLE_INVALID ||
@@ -562,26 +575,94 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
          !valid_exec_directory(process->resource, values.current_directory) ||
          !valid_exec_service_directory(process->resource, values.service_directory)))
         return NA_STATUS_INVALID_ARGUMENT;
+    freelibcxx::vector<na_process_fd_entry_t> inherited_fds(memory::KernelCommonAllocatorV);
+    if (values.inherited_fd_count != 0)
+    {
+        if (!is_user_space_range(reinterpret_cast<const void *>(values.inherited_fds),
+                                 static_cast<u64>(values.inherited_fd_count) * sizeof(na_process_fd_entry_t)))
+            return NA_STATUS_FAULT;
+        inherited_fds.ensure(values.inherited_fd_count);
+        if (inherited_fds.capacity() < values.inherited_fd_count)
+            return NA_STATUS_RESOURCE_EXHAUSTED;
+        bool seen_fds[NA_PROCESS_FD_MAX]{};
+        constexpr u32 valid_attributes = NA_PROCESS_FD_FLAG_TERMINAL | NA_PROCESS_FD_FLAG_MASTER |
+                                         NA_PROCESS_FD_FLAG_TOSTOP | NA_PROCESS_FD_FLAG_HAS_PTY_LOCATOR;
+        for (u32 i = 0; i < values.inherited_fd_count; ++i)
+        {
+            na_process_fd_entry_t descriptor{};
+            const auto descriptor_status = naos::usercopy::copy_from(
+                &descriptor, values.inherited_fds + static_cast<u64>(i) * sizeof(descriptor), sizeof(descriptor));
+            if (descriptor_status != NA_STATUS_OK)
+                return descriptor_status;
+            if (descriptor.fd >= NA_PROCESS_FD_MAX || seen_fds[descriptor.fd] ||
+                descriptor.handle == NA_HANDLE_INVALID || descriptor.reserved0 != 0 ||
+                (descriptor.attributes & ~valid_attributes) != 0 ||
+                ((descriptor.attributes & NA_PROCESS_FD_FLAG_MASTER) != 0 &&
+                 (descriptor.attributes & NA_PROCESS_FD_FLAG_TERMINAL) == 0) ||
+                ((descriptor.attributes & NA_PROCESS_FD_FLAG_HAS_PTY_LOCATOR) != 0 &&
+                 (descriptor.attributes & NA_PROCESS_FD_FLAG_TERMINAL) == 0))
+                return NA_STATUS_INVALID_ARGUMENT;
 
-    // An in-place exec has no bootstrap channel left to consume. Preserve the
-    // caller's namespace handles in the kernel until the new image's startup
-    // code asks for bootstrap again.
-    auto arm_exec_bootstrap = [&] {
-        if (!has_exec_namespace)
-            return;
-        process->exec_root_directory = values.root_directory;
-        process->exec_current_directory = values.current_directory;
-        process->exec_service_directory = values.service_directory;
-        process->exec_bootstrap_pending.store(true, std::memory_order_release);
-    };
-    auto clear_exec_bootstrap_on_failure = [&] {
-        if (!has_exec_namespace)
-            return;
-        process->exec_bootstrap_pending.store(false, std::memory_order_release);
-        process->exec_root_directory = NA_HANDLE_INVALID;
-        process->exec_current_directory = NA_HANDLE_INVALID;
-        process->exec_service_directory = NA_HANDLE_INVALID;
-    };
+            capability::entry descriptor_entry;
+            if (!process->resource.lookup_native(descriptor.handle, descriptor_entry) || !descriptor_entry.object)
+                return NA_STATUS_INVALID_HANDLE;
+            const bool terminal_scope = descriptor_entry.meta.scope == NA_SCOPE_TERMINAL_MASTER ||
+                                        descriptor_entry.meta.scope == NA_SCOPE_TERMINAL_SLAVE;
+            if (terminal_scope != ((descriptor.attributes & NA_PROCESS_FD_FLAG_TERMINAL) != 0))
+                return NA_STATUS_WRONG_SCOPE;
+            if (descriptor.job_control != NA_HANDLE_INVALID)
+            {
+                capability::entry job_control_entry;
+                if (!process->resource.lookup_native(descriptor.job_control, job_control_entry) ||
+                    !job_control_entry.object)
+                    return NA_STATUS_INVALID_HANDLE;
+            }
+            seen_fds[descriptor.fd] = true;
+            inherited_fds.push_back(descriptor);
+        }
+    }
+
+    freelibcxx::vector<na_handle_t> close_on_exec_handles(memory::KernelCommonAllocatorV);
+    if (values.close_on_exec_count != 0)
+    {
+        const auto byte_count = static_cast<u64>(values.close_on_exec_count) * sizeof(na_handle_t);
+        if (!is_user_space_range(reinterpret_cast<const void *>(values.close_on_exec_handles), byte_count))
+            return NA_STATUS_FAULT;
+        close_on_exec_handles.ensure(values.close_on_exec_count);
+        if (close_on_exec_handles.capacity() < values.close_on_exec_count)
+            return NA_STATUS_RESOURCE_EXHAUSTED;
+        for (u32 i = 0; i < values.close_on_exec_count; ++i)
+        {
+            na_handle_t handle = NA_HANDLE_INVALID;
+            const auto handle_status = naos::usercopy::copy_from(
+                &handle, values.close_on_exec_handles + static_cast<u64>(i) * sizeof(handle), sizeof(handle));
+            if (handle_status != NA_STATUS_OK)
+                return handle_status;
+            if (handle == NA_HANDLE_INVALID)
+                return NA_STATUS_INVALID_ARGUMENT;
+            for (const auto previous : close_on_exec_handles)
+                if (previous == handle)
+                    return NA_STATUS_INVALID_ARGUMENT;
+
+            capability::entry close_entry;
+            if (!process->resource.lookup_native(handle, close_entry) || !close_entry.object)
+                return NA_STATUS_INVALID_HANDLE;
+            const bool preserved =
+                handle == values.executable || handle == values.pager || handle == values.root_directory ||
+                handle == values.current_directory || handle == values.service_directory ||
+                // The process keeps these handles as its bootstrap console
+                // independently of the new image's fd table. A CLOEXEC fd
+                // may alias one of them, but must not close the process-level
+                // console capability before the new image bootstraps.
+                handle == process->console_in_handle || handle == process->console_out_handle ||
+                handle == process->console_err_handle ||
+                std::any_of(inherited_fds.begin(), inherited_fds.end(),
+                            [&](const auto &entry) { return entry.handle == handle || entry.job_control == handle; });
+            if (!preserved)
+                close_on_exec_handles.push_back(handle);
+        }
+    }
+
     capability::entry entry;
     if (process == nullptr || !process->resource.lookup_native(values.executable, entry) || !entry.object)
         return NA_STATUS_INVALID_HANDLE;
@@ -624,10 +705,10 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
         // forever. The two explicit handles above now own the references
         // needed by ELF loading and the VMA mappings.
         entry.object.reset();
-        arm_exec_bootstrap();
-        const auto result = task::execve(std::move(object), std::move(backing), values.executable, before_user_thread,
-                                         std::move(arguments), std::move(pager), values.pager);
-        clear_exec_bootstrap_on_failure();
+        const auto result =
+            task::execve(std::move(object), std::move(backing), values.executable, std::move(arguments), admission,
+                         std::move(pager), values.pager, values.root_directory, values.current_directory,
+                         values.service_directory, std::move(inherited_fds), std::move(close_on_exec_handles));
         return native_status_from_errno(result);
     }
     return NA_STATUS_WRONG_BINDING;
@@ -658,6 +739,12 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
 
     const bool loader_first = (values.flags & NA_PROCESS_SPAWN_LOADER_FIRST) != 0;
     auto *parent = task::current_process();
+    // Managed services can spawn only when their admitted boot policy
+    // explicitly enables it. Spawned children remain managed daemons and
+    // cannot pass the privilege on through fork or exec.
+    const bool managed_child_spawn = parent != nullptr && parent->managed_daemon && parent->managed_process_spawn;
+    if (parent != nullptr && parent->managed_daemon && !managed_child_spawn)
+        return NA_STATUS_ACCESS_DENIED;
     capability::entry executable_entry;
     capability::entry endpoint_entry;
     if (parent == nullptr || !parent->resource.lookup_native(values.executable, executable_entry) ||
@@ -742,8 +829,8 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     {
         handle_t<naos::data_plane::memory_object> object(records[0].resource.object().get_control());
         khandle backing = records[0].resource.object();
-        child = task::create_process(std::move(object), std::move(backing), before_user_thread, std::move(arguments),
-                                     child_flags, std::move(pager));
+        child = task::create_process(std::move(object), std::move(backing), std::move(arguments), child_flags,
+                                     std::move(pager));
     }
 
     if (child == nullptr)
@@ -752,6 +839,7 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     child->console_out_handle = NA_HANDLE_INVALID;
     child->console_err_handle = NA_HANDLE_INVALID;
     child->klog_stdio = (values.flags & NA_PROCESS_SPAWN_KLOG_STDIO) != 0;
+    child->managed_daemon = managed_child_spawn;
 
     if (loader_first)
     {
@@ -826,7 +914,35 @@ na_status_t pipe_create(na_pipe_create_frame_t *frame)
 {
     if (frame == nullptr || !is_user_space_range(frame, sizeof(*frame)))
         return NA_STATUS_FAULT;
-    return NA_STATUS_NOT_SUPPORTED;
+
+    auto shared = handle_t<dev::pipe::state>::make();
+    if (!shared)
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    auto read_endpoint = handle_t<dev::pipe::stream_endpoint>::make(shared, true);
+    auto write_endpoint = handle_t<dev::pipe::stream_endpoint>::make(std::move(shared), false);
+    if (!read_endpoint || !write_endpoint)
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+
+    const auto metadata = pipe_stream_metadata();
+    auto &resources = task::current_process()->resource;
+    na_pipe_create_frame_t result{};
+    result.read_end = resources.install_native(khandle(read_endpoint.get_control()), metadata);
+    if (result.read_end == NA_HANDLE_INVALID)
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    result.write_end = resources.install_native(khandle(write_endpoint.get_control()), metadata);
+    if (result.write_end == NA_HANDLE_INVALID)
+    {
+        resources.close_native(result.read_end);
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    }
+
+    const auto status = naos::usercopy::copy_to(reinterpret_cast<u64>(frame), &result, sizeof(result));
+    if (status != NA_STATUS_OK)
+    {
+        resources.close_native(result.read_end);
+        resources.close_native(result.write_end);
+    }
+    return status;
 }
 
 BEGIN_SYSCALL

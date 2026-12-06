@@ -5,10 +5,33 @@ fn main() -> std::process::ExitCode {
     if !native_smoke::initialize_stdout() {
         return std::process::ExitCode::from(1);
     }
-    if native_smoke::run_allocator_quota_smoke() != 0 {
+    let arguments: Vec<_> = std::env::args_os().collect();
+    let argv0 = arguments
+        .first()
+        .is_some_and(|argument| argument == std::ffi::OsStr::new("/bin/sys/initd"));
+    let vfsd_argv0 = arguments
+        .first()
+        .is_some_and(|argument| argument == std::ffi::OsStr::new("/bin/sys/vfsd"));
+    let initd_prototype = arguments
+        .iter()
+        .any(|argument| argument == std::ffi::OsStr::new("--initd-prototype"));
+    let initd_directory = arguments
+        .iter()
+        .any(|argument| argument == std::ffi::OsStr::new("--initd-directory"));
+    let initd_watch_provider = arguments
+        .iter()
+        .any(|argument| argument == std::ffi::OsStr::new("--initd-watch-provider"));
+    if !argv0
+        && !vfsd_argv0
+        && !initd_watch_provider
+        && !initd_prototype
+        && !initd_directory
+        && native_smoke::run_allocator_quota_smoke() != 0
+    {
         return std::process::ExitCode::from(1);
     }
-    if std::env::args_os()
+    if arguments
+        .iter()
         .any(|argument| argument == std::ffi::OsStr::new("--allocator-quota-only"))
     {
         native_smoke::log(b"rust-smoke-suite: allocator quota smoke complete\0");
@@ -27,6 +50,31 @@ fn main() -> std::process::ExitCode {
         }
     };
     native_smoke::log(b"rust-smoke-suite: tokio runtime ready\0");
+    if initd_prototype {
+        return std::process::ExitCode::from(
+            runtime.block_on(servicekit::run("rust-smoke-suite", initd_prototype::run)) as u8,
+        );
+    }
+    if initd_directory {
+        return std::process::ExitCode::from(
+            runtime.block_on(servicekit::run("rust-smoke-suite", initd_directory::run)) as u8,
+        );
+    }
+    if vfsd_argv0 {
+        return std::process::ExitCode::from(
+            runtime.block_on(servicekit::run("vfsd", initd_boot_authority::run)) as u8,
+        );
+    }
+    if argv0 {
+        return std::process::ExitCode::from(
+            runtime.block_on(servicekit::run("init", initd_watch::supervise)) as u8,
+        );
+    }
+    if initd_watch_provider {
+        return std::process::ExitCode::from(
+            runtime.block_on(servicekit::run("watch-probe", initd_watch::provider)) as u8,
+        );
+    }
     std::process::ExitCode::from(
         runtime.block_on(servicekit::run("rust-smoke-suite", naos_entry::entry)) as u8,
     )
@@ -40,6 +88,18 @@ extern crate alloc;
 #[cfg(target_os = "naos")]
 #[path = "native_smoke.rs"]
 mod native_smoke;
+
+#[cfg(target_os = "naos")]
+mod initd_prototype;
+
+#[cfg(target_os = "naos")]
+mod initd_directory;
+
+#[cfg(target_os = "naos")]
+mod initd_watch;
+
+#[cfg(target_os = "naos")]
+mod initd_boot_authority;
 
 #[cfg(target_os = "naos")]
 mod naos_entry {

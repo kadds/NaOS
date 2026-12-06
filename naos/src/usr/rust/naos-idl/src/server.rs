@@ -293,6 +293,7 @@ impl<'a, R> MethodReply<'a, R> {
 pub struct IncomingRequest<'w> {
     pub method_id: u64,
     pub caller_pid: u64,
+    pub caller_instance: u64,
     /// `None` for oneway invocations.
     pub responder: Option<ResponderHandle>,
     /// Handles the kernel installed for this request; unclaimed handles close
@@ -360,6 +361,8 @@ pub fn receive_request<'w>(
     Ok(IncomingRequest {
         method_id: frame.method_id,
         caller_pid: frame.caller_pid,
+        // NaOS never reuses a PID within a boot. This PID came from the kernel.
+        caller_instance: frame.caller_pid,
         responder,
         resources,
         wire: &wire[..frame.actual_bytes as usize],

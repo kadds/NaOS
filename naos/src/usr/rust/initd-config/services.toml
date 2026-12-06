@@ -1,0 +1,186 @@
+version = 1
+
+externals = [
+  { uri = "naos://kernel/firmware/root", protocol = "FirmwareRoot", kind = "resource", phase = "early" },
+  { uri = "naos://kernel/hw/acpi-fixed", protocol = "AcpiFixedHardware", kind = "resource", phase = "early" },
+  { uri = "naos://kernel/hw/acpi-resource-authority", protocol = "AcpiResourceAuthority", kind = "resource", phase = "early" },
+  { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric", kind = "resource", phase = "early" },
+  { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", kind = "listener", phase = "early" },
+  { uri = "naos://service/fs/vfs", protocol = "Directory", kind = "listener", phase = "system" },
+  { uri = "naos://service/system/status", protocol = "SystemStatus", kind = "resource", phase = "early" },
+  { uri = "naos://service/terminal/driver", protocol = "TerminalDriverFactory", kind = "resource", phase = "early" },
+  { uri = "naos://service/input", protocol = "InputEventSource", kind = "resource", phase = "early" },
+  { uri = "naos://service/framebuffer", protocol = "Framebuffer", kind = "resource", phase = "early" },
+  { uri = "naos://service/boot/module/configset", protocol = "MemoryObject", kind = "resource", phase = "early" },
+  { uri = "naos://service/boot/launch-control", protocol = "BootLaunchControl", kind = "resource", phase = "early" },
+  { uri = "naos://service/boot/module/pdrv-vblk", protocol = "MemoryObject", kind = "resource", phase = "early" },
+  { uri = "naos://service/fs/vfs/managed-launch", protocol = "ManagedServiceLauncher", kind = "listener", phase = "system" },
+]
+
+[boot]
+root_timeout_ms = 30000
+required_modules = ["pdrv-vblk"]
+
+[boot.namespace]
+derive_views = true
+resolve = [
+  { uri = "naos://service/boot/module/configset", protocol = "MemoryObject", rights = ["memory_object_read", "memory_object_map", "memory_object_info"] },
+  { uri = "naos://service/boot/launch-control", protocol = "BootLaunchControl", rights = ["invoke"] },
+]
+connect = [
+  { uri = "naos://service/fs/vfs/managed-launch", protocol = "ManagedServiceLauncher", rights = ["invoke"] },
+]
+observe = [
+  { uri = "naos://service/boot/module/pdrv-vblk", protocol = "MemoryObject" },
+  { uri = "naos://kernel/firmware/root", protocol = "FirmwareRoot" },
+  { uri = "naos://kernel/hw/acpi-fixed", protocol = "AcpiFixedHardware" },
+  { uri = "naos://kernel/hw/acpi-resource-authority", protocol = "AcpiResourceAuthority" },
+  { uri = "naos://system/platform/pci-topology", protocol = "PlatformPciTopology" },
+  { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric" },
+  { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog" },
+  { uri = "naos://service/fs/vfs/admin", protocol = "Vfs" },
+  { uri = "naos://service/fs/exfat", protocol = "Directory" },
+  { uri = "naos://service/terminal/driver", protocol = "TerminalDriverFactory" },
+  { uri = "naos://system/terminal", protocol = "TerminalManager" },
+  { uri = "naos://service/input", protocol = "InputEventSource" },
+  { uri = "naos://service/framebuffer", protocol = "Framebuffer" },
+  { uri = "naos://system/console", protocol = "ConsoleFrontend" },
+  { uri = "naos://service/fs/vfs", protocol = "Directory" },
+  { uri = "naos://service/system/status", protocol = "SystemStatus" },
+  { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl" },
+]
+listen = [
+  { uri = "naos://service/fs/vfs/admin", protocol = "Vfs" },
+  { uri = "naos://service/fs/vfs", protocol = "Directory" },
+  { uri = "naos://service/fs/vfs/managed-launch", protocol = "ManagedServiceLauncher" },
+]
+
+[session]
+terminal_uri = "naos://system/terminal"
+frontend_uri = "naos://system/console"
+frontend_wait_ms = 30000
+
+[session.shell]
+path = "/bin/busybox"
+argv = ["sh", "-i"]
+env = { PATH = "/bin:/bin/sys" }
+restart = { policy = "always" }
+stop_grace_ms = 2000
+
+[session.hook]
+timeout_ms = 300000
+stop_grace_ms = 2000
+
+[session.namespace]
+connect = [
+  { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke"] },
+  { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
+  { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl", rights = ["invoke"] },
+]
+resolve = [
+  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect"] },
+]
+
+[session.hook_namespace]
+connect = [
+  { uri = "naos://system/console", protocol = "ConsoleFrontend", rights = ["invoke"] },
+]
+
+[[services]]
+name = "platformd"
+phase = "early"
+image = { module = "platformd" }
+requires = [
+  "naos://kernel/firmware/root",
+  "naos://kernel/hw/acpi-fixed",
+  "naos://kernel/hw/acpi-resource-authority",
+]
+provides = [
+  { uri = "naos://system/platform/pci-topology", protocol = "PlatformPciTopology" },
+  { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl" },
+]
+ready = { uris = ["naos://system/platform/pci-topology"] }
+
+[services.namespace]
+resolve = [
+  { uri = "naos://kernel/firmware/root", protocol = "FirmwareRoot", rights = ["invoke"] },
+  { uri = "naos://kernel/hw/acpi-fixed", protocol = "AcpiFixedHardware", rights = ["invoke"] },
+  { uri = "naos://kernel/hw/acpi-resource-authority", protocol = "AcpiResourceAuthority", rights = ["invoke"] },
+]
+
+[[services]]
+name = "pcied"
+phase = "early"
+image = { module = "pcied" }
+allow_process_spawn = true
+requires = ["naos://system/platform/pci-topology", "naos://kernel/hw/pci-discovery"]
+provides = [
+  { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog" },
+]
+ready = { uris = ["naos://system/pci/block-device-catalog"] }
+
+[services.namespace]
+derive_views = true
+resolve = [
+  { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric", rights = ["invoke"] },
+  { uri = "naos://service/boot/module/pdrv-vblk", protocol = "MemoryObject", rights = ["memory_object_read", "memory_object_map", "memory_object_info"] },
+]
+connect = [
+  { uri = "naos://system/platform/pci-topology", protocol = "PlatformPciTopology", rights = ["invoke"] },
+]
+
+[[services]]
+name = "rootfsd"
+phase = "early"
+image = { module = "rootfsd" }
+requires = ["naos://system/pci/block-device-catalog", "naos://service/fs/vfs/admin"]
+provides = [
+  { uri = "naos://service/fs/exfat", protocol = "Directory" },
+]
+ready = { uris = ["naos://service/fs/exfat"] }
+
+[services.namespace]
+connect = [
+  { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog", rights = ["invoke", "pci_block_catalog_list", "pci_block_catalog_open"] },
+  { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_mount"] },
+]
+
+[[services]]
+name = "ttyd"
+phase = "system"
+image = { path = "/bin/sys/ttyd" }
+requires = ["naos://service/terminal/driver"]
+provides = [
+  { uri = "naos://system/terminal", protocol = "TerminalManager" },
+]
+ready = { uris = ["naos://system/terminal"], timeout_ms = 30000 }
+restart = { policy = "always", initial_ms = 250, max_ms = 5000, stable_ms = 30000 }
+stop_grace_ms = 2000
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "none"
+
+[services.namespace]
+resolve = [
+  { uri = "naos://service/terminal/driver", protocol = "TerminalDriverFactory", rights = ["invoke"] },
+]
+
+[[services]]
+name = "consoled"
+phase = "system"
+image = { path = "/bin/sys/consoled" }
+requires = ["naos://system/terminal", "naos://service/input"]
+when_present = ["naos://service/framebuffer"]
+provides = [
+  { uri = "naos://system/console", protocol = "ConsoleFrontend" },
+]
+ready = { uris = ["naos://system/console"] }
+restart = { policy = "always" }
+
+[services.namespace]
+resolve = [
+  { uri = "naos://service/framebuffer", protocol = "Framebuffer", rights = ["invoke", "display_writer"] },
+  { uri = "naos://service/input", protocol = "InputEventSource", rights = ["invoke"] },
+]
+connect = [
+  { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke", "terminal_console_master"] },
+]

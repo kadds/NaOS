@@ -15,13 +15,13 @@ RUNNER = REPOSITORY_ROOT / "util" / "run.py"
 
 BOOT_MARKERS = (
     "vfsd: INFO: mount authority ready service=",
-    "vfsd: INFO: rootfsd worker bootstrap requested pid=",
+    "vfsd: INFO: boot role started role=rootfsd",
     "exfatd: INFO: mount committed mount=",
     "vfsd: INFO: root route ready service=",
     "vfsd: INFO: ready service=",
-    "vfsd: INFO: init spawned pid=",
-    "init: committed root route ready",
-    "init: user shell started",
+    "vfsd: INFO: initd started pid=",
+    "initd: INFO: configset bytes=",
+    "initd: INFO: shell started",
 )
 
 
@@ -39,7 +39,7 @@ def boot_succeeded(serial: str) -> bool:
         (BOOT_MARKERS[1], BOOT_MARKERS[3]),
         (BOOT_MARKERS[3], BOOT_MARKERS[4]),
         (BOOT_MARKERS[4], BOOT_MARKERS[5]),
-        (BOOT_MARKERS[5], BOOT_MARKERS[6]),
+        (BOOT_MARKERS[4], BOOT_MARKERS[6]),
         (BOOT_MARKERS[6], BOOT_MARKERS[7]),
     )
     if any(positions[before] >= positions[after] for before, after in ordered_pairs):

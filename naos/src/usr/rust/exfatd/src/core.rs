@@ -267,7 +267,12 @@ pub fn stat_value(stat: NodeStat, device: u64) -> directory::Stat {
         links: 1,
         mode: match stat.kind {
             NodeKind::Dir => 0o040000 | 0o755,
-            NodeKind::File => 0o100000 | 0o644,
+            // FAT has no Unix execute bit. The system volume stores userland
+            // programs without Unix permission metadata, so expose regular
+            // files as executable on this single-user filesystem. Otherwise
+            // shells reject every program installed on the volume before
+            // execve can hand it to the kernel.
+            NodeKind::File => 0o100000 | 0o755,
         },
         uid: 0,
         gid: 0,
@@ -311,5 +316,25 @@ pub fn file_stat(stat: NodeStat, device: u64) -> file::Stat {
         unused0: value.unused0,
         unused1: value.unused1,
         unused2: value.unused2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeKind, NodeStat, stat_value};
+
+    #[test]
+    fn regular_fat_files_are_executable() {
+        let value = stat_value(
+            NodeStat {
+                ino: 1,
+                size: 1,
+                kind: NodeKind::File,
+            },
+            1,
+        );
+
+        assert_eq!(value.mode & 0o170000, 0o100000);
+        assert_eq!(value.mode & 0o111, 0o111);
     }
 }

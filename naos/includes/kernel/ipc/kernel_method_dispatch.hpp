@@ -41,6 +41,7 @@ enum class method_result_kind : u8
     protocol_error,
     execution_failure,
     interrupted,
+    deferred,
 };
 
 using completion_callback = void (*)(void *context, bool committed);
@@ -60,6 +61,13 @@ struct method_result
     {
         method_result result{};
         result.kind = method_result_kind::interrupted;
+        return result;
+    }
+
+    static method_result deferred_reply()
+    {
+        method_result result{};
+        result.kind = method_result_kind::deferred;
         return result;
     }
 
@@ -194,6 +202,8 @@ na_status_t complete_method(invocation_state &state, const method_result &result
                        : NA_STATUS_PEER_CLOSED;
         case method_result_kind::interrupted:
             return NA_STATUS_PEER_CLOSED;
+        case method_result_kind::deferred:
+            return NA_STATUS_OK;
         case method_result_kind::reply:
             break;
     }

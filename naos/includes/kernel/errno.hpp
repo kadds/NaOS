@@ -22,6 +22,11 @@
 #endif
 #define ENOENT -2
 
+#ifdef E2BIG
+#undef E2BIG
+#endif
+#define E2BIG -7
+
 #ifdef ECHILD
 #undef ECHILD
 #endif
@@ -57,6 +62,11 @@
 #endif
 #define EAGAIN -11
 
+#ifdef EPIPE
+#undef EPIPE
+#endif
+#define EPIPE -32
+
 #ifdef EACCES
 #undef EACCES
 #endif
@@ -86,6 +96,11 @@
 #undef EALREADY
 #endif
 #define EALREADY -114
+
+#ifdef ECANCELED
+#undef ECANCELED
+#endif
+#define ECANCELED -125
 
 #ifdef EEXIST
 #undef EEXIST

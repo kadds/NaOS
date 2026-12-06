@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-NaOS is a freestanding C++20 operating system targeting x86-64. Kernel sources are in `naos/src/kernel`, with public kernel headers in `naos/includes/kernel`; assembly and architecture-specific code live alongside their related kernel modules. Userland programs are under `naos/src/usr` (`init` and `nanobox`). `naos/freelibcxx`, `naos/libc/mlibc`, and `naos/src/acpica` are submodules. Emulator configuration and fake root files are in `run/`, Python build/run helpers are in `util/`, and documentation assets are in `doc/`. Treat each `build-*` directory and its generated contents as disposable; `run/` is source configuration only.
+NaOS is a freestanding C++20 operating system targeting x86-64. Kernel sources are in `naos/src/kernel`, with public kernel headers in `naos/includes/kernel`; assembly and architecture-specific code live alongside their related kernel modules. Userland programs are under `naos/src/usr`, with native C++ programs, Rust services, and `nanobox`. `naos/freelibcxx`, `naos/libc/mlibc`, and `naos/src/acpica` are submodules. Emulator configuration and fake root files are in `run/`, Python build/run helpers are in `util/`, and documentation assets are in `doc/`. Treat each `build-*` directory and its generated contents as disposable; `run/` is source configuration only.
 
 See [`doc/ARCHITECTURE.md`](doc/ARCHITECTURE.md) for the kernel/userland boundaries and the build-to-boot image flow.
 

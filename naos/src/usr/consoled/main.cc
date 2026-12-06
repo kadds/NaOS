@@ -16,6 +16,8 @@
 #include <utility>
 
 #include <naos/abi.h>
+#include <naos/generated/system/ConsoleFrontend.hpp>
+#include <naos/generated/system/ConsoleFrontend_server.hpp>
 #include <naos/generated/system/Framebuffer.hpp>
 #include <naos/generated/system/Framebuffer_client.hpp>
 #include <naos/generated/system/InputEventSource.hpp>
@@ -65,13 +67,135 @@ void log_startup_duration(const char *phase, std::uint64_t started)
     log_to_stdout(message);
 }
 
-bool notify_init_ready()
+na_handle_t input_event_source = NA_HANDLE_INVALID;
+
+constexpr std::uint64_t max_frontend_clients = 16;
+constexpr std::uint64_t max_wait_handles = 21;
+constexpr const char *console_frontend_uri = "naos://system/console";
+na_handle_t frontend_listener = NA_HANDLE_INVALID;
+na_handle_t frontend_clients[max_frontend_clients]{};
+std::uint64_t frontend_client_count = 0;
+
+bool valid_frontend_server(na_handle_t endpoint)
 {
-    constexpr char readiness = 'R';
-    return write(STDIN_FILENO, &readiness, sizeof(readiness)) == sizeof(readiness);
+    na_handle_info_t info{};
+    info.struct_size = sizeof(info);
+    return _na_handle_get_info(endpoint, &info) == NA_STATUS_OK && info.binding == NA_BINDING_SERVER_END &&
+           info.scope == naos::system::ConsoleFrontend::protocol_scope &&
+           info.revision == naos::system::ConsoleFrontend::revision &&
+           info.features == naos::system::ConsoleFrontend::features &&
+           std::memcmp(info.protocol_uuid.bytes, naos::system::ConsoleFrontend::protocol_uuid.bytes,
+                       sizeof(info.protocol_uuid.bytes)) == 0 &&
+           (info.meta_rights & (NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT)) ==
+               (NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT) &&
+           (info.protocol_rights & NA_PROTOCOL_RIGHT_INVOKE) != 0;
 }
 
-na_handle_t input_event_source = NA_HANDLE_INVALID;
+int publish_frontend_listener()
+{
+    na_handle_t provider = NA_HANDLE_INVALID;
+    na_handle_t peer = NA_HANDLE_INVALID;
+    na_handle_t descriptor = NA_HANDLE_INVALID;
+    auto status = _na_channel_create(nullptr, &provider, &peer);
+    if (status != NA_STATUS_OK)
+        return static_cast<int>(status);
+    status = _na_protocol_descriptor_create(&naos::system::ConsoleFrontend::descriptor, &descriptor);
+    if (status != NA_STATUS_OK)
+    {
+        (void)naos_handle_close(provider);
+        (void)naos_handle_close(peer);
+        return static_cast<int>(status);
+    }
+    const int error = naos_service_listen(console_frontend_uri, peer, descriptor, max_frontend_clients);
+    if (error != 0)
+    {
+        (void)naos_handle_close(provider);
+        (void)naos_handle_close(peer);
+        (void)naos_handle_close(descriptor);
+        return error;
+    }
+    frontend_listener = provider;
+    return 0;
+}
+
+class console_frontend_handler
+{
+  public:
+    console_frontend_handler(std::uint32_t rows, std::uint32_t columns, bool display_online, bool input_online)
+        : rows_(rows)
+        , columns_(columns)
+        , display_online_(display_online)
+        , input_online_(input_online)
+    {
+    }
+
+    void set_dispatch_context(na_handle_t, na_resource_disposition_t *, std::uint64_t, const na_handle_t *,
+                              std::uint64_t, std::uint64_t)
+    {
+    }
+
+    naoidl::dispatch_outcome dispatch_outcome() const { return naoidl::dispatch_outcome::failed; }
+    na_outcome_reason_t dispatch_failure_reason() const { return NA_OUTCOME_REASON_PROTOCOL_VIOLATION; }
+    std::int64_t dispatch_failure_error() const { return 0; }
+    void rollback_dispatch() {}
+    void commit_dispatch() {}
+
+    bool get_status(const naos::system::ConsoleFrontend::get_status_request &,
+                    naos::system::ConsoleFrontend::get_status_response &response)
+    {
+        response.rows = rows_;
+        response.columns = columns_;
+        response.display_online = display_online_ ? 1 : 0;
+        response.input_online = input_online_ ? 1 : 0;
+        return true;
+    }
+
+  private:
+    std::uint32_t rows_;
+    std::uint32_t columns_;
+    bool display_online_;
+    bool input_online_;
+};
+
+void reject_frontend_request(na_handle_t endpoint, na_handle_t responder)
+{
+    if (responder != NA_HANDLE_INVALID)
+    {
+        na_fail_frame_t failure{};
+        failure.struct_size = sizeof(failure);
+        failure.execution_outcome = NA_EXECUTION_NOT_DELIVERED;
+        failure.outcome_reason = NA_OUTCOME_REASON_PROTOCOL_VIOLATION;
+        (void)_na_responder_fail(responder, &failure);
+    }
+    (void)naos_handle_close(endpoint);
+}
+
+int dispatch_frontend_request(na_handle_t endpoint, na_channel_receive_frame_t &frame, const std::uint8_t *request,
+                              std::uint8_t *response, std::uint32_t rows, std::uint32_t columns, bool display_online,
+                              bool input_online)
+{
+    if (!valid_frontend_server(endpoint))
+    {
+        reject_frontend_request(endpoint, frame.responder);
+        return static_cast<int>(NA_STATUS_WRONG_BINDING);
+    }
+    naoidl::native_transport_api api{};
+    api.handle_close = [](void *, na_handle_t handle) { return static_cast<na_status_t>(_na_handle_close(handle)); };
+    api.handle_get_info = [](void *, na_handle_t handle, na_handle_info_t *info) {
+        return static_cast<na_status_t>(_na_handle_get_info(handle, info));
+    };
+    api.responder_reply = [](void *, na_handle_t responder, const na_reply_frame_t *reply) {
+        return static_cast<na_status_t>(_na_responder_reply(responder, reply));
+    };
+    api.responder_fail = [](void *, na_handle_t responder, const na_fail_frame_t *failure) {
+        return static_cast<na_status_t>(_na_responder_fail(responder, failure));
+    };
+    naoidl::native_transport transport(api);
+    console_frontend_handler handler(rows, columns, display_online, input_online);
+    return naos::system::ConsoleFrontend::server::dispatch(
+        handler, transport.responder(), endpoint, frame.responder, frame.method_id, request, frame.actual_bytes,
+        nullptr, 0, response, NA_CHANNEL_MAX_MESSAGE_BYTES, nullptr, 0, frame.caller_pid);
+}
 
 struct framebuffer_state
 {
@@ -201,7 +325,8 @@ int connect_master(na_handle_t &master)
 {
     na_handle_t manager = NA_HANDLE_INVALID;
     int error = naos_service_connect_versioned("naos://system/terminal", &naos::system::TerminalManager::protocol_uuid,
-                                               NA_PROTOCOL_RIGHT_INVOKE, naos::system::TerminalManager::revision,
+                                               NA_PROTOCOL_RIGHT_INVOKE | NA_TERMINAL_RIGHT_CONSOLE_MASTER,
+                                               naos::system::TerminalManager::revision,
                                                naos::system::TerminalManager::features, &manager);
     if (error != 0)
         return error;
@@ -986,8 +1111,7 @@ int main(int argc, char **argv)
     log_to_stdout("consoled: starting\n");
     nao::event_loop loop;
     int master_fd = -1;
-    const bool readiness_channel = argc > 1 && std::strcmp(argv[1], "--ready-stdin") == 0;
-    if (argc > 1 && !readiness_channel)
+    if (argc > 1)
         master_fd = atoi(argv[1]);
     framebuffer_state framebuffer;
     auto phase_started = monotonic_micros();
@@ -1084,11 +1208,6 @@ int main(int argc, char **argv)
     else
         (void)master_set_winsize(master, rows, cols, info.width, info.height);
 
-    if (readiness_channel && notify_init_ready())
-        log_to_stdout("consoled: readiness sent to init\n");
-    else if (readiness_channel)
-        log_to_stdout("consoled: readiness write to init failed\n");
-
     phase_started = monotonic_micros();
     na_handle_t input_receiver = NA_HANDLE_INVALID;
     std::uint64_t input_retry_after = 0;
@@ -1101,6 +1220,7 @@ int main(int argc, char **argv)
         char message[96]{};
         snprintf(message, sizeof(message), "consoled: input subscribe failed (%d)\n", input_error);
         log_to_stdout(message);
+        return 1;
     }
     else
     {
@@ -1108,6 +1228,18 @@ int main(int argc, char **argv)
     }
     log_startup_duration("input_subscription", phase_started);
     log_startup_duration("entry_to_input_subscription", startup_started);
+
+    const int frontend_error = publish_frontend_listener();
+    if (frontend_error != 0)
+    {
+        char message[112]{};
+        snprintf(message, sizeof(message), "consoled: ConsoleFrontend registration failed (%d)\n", frontend_error);
+        log_to_stdout(message);
+        if (input_receiver != NA_HANDLE_INVALID)
+            (void)naos_handle_close(input_receiver);
+        return 1;
+    }
+    log_to_stdout("consoled: ready service=naos://system/console\n");
 
     master_async_request master_read_request{};
     master_async_request master_write_request{};
@@ -1237,9 +1369,12 @@ int main(int argc, char **argv)
         }
 
         constexpr std::uint64_t invalid_wait_index = static_cast<std::uint64_t>(-1);
-        na_handle_t wait_handles[4]{};
-        na_epoll_event_t wait_registrations[4]{};
-        na_epoll_event_t returned_events[4]{};
+        na_handle_t wait_handles[max_wait_handles]{};
+        na_epoll_event_t wait_registrations[max_wait_handles]{};
+        na_epoll_event_t returned_events[max_wait_handles]{};
+        std::uint64_t frontend_client_wait_indices[max_frontend_clients]{};
+        for (auto &index : frontend_client_wait_indices)
+            index = invalid_wait_index;
         uint64_t wait_count = 0;
         const auto append_wait = [&](na_handle_t handle, uint64_t events) -> uint64_t {
             if (handle == NA_HANDLE_INVALID || events == 0)
@@ -1252,13 +1387,22 @@ int main(int argc, char **argv)
                     return index;
                 }
             }
-            if (wait_count == 4)
+            if (wait_count == max_wait_handles)
                 return invalid_wait_index;
             const auto index = wait_count++;
             wait_handles[index] = handle;
             wait_registrations[index] = {events, index};
             return index;
         };
+        const std::uint64_t frontend_listener_wait_index =
+            frontend_listener != NA_HANDLE_INVALID
+                ? append_wait(frontend_listener, NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP)
+                : invalid_wait_index;
+        for (std::uint64_t index = 0; index < frontend_client_count; index++)
+        {
+            frontend_client_wait_indices[index] =
+                append_wait(frontend_clients[index], NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP);
+        }
         const uint64_t master_read_wait_index =
             master_fd < 0 && master_read_request.kind != master_async_kind::none ? wait_count : invalid_wait_index;
         if (master_read_wait_index != invalid_wait_index)
@@ -1320,7 +1464,7 @@ int main(int argc, char **argv)
             break;
         }
         uint64_t returned_count = 0;
-        const auto wait_status = loop.wait(epoll, returned_events, 4, returned_count, &deadline);
+        const auto wait_status = loop.wait(epoll, returned_events, max_wait_handles, returned_count, &deadline);
         (void)naos_handle_close(epoll);
         if (wait_status == NA_STATUS_WAIT_TIMED_OUT)
             continue;
@@ -1331,11 +1475,95 @@ int main(int argc, char **argv)
             log_to_stdout(message);
             break;
         }
-        uint64_t observed[4]{};
+        uint64_t observed[max_wait_handles]{};
         for (uint64_t index = 0; index < returned_count; index++)
         {
             if (returned_events[index].data < wait_count)
                 observed[returned_events[index].data] |= returned_events[index].events;
+        }
+        std::uint8_t frontend_request[NA_CHANNEL_MAX_MESSAGE_BYTES]{};
+        std::uint8_t frontend_response[NA_CHANNEL_MAX_MESSAGE_BYTES]{};
+        na_handle_t frontend_resources[NA_CHANNEL_MAX_RESOURCES]{};
+        if (frontend_listener_wait_index != invalid_wait_index &&
+            (observed[frontend_listener_wait_index] & (NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP)) != 0)
+        {
+            if ((observed[frontend_listener_wait_index] & NA_EPOLL_EVENT_HANGUP) != 0)
+            {
+                log_to_stdout("consoled: ConsoleFrontend listener closed\n");
+                goto shutdown;
+            }
+            na_channel_receive_frame_t accepted{};
+            accepted.struct_size = sizeof(accepted);
+            accepted.byte_capacity = NA_CHANNEL_MAX_MESSAGE_BYTES;
+            accepted.resource_capacity = NA_CHANNEL_MAX_RESOURCES;
+            accepted.bytes = reinterpret_cast<std::uint64_t>(frontend_request);
+            accepted.resources = reinterpret_cast<std::uint64_t>(frontend_resources);
+            const auto receive_status = _na_channel_receive(frontend_listener, &accepted);
+            if (receive_status == NA_STATUS_OK)
+            {
+                const bool valid = accepted.actual_bytes == 0 && accepted.actual_resources == 1 &&
+                                   accepted.responder == NA_HANDLE_INVALID &&
+                                   valid_frontend_server(frontend_resources[0]);
+                if (valid && frontend_client_count < max_frontend_clients)
+                {
+                    frontend_clients[frontend_client_count++] = frontend_resources[0];
+                    frontend_resources[0] = NA_HANDLE_INVALID;
+                }
+                for (std::uint64_t index = 0; index < accepted.actual_resources && index < NA_CHANNEL_MAX_RESOURCES;
+                     index++)
+                {
+                    if (frontend_resources[index] != NA_HANDLE_INVALID)
+                        (void)naos_handle_close(frontend_resources[index]);
+                }
+            }
+        }
+        // Bound each turn to one accept and one request per active client. This
+        // keeps frontend traffic from starving rendering and keyboard input.
+        for (std::uint64_t index = 0; index < frontend_client_count;)
+        {
+            const auto wait_index = frontend_client_wait_indices[index];
+            if (wait_index == invalid_wait_index ||
+                (observed[wait_index] & (NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP)) == 0)
+            {
+                index++;
+                continue;
+            }
+            auto &client = frontend_clients[index];
+            na_channel_receive_frame_t request{};
+            request.struct_size = sizeof(request);
+            request.byte_capacity = NA_CHANNEL_MAX_MESSAGE_BYTES;
+            request.resource_capacity = NA_CHANNEL_MAX_RESOURCES;
+            request.bytes = reinterpret_cast<std::uint64_t>(frontend_request);
+            request.resources = reinterpret_cast<std::uint64_t>(frontend_resources);
+            const auto receive_status = _na_channel_receive(client, &request);
+            if (receive_status == NA_STATUS_PEER_CLOSED)
+            {
+                (void)naos_handle_close(client);
+                frontend_clients[index] = frontend_clients[--frontend_client_count];
+                frontend_client_wait_indices[index] = frontend_client_wait_indices[frontend_client_count];
+                continue;
+            }
+            if (receive_status == NA_STATUS_OK)
+            {
+                const auto dispatch_status = dispatch_frontend_request(
+                    client, request, frontend_request, frontend_response, static_cast<std::uint32_t>(rows),
+                    static_cast<std::uint32_t>(cols), framebuffer_enabled, input_receiver != NA_HANDLE_INVALID);
+                for (std::uint64_t resource_index = 0;
+                     resource_index < request.actual_resources && resource_index < NA_CHANNEL_MAX_RESOURCES;
+                     resource_index++)
+                {
+                    if (frontend_resources[resource_index] != NA_HANDLE_INVALID)
+                        (void)naos_handle_close(frontend_resources[resource_index]);
+                }
+                if (dispatch_status != NA_STATUS_OK)
+                {
+                    (void)naos_handle_close(client);
+                    frontend_clients[index] = frontend_clients[--frontend_client_count];
+                    frontend_client_wait_indices[index] = frontend_client_wait_indices[frontend_client_count];
+                    continue;
+                }
+            }
+            index++;
         }
         if (master_write_retry_index != invalid_wait_index &&
             (observed[master_write_retry_index] & NA_EPOLL_EVENT_HANGUP) != 0)

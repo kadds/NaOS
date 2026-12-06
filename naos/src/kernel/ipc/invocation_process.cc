@@ -77,23 +77,26 @@ void fill_thread_status(naos::system::Process::ThreadStatus &encoded, const task
     encoded.name_bytes = 0;
 }
 
-bool ensure_process_started(task::process_t *process)
+i64 ensure_process_started(task::process_t *process)
 {
     if (process == nullptr)
-        return false;
+        return EINVAL;
 
     const auto state = process->start_state.load(std::memory_order_acquire);
     if (state == task::process_start_state::started)
-        return true;
+        return 0;
     if (state == task::process_start_state::aborted)
-        return false;
+        return EBUSY;
 
-    if (task::start_process(process))
-        return true;
+    i64 error = 0;
+    if (task::start_process(process, &error))
+        return 0;
 
     // Concurrent duplicate Process.start calls race on the one-shot state
     // transition. A loser observes the winner's committed state as success.
-    return process->start_state.load(std::memory_order_acquire) == task::process_start_state::started;
+    if (process->start_state.load(std::memory_order_acquire) == task::process_start_state::started)
+        return 0;
+    return error == 0 ? EBUSY : error;
 }
 
 struct process_kernel_handler
@@ -174,6 +177,33 @@ struct process_kernel_handler
         response.parent_pid = target->parent_pid;
         response.attributes = target->attributes.load();
         response.return_value = target->ret_val;
+        response.instance_id = target->pid;
+        response.start_state = static_cast<u8>(target->start_state.load(std::memory_order_acquire));
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result terminate(const naos::system::Process::terminate_request &request,
+                                             naos::system::Process::terminate_response &,
+                                             const capability::transfer_record_list &,
+                                             capability::transfer_record_list &)
+    {
+        if (caller == nullptr || target->parent_pid != caller->pid)
+            return kernel_dispatch::method_result::error(EACCES);
+        if (request.mode != 1 && request.mode != 2)
+            return kernel_dispatch::method_result::error(EINVAL);
+        if (target->reaped() ||
+            (target->attributes.load(std::memory_order_acquire) & task::process_attributes::no_thread) != 0)
+            return kernel_dispatch::method_result::error(ENOENT);
+        if (target->start_state.load(std::memory_order_acquire) == task::process_start_state::unstarted)
+        {
+            if (request.mode == 1)
+                return kernel_dispatch::method_result::success();
+            task::abort_unstarted_process(target);
+            if (target->start_state.load(std::memory_order_acquire) == task::process_start_state::aborted)
+                return kernel_dispatch::method_result::success();
+        }
+        const auto signal = request.mode == 1 ? task::signal::sigterm : task::signal::sigkill;
+        target->signal_pack.send(target, signal, 0, 0, 0);
         return kernel_dispatch::method_result::success();
     }
 
@@ -355,8 +385,8 @@ struct process_kernel_handler
             return kernel_dispatch::method_result::error(EACCES);
         // Process.start is idempotent so a caller can safely retry when the
         // invocation reply is lost after the kernel committed the start.
-        return ensure_process_started(target) ? kernel_dispatch::method_result::success()
-                                              : kernel_dispatch::method_result::error(EBUSY);
+        const auto error = ensure_process_started(target);
+        return error == 0 ? kernel_dispatch::method_result::success() : kernel_dispatch::method_result::error(error);
     }
 };
 

@@ -3,7 +3,6 @@
 # links without libstdc++, so suppress that header default in this subtree.
 add_definitions(-D_GLIBCXX_NO_ASSERTIONS)
 
-add_subdirectory(init)
 add_subdirectory(ttyd)
 add_subdirectory(consoled)
 add_subdirectory(bin)
@@ -16,7 +15,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/busybox-build.cmake)
 
 add_custom_target(make-rfs-symbol ALL
     COMMAND ${UTIL_LN} ${ROOT_FS_DIR}
-    DEPENDS kernel nanobox init ttyd consoled busybox vfsd exfatd platformd pcied edud virtioblkd
+    DEPENDS kernel nanobox initd ttyd consoled busybox vfsd exfatd platformd pcied edud virtioblkd
             ld-naos reboot make-kernel-symbol ${UTIL_LN} ${NAOS_GUEST_SMOKE_TARGETS}
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 

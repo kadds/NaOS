@@ -50,6 +50,9 @@ kobject::kobject(type_e ty)
 
 bool kobject::add_readiness_watcher(readiness_sink *sink, u64 token)
 {
+    auto &source = const_cast<kobject &>(readiness_source());
+    if (&source != this)
+        return source.add_readiness_watcher(sink, token);
     if (sink == nullptr)
         return false;
     {
@@ -101,6 +104,12 @@ bool kobject::add_readiness_watcher(readiness_sink *sink, u64 token)
 
 void kobject::remove_readiness_watcher(readiness_sink *sink, u64 token)
 {
+    auto &source = const_cast<kobject &>(readiness_source());
+    if (&source != this)
+    {
+        source.remove_readiness_watcher(sink, token);
+        return;
+    }
     uctx::RawSpinLockUninterruptibleContext guard(readiness_lock_);
     for (u64 index = 0; index < readiness_watchers_.size(); index++)
     {
@@ -114,6 +123,12 @@ void kobject::remove_readiness_watcher(readiness_sink *sink, u64 token)
 
 void kobject::notify_readiness()
 {
+    auto &source = const_cast<kobject &>(readiness_source());
+    if (&source != this)
+    {
+        source.notify_readiness();
+        return;
+    }
     // Notifications are on the hot path.  Keep the watcher list locked while
     // dispatching it so no temporary kernel allocation is needed for every
     // state transition.  A sink only records the token and wakes its own wait

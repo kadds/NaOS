@@ -7,8 +7,8 @@ use servicekit::{Context, sys};
 use std::time::Duration;
 use std::vec::Vec;
 
-pub(crate) const PCI_BLOCK_DEVICE_CATALOG_URI: &str = "naos://system/pci/block-device-catalog";
-const DRIVER_BLOCK_DEVICE_FACTORY_URI: &str = "naos://service/pci/block-device-factory";
+pub(crate) const PCI_BLOCK_DEVICE_CATALOG_URI: &str = servicekit::uri::PCI_BLOCK_DEVICE_CATALOG;
+pub(crate) const DRIVER_BLOCK_DEVICE_FACTORY_URI: &str = "naos://service/pci/block-device-factory";
 const MAX_CATALOG_ENTRIES: usize = 4096;
 
 pub(crate) struct BlockFactoryProvider {

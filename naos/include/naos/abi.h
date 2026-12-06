@@ -221,6 +221,8 @@ enum
     NA_SERVICE_DIRECTORY_RIGHT_LOCAL_REGISTER = ((uint64_t)1 << 5),
     /* Permit publish only through a kernel-scoped provider URI allowlist. */
     NA_SERVICE_DIRECTORY_RIGHT_PROVIDER = ((uint64_t)1 << 6),
+    /* Permit reading and waiting on exact publication identities. */
+    NA_SERVICE_DIRECTORY_RIGHT_OBSERVE = ((uint64_t)1 << 7),
     /* Terminal protocol method rights.  They are checked by the invocation
      * layer against the generated per-method descriptor metadata. */
     NA_TERMINAL_RIGHT_READ = ((uint64_t)1 << 8),
@@ -228,6 +230,7 @@ enum
     NA_TERMINAL_RIGHT_CONTROL = ((uint64_t)1 << 10),
     NA_TERMINAL_RIGHT_WATCH = ((uint64_t)1 << 11),
     NA_TERMINAL_RIGHT_ADMIN = ((uint64_t)1 << 12),
+    NA_TERMINAL_RIGHT_CONSOLE_MASTER = ((uint64_t)1 << 13),
     NA_DISPLAY_RIGHT_WRITER = ((uint64_t)1 << 3),
     /* VFS / block device stack named rights (bits 13..26, frozen by
      * doc/VFS_BLOCK_DEVICE_ADR.md §6) live in the IDL layer now: declared
@@ -261,6 +264,8 @@ enum
     NA_PROCESS_RIGHT_JOB_CONTROL = ((uint64_t)1 << 2),
     /* Start a child that was created with deferred execution. */
     NA_PROCESS_RIGHT_START = ((uint64_t)1 << 3),
+    /* Terminate only the child represented by this Process capability. */
+    NA_PROCESS_RIGHT_TERMINATE = ((uint64_t)1 << 4),
 };
 
 enum
@@ -512,6 +517,14 @@ typedef struct na_bootstrap_frame
     na_handle_t stdout_stream;
     na_handle_t stderr_stream;
     uint64_t reserved0;
+    /* Optional output buffer for the complete descriptor table retained by an
+     * in-place exec, including fd 0-2. Capacity zero opts out: bootstrap
+     * succeeds and discards fd-number mappings. A nonzero insufficient
+     * capacity returns BUFFER_TOO_SMALL and writes the required count here
+     * without consuming the bootstrap state. */
+    uint64_t inherited_fds;
+    uint32_t inherited_fd_capacity;
+    uint32_t inherited_fd_count;
 } na_bootstrap_frame_t;
 
 /* A forked child may replace its terminal endpoint bindings before exec().
@@ -523,6 +536,11 @@ typedef struct na_bootstrap_frame
  * SERVICE_DIRECTORY plus STDIN/STDOUT/STDERR; the kernel-enforced minimum
  * resource count follows this branch. See USERSPACE_FILESYSTEM_ADR §5.3.5. */
 #define NA_BOOTSTRAP_FLAG_EARLY_SERVICE ((uint32_t)2u)
+
+/* An exec bootstrap carries a complete post-exec descriptor table in
+ * inherited_fds. Entries may include descriptors 0-2; missing entries are
+ * closed and the separate console stream handles are not installed as stdio. */
+#define NA_BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT ((uint32_t)4u)
 
 #define NA_BOOTSTRAP_MESSAGE_VERSION ((uint32_t)5)
 #define NA_BOOTSTRAP_RESOURCE_COUNT ((uint32_t)6)
@@ -576,6 +594,33 @@ typedef struct na_terminal_locator
     uint8_t token[16];
 } na_terminal_locator_t;
 
+#define NA_PROCESS_FD_MAX ((uint32_t)1024)
+#define NA_PROCESS_FD_MAX_INHERITED ((uint32_t)NA_PROCESS_FD_MAX)
+#define NA_PROCESS_EXEC_MAX_CLOSE_HANDLES ((uint32_t)(NA_PROCESS_FD_MAX * 2))
+
+enum
+{
+    NA_PROCESS_FD_FLAG_TERMINAL = ((uint32_t)1u << 0),
+    NA_PROCESS_FD_FLAG_MASTER = ((uint32_t)1u << 1),
+    NA_PROCESS_FD_FLAG_TOSTOP = ((uint32_t)1u << 2),
+    NA_PROCESS_FD_FLAG_HAS_PTY_LOCATOR = ((uint32_t)1u << 3),
+};
+
+/* POSIX descriptor state carried across exec. Handles remain in the same
+ * process capability table; this record restores the userspace fd number and
+ * its descriptor metadata after the new image bootstraps. */
+typedef struct na_process_fd_entry
+{
+    uint32_t fd;
+    uint32_t flags;
+    uint32_t attributes;
+    int32_t pty_number;
+    na_handle_t handle;
+    na_handle_t job_control;
+    na_terminal_locator_t pty_locator;
+    uint64_t reserved0;
+} na_process_fd_entry_t;
+
 /* Replace the legacy path-based exec syscall.  The executable is acquired
  * through a Directory capability; the remaining fields are user pointers
  * consumed only while constructing the new process image. */
@@ -595,6 +640,15 @@ typedef struct na_process_exec_frame
     na_handle_t root_directory;
     na_handle_t current_directory;
     na_handle_t service_directory;
+    /* Optional POSIX descriptors to restore after the in-place exec. Entries
+     * may include fd 0-2; CLOEXEC and closed descriptors are omitted. */
+    uint64_t inherited_fds;
+    uint32_t inherited_fd_count;
+    uint32_t reserved2;
+    /* CLOEXEC capability handles are closed by the kernel only after exec commits. */
+    uint64_t close_on_exec_handles;
+    uint32_t close_on_exec_count;
+    uint32_t reserved3;
 } na_process_exec_frame_t;
 
 /* Create a new process whose initial capability table is populated only by

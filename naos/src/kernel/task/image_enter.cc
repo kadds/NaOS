@@ -1,6 +1,6 @@
 #include "kernel/arch/klib.hpp"
 #include "kernel/arch/mm.hpp"
-#include "kernel/arch/task.hpp"
+#include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/vm.hpp"
 #include "kernel/task.hpp"
 #include "kernel/ucontext.hpp"
@@ -15,6 +15,18 @@ bool vma_covers(memory::vm::vm_allocator::list_t &vmas, u64 start, u64 end, u64 
     return it != vmas.end() && it->start <= start && end <= it->end &&
            it->method != memory::vm::page_fault_method::unmapping && (it->flags & required) == required &&
            (it->flags & forbidden) == 0;
+}
+
+bool vma_covers_object(memory::vm::vm_allocator::list_t &vmas, u64 start, u64 end, u64 required,
+                       const naos::data_plane::memory_object *expected_object)
+{
+    const auto it = vmas.upper_find(memory::vm::vm_t(start, start, 0));
+    if (it == vmas.end() || it->start > start || end > it->end ||
+        it->method != memory::vm::page_fault_method::memory_object || (it->flags & required) != required ||
+        (it->flags & memory::vm::flags::writeable) != 0 || it->user_data == 0)
+        return false;
+    const auto *mapping = reinterpret_cast<const memory::vm::map_t *>(it->user_data);
+    return expected_object != nullptr && mapping->memory_object == expected_object;
 }
 } // namespace
 
@@ -38,6 +50,7 @@ na_status_t image_enter(const na_image_enter_frame_t &frame)
         return NA_STATUS_ACCESS_DENIED;
     auto *process = thread->process;
 
+    khandle sealed_image;
     {
         uctx::RawSpinLockUninterruptibleContext threads_guard(process->thread_list_lock);
         const auto attributes = process->attributes.load(std::memory_order_acquire);
@@ -55,20 +68,29 @@ na_status_t image_enter(const na_image_enter_frame_t &frame)
             !vma_covers(vmas, frame.stack_base, stack_end, vf::user_mode | vf::readable | vf::writeable,
                         vf::executeable))
             return NA_STATUS_INVALID_ARGUMENT;
+        if (process->managed_main_image)
+        {
+            auto expected_image_handle = process->managed_main_image.as<naos::data_plane::memory_object>();
+            auto *expected_image = expected_image_handle ? &*expected_image_handle : nullptr;
+            if (!vma_covers_object(vmas, frame.entry, frame.entry + 1, vf::user_mode | vf::executeable, expected_image))
+                return NA_STATUS_ACCESS_DENIED;
+        }
 
         // Commit only after all validation succeeds. Failed calls leave the
         // generation armed and preserve the loader's stack and TLS.
         u64 generation = frame.loader_generation;
         if (!process->loader_generation.compare_exchange_strong(generation, 0, std::memory_order_acq_rel))
             return NA_STATUS_ACCESS_DENIED;
+        sealed_image = std::move(process->managed_main_image);
         thread->user_stack_bottom = reinterpret_cast<void *>(frame.stack_base);
         thread->user_stack_top = reinterpret_cast<void *>(stack_end);
         thread->tcb = nullptr;
     }
+    sealed_image = {};
 
     // The arch entry installs the new FS base and does not return to the
     // syscall frame, so all guards must have left their scopes.
-    arch::task::enter_userland(thread, stack_end - frame.stack_pointer, reinterpret_cast<void *>(frame.entry), 0, 0);
+    task::enter_userland(thread, stack_end - frame.stack_pointer, reinterpret_cast<void *>(frame.entry), 0);
     __builtin_unreachable();
 }
 } // namespace task

@@ -25,6 +25,7 @@ set(NAOS_RUST_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/cargo-target)
 set(NAOS_RUST_TARGET_JSON ${NAOS_RUST_ROOT}/targets/x86_64-unknown-naos.json)
 set(NAOS_RUST_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/rust-smoke-suite)
 set(NAOS_VFS_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/vfsd)
+set(NAOS_INITD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/initd)
 set(NAOS_RAMDISKD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/ramdiskd)
 set(NAOS_EXFATD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/exfatd)
 set(NAOS_PLATFORMD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/platformd)
@@ -43,6 +44,12 @@ set(NAOS_RUST_MAP ${CMAKE_CURRENT_BINARY_DIR}/rust-smoke.map)
 set(NAOS_RUST_BUILD_STAMP ${CMAKE_CURRENT_BINARY_DIR}/rust-build.stamp)
 set(NAOS_RUST_INSTALL ${ROOT_FS_DIR}/bin/rust-smoke-suite)
 set(NAOS_VFS_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/vfsd)
+set(NAOS_INITD_INSTALL ${ROOT_FS_DIR}/bin/sys/initd)
+set(NAOS_SERVICES_MANIFEST "${NAOS_RUST_ROOT}/initd-config/services.toml" CACHE FILEPATH
+    "Service manifest to package as the boot configset")
+set(NAOS_CONFIGSET_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/services.toml)
+set(NAOS_INITD_CONFIG_HOST_DIR ${CMAKE_CURRENT_BINARY_DIR}/config-host-cargo-target)
+set(NAOS_INITD_CONFIG_HOST ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/host/initd-config-host)
 set(NAOS_RAMDISKD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/ramdiskd)
 set(NAOS_EXFATD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/exfatd)
 set(NAOS_PLATFORMD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/platformd)
@@ -227,6 +234,7 @@ list(APPEND NAOS_RUST_SOURCES ${NAOS_RUST_IDL_SCHEMAS})
 
 set(NAOS_RUST_BYPRODUCTS
     ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY}
+    ${NAOS_INITD_BINARY}
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY}
     ${NAOS_RUST_MAP})
 if(NAOS_PACKAGE_SMOKE_ENABLED)
@@ -266,6 +274,7 @@ add_custom_command(
             --locked
             --release
             ${NAOS_RUST_SMOKE_PACKAGE_ARGS}
+            --package initd
             --package vfsd
             --package ramdiskd
             --package exfatd
@@ -399,6 +408,37 @@ endif()
 # The early-service file daemon ships on the boot media as its own Multiboot
 # module (USERSPACE_FILESYSTEM_ADR §5.1); run.py picks it up from here.
 add_custom_target(vfsd ALL DEPENDS ${NAOS_VFS_INSTALL})
+
+add_custom_command(
+    OUTPUT ${NAOS_INITD_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin/sys
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_INITD_BINARY} ${NAOS_INITD_INSTALL}
+    DEPENDS naos_rust_build ${NAOS_INITD_BINARY} ${NAOS_RUST_BUILD_CONFIG}
+    VERBATIM)
+
+add_custom_command(
+    OUTPUT ${NAOS_CONFIGSET_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_SERVICES_MANIFEST} ${NAOS_CONFIGSET_INSTALL}
+    DEPENDS ${NAOS_SERVICES_MANIFEST}
+    VERBATIM)
+add_custom_command(
+    OUTPUT ${NAOS_INITD_CONFIG_HOST}
+    COMMAND ${CMAKE_COMMAND} -E env
+            "RUSTC=${NAOS_RUSTC_EXECUTABLE}"
+            "NAOS_IDL_COMPILER=${NAOS_IDL_COMPILER}"
+            "NAOS_PYTHON=${Python3_EXECUTABLE}"
+            ${NAOS_CARGO_EXECUTABLE} build --locked --release
+            --package initd-config --bin initd-config-host
+            --target-dir ${NAOS_INITD_CONFIG_HOST_DIR}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/host
+    COMMAND ${CMAKE_COMMAND} -E copy
+            ${NAOS_INITD_CONFIG_HOST_DIR}/release/initd-config-host ${NAOS_INITD_CONFIG_HOST}
+    DEPENDS ${NAOS_RUST_SOURCES} ${NAOS_RUST_ROOT}/initd-config/services.toml
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    VERBATIM)
+add_custom_target(initd ALL DEPENDS
+                  ${NAOS_INITD_INSTALL} ${NAOS_CONFIGSET_INSTALL} ${NAOS_INITD_CONFIG_HOST})
 
 # The optional volume-manager daemon ships on the boot media as its own
 # Multiboot module (VFS ADR §7 item 1); grub.cfg and run.py pick it up from

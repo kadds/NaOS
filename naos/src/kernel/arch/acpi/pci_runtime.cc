@@ -249,7 +249,7 @@ void unmap_window(u64 virtual_base, size_t page_count)
     if (virtual_base == 0 || page_count == 0 || memory::kernel_vm_info == nullptr)
         return;
     auto &paging = memory::kernel_vm_info->paging();
-    paging.unmap(reinterpret_cast<void *>(virtual_base), page_count, false);
+    paging.unmap_preserve_page_tables(reinterpret_cast<void *>(virtual_base), page_count, false);
     paging.reload();
 }
 

@@ -38,8 +38,9 @@ TEST_CASE("kernel ACPI and PCI locators require a scoped ServiceDirectory view f
           "[service-directory]")
 {
     constexpr const char *protected_uris[] = {
-        NAOS_SERVICE_FIRMWARE_ROOT, NAOS_SERVICE_ACPI_FIXED_HARDWARE,   NAOS_SERVICE_ACPI_RESOURCE_AUTHORITY,
-        NAOS_SERVICE_PCI_DISCOVERY, NAOS_SERVICE_PLATFORM_PCI_TOPOLOGY,
+        NAOS_SERVICE_FIRMWARE_ROOT,       NAOS_SERVICE_ACPI_FIXED_HARDWARE,   NAOS_SERVICE_ACPI_RESOURCE_AUTHORITY,
+        NAOS_SERVICE_PCI_DISCOVERY,       NAOS_SERVICE_PLATFORM_PCI_TOPOLOGY, NAOS_SERVICE_BOOT_CONFIGSET,
+        NAOS_SERVICE_BOOT_LAUNCH_CONTROL, NAOS_SERVICE_MANAGED_LAUNCHER,
     };
 
     for (const auto *uri : protected_uris)
@@ -100,6 +101,8 @@ TEST_CASE("early-service bootstrap preserves only explicitly granted directory r
     CHECK((private_registry_rights & NA_SERVICE_DIRECTORY_RIGHT_SYSTEM_MANAGER) == 0);
     CHECK((private_registry_rights & NA_SERVICE_DIRECTORY_RIGHT_ADMIN) == 0);
 
+    CHECK(service::bootstrap_service_directory_rights(NA_SERVICE_DIRECTORY_RIGHT_OBSERVE) ==
+          (NA_PROTOCOL_RIGHT_INVOKE | NA_SERVICE_DIRECTORY_RIGHT_OBSERVE));
     CHECK(service::bootstrap_service_directory_rights(0) == NA_PROTOCOL_RIGHT_INVOKE);
 
     constexpr u64 platformd_meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
@@ -123,7 +126,12 @@ TEST_CASE("service directory contract", "[service-directory]")
     REQUIRE(method_connect == 6);
     REQUIRE(method_list_prefix == 7);
     REQUIRE(method_create_view == 8);
-    REQUIRE(naos::system::ServiceDirectory::descriptor.revision == 1);
+    REQUIRE(method_derive_view == 9);
+    REQUIRE(method_inspect_publication == 10);
+    REQUIRE(method_watch_publication == 11);
+    REQUIRE(method_connect_expected == 12);
+    REQUIRE(method_resolve_expected == 13);
+    REQUIRE(naos::system::ServiceDirectory::descriptor.revision == 2);
     REQUIRE((naos::system::ServiceDirectory::descriptor.method_rights[7] & NA_SERVICE_DIRECTORY_RIGHT_CREATE_VIEW) !=
             0);
 
@@ -268,4 +276,58 @@ TEST_CASE("service directory contract", "[service-directory]")
     disposition.scope = NA_SCOPE_SERVICE_DIRECTORY;
     disposition.rights = NA_RIGHT_TRANSFER;
     REQUIRE(validate_create_view_response_dispositions(decoded_create_view_response, &disposition, 1));
+}
+
+TEST_CASE("publication observation carries both publication and owner identities", "[service-directory]")
+{
+    using namespace naos::system::ServiceDirectory;
+    const auto &directory = naos::system::ServiceDirectory::descriptor;
+    REQUIRE(directory.method_rights[method_derive_view - 1] ==
+            (NA_PROTOCOL_RIGHT_INVOKE | NA_SERVICE_DIRECTORY_RIGHT_CREATE_VIEW));
+    REQUIRE(directory.method_rights[method_inspect_publication - 1] ==
+            (NA_PROTOCOL_RIGHT_INVOKE | NA_SERVICE_DIRECTORY_RIGHT_OBSERVE));
+    REQUIRE(directory.method_rights[method_watch_publication - 1] ==
+            (NA_PROTOCOL_RIGHT_INVOKE | NA_SERVICE_DIRECTORY_RIGHT_OBSERVE));
+
+    std::uint8_t buffer[512]{};
+    std::uint64_t written = 0;
+    derive_view_request empty{};
+    REQUIRE(encode_derive_view_request(buffer, sizeof(buffer), empty, written));
+    derive_view_request decoded_empty{};
+    REQUIRE(decode_derive_view_request(buffer, written, decoded_empty));
+    CHECK(decoded_empty.entry_count == 0);
+    CHECK(decoded_empty.table_bytes == 0);
+    CHECK(decoded_empty.table.count == 0);
+    CHECK(validate_derive_view_request_resources(decoded_empty, 0));
+
+    constexpr char uri[] = "naos://system/console";
+    watch_publication_request request{};
+    request.uri = {uri, sizeof(uri) - 1};
+    request.observed_publication_id = 37;
+    REQUIRE(encode_watch_publication_request(buffer, sizeof(buffer), request, written));
+    watch_publication_request decoded_request{};
+    REQUIRE(decode_watch_publication_request(buffer, written, decoded_request));
+    CHECK(decoded_request.uri.size == sizeof(uri) - 1);
+    CHECK(decoded_request.observed_publication_id == 37);
+
+    watch_publication_response response{};
+    response.value.publication_id = 38;
+    response.value.kind = 2;
+    response.value.binding = NA_BINDING_SERVER_END;
+    response.value.protocol_uuid[0] = 0xab;
+    response.value.revision = 1;
+    response.value.features = 4;
+    response.value.owner_pid = 12;
+    response.value.owner_instance = 91;
+    REQUIRE(encode_watch_publication_response(buffer, sizeof(buffer), response, written));
+    inspect_publication_response snapshot{};
+    REQUIRE(decode_inspect_publication_response(buffer, written, snapshot));
+    CHECK(snapshot.value.publication_id == 38);
+    CHECK(snapshot.value.kind == 2);
+    CHECK(snapshot.value.binding == NA_BINDING_SERVER_END);
+    CHECK(snapshot.value.protocol_uuid[0] == 0xab);
+    CHECK(snapshot.value.revision == 1);
+    CHECK(snapshot.value.features == 4);
+    CHECK(snapshot.value.owner_pid == 12);
+    CHECK(snapshot.value.owner_instance == 91);
 }

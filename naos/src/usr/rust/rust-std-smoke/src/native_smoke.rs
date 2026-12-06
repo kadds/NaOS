@@ -21,7 +21,8 @@ unsafe extern "C" {
 #[thread_local]
 static mut COMPILER_TLS_VALUE: u64 = 0x07;
 
-pub fn log(message: &'static [u8]) {
+/// `message` includes a trailing NUL for the native log syscall.
+pub fn log(message: &[u8]) {
     // `_s_log` prefixes the process name; keep the marker namespace on the
     // stdout copy only so serial output does not repeat `rust-smoke-suite:`.
     let native_message = message

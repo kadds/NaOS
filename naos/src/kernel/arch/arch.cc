@@ -17,17 +17,11 @@ void early_init(kernel_start_args *args)
 {
     if (args != nullptr) /// bsp
     {
-        // init serial device for logger when video device is preparing.
-        if (args->fb_type != 1)
-        {
-            while (true)
-                ;
-            // KLOG_WARN("fb type not support");
-        }
-
         KLOG_INFO("NaOS: Nano Operating System (arch X86_64)");
-
-        KLOG_INFO("{}x{}", (u32)args->fb_width, (u32)args->fb_height);
+        if (args->fb_addr != 0 && args->fb_type == 1)
+            KLOG_INFO("{}x{}", (u32)args->fb_width, (u32)args->fb_height);
+        else
+            KLOG_INFO("No usable framebuffer; using serial console");
 
         KLOG_INFO("Boot loader is {}", (const char *)args->boot_loader_name);
         if (sizeof(kernel_start_args) != args->size_of_struct)

@@ -366,6 +366,10 @@ class page_table_t
     /// otherwise be freed twice.
     void unmap(void *virt_start, size_t pages, bool release_frames = true);
 
+    /// Remove leaf mappings while keeping their empty page-table path allocated.
+    /// Useful for reusable, monotonically reserved device windows.
+    void unmap_preserve_page_tables(void *virt_start, size_t pages, bool release_frames = false);
+
     /// Change writable/NX leaf permissions without replacing or releasing frames.
     /// Missing pages remain demand-paged and inherit the updated VMA permissions.
     bool protect_range(void *virt_start, size_t pages, u64 flags);
@@ -387,7 +391,8 @@ class page_table_t
     user_mapping_statistics user_mappings(u64 start, u64 end);
 
   private:
-    void unmap_impl(void *virt_start, size_t pages, bool release_frames, bool defer_reclaim, bool reclaim_deferred);
+    void unmap_impl(void *virt_start, size_t pages, bool release_frames, bool defer_reclaim, bool reclaim_deferred,
+                    bool preserve_page_tables = false);
     void ensure(int pml4e_index, int pdpe_index, int pde_index, u64 flags, u64 actions);
     void ensure(int pml4e_index, int pdpe_index, u64 flags, u64 actions);
     void ensure(int pml4e_index, u64 flags, u64 actions);

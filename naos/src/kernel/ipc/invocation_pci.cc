@@ -562,7 +562,16 @@ struct pci_function_kernel_handler
             }
         }
         if (window == nullptr)
+        {
+            KLOG_WARN("PCI BAR rejected by device evidence segment={} bus={} device={} function={} index={} base={:x} "
+                      "device_windows={} root_windows={}",
+                      identity.segment, identity.bus, identity.device, identity.function, request.index, bar.base,
+                      device_resources.memory_window_count, binding.resources.memory_window_count);
+            for (u32 index = 0; index < device_resources.memory_window_count; ++index)
+                KLOG_WARN("PCI device window index={} base={:x} length={:x}", index,
+                          device_resources.memory_windows[index].base, device_resources.memory_windows[index].length);
             return kernel_dispatch::method_result::error(EACCES);
+        }
         if (!pci::valid_bar_aperture(bar.base, window->length))
             return kernel_dispatch::method_result::error(ENOTSUP);
         pci::bar_page_cover cover{};
@@ -581,7 +590,13 @@ struct pci_function_kernel_handler
             }
         }
         if (!within_root)
+        {
+            KLOG_WARN(
+                "PCI BAR outside root evidence segment={} bus={} device={} function={} index={} base={:x} length={:x}",
+                identity.segment, identity.bus, identity.device, identity.function, request.index, window->base,
+                window->length);
             return kernel_dispatch::method_result::error(EACCES);
+        }
 
         auto *ledger = function.ledger();
         auto *resource_root = function.resource_root();
@@ -809,7 +824,8 @@ struct pci_function_kernel_handler
         auto directory_metadata =
             kernel_view_metadata(NA_SCOPE_SERVICE_DIRECTORY, naos::system::ServiceDirectory::protocol_uuid,
                                  NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT,
-                                 NA_PROTOCOL_RIGHT_INVOKE | NA_SERVICE_DIRECTORY_RIGHT_LOCAL_REGISTER,
+                                 NA_PROTOCOL_RIGHT_INVOKE | NA_SERVICE_DIRECTORY_RIGHT_LOCAL_REGISTER |
+                                     NA_SERVICE_DIRECTORY_RIGHT_CREATE_VIEW,
                                  naos::system::ServiceDirectory::revision, naos::system::ServiceDirectory::features);
         response.service_directory.value = 0;
         response_resources.push_back(capability::transfer_record(

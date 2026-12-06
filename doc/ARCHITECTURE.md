@@ -11,7 +11,7 @@ NaOS is a freestanding 64-bit x86-64 operating system. GRUB loads the kernel usi
   exposed to userland targets.
 - `naos/includes/kernel/` contains kernel-private headers, generally matching the subsystem layout under `src/kernel`; only the
   kernel target receives this include root.
-- `naos/src/usr/` contains userland programs: `init` starts the user environment, `busybox/` is the pinned BusyBox source, and `bin/nanobox` remains as a legacy command binary.
+- `naos/src/usr/` contains userland programs: `initd` supervises system services and the user session, `busybox/` is the pinned BusyBox source, and `bin/nanobox` remains as a legacy command binary.
 - `naos/freelibcxx/` provides freestanding C++ containers and utilities used by the kernel.
 - `naos/libc/mlibc/` provides the C library and startup objects used by userland programs.
 - `run/` holds emulator configuration and the fake root filesystem; `util/` contains image, disk, symbol, and emulator helpers.
@@ -20,7 +20,7 @@ NaOS is a freestanding 64-bit x86-64 operating system. GRUB loads the kernel usi
 
 The build first cross-compiles static mlibc for the `naos` target, then CMake builds the kernel and userland. An independent out-of-tree Make invocation builds pinned BusyBox 1.37.0 with `CONFIG_STATIC=y`, NaOS mlibc, and NaOS `crt1.o`. The stripped BusyBox binary is installed as `/bin/busybox`; the rootfs linker step creates `/bin/sh`, `/bin/ls`, `/bin/cat`, and other configured applet links. CMake copies `run/fakeroot` into `<build-dir>/bin/rfsroot` and stages system services under `/bin/sys`, the VirtIO root driver under `/bin/drive`, and ordinary commands under `/bin`. It does not build a production `root.img`; the kernel is emitted as `<build-dir>/bin/system/kernel` and does not load `ksybs` at runtime.
 
-For an ISO boot, `python3 util/run.py --build-dir build-debug q --iso -n` stages GRUB, the kernel and the early-service modules into `build-debug/iso` and writes `build-debug/image/naos.iso` with `grub-mkrescue`. The ISO attaches the same build-local FAT32 VirtIO disk used for BIOS disk boots. The disk holds init, ordinary commands and the rest of the system tree. Disk boots load the early files from the FAT32 partition through the BIOS GRUB loader installed by `fstool`. Existing images keep their filesystem. The launcher uses KVM when `/dev/kvm` is available and TCG otherwise. Headless runs use `-n` and write serial output to `build-debug/kernel_out.log`.
+For an ISO boot, `python3 util/run.py --build-dir build-debug q --iso -n` stages GRUB, the kernel and the early-service modules into `build-debug/iso` and writes `build-debug/image/naos.iso` with `grub-mkrescue`. The ISO attaches the same build-local FAT32 VirtIO disk used for BIOS disk boots. The disk holds initd, ordinary commands and the rest of the system tree. Disk boots load the early files from the FAT32 partition through the BIOS GRUB loader installed by `fstool`. Existing images keep their filesystem. The launcher uses KVM when `/dev/kvm` is available and TCG otherwise. Headless runs use `-n` and write serial output to `build-debug/kernel_out.log`.
 
 ### Multiboot root and early-service modules
 
@@ -31,8 +31,8 @@ authority but remains reserved from the allocator and firmware mappings. The
 production early service set contains `platformd`, `pcied`, `vfsd`, `rootfsd`
 (the FAT-backed worker), and the `pdrv-vblk` VirtIO block driver. The kernel also
 checks the separate `ld-naos` module as an ET_DYN image at boot. The set excludes
-`init`, `ramdiskd`, `blockd`, or a root-image module. `rootfsd` mounts the real
-FAT32 system volume; after that mount commits, `vfsd` opens `/bin/sys/init` from
+`initd`, `ramdiskd`, `blockd`, or a root-image module. `rootfsd` mounts the real
+FAT32 system volume; after that mount commits, `vfsd` opens `/bin/sys/initd` from
 the disk and starts the ordinary system manager. Filesystem workers resolve
 the block factory and VFS mount authority through ServiceDirectory. The early
 services are Rust implementations, as assigned by the VFS/BlockDevice ADR r7.
@@ -60,12 +60,12 @@ physical block factory discoverable to `rootfsd` (`exfatd`). The filesystem
 worker acquires its block lease and mount authority through ServiceDirectory;
 no block lease or mount-control capability is embedded in bootstrap. The
 `vfsd` listener is published only after the system-volume mount commits, then
-vfsd reads `/bin/sys/init` from that mounted filesystem and starts it with the
-mounted-root and cwd endpoints. init owns ttyd, consoled, the shell, and
+vfsd reads `/bin/sys/initd` from that mounted filesystem and starts it with the
+mounted-root and cwd endpoints. initd owns ttyd, consoled, the shell, and
 ordinary service supervision; it does not spawn filesystem workers or receive
 block capabilities. A boot without required early modules or a valid mounted
-volume stops with an explicit configuration error; it never opens `/bin/init`
-through a kernel root filesystem.
+volume stops with an explicit configuration error; it never opens an
+executable through a kernel root filesystem.
 
 ## Kernel Logging and QEMU Debugging
 

@@ -274,6 +274,65 @@ void invocation_state::set_queue_owner(const handle_t<protocol_state> &owner)
         queue_owner_ = owner;
 }
 
+void invocation_state::bind_self_control(handle_control *control)
+{
+    uctx::RawSpinLockUninterruptibleContext guard(lock_);
+    self_control_ = control;
+}
+
+handle_t<invocation_state> invocation_state::retain_self()
+{
+    uctx::RawSpinLockUninterruptibleContext guard(lock_);
+    return handle_t<invocation_state>(self_control_);
+}
+
+bool invocation_state::set_deferred_cancel(void *context, u64 token, deferred_cancel_callback callback,
+                                           const khandle &owner)
+{
+    uctx::RawSpinLockUninterruptibleContext guard(lock_);
+    if (core_ == nullptr || (naos_ipc_invocation_signals(core_) & NA_SIGNAL_COMPLETED) != 0 ||
+        naos_ipc_invocation_execution_interrupted(core_) != 0)
+        return false;
+    deferred_cancel_context_ = context;
+    deferred_cancel_token_ = token;
+    deferred_cancel_callback_ = callback;
+    deferred_cancel_owner_ = owner;
+    return true;
+}
+
+void invocation_state::clear_deferred_cancel(void *context, u64 token)
+{
+    khandle retired;
+    uctx::RawSpinLockUninterruptibleContext guard(lock_);
+    if (deferred_cancel_context_ == context && deferred_cancel_token_ == token)
+    {
+        deferred_cancel_context_ = nullptr;
+        deferred_cancel_token_ = 0;
+        deferred_cancel_callback_ = nullptr;
+        retired = std::move(deferred_cancel_owner_);
+    }
+}
+
+void invocation_state::cancel_deferred_watch()
+{
+    void *context = nullptr;
+    u64 token = 0;
+    deferred_cancel_callback callback = nullptr;
+    khandle owner;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        context = deferred_cancel_context_;
+        token = deferred_cancel_token_;
+        callback = deferred_cancel_callback_;
+        deferred_cancel_context_ = nullptr;
+        deferred_cancel_token_ = 0;
+        deferred_cancel_callback_ = nullptr;
+        owner = std::move(deferred_cancel_owner_);
+    }
+    if (callback != nullptr)
+        callback(context, token);
+}
+
 void invocation_state::clear_queue_owner()
 {
     uctx::RawSpinLockUninterruptibleContext guard(lock_);
@@ -288,6 +347,24 @@ bool invocation_state::cancellation_requested() const
 bool invocation_state::execution_interrupted() const
 {
     return core_ != nullptr && naos_ipc_invocation_execution_interrupted(core_) != 0;
+}
+
+void invocation_state::mark_dispatch_deferred()
+{
+    uctx::RawSpinLockUninterruptibleContext guard(lock_);
+    dispatch_deferred_ = true;
+}
+
+void invocation_state::clear_dispatch_deferred()
+{
+    uctx::RawSpinLockUninterruptibleContext guard(lock_);
+    dispatch_deferred_ = false;
+}
+
+bool invocation_state::dispatch_deferred() const
+{
+    uctx::RawSpinLockUninterruptibleContext guard(lock_);
+    return dispatch_deferred_;
 }
 
 void invocation_state::set_execution_wait_queue(task::wait_queue_t *queue)
@@ -385,6 +462,8 @@ bool invocation_state::cancel(protocol_state *queue_owner)
 {
     (void)queue_owner;
     const bool canceled = core_ != nullptr && naos_ipc_invocation_cancel(core_) != 0;
+    if (canceled)
+        cancel_deferred_watch();
     if (canceled && (signals() & NA_SIGNAL_COMPLETED) != 0)
         disarm_deadline();
     return canceled;
@@ -418,12 +497,15 @@ void invocation_state::expire_deadline()
 {
     if (core_ != nullptr)
         naos_ipc_invocation_expire_if_due(core_);
+    if ((signals() & NA_SIGNAL_COMPLETED) != 0)
+        cancel_deferred_watch();
 }
 
 void invocation_state::close_client()
 {
     if (core_ != nullptr)
         naos_ipc_invocation_close_client(core_);
+    cancel_deferred_watch();
     if ((signals() & NA_SIGNAL_COMPLETED) != 0)
         disarm_deadline();
 }

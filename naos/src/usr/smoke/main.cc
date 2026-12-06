@@ -13,6 +13,7 @@
 #include <naos/service_directory.hpp>
 #include <naos/syscall.h>
 #include <naos/system_status.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -67,36 +68,9 @@ void smoke_printf(const char *format, ...)
 
 namespace
 {
-int root_peer_exit_smoke(const char *peer)
+uint64_t find_single_live_process(na_handle_t system, const char *name, uint64_t parent, na_handle_t buffer,
+                                  void *names, uint64_t names_size)
 {
-    if (strcmp(peer, "exfatd") != 0 && strcmp(peer, "virtioblkd") != 0)
-    {
-        smoke_log("root fault injection: unsupported peer\n");
-        return 1;
-    }
-    na_handle_t system = NA_HANDLE_INVALID;
-    if (naos_system_status_open(&system) != 0)
-    {
-        smoke_log("root fault injection: system status unavailable\n");
-        return 1;
-    }
-    na_handle_t buffer = NA_HANDLE_INVALID;
-    constexpr uint64_t buffer_size = 4096;
-    na_memory_map_frame_t mapping{};
-    mapping.struct_size = sizeof(mapping);
-    mapping.flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_SHARED;
-    mapping.length = buffer_size;
-    if (_na_memory_create(buffer_size, 0, &buffer) == NA_STATUS_OK)
-        mapping.object = buffer;
-    if (buffer == NA_HANDLE_INVALID || _na_memory_map(&mapping) != NA_STATUS_OK || mapping.address == 0)
-    {
-        if (buffer != NA_HANDLE_INVALID)
-            (void)naos_handle_close(buffer);
-        (void)naos_handle_close(system);
-        smoke_log("root fault injection: process name buffer unavailable\n");
-        return 1;
-    }
-
     uint64_t cursor = 0;
     uint64_t target = 0;
     bool complete = true;
@@ -117,10 +91,9 @@ int root_peer_exit_smoke(const char *peer)
             na_process_status_t status{};
             status.struct_size = sizeof(status);
             status.version = NA_PROCESS_STATUS_API_VERSION;
-            if (naos_process_status_get(list.entries[index].handle, &status, buffer,
-                                        reinterpret_cast<void *>(mapping.address + mapping.data_offset),
-                                        buffer_size) == 0 &&
-                status.name != nullptr && strcmp(status.name, peer) == 0)
+            if (naos_process_status_get(list.entries[index].handle, &status, buffer, names, names_size) == 0 &&
+                status.name != nullptr && status.live_thread_count != 0 &&
+                (parent == 0 || status.parent_pid == parent) && strcmp(status.name, name) == 0)
             {
                 if (target != 0)
                     complete = false;
@@ -134,6 +107,60 @@ int root_peer_exit_smoke(const char *peer)
         cursor = next;
     } while (complete && cursor != 0);
 
+    return complete && target <= INT32_MAX ? target : 0;
+}
+
+int stop_peer_for_smoke(const char *subject, const char *peer, bool wait_for_shell)
+{
+    na_handle_t system = NA_HANDLE_INVALID;
+    if (naos_system_status_open(&system) != 0)
+    {
+        smoke_printf("%s fault injection: system status unavailable\n", subject);
+        return 1;
+    }
+    na_handle_t buffer = NA_HANDLE_INVALID;
+    constexpr uint64_t buffer_size = 4096;
+    na_memory_map_frame_t mapping{};
+    mapping.struct_size = sizeof(mapping);
+    mapping.flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_SHARED;
+    mapping.length = buffer_size;
+    if (_na_memory_create(buffer_size, 0, &buffer) == NA_STATUS_OK)
+        mapping.object = buffer;
+    if (buffer == NA_HANDLE_INVALID || _na_memory_map(&mapping) != NA_STATUS_OK || mapping.address == 0)
+    {
+        if (buffer != NA_HANDLE_INVALID)
+            (void)naos_handle_close(buffer);
+        (void)naos_handle_close(system);
+        smoke_printf("%s fault injection: process name buffer unavailable\n", subject);
+        return 1;
+    }
+
+    auto *names = reinterpret_cast<void *>(mapping.address + mapping.data_offset);
+    const auto find = [&](const char *name, uint64_t parent) {
+        return find_single_live_process(system, name, parent, buffer, names, buffer_size);
+    };
+    uint64_t target = 0;
+    if (wait_for_shell)
+    {
+        // The hook leaves this helper in the background so the interactive
+        // session can start. Select the shell by its actual initd parent.
+        for (unsigned attempt = 0; attempt < 600; ++attempt)
+        {
+            const auto initd = find("initd", 0);
+            if (initd != 0 && find("busybox", initd) != 0)
+            {
+                target = strcmp(peer, "initd") == 0 ? initd : find(peer, initd);
+                if (target != 0)
+                    break;
+            }
+            usleep(25'000);
+        }
+    }
+    else
+    {
+        target = find(peer, 0);
+    }
+
     na_memory_unmap_frame_t unmap{};
     unmap.struct_size = sizeof(unmap);
     unmap.address = mapping.address;
@@ -141,17 +168,519 @@ int root_peer_exit_smoke(const char *peer)
     (void)_na_memory_unmap(&unmap);
     (void)naos_handle_close(buffer);
     (void)naos_handle_close(system);
-    if (!complete || target == 0 || target > INT32_MAX)
+    if (target == 0)
     {
-        smoke_printf("root fault injection: unable to identify one %s process\n", peer);
+        smoke_printf("%s fault injection: unable to identify one %s process\n", subject, peer);
         return 1;
     }
-    smoke_printf("root fault injection stopping %s\n", peer);
+    smoke_printf("%s fault injection stopping %s pid=%llu\n", subject, peer, static_cast<unsigned long long>(target));
     if (kill(static_cast<pid_t>(target), SIGKILL) != 0)
     {
-        smoke_printf("root fault injection: kill failed errno=%d\n", errno);
+        smoke_printf("%s fault injection: kill failed errno=%d\n", subject, errno);
         return 1;
     }
+    return 0;
+}
+
+int root_peer_exit_smoke(const char *peer)
+{
+    if (strcmp(peer, "exfatd") == 0 || strcmp(peer, "virtioblkd") == 0)
+        return stop_peer_for_smoke("root", peer, false);
+    smoke_log("root fault injection: unsupported peer\n");
+    return 1;
+}
+
+int initd_peer_exit_smoke(const char *peer)
+{
+    if (strcmp(peer, "ttyd") != 0 && strcmp(peer, "consoled") != 0 && strcmp(peer, "initd") != 0)
+    {
+        smoke_log("initd fault injection: unsupported peer\n");
+        return 1;
+    }
+
+    const pid_t child = fork();
+    if (child < 0)
+    {
+        smoke_printf("initd fault injection: helper fork failed errno=%d\n", errno);
+        return 1;
+    }
+    if (child == 0)
+        _exit(stop_peer_for_smoke("initd", peer, true));
+
+    return 0;
+}
+
+int initd_fd_stdio_child_smoke()
+{
+    char input[64]{};
+    constexpr char expected[] = "initd-exec-fd0-marker";
+    constexpr char error_output[] = "initd-exec-fd2-marker";
+    const ssize_t input_size = read(STDIN_FILENO, input, sizeof(input));
+    if (input_size != static_cast<ssize_t>(sizeof(expected) - 1) || strcmp(input, expected) != 0)
+        return 122;
+    if (write(STDOUT_FILENO, input, static_cast<size_t>(input_size)) != input_size)
+        return 123;
+    if (write(STDERR_FILENO, error_output, sizeof(error_output) - 1) != sizeof(error_output) - 1)
+        return 124;
+    return 0;
+}
+
+int initd_shell_contract_smoke(const char *value)
+{
+    const char *environment = getenv("INITD_SMOKE_ENV");
+    if (strcmp(value, "initd-smoke-argv") != 0 || environment == nullptr ||
+        strcmp(environment, "sealed-shell-environment") != 0)
+    {
+        smoke_log("initd shell contract: argv or environment mismatch\n");
+        return 1;
+    }
+    const auto group = getpgrp();
+    const auto parent = getppid();
+    const auto stdin_group = tcgetpgrp(STDIN_FILENO);
+    const auto stdout_group = tcgetpgrp(STDOUT_FILENO);
+    const auto stderr_group = tcgetpgrp(STDERR_FILENO);
+    if (group <= 0 || group != parent || stdin_group != group || stdout_group != group || stderr_group != group)
+    {
+        smoke_printf("initd shell contract: group=%d parent=%d stdio groups=%d/%d/%d errno=%d\n", group, parent,
+                     stdin_group, stdout_group, stderr_group, errno);
+        return 1;
+    }
+    const int original = fcntl(STDIN_FILENO, F_GETFL);
+    if (original < 0 || fcntl(STDIN_FILENO, F_SETFL, original ^ O_NONBLOCK) != 0)
+    {
+        smoke_log("initd shell contract: unable to toggle stdin status flags\n");
+        return 1;
+    }
+    const int output_flags = fcntl(STDOUT_FILENO, F_GETFL);
+    const int error_flags = fcntl(STDERR_FILENO, F_GETFL);
+    const bool restored = fcntl(STDIN_FILENO, F_SETFL, original) == 0;
+    const int expected = (original ^ O_NONBLOCK) & O_NONBLOCK;
+    if (!restored || output_flags < 0 || error_flags < 0 || (output_flags & O_NONBLOCK) != expected ||
+        (error_flags & O_NONBLOCK) != expected)
+    {
+        smoke_log("initd shell contract: stdio does not share status flags\n");
+        return 1;
+    }
+    const int alias = dup(STDIN_FILENO);
+    if (alias < 0 || tcgetpgrp(alias) != group)
+    {
+        if (alias >= 0)
+            close(alias);
+        smoke_log("initd shell contract: unable to duplicate the terminal descriptor\n");
+        return 1;
+    }
+    close(alias);
+
+    char applet[] = "sh";
+    char command[] = "-c";
+    char exit_code[] = "exit 13";
+    char *const child_argv[] = {applet, command, exit_code, nullptr};
+    pid_t child = 0;
+    int status = 0;
+    char invalid_program[] = "initd-invalid-elf";
+    char *const invalid_argv[] = {invalid_program, nullptr};
+    const int invalid_spawn_error =
+        posix_spawn(&child, "/bin/initd-invalid-elf", nullptr, nullptr, invalid_argv, environ);
+    if (invalid_spawn_error != ENOEXEC || child != 0)
+    {
+        smoke_printf("initd shell contract: rejected exec spawn_error=%d child=%d expected=%d\n", invalid_spawn_error,
+                     child, ENOEXEC);
+        return 1;
+    }
+
+    const int spawn_error = posix_spawn(&child, "/bin/busybox", nullptr, nullptr, child_argv, environ);
+    const pid_t waited = spawn_error == 0 ? waitpid(child, &status, 0) : -1;
+    if (spawn_error != 0 || waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 13)
+    {
+        smoke_printf("initd shell contract: spawn_error=%d child=%d waited=%d status=%d errno=%d\n", spawn_error, child,
+                     waited, status, errno);
+        return 1;
+    }
+
+    na_handle_t invalid_namespace_image = NA_HANDLE_INVALID;
+    na_handle_t invalid_namespace_sender = NA_HANDLE_INVALID;
+    na_handle_t invalid_namespace_receiver = NA_HANDLE_INVALID;
+    if (_na_memory_create(4096, 0, &invalid_namespace_image) != NA_STATUS_OK ||
+        _na_channel_create(nullptr, &invalid_namespace_sender, &invalid_namespace_receiver) != NA_STATUS_OK)
+    {
+        if (invalid_namespace_image != NA_HANDLE_INVALID)
+            (void)_na_handle_close(invalid_namespace_image);
+        if (invalid_namespace_sender != NA_HANDLE_INVALID)
+            (void)_na_handle_close(invalid_namespace_sender);
+        if (invalid_namespace_receiver != NA_HANDLE_INVALID)
+            (void)_na_handle_close(invalid_namespace_receiver);
+        smoke_log("initd shell contract: exec namespace rejection setup failed\n");
+        return 1;
+    }
+    na_process_fd_entry_t unscoped_inherited_fd{};
+    unscoped_inherited_fd.fd = 3;
+    unscoped_inherited_fd.handle = invalid_namespace_sender;
+    char exec_path[] = "/bin/busybox";
+    char *exec_argv[] = {exec_path, nullptr};
+    na_process_exec_frame_t invalid_namespace_exec{};
+    invalid_namespace_exec.struct_size = sizeof(invalid_namespace_exec);
+    invalid_namespace_exec.executable = invalid_namespace_image;
+    invalid_namespace_exec.path = reinterpret_cast<uint64_t>(exec_path);
+    invalid_namespace_exec.argv = reinterpret_cast<uint64_t>(exec_argv);
+    invalid_namespace_exec.envp = reinterpret_cast<uint64_t>(environ);
+    invalid_namespace_exec.inherited_fds = reinterpret_cast<uint64_t>(&unscoped_inherited_fd);
+    invalid_namespace_exec.inherited_fd_count = 1;
+    const na_status_t invalid_namespace_status = _na_process_exec(&invalid_namespace_exec);
+    (void)_na_handle_close(invalid_namespace_image);
+    (void)_na_handle_close(invalid_namespace_sender);
+    (void)_na_handle_close(invalid_namespace_receiver);
+    if (invalid_namespace_status != NA_STATUS_INVALID_ARGUMENT)
+    {
+        smoke_printf("initd shell contract: namespace-less exec status=%lld\n",
+                     static_cast<long long>(invalid_namespace_status));
+        return 1;
+    }
+    smoke_log("initd shell contract: namespace-less exec rejected\n");
+
+    int stdin_pipe[2] = {-1, -1};
+    int stdout_pipe[2] = {-1, -1};
+    int stderr_pipe[2] = {-1, -1};
+    if (pipe(stdin_pipe) != 0 || pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0)
+    {
+        int *all_pipes[] = {stdin_pipe, stdout_pipe, stderr_pipe};
+        for (int *pipe_fds : all_pipes)
+        {
+            if (pipe_fds[0] >= 0)
+                close(pipe_fds[0]);
+            if (pipe_fds[1] >= 0)
+                close(pipe_fds[1]);
+        }
+        smoke_printf("initd shell contract: stdio exec pipe setup failed errno=%d\n", errno);
+        return 1;
+    }
+    constexpr char stdin_marker[] = "initd-exec-fd0-marker";
+    constexpr char stderr_marker[] = "initd-exec-fd2-marker";
+    if (write(stdin_pipe[1], stdin_marker, sizeof(stdin_marker) - 1) != sizeof(stdin_marker) - 1)
+    {
+        smoke_log("initd shell contract: stdio exec input setup failed\n");
+        return 1;
+    }
+    close(stdin_pipe[1]);
+    stdin_pipe[1] = -1;
+
+    const pid_t stdio_child = fork();
+    if (stdio_child == 0)
+    {
+        if (dup2(stdin_pipe[0], STDIN_FILENO) < 0 || dup2(stdout_pipe[1], STDOUT_FILENO) < 0 ||
+            dup2(stderr_pipe[1], STDERR_FILENO) < 0)
+            _exit(120);
+        close(stdin_pipe[0]);
+        close(stdout_pipe[0]);
+        close(stdout_pipe[1]);
+        close(stderr_pipe[0]);
+        close(stderr_pipe[1]);
+        char executable[] = "/bin/naos-smoke-suite";
+        char mode[] = "--initd-fd-stdio-child";
+        char *const child_argv[] = {executable, mode, nullptr};
+        execv(executable, child_argv);
+        _exit(121);
+    }
+    close(stdin_pipe[0]);
+    stdin_pipe[0] = -1;
+    close(stdout_pipe[1]);
+    stdout_pipe[1] = -1;
+    close(stderr_pipe[1]);
+    stderr_pipe[1] = -1;
+    if (stdio_child < 0)
+    {
+        close(stdout_pipe[0]);
+        close(stderr_pipe[0]);
+        smoke_printf("initd shell contract: stdio exec fork failed errno=%d\n", errno);
+        return 1;
+    }
+    auto read_pipe = [](int fd, char *buffer, size_t capacity) -> ssize_t {
+        size_t count = 0;
+        while (count + 1 < capacity)
+        {
+            const ssize_t result = read(fd, buffer + count, capacity - count - 1);
+            if (result == 0)
+                break;
+            if (result < 0)
+                return result;
+            count += static_cast<size_t>(result);
+        }
+        buffer[count] = '\0';
+        return static_cast<ssize_t>(count);
+    };
+    char stdout_result[64]{};
+    char stderr_result[64]{};
+    const ssize_t stdout_size = read_pipe(stdout_pipe[0], stdout_result, sizeof(stdout_result));
+    const ssize_t stderr_size = read_pipe(stderr_pipe[0], stderr_result, sizeof(stderr_result));
+    close(stdout_pipe[0]);
+    close(stderr_pipe[0]);
+    int stdio_status = 0;
+    const pid_t stdio_waited = waitpid(stdio_child, &stdio_status, 0);
+    const bool stdio_exec_ok =
+        stdout_size == static_cast<ssize_t>(sizeof(stdin_marker) - 1) && strcmp(stdout_result, stdin_marker) == 0 &&
+        stderr_size == static_cast<ssize_t>(sizeof(stderr_marker) - 1) && strcmp(stderr_result, stderr_marker) == 0 &&
+        stdio_waited == stdio_child && WIFEXITED(stdio_status) && WEXITSTATUS(stdio_status) == 0;
+    if (!stdio_exec_ok)
+    {
+        smoke_printf("initd shell contract: exec stdio stdout=%s (%d) stderr=%s (%d) status=%d waited=%d\n",
+                     stdout_result, static_cast<int>(stdout_size), stderr_result, static_cast<int>(stderr_size),
+                     stdio_status, stdio_waited);
+        return 1;
+    }
+    smoke_log("initd shell contract: exec fd 0/1/2 passed\n");
+
+    int nonblocking_pipe[2] = {-1, -1};
+    if (pipe2(nonblocking_pipe, O_NONBLOCK) != 0)
+    {
+        smoke_printf("initd shell contract: pipe2 failed errno=%d\n", errno);
+        return 1;
+    }
+    char pipe_payload[8192];
+    for (size_t index = 0; index < sizeof(pipe_payload); ++index)
+        pipe_payload[index] = static_cast<char>(index * 17u);
+    const ssize_t pipe_written = write(nonblocking_pipe[1], pipe_payload, sizeof(pipe_payload));
+    char pipe_received[8192]{};
+    const ssize_t pipe_read = read(nonblocking_pipe[0], pipe_received, sizeof(pipe_received));
+    char extra_byte = 0;
+    errno = 0;
+    const ssize_t empty_read = read(nonblocking_pipe[0], &extra_byte, sizeof(extra_byte));
+    const bool partial_write_ok = pipe_written == 4096 && pipe_read == pipe_written &&
+                                  memcmp(pipe_payload, pipe_received, static_cast<size_t>(pipe_read)) == 0 &&
+                                  empty_read == -1 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    close(nonblocking_pipe[0]);
+    close(nonblocking_pipe[1]);
+    if (!partial_write_ok)
+    {
+        smoke_printf("initd shell contract: nonblocking pipe write=%d read=%d empty=%d errno=%d\n",
+                     static_cast<int>(pipe_written), static_cast<int>(pipe_read), static_cast<int>(empty_read), errno);
+        return 1;
+    }
+
+    int readiness_pipe[2] = {-1, -1};
+    if (pipe(readiness_pipe) != 0)
+    {
+        smoke_printf("initd shell contract: readiness pipe failed errno=%d\n", errno);
+        return 1;
+    }
+    struct delayed_pipe_writer_context
+    {
+        int fd;
+        int result;
+    } delayed_writer{readiness_pipe[1], -1};
+    auto delayed_pipe_writer = [](void *argument) -> void * {
+        auto &context = *static_cast<delayed_pipe_writer_context *>(argument);
+        timespec started{};
+        timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &started) != 0)
+            return nullptr;
+        do
+        {
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+                return nullptr;
+        } while ((now.tv_sec - started.tv_sec) * 1000 + (now.tv_nsec - started.tv_nsec) / 1000000 < 250);
+        const char byte = 'r';
+        context.result = static_cast<int>(write(context.fd, &byte, 1));
+        return nullptr;
+    };
+    pthread_t delayed_thread{};
+    if (pthread_create(&delayed_thread, nullptr, delayed_pipe_writer, &delayed_writer) != 0)
+    {
+        close(readiness_pipe[0]);
+        close(readiness_pipe[1]);
+        smoke_log("initd shell contract: readiness writer thread failed\n");
+        return 1;
+    }
+    pollfd watched_pipe{readiness_pipe[0], POLLIN, 0};
+    timespec poll_started{};
+    timespec poll_finished{};
+    const bool clock_started = clock_gettime(CLOCK_MONOTONIC, &poll_started) == 0;
+    const int poll_result = poll(&watched_pipe, 1, 1500);
+    const bool clock_finished = clock_gettime(CLOCK_MONOTONIC, &poll_finished) == 0;
+    const auto poll_elapsed_ms = clock_started && clock_finished
+                                     ? (poll_finished.tv_sec - poll_started.tv_sec) * 1000 +
+                                           (poll_finished.tv_nsec - poll_started.tv_nsec) / 1000000
+                                     : 1500;
+    const bool writer_joined = pthread_join(delayed_thread, nullptr) == 0;
+    char ready_byte = 0;
+    const ssize_t readiness_read = read(readiness_pipe[0], &ready_byte, 1);
+    close(readiness_pipe[0]);
+    close(readiness_pipe[1]);
+    if (poll_result != 1 || (watched_pipe.revents & POLLIN) == 0 || poll_elapsed_ms >= 1000 || !writer_joined ||
+        delayed_writer.result != 1 || readiness_read != 1 || ready_byte != 'r')
+    {
+        smoke_printf("initd shell contract: pipe readiness poll=%d revents=%x elapsed=%d writer=%d read=%d\n",
+                     poll_result, watched_pipe.revents, static_cast<int>(poll_elapsed_ms), delayed_writer.result,
+                     static_cast<int>(readiness_read));
+        return 1;
+    }
+
+    constexpr int blocked_readers = 5;
+    struct blocked_pipe_reader_context
+    {
+        int fd;
+        volatile int *ready_count;
+        char value;
+        ssize_t result;
+    } reader_contexts[blocked_readers]{};
+    int blocked_pipes[blocked_readers][2];
+    pthread_t reader_threads[blocked_readers]{};
+    volatile int readers_ready = 0;
+    auto blocked_pipe_reader = [](void *argument) -> void * {
+        auto &context = *static_cast<blocked_pipe_reader_context *>(argument);
+        __atomic_add_fetch(context.ready_count, 1, __ATOMIC_RELEASE);
+        context.result = read(context.fd, &context.value, 1);
+        return nullptr;
+    };
+    int created_readers = 0;
+    for (; created_readers < blocked_readers; ++created_readers)
+    {
+        blocked_pipes[created_readers][0] = -1;
+        blocked_pipes[created_readers][1] = -1;
+        reader_contexts[created_readers].ready_count = &readers_ready;
+        if (pipe(blocked_pipes[created_readers]) != 0)
+            break;
+        reader_contexts[created_readers].fd = blocked_pipes[created_readers][0];
+        if (pthread_create(&reader_threads[created_readers], nullptr, blocked_pipe_reader,
+                           &reader_contexts[created_readers]) != 0)
+            break;
+    }
+    if (created_readers != blocked_readers)
+    {
+        for (int index = 0; index <= created_readers && index < blocked_readers; ++index)
+        {
+            if (blocked_pipes[index][0] >= 0)
+                close(blocked_pipes[index][0]);
+            if (blocked_pipes[index][1] >= 0)
+                close(blocked_pipes[index][1]);
+        }
+        for (int index = 0; index < created_readers; ++index)
+            (void)pthread_join(reader_threads[index], nullptr);
+        smoke_log("initd shell contract: blocking pipe reader setup failed\n");
+        return 1;
+    }
+    timespec readers_started{};
+    timespec readers_now{};
+    (void)clock_gettime(CLOCK_MONOTONIC, &readers_started);
+    while (__atomic_load_n(&readers_ready, __ATOMIC_ACQUIRE) != blocked_readers &&
+           clock_gettime(CLOCK_MONOTONIC, &readers_now) == 0 &&
+           (readers_now.tv_sec - readers_started.tv_sec) * 1000 +
+                   (readers_now.tv_nsec - readers_started.tv_nsec) / 1000000 <
+               3000)
+    {
+    }
+    if (__atomic_load_n(&readers_ready, __ATOMIC_ACQUIRE) == blocked_readers)
+    {
+        (void)clock_gettime(CLOCK_MONOTONIC, &readers_started);
+        do
+        {
+            (void)clock_gettime(CLOCK_MONOTONIC, &readers_now);
+        } while ((readers_now.tv_sec - readers_started.tv_sec) * 1000 +
+                     (readers_now.tv_nsec - readers_started.tv_nsec) / 1000000 <
+                 100);
+    }
+    bool blocked_writes_ok = true;
+    for (int index = 0; index < blocked_readers; ++index)
+    {
+        const char byte = static_cast<char>('a' + index);
+        if (write(blocked_pipes[index][1], &byte, 1) != 1)
+        {
+            smoke_printf("initd shell contract: blocked pipe write %d failed errno=%d\n", index, errno);
+            blocked_writes_ok = false;
+        }
+    }
+    if (!blocked_writes_ok)
+    {
+        for (int index = 0; index < blocked_readers; ++index)
+        {
+            close(blocked_pipes[index][1]);
+            blocked_pipes[index][1] = -1;
+        }
+    }
+    bool blocked_reads_ok = blocked_writes_ok && __atomic_load_n(&readers_ready, __ATOMIC_ACQUIRE) == blocked_readers;
+    for (int index = 0; index < blocked_readers; ++index)
+    {
+        if (pthread_join(reader_threads[index], nullptr) != 0 || reader_contexts[index].result != 1 ||
+            reader_contexts[index].value != static_cast<char>('a' + index))
+            blocked_reads_ok = false;
+        if (blocked_pipes[index][0] >= 0)
+            close(blocked_pipes[index][0]);
+        if (blocked_pipes[index][1] >= 0)
+            close(blocked_pipes[index][1]);
+    }
+    if (!blocked_reads_ok)
+    {
+        smoke_log("initd shell contract: blocking pipe reads starved their writers\n");
+        return 1;
+    }
+
+    smoke_log("initd shell contract passed\n");
+    return 0;
+}
+
+int initd_daemon_authority_smoke()
+{
+    const pid_t forked = fork();
+    if (forked == 0)
+        _exit(23);
+    if (forked > 0)
+        (void)waitpid(forked, nullptr, 0);
+    if (forked >= 0 || errno != EACCES)
+    {
+        smoke_log("initd daemon authority: expected fork EACCES\n");
+        return 1;
+    }
+
+    // Exercise kernel admission with live capabilities. POSIX spawn may fail
+    // earlier while resolving the executable or duplicating stdio.
+    na_handle_t image = NA_HANDLE_INVALID;
+    na_handle_t sender = NA_HANDLE_INVALID;
+    na_handle_t receiver = NA_HANDLE_INVALID;
+    const auto image_status = _na_memory_create(4096, 0, &image);
+    const auto channel_status = _na_channel_create(nullptr, &sender, &receiver);
+    if (image_status != NA_STATUS_OK || channel_status != NA_STATUS_OK)
+    {
+        if (image != NA_HANDLE_INVALID)
+            (void)_na_handle_close(image);
+        if (sender != NA_HANDLE_INVALID)
+            (void)_na_handle_close(sender);
+        if (receiver != NA_HANDLE_INVALID)
+            (void)_na_handle_close(receiver);
+        smoke_log("initd daemon authority: unable to prepare spawn arguments\n");
+        return 1;
+    }
+
+    const char path[] = "/bin/busybox";
+    const char *const argv[] = {"sh", "-c", "exit 23", nullptr};
+    na_handle_t child = NA_HANDLE_INVALID;
+    na_process_spawn_frame_t spawn{};
+    spawn.struct_size = sizeof(spawn);
+    spawn.flags = NA_PROCESS_SPAWN_DEFERRED_START;
+    spawn.executable = image;
+    spawn.bootstrap_endpoint = receiver;
+    spawn.path = reinterpret_cast<uint64_t>(path);
+    spawn.argv = reinterpret_cast<uint64_t>(argv);
+    spawn.envp = reinterpret_cast<uint64_t>(environ);
+    spawn.process = reinterpret_cast<uint64_t>(&child);
+    const auto spawned = _na_process_spawn(&spawn);
+    if (child != NA_HANDLE_INVALID)
+        (void)_na_handle_close(child);
+    (void)_na_handle_close(sender);
+    (void)_na_handle_close(receiver);
+
+    na_process_exec_frame_t exec{};
+    exec.struct_size = sizeof(exec);
+    exec.executable = image;
+    exec.path = spawn.path;
+    exec.argv = spawn.argv;
+    exec.envp = spawn.envp;
+    const auto executed = _na_process_exec(&exec);
+    (void)_na_handle_close(image);
+    if (spawned != NA_STATUS_ACCESS_DENIED || executed != NA_STATUS_ACCESS_DENIED)
+    {
+        smoke_printf("initd daemon authority: spawn status=%lld exec status=%lld\n", static_cast<long long>(spawned),
+                     static_cast<long long>(executed));
+        return 1;
+    }
+    smoke_log("initd daemon authority passed\n");
     return 0;
 }
 
@@ -1833,8 +2362,16 @@ extern "C" int main(int argc, char **argv)
         return vfs_data_plane_smoke();
     if (argc == 2 && strcmp(argv[1], "--service-directory-scope") == 0)
         return service_directory_scope_smoke();
+    if (argc == 2 && strcmp(argv[1], "--initd-fd-stdio-child") == 0)
+        return initd_fd_stdio_child_smoke();
     if (argc == 3 && strcmp(argv[1], "--root-peer-exit") == 0)
         return root_peer_exit_smoke(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--initd-peer-exit") == 0)
+        return initd_peer_exit_smoke(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--initd-shell-contract") == 0)
+        return initd_shell_contract_smoke(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "--initd-daemon-authority") == 0)
+        return initd_daemon_authority_smoke();
     if (argc == 2 && strcmp(argv[1], "--mobj-share") == 0)
         return mobj_share_smoke();
     if (argc == 2 && strcmp(argv[1], "--mobj-protect") == 0)
