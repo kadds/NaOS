@@ -26,6 +26,17 @@ class resource_table_t
     void clear_native_locked(freelibcxx::vector<khandle> &released);
 
   public:
+    enum class native_lookup_result
+    {
+        not_found,
+        ready,
+        retry,
+    };
+    // Admission runs under the native-map read lock. It must be nonblocking
+    // and acquire only a short-lived operation pin; `false` asks the caller to
+    // wait outside the map lock and retry the lookup.
+    using native_lookup_admission = bool (*)(void *context, const capability::entry &entry);
+
     resource_table_t();
     ~resource_table_t();
     na_handle_t install_native(khandle object, capability::metadata meta = {});
@@ -35,6 +46,8 @@ class resource_table_t
     void rollback_native(const freelibcxx::vector<na_handle_t> &handles);
 
     bool lookup_native(na_handle_t handle, capability::entry &entry);
+    native_lookup_result lookup_native_with_admission(na_handle_t handle, capability::entry &entry,
+                                                      native_lookup_admission admission, void *context);
     bool has_native_object_type(kobject::type_e type);
     bool has_native_protocol_right(u64 right);
     na_signal_t native_signals(na_handle_t handle);

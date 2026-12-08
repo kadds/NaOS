@@ -2,7 +2,7 @@
 
 use crate::virtio_dma::{DmaDirection, DmaRegion, DmaRegionError};
 use crate::virtio_pci;
-use crate::virtio_queue::{DESC_F_NEXT, DESC_F_WRITE, Descriptor, QueueError, SplitQueueLayout};
+use crate::virtio_queue::{Descriptor, QueueError, SplitQueueLayout, DESC_F_NEXT, DESC_F_WRITE};
 use crate::virtio_transport::{TransportError, VirtioPciTransport};
 use naos_idl::block_device as device_idl;
 use naos_idl::block_device_factory as factory_idl;
@@ -14,7 +14,7 @@ use naos_idl::transport::{RpcMethodReply, RpcOutcome};
 use naos_idl::{ProtocolClientEndpoint, ResourceSlot, ResourceTransferBuilder};
 use servicekit::memory::MEMORY_PAGE_SIZE;
 use servicekit::server::{EndpointResource, Request, ServeHandler, Server, ServerError};
-use servicekit::{Context, sys};
+use servicekit::{sys, Context};
 use std::time::Duration;
 use std::vec::Vec;
 
@@ -22,6 +22,10 @@ const FACTORY_URI: &str = "naos://service/pci/block-device-factory";
 const BLOCK_BYTES: u64 = 512;
 const MAX_TRANSFER_BLOCKS: u64 = 128;
 const MAX_TRANSFER_BYTES: usize = (BLOCK_BYTES * MAX_TRANSFER_BLOCKS) as usize;
+const PARALLEL_READ_REQUESTS: usize = 16;
+// Sixteen small directory/FAT ranges fit in this window. Eight max-sized
+// transfers keep the region below the PCI DMA domain's 240-page mapping cap.
+const READ_DATA_BYTES: usize = MAX_TRANSFER_BYTES * 8;
 const MAX_IN_FLIGHT: u64 = 1;
 const MAX_BLOCK_LEASES: usize = 256;
 
@@ -55,13 +59,13 @@ const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_IOERR: u8 = 1;
 const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
-const QUEUE_SIZE_LIMIT: u16 = 8;
+const QUEUE_SIZE_LIMIT: u16 = 256;
 const QUEUE_DESC_IOVA: u64 = 0x1000_0000;
-const QUEUE_USED_IOVA: u64 = 0x1000_1000;
-const REQUEST_HEADER_IOVA: u64 = 0x1000_2000;
-const REQUEST_STATUS_IOVA: u64 = 0x1000_3000;
-const READ_DATA_IOVA: u64 = 0x1000_4000;
-const WRITE_DATA_IOVA: u64 = 0x1001_4000;
+const QUEUE_USED_IOVA: u64 = 0x1000_2000;
+const REQUEST_HEADER_IOVA: u64 = 0x1000_3000;
+const REQUEST_STATUS_IOVA: u64 = 0x1000_4000;
+const READ_DATA_IOVA: u64 = 0x1000_5000;
+const WRITE_DATA_IOVA: u64 = READ_DATA_IOVA + READ_DATA_BYTES as u64;
 #[cfg(feature = "pci-virtio-block-fault-smoke")]
 const FAULT_TEST_IOVA: u64 = 0x2000_0000;
 #[cfg(feature = "pci-virtio-block-fault-smoke")]
@@ -237,7 +241,7 @@ impl VirtioBlock {
         let read_data = DmaRegion::create(
             &dma_domain,
             READ_DATA_IOVA,
-            MAX_TRANSFER_BYTES,
+            READ_DATA_BYTES,
             DmaDirection::DeviceWrites,
         )
         .await
@@ -302,12 +306,16 @@ impl VirtioBlock {
             return Err("Virtio function capability has zero object identity".into());
         }
         log::info!(
-            "Virtio block online capacity_sectors={} read_only={} flush={} queue_size={} max_transfer_blocks={} dma=isolated interrupt=msix",
+            "Virtio block online capacity_sectors={} read_only={} flush={} queue_size={} max_transfer_blocks={} read_batch_max_requests={} dma=isolated interrupt=msix",
             capacity_sectors,
             read_only,
             flush_supported,
             requested_queue_size,
-            MAX_TRANSFER_BLOCKS
+            MAX_TRANSFER_BLOCKS,
+            core::cmp::min(
+                PARALLEL_READ_REQUESTS,
+                usize::from(requested_queue_size) / 3
+            )
         );
 
         Ok(Self {
@@ -616,6 +624,335 @@ impl VirtioBlock {
                     self.stop_after_queue_error().await;
                     return Err(ERR_EIO);
                 }
+            }
+        }
+    }
+
+    /// Split one large read into independent VirtIO requests and publish them
+    /// together. This keeps the BlockDevice protocol and MemoryObject data
+    /// plane unchanged while allowing a small device queue to service reads
+    /// concurrently. A queue needs three descriptors per request (header,
+    /// data, status); smaller queues use the ordinary single-request path.
+    async fn transfer_read_parallel(&mut self, sector: u64, data_bytes: usize) -> Result<(), i64> {
+        if self.offline {
+            return Err(ERR_ENODEV);
+        }
+        if data_bytes > MAX_TRANSFER_BYTES || data_bytes % BLOCK_BYTES as usize != 0 {
+            return Err(ERR_EINVAL);
+        }
+
+        let total_blocks = data_bytes / BLOCK_BYTES as usize;
+        let request_count = core::cmp::min(
+            PARALLEL_READ_REQUESTS,
+            core::cmp::min(total_blocks, usize::from(self.layout.queue_size) / 3),
+        );
+        if request_count < 2 {
+            return self.transfer(VIRTIO_BLK_T_IN, sector, data_bytes).await;
+        }
+
+        let mut ranges = [(0_u64, 0_usize, 0_usize); PARALLEL_READ_REQUESTS];
+        let blocks_per_request = total_blocks / request_count;
+        let extra_blocks = total_blocks % request_count;
+        let mut next_sector = sector;
+        let mut data_offset = 0usize;
+        for slot in 0..request_count {
+            let blocks = blocks_per_request + usize::from(slot < extra_blocks);
+            let bytes = blocks * BLOCK_BYTES as usize;
+            ranges[slot] = (next_sector, bytes, data_offset);
+            next_sector = next_sector.checked_add(blocks as u64).ok_or(ERR_EIO)?;
+            data_offset = data_offset.checked_add(bytes).ok_or(ERR_EIO)?;
+        }
+        if data_offset != data_bytes {
+            return Err(ERR_EIO);
+        }
+        self.transfer_read_ranges(&ranges[..request_count], data_bytes)
+            .await
+    }
+
+    /// Publish independent LBA ranges in one queue notification. Each range
+    /// writes into its own span of the shared DMA read buffer.
+    async fn transfer_read_ranges(
+        &mut self,
+        ranges: &[(u64, usize, usize)],
+        data_limit: usize,
+    ) -> Result<(), i64> {
+        if self.offline {
+            return Err(ERR_ENODEV);
+        }
+        if ranges.is_empty()
+            || ranges.len() > PARALLEL_READ_REQUESTS
+            || ranges.len() * 3 > usize::from(self.layout.queue_size)
+        {
+            return Err(ERR_EINVAL);
+        }
+
+        let request_count = ranges.len();
+        let mut requests = [(0_u16, 0_u64, 0_usize); PARALLEL_READ_REQUESTS];
+        let mut spans = [(0_usize, 0_usize); PARALLEL_READ_REQUESTS];
+        for (slot, &(sector, bytes, data_offset)) in ranges.iter().enumerate() {
+            let data_end = data_offset.checked_add(bytes).ok_or(ERR_EINVAL)?;
+            if bytes == 0
+                || bytes > MAX_TRANSFER_BYTES
+                || bytes % BLOCK_BYTES as usize != 0
+                || data_offset % BLOCK_BYTES as usize != 0
+                || data_end > data_limit
+                || data_end > READ_DATA_BYTES
+            {
+                return Err(ERR_EINVAL);
+            }
+            if spans[..slot]
+                .iter()
+                .any(|&(start, end)| data_offset < end && start < data_end)
+            {
+                return Err(ERR_EINVAL);
+            }
+            spans[slot] = (data_offset, data_end);
+
+            let descriptor_head = u16::try_from(slot * 3).map_err(|_| ERR_EIO)?;
+            let header_offset = slot * 16;
+            let status_descriptor = descriptor_head + 2;
+
+            let header_end = header_offset.checked_add(16).ok_or(ERR_EIO)?;
+            let header = self
+                .request_header
+                .as_mut_slice()
+                .get_mut(header_offset..header_end)
+                .ok_or(ERR_EIO)?;
+            header[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+            header[4..8].fill(0);
+            header[8..16].copy_from_slice(&sector.to_le_bytes());
+            *self
+                .request_status
+                .as_mut_slice()
+                .get_mut(slot)
+                .ok_or(ERR_EIO)? = u8::MAX;
+
+            self.layout
+                .write_descriptor(
+                    self.descriptor_available.as_mut_slice(),
+                    descriptor_head,
+                    Descriptor {
+                        address: REQUEST_HEADER_IOVA + header_offset as u64,
+                        length: 16,
+                        flags: DESC_F_NEXT,
+                        next: descriptor_head + 1,
+                    },
+                )
+                .map_err(queue_error)?;
+            self.layout
+                .write_descriptor(
+                    self.descriptor_available.as_mut_slice(),
+                    descriptor_head + 1,
+                    Descriptor {
+                        address: READ_DATA_IOVA + data_offset as u64,
+                        length: bytes as u32,
+                        flags: DESC_F_NEXT | DESC_F_WRITE,
+                        next: status_descriptor,
+                    },
+                )
+                .map_err(queue_error)?;
+            self.layout
+                .write_descriptor(
+                    self.descriptor_available.as_mut_slice(),
+                    status_descriptor,
+                    Descriptor {
+                        address: REQUEST_STATUS_IOVA + slot as u64,
+                        length: 1,
+                        flags: DESC_F_WRITE,
+                        next: 0,
+                    },
+                )
+                .map_err(queue_error)?;
+            self.available_index = self
+                .layout
+                .publish_available(
+                    self.descriptor_available.as_mut_slice(),
+                    self.available_index,
+                    descriptor_head,
+                )
+                .map_err(queue_error)?;
+
+            requests[slot] = (descriptor_head, sector, bytes);
+        }
+        if self.transport.notify_queue(0, self.notify_offset).is_err() {
+            self.stop_after_queue_error().await;
+            return Err(ERR_EIO);
+        }
+
+        let deadline = tokio::time::Instant::now() + COMPLETION_TIMEOUT;
+        let mut completed = [false; PARALLEL_READ_REQUESTS];
+        let mut remaining = request_count;
+        while remaining != 0 {
+            let device_index = match self.layout.read_used_index(self.used.as_slice()) {
+                Ok(index) => index,
+                Err(error) => {
+                    log::error!(
+                        "Virtio used ring became invalid after parallel read publish: {error:?}"
+                    );
+                    self.stop_after_queue_error().await;
+                    return Err(ERR_EIO);
+                }
+            };
+            let pending = device_index.wrapping_sub(self.used_index);
+            if usize::from(pending) > remaining {
+                log::error!(
+                    "Virtio used ring reported too many parallel read completions pending={} remaining={}",
+                    pending,
+                    remaining
+                );
+                self.stop_after_queue_error().await;
+                return Err(ERR_EIO);
+            }
+
+            while self.used_index != device_index {
+                let completion = match self
+                    .layout
+                    .read_used_element(self.used.as_slice(), self.used_index)
+                {
+                    Ok(completion) => completion,
+                    Err(error) => {
+                        log::error!(
+                            "Virtio used element invalid after parallel read publish: {error:?}"
+                        );
+                        self.stop_after_queue_error().await;
+                        return Err(ERR_EIO);
+                    }
+                };
+                let Some(slot) = requests[..request_count]
+                    .iter()
+                    .position(|(head, _, _)| u32::from(*head) == completion.id)
+                else {
+                    log::error!(
+                        "Virtio parallel read completion has unknown descriptor id={}",
+                        completion.id
+                    );
+                    self.stop_after_queue_error().await;
+                    return Err(ERR_EIO);
+                };
+                if completed[slot] {
+                    log::error!(
+                        "Virtio parallel read completed descriptor twice id={}",
+                        completion.id
+                    );
+                    self.stop_after_queue_error().await;
+                    return Err(ERR_EIO);
+                }
+                let expected_length =
+                    u32::try_from(requests[slot].2.checked_add(1).ok_or(ERR_EIO)?)
+                        .map_err(|_| ERR_EIO)?;
+                if completion.length != expected_length {
+                    log::error!(
+                        "Virtio parallel read completion mismatch id={} length={} expected_length={}",
+                        completion.id,
+                        completion.length,
+                        expected_length
+                    );
+                    self.stop_after_queue_error().await;
+                    return Err(ERR_EIO);
+                }
+                let status = self
+                    .request_status
+                    .read_volatile_u8(slot)
+                    .map_err(|_| ERR_EIO)?;
+                match status {
+                    VIRTIO_BLK_S_OK => {}
+                    VIRTIO_BLK_S_IOERR => {
+                        log::error!(
+                            "Virtio block device returned IOERR parallel read sector={} bytes={}",
+                            requests[slot].1,
+                            requests[slot].2
+                        );
+                        self.stop_after_queue_error().await;
+                        return Err(ERR_EIO);
+                    }
+                    VIRTIO_BLK_S_UNSUPP => {
+                        self.stop_after_queue_error().await;
+                        return Err(ERR_EOPNOTSUPP);
+                    }
+                    status => {
+                        log::error!(
+                            "Virtio block device returned unknown status={} parallel read sector={} bytes={}",
+                            status,
+                            requests[slot].1,
+                            requests[slot].2
+                        );
+                        self.stop_after_queue_error().await;
+                        return Err(ERR_EIO);
+                    }
+                }
+                completed[slot] = true;
+                remaining -= 1;
+                self.used_index = self.used_index.wrapping_add(1);
+            }
+
+            if remaining == 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.stop_after_queue_error().await;
+                return Err(ERR_EIO);
+            }
+            let wake = {
+                let fault_readiness = &mut self.fault_readiness;
+                let interrupt_readiness = &mut self.interrupt_readiness;
+                tokio::select! {
+                    biased;
+                    event = fault_readiness.wait(None) => CompletionWake::DmaFault(event),
+                    event = interrupt_readiness.wait(None) => CompletionWake::Interrupt(event),
+                    _ = tokio::time::sleep_until(deadline) => CompletionWake::Timeout,
+                }
+            };
+            match wake {
+                CompletionWake::DmaFault(Ok(event)) => {
+                    self.fault_readiness.clear(event.index);
+                    match self.consume_dma_fault_event(event).await {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            self.stop_after_queue_error().await;
+                            return Err(ERR_EIO);
+                        }
+                        Err(error) => {
+                            log::error!("Virtio DMA fault-source wait failed: {error}");
+                            self.stop_after_queue_error().await;
+                            return Err(ERR_EIO);
+                        }
+                    }
+                }
+                CompletionWake::DmaFault(Err(status)) => {
+                    log::error!("Virtio DMA fault readiness failed: {status}");
+                    self.stop_after_queue_error().await;
+                    return Err(ERR_EIO);
+                }
+                CompletionWake::Interrupt(Ok(event)) => {
+                    self.interrupt_readiness.clear(event.index);
+                    if let Err(error) = self.consume_interrupt_event(event).await {
+                        log::error!("Virtio interrupt-source wait failed: {error}");
+                        self.stop_after_queue_error().await;
+                        return Err(ERR_EIO);
+                    }
+                }
+                CompletionWake::Interrupt(Err(status)) => {
+                    log::error!("Virtio interrupt readiness failed: {status}");
+                    self.stop_after_queue_error().await;
+                    return Err(ERR_EIO);
+                }
+                CompletionWake::Timeout => {
+                    self.stop_after_queue_error().await;
+                    return Err(ERR_EIO);
+                }
+            }
+        }
+
+        match self.take_dma_faults_if_ready().await {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                self.stop_after_queue_error().await;
+                Err(ERR_EIO)
+            }
+            Err(error) => {
+                log::error!("Virtio DMA fault-source read failed: {error}");
+                self.stop_after_queue_error().await;
+                Err(ERR_EIO)
             }
         }
     }
@@ -1030,6 +1367,17 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for DriverState {
         Ok(RpcMethodReply::new(device_idl::read_response {}))
     }
 
+    async fn readv<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        value: device_idl::readv_request,
+    ) -> Result<RpcMethodReply<device_idl::readv_response, Self::Resource>, RpcOutcome> {
+        self.readv_request(request, value)
+            .await
+            .map_err(service_outcome)?;
+        Ok(RpcMethodReply::new(device_idl::readv_response {}))
+    }
+
     async fn write<'s>(
         &'s mut self,
         request: &mut &Request,
@@ -1103,13 +1451,74 @@ impl DriverState {
         if !request.validate_memory(value.buffer, false) {
             return Err(ERR_EACCES);
         }
-        self.block.transfer(VIRTIO_BLK_T_IN, sector, bytes).await?;
+        self.block.transfer_read_parallel(sector, bytes).await?;
         let source = &self.block.read_data;
         request
             .with_write_memory(value.buffer, 0, bytes, |destination| {
                 source
                     .read_volatile_into(0, destination)
                     .map_err(|_| ERR_EIO)
+            })
+            .map_err(map_region_error)??;
+        Ok(())
+    }
+
+    async fn readv_request(
+        &mut self,
+        request: &Request,
+        value: device_idl::readv_request,
+    ) -> Result<(), i64> {
+        if self.block.offline {
+            return Err(ERR_ENODEV);
+        }
+        let lease = self
+            .target_lease(request, BLOCK_RIGHT_READ)
+            .ok_or(ERR_EACCES)?;
+        if value.flags != 0 {
+            return Err(ERR_EINVAL);
+        }
+        if value.ranges.is_empty() || value.ranges.len() > PARALLEL_READ_REQUESTS {
+            return Err(ERR_EINVAL);
+        }
+        if !request.validate_memory(value.buffer, false) {
+            return Err(ERR_EACCES);
+        }
+
+        let mut ranges = [(0_u64, 0_usize, 0_usize); PARALLEL_READ_REQUESTS];
+        let mut spans = [(0_usize, 0_usize); PARALLEL_READ_REQUESTS];
+        let mut buffer_bytes = 0usize;
+        for (index, range) in value.ranges.iter().enumerate() {
+            let (bytes, sector) = self.validate_range(lease, range.lba, range.block_count)?;
+            let buffer_offset = usize::try_from(range.buffer_offset).map_err(|_| ERR_EINVAL)?;
+            let buffer_end = buffer_offset.checked_add(bytes).ok_or(ERR_EINVAL)?;
+            if buffer_offset % BLOCK_BYTES as usize != 0 || buffer_end > READ_DATA_BYTES {
+                return Err(ERR_EINVAL);
+            }
+            if spans[..index]
+                .iter()
+                .any(|&(start, end)| buffer_offset < end && start < buffer_end)
+            {
+                return Err(ERR_EINVAL);
+            }
+            spans[index] = (buffer_offset, buffer_end);
+            ranges[index] = (sector, bytes, buffer_offset);
+            buffer_bytes = buffer_bytes.max(buffer_end);
+        }
+
+        self.block
+            .transfer_read_ranges(&ranges[..value.ranges.len()], READ_DATA_BYTES)
+            .await?;
+
+        let source = &self.block.read_data;
+        request
+            .with_write_memory(value.buffer, 0, buffer_bytes, |destination| {
+                for &(start, end) in &spans[..value.ranges.len()] {
+                    let output = destination.get_mut(start..end).ok_or(ERR_EINVAL)?;
+                    source
+                        .read_volatile_into(start, output)
+                        .map_err(|_| ERR_EIO)?;
+                }
+                Ok(())
             })
             .map_err(map_region_error)??;
         Ok(())
@@ -1167,7 +1576,8 @@ impl DriverState {
 }
 
 fn selected_queue_size(transport: &mut VirtioPciTransport) -> Result<u16, String> {
-    if transport.num_queues().map_err(transport_error)? == 0 {
+    let num_queues = transport.num_queues().map_err(transport_error)?;
+    if num_queues == 0 {
         return Err("Virtio block device has no request queue".into());
     }
     transport.select_queue(0).map_err(transport_error)?;
@@ -1182,6 +1592,12 @@ fn selected_queue_size(transport: &mut VirtioPciTransport) -> Result<u16, String
             "Virtio request queue is too small: maximum={maximum}"
         ));
     }
+    log::info!(
+        "Virtio block queue selected queues={} queue=0 device_max_size={} driver_size={}",
+        num_queues,
+        maximum,
+        selected
+    );
     Ok(selected)
 }
 

@@ -408,6 +408,8 @@ def main() -> int:
         monitor = pathlib.Path(directory) / "qemu.monitor"
         monitored = build_qemu_argv(options(monitor=str(monitor)), paths)
         assert f"unix:{monitor},server=on,wait=off" in monitored
+        assert monitored.count("-monitor") == 1
+        assert monitored[monitored.index("-monitor") + 1] == f"unix:{monitor},server=on,wait=off"
         monitor.touch()
         try:
             build_qemu_argv(options(monitor=str(monitor)), paths)

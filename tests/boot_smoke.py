@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import math
 import re
+import socket
+import statistics
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 
@@ -47,12 +52,114 @@ def boot_succeeded(serial: str) -> bool:
     return "init: exfatd started" not in serial and "init: exfatd spawn failed" not in serial
 
 
+def request_qemu_quit(monitor_path: Path) -> bool:
+    """Ask the test-owned QEMU monitor to stop after the shell marker."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
+            monitor.settimeout(1.0)
+            monitor.connect(str(monitor_path))
+            monitor.sendall(b"quit\n")
+        return True
+    except OSError as error:
+        print(f"boot smoke: cannot stop QEMU through {monitor_path}: {error}", file=sys.stderr)
+        return False
+
+
+def run_timed_boot(
+    command: list[str], launcher_tail: list[str], build_dir: Path, kernel_span: tuple[str, str] | None
+) -> tuple[int, int | None, int | None]:
+    """Measure QEMU process start to shell readiness and an optional kernel marker span."""
+    build_dir.mkdir(parents=True, exist_ok=True)
+    serial_log = build_dir / "kernel_out.log"
+    shell_marker = BOOT_MARKERS[-1].encode("utf-8")
+    kernel_span_start = kernel_span[0].encode("utf-8") if kernel_span is not None else None
+    kernel_span_end = kernel_span[1].encode("utf-8") if kernel_span is not None else None
+    marker_time_ns = None
+    kernel_span_start_time_ns = None
+    kernel_span_end_time_ns = None
+    start_time_ns = None
+    serial_offset = 0
+    serial_tail = b""
+
+    with tempfile.TemporaryDirectory(prefix="boot-startup-", dir=build_dir) as temporary_directory:
+        temporary_path = Path(temporary_directory)
+        monitor_path = temporary_path / "qemu-monitor.sock"
+        start_time_path = temporary_path / "qemu-start-ns"
+        stdout_path = temporary_path / "launcher.stdout"
+        stderr_path = temporary_path / "launcher.stderr"
+        prefix = command[: len(command) - len(launcher_tail)]
+        measured_command = [
+            *prefix,
+            "--monitor",
+            str(monitor_path),
+            "--qemu-start-time-file",
+            str(start_time_path),
+            *launcher_tail,
+        ]
+
+        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+            process = subprocess.Popen(measured_command, cwd=REPOSITORY_ROOT, stdout=stdout, stderr=stderr)
+            while process.poll() is None:
+                if start_time_ns is None and start_time_path.is_file():
+                    try:
+                        start_time_ns = int(start_time_path.read_text(encoding="ascii").strip())
+                    except (OSError, ValueError):
+                        start_time_ns = None
+
+                if start_time_ns is not None and serial_log.is_file():
+                    try:
+                        with serial_log.open("rb") as serial:
+                            serial.seek(serial_offset)
+                            chunk = serial.read()
+                            serial_offset = serial.tell()
+                    except OSError:
+                        chunk = b""
+                    combined = serial_tail + chunk
+                    if kernel_span_start is not None and kernel_span_start_time_ns is None:
+                        if kernel_span_start in combined:
+                            kernel_span_start_time_ns = time.monotonic_ns()
+                    if kernel_span_end is not None and kernel_span_end_time_ns is None:
+                        if kernel_span_end in combined:
+                            kernel_span_end_time_ns = time.monotonic_ns()
+                    if marker_time_ns is None and shell_marker in combined:
+                        marker_time_ns = time.monotonic_ns()
+                        request_qemu_quit(monitor_path)
+                    tail_size = max(
+                        len(shell_marker), len(kernel_span_start or b""), len(kernel_span_end or b"")
+                    ) - 1
+                    serial_tail = combined[-tail_size:] if tail_size != 0 else b""
+
+                time.sleep(0.001)
+
+            returncode = process.wait()
+
+        stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
+        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+        if returncode not in (0, 124) and stdout_text:
+            print(stdout_text, end="")
+        if stderr_text:
+            print(stderr_text, end="", file=sys.stderr)
+
+    if marker_time_ns is None or start_time_ns is None:
+        return returncode, None, None
+    kernel_span_elapsed_ns = None
+    if kernel_span_start_time_ns is not None and kernel_span_end_time_ns is not None:
+        kernel_span_elapsed_ns = kernel_span_end_time_ns - kernel_span_start_time_ns
+    return returncode, marker_time_ns - start_time_ns, kernel_span_elapsed_ns
+
+
+def percentile(values: list[int], fraction: float) -> int:
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(fraction * len(ordered)) - 1)]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--build-dir", required=True)
     parser.add_argument("--timeout", type=int, required=True)
     parser.add_argument("--gdb-port")
     parser.add_argument("--no-gdb", action="store_true")
+    parser.add_argument("--nographic", action="store_true", help="run QEMU without opening a display")
     parser.add_argument("--uefi", action="store_true")
     parser.add_argument("--intel-iommu", action="store_true")
     parser.add_argument("--intel-iommu-ir", action="store_true")
@@ -68,6 +175,14 @@ def main() -> int:
     parser.add_argument("--init-script", type=Path)
     parser.add_argument("--expect-qemu-exit", action="store_true")
     parser.add_argument("--check-boot", action="store_true")
+    parser.add_argument("--measure-startup", action="store_true", help="measure QEMU start to shell-ready time")
+    parser.add_argument("--startup-samples", type=int, default=5, help="sample count for startup or kernel-span measurement")
+    parser.add_argument(
+        "--measure-kernel-span",
+        nargs=2,
+        metavar=("START_MARKER", "END_MARKER"),
+        help="measure host-monotonic arrival time between two kernel serial markers",
+    )
     parser.add_argument("--expect-marker", action="append", default=[])
     parser.add_argument("--expect-marker-order", action="append", nargs="+", default=[])
     parser.add_argument("--forbid-marker", action="append", default=[])
@@ -83,6 +198,10 @@ def main() -> int:
     parser.add_argument("emulator_name", choices=["q"])
     parser.add_argument("qemu_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+
+    measure_samples = args.measure_startup or args.measure_kernel_span
+    if measure_samples and (not args.check_boot or args.expect_qemu_exit or args.startup_samples < 1):
+        parser.error("measurement requires --check-boot, a positive --startup-samples, and no --expect-qemu-exit")
 
     if args.require_absent:
         artifact = Path(args.build_dir).resolve() / "bin" / "system" / args.require_absent
@@ -102,6 +221,8 @@ def main() -> int:
         command.extend(["--gdb-port", args.gdb_port])
     if args.no_gdb:
         command.append("--no-gdb")
+    if args.nographic:
+        command.append("--nographic")
     if args.uefi:
         command.append("--uefi")
     if args.intel_iommu:
@@ -130,16 +251,73 @@ def main() -> int:
         command.extend(["--allow-missing-artifact", args.require_absent])
     if args.init_script is not None:
         command.extend(["--init-script", str(args.init_script)])
-    command.extend([args.emulator_name, *args.qemu_args])
-    result = subprocess.run(command, cwd=REPOSITORY_ROOT, check=False)
-    if args.expect_qemu_exit and result.returncode != 0:
+    launcher_tail = [args.emulator_name, *args.qemu_args]
+    command.extend(launcher_tail)
+    if measure_samples:
+        startup_samples = []
+        kernel_span_samples = []
+        run_returncode = 0
+        for sample in range(args.startup_samples):
+            run_returncode, elapsed_ns, kernel_span_elapsed_ns = run_timed_boot(
+                command,
+                launcher_tail,
+                Path(args.build_dir).resolve(),
+                tuple(args.measure_kernel_span) if args.measure_kernel_span else None,
+            )
+            if run_returncode not in (0, 124):
+                return run_returncode
+            serial_log = Path(args.build_dir).resolve() / "kernel_out.log"
+            try:
+                serial = serial_log.read_text(encoding="utf-8", errors="replace")
+            except OSError as error:
+                print(f"boot smoke: cannot read {serial_log}: {error}", file=sys.stderr)
+                return 1
+            if not boot_succeeded(serial):
+                print(f"boot smoke: sample {sample + 1} did not reach the required shell-ready sequence", file=sys.stderr)
+                return 1
+            if elapsed_ns is None:
+                print(f"boot smoke: sample {sample + 1} has no QEMU-start or shell-ready timestamp", file=sys.stderr)
+                return 1
+            if args.measure_startup:
+                startup_samples.append(elapsed_ns)
+            if args.measure_kernel_span:
+                if kernel_span_elapsed_ns is None:
+                    print(
+                        f"boot smoke: sample {sample + 1} did not emit kernel marker span "
+                        f"{args.measure_kernel_span!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                kernel_span_samples.append(kernel_span_elapsed_ns)
+        if startup_samples:
+            startup_us = [value // 1000 for value in startup_samples]
+            print(
+                "boot smoke startup qemu_to_shell_us "
+                f"p50={int(statistics.median(startup_us))} "
+                f"p95={percentile(startup_us, 0.95)} min={min(startup_us)} max={max(startup_us)} "
+                f"n={len(startup_us)} poll_interval_ms=1"
+            )
+        if kernel_span_samples:
+            kernel_span_us = [value // 1000 for value in kernel_span_samples]
+            print(
+                f"boot smoke kernel_span_us start={args.measure_kernel_span[0]!r} "
+                f"end={args.measure_kernel_span[1]!r} "
+                f"p50={int(statistics.median(kernel_span_us))} "
+                f"p95={percentile(kernel_span_us, 0.95)} min={min(kernel_span_us)} "
+                f"max={max(kernel_span_us)} n={len(kernel_span_us)} poll_interval_ms=1"
+            )
+    else:
+        result = subprocess.run(command, cwd=REPOSITORY_ROOT, check=False)
+        run_returncode = result.returncode
+
+    if args.expect_qemu_exit and run_returncode != 0:
         print(
-            f"boot smoke: expected QEMU to exit cleanly after the guest transition, got {result.returncode}",
+            f"boot smoke: expected QEMU to exit cleanly after the guest transition, got {run_returncode}",
             file=sys.stderr,
         )
         return 1
-    if result.returncode not in (0, 124):
-        return result.returncode
+    if run_returncode not in (0, 124):
+        return run_returncode
 
     if (
         not args.check_boot
@@ -149,7 +327,7 @@ def main() -> int:
         and not args.forbid_marker
         and not args.expect_qemu_trace_regex
     ):
-        return result.returncode
+        return run_returncode
 
     serial_log = Path(args.build_dir).resolve() / "kernel_out.log"
     try:
@@ -209,7 +387,7 @@ def main() -> int:
         if missing:
             print(f"boot smoke: missing QEMU trace pattern(s) {missing!r} in {trace_log}", file=sys.stderr)
             return 1
-    return 0
+    return run_returncode
 
 
 if __name__ == "__main__":

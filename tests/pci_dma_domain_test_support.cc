@@ -4,7 +4,43 @@
 #include "kernel/log.hpp"
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/new.hpp"
+#include <atomic>
 #include <cstdlib>
+#include <limits>
+
+namespace pci_dma_test_support
+{
+namespace
+{
+std::atomic_size_t fail_at{std::numeric_limits<size_t>::max()};
+std::atomic_size_t attempts{0};
+std::atomic_size_t failures{0};
+} // namespace
+
+void fail_allocation_at(size_t attempt)
+{
+    attempts.store(0, std::memory_order_relaxed);
+    failures.store(0, std::memory_order_relaxed);
+    fail_at.store(attempt, std::memory_order_release);
+}
+
+void reset_allocation_failures() { fail_at.store(std::numeric_limits<size_t>::max(), std::memory_order_release); }
+
+size_t allocation_attempts() { return attempts.load(std::memory_order_relaxed); }
+
+size_t allocation_failures() { return failures.load(std::memory_order_relaxed); }
+
+bool should_fail_allocation()
+{
+    if (fail_at.load(std::memory_order_acquire) == std::numeric_limits<size_t>::max())
+        return false;
+    const auto current = attempts.fetch_add(1, std::memory_order_relaxed);
+    if (current != fail_at.load(std::memory_order_relaxed))
+        return false;
+    failures.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+} // namespace pci_dma_test_support
 
 namespace memory
 {
@@ -14,6 +50,8 @@ KernelCommonAllocator *KernelCommonAllocatorV = &allocator;
 
 void *KernelCommonAllocator::allocate(u64 size, u64 alignment) noexcept
 {
+    if (pci_dma_test_support::should_fail_allocation())
+        return nullptr;
     if (alignment < sizeof(void *))
         alignment = sizeof(void *);
     void *allocation = nullptr;

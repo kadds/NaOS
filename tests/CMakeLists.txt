@@ -159,6 +159,15 @@ add_naos_catch_test(log_sink_color_test log_sink_color_test.cc)
 add_naos_catch_test(log_panic_format_test log_panic_format_test.cc)
 add_naos_catch_test(consoled_input_test consoled_input_test.cc)
 add_naos_catch_test(formatter_array_test formatter_array_test.cc)
+
+# Exercise the exact freestanding kernel memory implementation on the host.
+# Keep builtins disabled so the compiler cannot replace calls with libc.
+add_naos_catch_test(kernel_memory_primitives_test kernel_memory_primitives_test.cc
+    ${PROJECT_SOURCE_DIR}/naos/src/kernel/memory_primitives.cc)
+target_compile_options(kernel_memory_primitives_test PRIVATE -fno-builtin -U_DEBUG)
+add_naos_catch_test(murmur_hash_unaligned_test murmur_hash_unaligned_test.cc)
+add_naos_catch_test(framebuffer_byte_io_test framebuffer_byte_io_test.cc
+    ${PROJECT_SOURCE_DIR}/naos/src/kernel/framebuffer_io.cc)
 target_link_libraries(consoled_input_test PRIVATE libvterm_naos)
 add_dependencies(consoled_input_test libvterm_naos)
 
@@ -1101,4 +1110,21 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND
                 sh ${PROJECT_SOURCE_DIR}/tests/dynamic_linker/run_mimalloc_tls_context.sh)
 else()
     message(STATUS "Skipping userspace dynamic-linker TLS probes: requires Linux x86-64 host")
+endif()
+
+if(NAOS_TEST_KASAN_MEMORY)
+    add_test(NAME kasan_memory_${NAOS_TEST_KASAN_MEMORY_MODE}_negative_boot
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/kasan_memory_smoke.py
+                --build-dir ${CMAKE_BINARY_DIR} --mode ${NAOS_TEST_KASAN_MEMORY_MODE})
+    set_tests_properties(kasan_memory_${NAOS_TEST_KASAN_MEMORY_MODE}_negative_boot
+        PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()
+
+if(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+    add_test(NAME boot_smoke_rawchannel_orphan_cycle
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/rawchannel_orphan_smoke.py
+                --build-dir ${CMAKE_BINARY_DIR}
+                --timeout 90
+                q --iso -m 512 -n --no-reboot)
+    set_tests_properties(boot_smoke_rawchannel_orphan_cycle PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 endif()

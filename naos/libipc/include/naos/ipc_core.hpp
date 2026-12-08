@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -207,7 +208,9 @@ class message
     std::uint64_t resource_count() const noexcept { return resource_count_; }
     std::uint64_t resource_capacity() const noexcept { return resource_capacity_; }
 
-    const resource *resource_at(std::uint64_t index) const noexcept;
+    using resource_visitor = void (*)(void *context, std::uint64_t index, void *resource_context,
+                                      void *resource_value) noexcept;
+    void visit_resources(resource_visitor visitor, void *context) const noexcept;
     na_status_t take_resource(std::uint64_t index, resource &result) noexcept;
     na_status_t restore_resource(std::uint64_t index, resource &&value) noexcept;
 
@@ -224,6 +227,9 @@ class message
     resource *resources_ = nullptr;
     std::uint64_t resource_count_ = 0;
     std::uint64_t resource_capacity_ = 0;
+    std::uint64_t queue_sequence_ = 0;
+    mutable std::atomic_flag resource_lock_ = ATOMIC_FLAG_INIT;
+    std::atomic<std::atomic<std::uint64_t> *> queued_resource_generation_{nullptr};
     void *user_context_ = nullptr;
     bool valid_ = false;
 
@@ -361,6 +367,10 @@ class channel
 
     using message_visitor = void (*)(void *context, message &message) noexcept;
     void visit_queued_messages(message_visitor visitor, void *context) const noexcept;
+    na_status_t visit_queued_messages_bounded(std::uint8_t side, std::uint64_t &resource_generation,
+                                              std::uint64_t &next_sequence, std::uint64_t &end_sequence,
+                                              std::uint64_t max_messages, message_visitor visitor, void *context,
+                                              bool &complete, bool &restart_required) const noexcept;
 
   private:
     struct queue;

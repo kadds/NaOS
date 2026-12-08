@@ -26,7 +26,7 @@ class epoll final : public kobject, private readiness_sink
 {
   public:
     static constexpr u64 max_registrations = 65'535;
-    static constexpr u64 registration_chunk_size = 256;
+    static constexpr u64 registration_chunk_size = 64;
     static constexpr u64 max_registration_chunks =
         (max_registrations + registration_chunk_size - 1) / registration_chunk_size;
 
@@ -57,6 +57,7 @@ class epoll final : public kobject, private readiness_sink
         u64 last_readiness_epoch;
         u64 ready_previous;
         u64 ready_next;
+        u64 free_next;
         khandle target;
         bool in_use;
         bool queued;
@@ -67,14 +68,28 @@ class epoll final : public kobject, private readiness_sink
     };
 
     using registration_chunk = freelibcxx::vector<registration>;
-
     static constexpr u64 invalid_slot = static_cast<u64>(-1);
+
+    struct handle_index_entry
+    {
+        u64 key = 0;
+        u64 slot = invalid_slot;
+        u8 state = 0;
+    };
 
     // Sink callback invoked by a watched target while it holds its readiness
     // lock.  It only marks the slot and wakes this epoll's wait queue.
     void on_readiness_change(u64 token) override;
 
     u64 find_registration_locked(na_handle_t handle) const;
+    bool ensure_handle_index_capacity(na_handle_t handle);
+    u64 find_handle_index(na_handle_t handle) const;
+    void insert_handle_index_locked(na_handle_t handle, u64 slot);
+    void remove_handle_index_locked(na_handle_t handle);
+    bool ensure_watcher_index_capacity();
+    u64 find_watcher_index(u64 token) const;
+    void insert_watcher_index_locked(u64 token, u64 slot);
+    void remove_watcher_index_locked(u64 token);
     registration &registration_at_locked(u64 index);
     const registration &registration_at_locked(u64 index) const;
     bool has_free_registration_locked() const;
@@ -95,6 +110,18 @@ class epoll final : public kobject, private readiness_sink
     freelibcxx::vector<registration_chunk *> registration_chunks_;
     u64 registration_chunk_count_ = 0;
     u64 registration_count_ = 0;
+    // Reusable, fully retired slots are linked through registration::free_next.
+    u64 free_registration_head_ = invalid_slot;
+    // Open-addressed handle index; table growth and rehashing happen before
+    // publishing the replacement under lock_.
+    handle_index_entry *handle_index_ = nullptr;
+    u64 handle_index_capacity_ = 0;
+    u64 handle_index_size_ = 0;
+    u64 handle_index_tombstones_ = 0;
+    handle_index_entry *watcher_index_ = nullptr;
+    u64 watcher_index_capacity_ = 0;
+    u64 watcher_index_size_ = 0;
+    u64 watcher_index_tombstones_ = 0;
     // Intrusive ready queue: queue links live in stable registration slots, so
     // readiness notification needs no allocation or separately sized ring.
     u64 ready_head_ = invalid_slot;

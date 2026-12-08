@@ -8,7 +8,10 @@
 use std::sync::Arc;
 use std::vec::Vec;
 
-use exfatd::block::{BlockClient, BlockError, BlockInfo, FEATURE_FLUSH, FEATURE_READ_ONLY};
+use exfatd::block::{
+    BlockClient, BlockError, BlockInfo, BlockReadRange, FEATURE_FLUSH, FEATURE_READ_ONLY,
+    MAX_BLOCK_READ_RANGES,
+};
 use exfatd::core::{FatService, file_stat, path, stat_value};
 use exfatd::errno::FsError;
 use exfatd::worker::FatWorker;
@@ -259,8 +262,11 @@ impl RemoteBlockIo {
         {
             return Err(BlockError::OutOfRange);
         }
-        let window =
-            usize::try_from(info.max_transfer_bytes).map_err(|_| BlockError::OutOfRange)?;
+        let window_bytes = info
+            .max_transfer_bytes
+            .checked_mul(MAX_BLOCK_READ_RANGES as u64)
+            .ok_or(BlockError::OutOfRange)?;
+        let window = usize::try_from(window_bytes).map_err(|_| BlockError::OutOfRange)?;
         let window =
             servicekit::memory::page_aligned_size(window).map_err(|_| BlockError::OutOfRange)?;
         if window == 0 {
@@ -378,6 +384,82 @@ impl BlockClient for RemoteBlockIo {
             log::error!("BlockDevice.read shared-memory access failed: {error:?}");
             BlockError::Io
         })?;
+        Ok(())
+    }
+
+    fn read_many(&self, ranges: &[BlockReadRange], buffer: &mut [u8]) -> Result<(), BlockError> {
+        if ranges.is_empty() || ranges.len() > MAX_BLOCK_READ_RANGES {
+            return Err(BlockError::OutOfRange);
+        }
+
+        let max_buffer_bytes = self
+            .info
+            .max_transfer_bytes
+            .checked_mul(MAX_BLOCK_READ_RANGES as u64)
+            .ok_or(BlockError::OutOfRange)?;
+        if buffer.len() as u64 > max_buffer_bytes {
+            return Err(BlockError::OutOfRange);
+        }
+
+        let mut output_end = 0usize;
+        let mut request_ranges = Vec::with_capacity(ranges.len());
+        for (index, range) in ranges.iter().enumerate() {
+            if range.length == 0 || range.buffer_offset % self.info.sector_size as usize != 0 {
+                return Err(BlockError::OutOfRange);
+            }
+            self.validate_range(range.offset, range.length)?;
+            let end = range
+                .buffer_offset
+                .checked_add(range.length)
+                .ok_or(BlockError::OutOfRange)?;
+            if end > buffer.len() {
+                return Err(BlockError::OutOfRange);
+            }
+            for previous in &ranges[..index] {
+                let previous_end = previous
+                    .buffer_offset
+                    .checked_add(previous.length)
+                    .ok_or(BlockError::OutOfRange)?;
+                if range.buffer_offset < previous_end && previous.buffer_offset < end {
+                    return Err(BlockError::OutOfRange);
+                }
+            }
+            output_end = output_end.max(end);
+            request_ranges.push(block_idl::BlockDeviceReadRange {
+                lba: range.offset / u64::from(self.info.sector_size),
+                block_count: range.length as u64 / u64::from(self.info.sector_size),
+                buffer_offset: range.buffer_offset as u64,
+            });
+        }
+
+        let request = block_idl::readv_request {
+            ranges: request_ranges,
+            buffer: ResourceSlot::new(0).ok_or(BlockError::Io)?,
+            flags: 0,
+        };
+        let payload = encoded(|wire| block_idl::encode_readv_request(&request, wire));
+        let response = self.invoke_buffer(
+            block_idl::METHOD_READV,
+            &payload,
+            output_end,
+            servicekit::memory::MemoryDirection::Out,
+            sys::MEMORY_RIGHT_WRITE | sys::MEMORY_RIGHT_MAP | sys::RIGHT_TRANSFER,
+        )?;
+        check_client_response(&response)?;
+        if !response.payload.is_empty() || !response.resources.is_empty() {
+            log::error!(
+                "BlockDevice.readv returned unexpected response data payload_bytes={} resources={}",
+                response.payload.len(),
+                response.resources.len()
+            );
+            return Err(BlockError::Io);
+        }
+        self.region
+            .read_region(0, &mut buffer[..output_end])
+            .map_err(|error| {
+                log::error!("BlockDevice.readv shared-memory access failed: {error:?}");
+                BlockError::Io
+            })?;
         Ok(())
     }
 
@@ -565,10 +647,26 @@ impl<'context, 'state> directory::DirectoryServiceKitHandler<FatServiceContext<'
     ) -> Result<RpcMethodReply<directory::open_response, Self::Resource>, RpcOutcome> {
         validate_directory_bulk(context)?;
         let name = path(value.path).map_err(errno_failure)?;
-        self.state
-            .service
-            .lookup(&name)
-            .map_err(filesystem_failure)?;
+        let measure_startup_lookup =
+            name.starts_with("/bin/sys/") || name == "/bin/sh" || name == "/etc/init.sh";
+        let lookup_started = std::time::Instant::now();
+        let stats_before = self.state.service.read_cache_stats();
+        let lookup_result = self.state.service.lookup(&name);
+        if measure_startup_lookup {
+            let stats_after = self.state.service.read_cache_stats();
+            log::info!(
+                "startup phase=exfat_directory_lookup path={} elapsed_us={} cache_hits={} cache_misses={} block_read_us={} outcome={}",
+                name,
+                lookup_started.elapsed().as_micros(),
+                stats_after.hits.saturating_sub(stats_before.hits),
+                stats_after.misses.saturating_sub(stats_before.misses),
+                stats_after
+                    .block_read_us
+                    .saturating_sub(stats_before.block_read_us),
+                if lookup_result.is_ok() { "ok" } else { "error" }
+            );
+        }
+        lookup_result.map_err(filesystem_failure)?;
         let endpoint = context
             .server
             .create_endpoint(
@@ -1224,10 +1322,11 @@ async fn native_service(context: Context) -> i64 {
     // authorized PCI block lease, reserves the namespace root through vfsd,
     // and only then asks the ticket to publish the worker root. No root route
     // is advertised before this transaction reaches its commit point.
-    let admin = match Client::connect(
+    let admin = match Client::connect_with_rights(
         &directory,
         servicekit::uri::FS_VFS_ADMIN,
         &vfs::protocol_descriptor(),
+        sys::PROTOCOL_RIGHT_INVOKE | sys::VFS_RIGHT_MOUNT,
     )
     .await
     {

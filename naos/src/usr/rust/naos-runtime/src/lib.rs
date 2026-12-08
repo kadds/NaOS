@@ -29,7 +29,7 @@ mod startup;
 
 mod wait;
 
-pub use wait::{wait_for_completion, wait_ready, ReadyEvent};
+pub use wait::{wait_for_completion, wait_ready, ReadyEvent, BlockingWaiter};
 
 #[cfg(feature = "alloc")]
 pub use thread::{
@@ -492,6 +492,29 @@ fn validate_bootstrap(frame: &sys::BootstrapFrame) -> bool {
     true
 }
 
+#[cfg(not(test))]
+fn log_bootstrap_syscall_failure(status: sys::Status) {
+    const PREFIX: &[u8] = b"naos-runtime: bootstrap syscall failed status=";
+    let mut message = [0u8; 64];
+    message[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut digits = [0u8; 10];
+    let mut value = status;
+    let mut count = 0;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in 0..count {
+        message[PREFIX.len() + index] = digits[count - index - 1];
+    }
+    message[PREFIX.len() + count] = 0;
+    unsafe { sys::_s_log(message.as_ptr()) };
+}
+
 unsafe fn bootstrap_with_flags(
     stack: *const usize,
     flags: u32,
@@ -578,14 +601,22 @@ pub unsafe extern "C" fn __naos_runtime_start(stack: *const usize, load_bias: us
                         unsafe { rust_main_entry() as i64 }
                     }
                 }
-                Err(_) => {
-                    unsafe { sys::_s_log(b"naos-runtime: bootstrap failed\0".as_ptr()) };
+                Err(RuntimeError::BootstrapStatus(status)) => {
+                    log_bootstrap_syscall_failure(status);
+                    1
+                }
+                Err(RuntimeError::InvalidBootstrap) => {
+                    unsafe { sys::_s_log(b"naos-runtime: bootstrap contract invalid\0".as_ptr()) };
+                    1
+                }
+                Err(RuntimeError::Stack(_)) => {
+                    unsafe { sys::_s_log(b"naos-runtime: initial stack invalid\0".as_ptr()) };
                     1
                 }
             }
         }
         Err(_) => {
-            unsafe { sys::_s_log(b"naos-runtime: bootstrap failed\0".as_ptr()) };
+            unsafe { sys::_s_log(b"naos-runtime: initial stack invalid\0".as_ptr()) };
             1
         }
     };

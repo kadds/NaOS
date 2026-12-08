@@ -21,6 +21,7 @@ add_custom_target(make-rfs-symbol ALL
 
 add_custom_target(update-fake-resource ALL
     COMMAND cp -rf ./run/fakeroot/* ${ROOT_FS_DIR}
+    COMMAND ${CMAKE_COMMAND} -E rm -f ${ROOT_FS_DIR}/etc/init.sh
     COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin/sys
     COMMAND ${CMAKE_COMMAND} -E rm -f
             ${ROOT_FS_DIR}/bin/naos-vfsd

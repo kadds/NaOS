@@ -23,6 +23,7 @@
 #include "kernel/mm/kasan.hpp"
 #include "kernel/mm/list_node_cache.hpp"
 #include "kernel/mm/memory.hpp"
+#include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/slab.hpp"
 #include "kernel/system_status.hpp"
@@ -429,7 +430,7 @@ void move_process_group_unlocked(process_t *process, group_id process_group_id)
 }
 } // namespace
 
-inline process_t *new_kernel_process()
+inline process_t *new_kernel_process(const char *name)
 {
     uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
     auto id = process_id_generator->next();
@@ -438,7 +439,7 @@ inline process_t *new_kernel_process()
     process_t *process = memory::New<process_t>(process_t_allocator);
     process->attributes.store(0);
     process->pid = id;
-    set_process_name(*process, "kernel");
+    set_process_name(*process, name);
     process->session_id = id;
     process->process_group_id = id;
     process->thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
@@ -842,6 +843,7 @@ thread_t::thread_t()
     , user_stack_bottom(nullptr)
     , cpuid(0)
     , wait_counter(0)
+    , epoll_wait_events(memory::KernelCommonAllocatorV)
     , do_wait_queue_now(nullptr)
 {
 }
@@ -885,7 +887,7 @@ void init()
 
         process_id_generator = memory::New<process_id_generator_t>(memory::KernelCommonAllocatorV, 0, 1);
         // init for kernel process
-        process = new_kernel_process();
+        process = new_kernel_process("idle");
         process->parent_pid = 0;
     }
     else
@@ -1226,8 +1228,8 @@ void before_run_process(process_args_t *initial_args, void *entry)
     byte *random = aux_data + aux_random_offset;
     u64 random_value0 = _rdtsc() ^ reinterpret_cast<u64>(base) ^ current()->process->pid;
     u64 random_value1 = _rdtsc() ^ random_value0 ^ (random_value0 << 17);
-    memcpy(random, &random_value0, sizeof(random_value0));
-    memcpy(random + sizeof(random_value0), &random_value1, sizeof(random_value1));
+    memory::intrinsic::copy(random, &random_value0, sizeof(random_value0));
+    memory::intrinsic::copy(random + sizeof(random_value0), &random_value1, sizeof(random_value1));
     const char *execfn = reinterpret_cast<const char *>(base_array);
 
     // bytes
@@ -1776,9 +1778,9 @@ void exec_admission_t::release()
     process_ = nullptr;
 }
 
-process_t *create_kernel_process(thread_start_func start_func, void *arg, flag_t flags)
+process_t *create_kernel_process(const char *name, thread_start_func start_func, void *arg, flag_t flags)
 {
-    auto process = new_kernel_process();
+    auto process = new_kernel_process(name);
     if (!process)
         return nullptr;
 
@@ -2061,7 +2063,7 @@ void complete_process_exit_if_threads_gone(process_t *process)
     // after every thread has left its syscall stack and scheduler state.
     process->resource.clear();
     revoke_process_physical_mappings(process);
-    naos::ipc::collect_orphaned_channels();
+    naos::ipc::request_orphaned_channel_collection();
     if (process == get_init_process())
         KLOG_PANIC("init process startup fail name={} pid={} status={}", static_cast<const char *>(process->name),
                    process->pid, process->ret_val);
@@ -2074,6 +2076,7 @@ void complete_process_exit_if_threads_gone(process_t *process)
     process->completion_readiness.notify_readiness();
     notify_parent_of_child_state_change(process);
     process->wait_queue.do_wake_up();
+    process->wait_queue.notify_subscribers();
     release_process_internal(process);
 }
 
@@ -2327,7 +2330,10 @@ void notify_parent_of_child_state_change(process_t *process)
             parent->child_wait_generation.fetch_add(1);
     }
     if (parent != nullptr)
+    {
         parent->child_wait_queue.do_wake_up();
+        parent->child_wait_queue.notify_subscribers();
+    }
 }
 
 u64 reap_waited_child(process_t *process, i64 &ret, process_id &waited_pid, statistics_t &statistics)
@@ -2800,6 +2806,7 @@ void stop_process(process_t *process, flag_t flags)
             stop_thread(thread, 0);
     }
     process->wait_queue.do_wake_up();
+    process->wait_queue.notify_subscribers();
     if ((previous & process_attributes::job_control_stopped) == 0)
     {
         notify_parent_of_child_state_change(process);
@@ -3205,43 +3212,109 @@ i64 open_process_snapshot(process_id after_pid, u64 limit, freelibcxx::vector<pr
     if (entries.capacity() < limit)
         return ENOMEM;
 
-    process_id cursor = after_pid;
+    struct candidate_entry
+    {
+        process_id pid = 0;
+        process_t *process = nullptr;
+    };
+    candidate_entry selected[NA_CHANNEL_MAX_RESOURCES]{};
+    u64 selected_count = 0;
+    u64 eligible_count = 0;
+
     {
         uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
-        while (entries.size() < limit)
-        {
-            process_t *selected = nullptr;
-            for (auto item : *global_process_map)
+        // Keep the lowest `limit` eligible PIDs in a bounded max-heap. Only
+        // process-table selection and pinning happen under the lock; capability
+        // allocation and handle construction happen after releasing it.
+        auto sift_down = [&selected](u64 root, u64 count) {
+            while (root < count / 2)
             {
-                auto *candidate = item.value;
-                if (candidate == nullptr || candidate->reaped() || candidate->pid <= cursor)
-                    continue;
-                if (selected == nullptr || candidate->pid < selected->pid)
-                    selected = candidate;
-            }
-            if (selected == nullptr)
-                break;
-
-            auto object = handle_t<process_object>::make(selected);
-            if (!object)
-                return ENOMEM;
-            entries.push_back(process_snapshot_entry{selected->pid, std::move(object)});
-            cursor = selected->pid;
-        }
-
-        if (entries.size() == limit)
-        {
-            for (auto item : *global_process_map)
-            {
-                auto *candidate = item.value;
-                if (candidate != nullptr && !candidate->reaped() && candidate->pid > cursor)
-                {
-                    next_pid = cursor;
+                const u64 left = root * 2 + 1;
+                const u64 right = left + 1;
+                u64 largest = root;
+                if (selected[left].pid > selected[largest].pid)
+                    largest = left;
+                if (right < count && selected[right].pid > selected[largest].pid)
+                    largest = right;
+                if (largest == root)
                     break;
+                std::swap(selected[root], selected[largest]);
+                root = largest;
+            }
+        };
+
+        for (auto item : *global_process_map)
+        {
+            auto *candidate = item.value;
+            if (candidate == nullptr || candidate->reaped() || candidate->pid <= after_pid)
+                continue;
+
+            eligible_count++;
+            if (selected_count < limit)
+            {
+                u64 child = selected_count++;
+                selected[child] = candidate_entry{candidate->pid, candidate};
+                while (child > 0)
+                {
+                    const u64 parent = (child - 1) / 2;
+                    if (selected[parent].pid >= selected[child].pid)
+                        break;
+                    std::swap(selected[parent], selected[child]);
+                    child = parent;
                 }
             }
+            else if (candidate->pid < selected[0].pid)
+            {
+                selected[0] = candidate_entry{candidate->pid, candidate};
+                sift_down(0, selected_count);
+            }
         }
+
+        // Pin the selected process storage while map membership and the reaped
+        // transition are serialized by this lock. These internal references
+        // make the pointers safe to use after releasing process_list_lock.
+        for (u64 i = 0; i < selected_count; ++i)
+            retain_process_internal(selected[i].process);
     }
+
+    // Sort the bounded pinned batch after dropping process_list_lock. The map
+    // iteration order is unspecified, but pages are always returned by PID.
+    for (u64 i = 1; i < selected_count; ++i)
+    {
+        const auto value = selected[i];
+        u64 position = i;
+        while (position > 0 && selected[position - 1].pid > value.pid)
+        {
+            selected[position] = selected[position - 1];
+            --position;
+        }
+        selected[position] = value;
+    }
+
+    for (u64 i = 0; i < selected_count; ++i)
+    {
+        auto object = handle_t<process_object>::make(selected[i].process);
+        if (!object)
+        {
+            for (u64 release_index = i; release_index < selected_count; ++release_index)
+                release_process_internal(selected[release_index].process);
+            entries.clear();
+            return ENOMEM;
+        }
+        const auto previous_size = entries.size();
+        entries.push_back(process_snapshot_entry{selected[i].pid, std::move(object)});
+        if (entries.size() != previous_size + 1)
+        {
+            for (u64 release_index = i; release_index < selected_count; ++release_index)
+                release_process_internal(selected[release_index].process);
+            entries.clear();
+            return ENOMEM;
+        }
+        release_process_internal(selected[i].process);
+    }
+
+    if (eligible_count > selected_count && selected_count != 0)
+        next_pid = entries.back().pid;
     return 0;
 }
 
@@ -3655,7 +3728,7 @@ void set_tcb(thread_t *t, void *p)
 
 void write_main_stack(thread_t *thread, main_stack_data_t stack)
 {
-    memcpy(thread->user_stack_top, &stack, sizeof(stack));
+    memory::intrinsic::copy(thread->user_stack_top, &stack, sizeof(stack));
 }
 
 } // namespace task

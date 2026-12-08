@@ -199,6 +199,7 @@ void early_init();
 void init();
 void start_workers();
 void flush_sinks();
+void request_console_flush();
 NoReturn void keep_panic(const regs_t *regs = nullptr);
 
 template <typename T> void *hex(T value)

@@ -103,6 +103,19 @@ mod platform {
             uri: &str,
             descriptor: &sys::ProtocolDescriptor,
         ) -> Result<Self, ClientError> {
+            Self::connect_with_rights(directory, uri, descriptor, descriptor.protocol_rights).await
+        }
+
+        /// Connect with only the protocol rights this caller needs.
+        pub async fn connect_with_rights(
+            directory: &ServiceDirectory,
+            uri: &str,
+            descriptor: &sys::ProtocolDescriptor,
+            requested_rights: u64,
+        ) -> Result<Self, ClientError> {
+            if requested_rights & !descriptor.protocol_rights != 0 {
+                return Err(ClientError::Status(sys::STATUS_ACCESS_DENIED));
+            }
             let endpoint = directory
                 .endpoint_for(uri)
                 .map_err(|_| ClientError::Protocol)?;
@@ -388,6 +401,10 @@ mod platform {
         /// scratch out of the per-call path; `Response` copies the reply
         /// bytes out because its payload is owned.
         wire: alloc::rc::Rc<RefCell<Vec<u8>>>,
+        /// Blocking calls reuse one epoll object and remove their invocation
+        /// watcher after each wait. Clones share the waiter with the result
+        /// wire, matching the client's existing single-threaded ownership.
+        blocking_waiter: alloc::rc::Rc<RefCell<Option<crate::naos_runtime::BlockingWaiter>>>,
     }
 
     impl Client {
@@ -396,11 +413,24 @@ mod platform {
             uri: &str,
             descriptor: &sys::ProtocolDescriptor,
         ) -> Result<Self, ClientError> {
+            Self::connect_with_rights(directory, uri, descriptor, descriptor.protocol_rights).await
+        }
+
+        /// Connect with only the protocol rights this caller needs.
+        pub async fn connect_with_rights(
+            directory: &ServiceDirectory,
+            uri: &str,
+            descriptor: &sys::ProtocolDescriptor,
+            requested_rights: u64,
+        ) -> Result<Self, ClientError> {
+            if requested_rights & !descriptor.protocol_rights != 0 {
+                return Err(ClientError::Status(sys::STATUS_ACCESS_DENIED));
+            }
             let endpoint = naos::connect_until(
                 directory.raw(),
                 uri,
                 descriptor.uuid.bytes,
-                descriptor.protocol_rights,
+                requested_rights,
                 descriptor.revision,
                 descriptor.features,
                 Duration::from_secs(30),
@@ -413,6 +443,7 @@ mod platform {
                 revision: descriptor.revision,
                 response_bytes: response_bytes(descriptor),
                 wire: alloc::rc::Rc::new(RefCell::new(Vec::new())),
+                blocking_waiter: alloc::rc::Rc::new(RefCell::new(None)),
             })
         }
 
@@ -444,6 +475,7 @@ mod platform {
                 revision: descriptor.revision,
                 response_bytes: response_bytes(descriptor),
                 wire: alloc::rc::Rc::new(RefCell::new(Vec::new())),
+                blocking_waiter: alloc::rc::Rc::new(RefCell::new(None)),
             })
         }
 
@@ -625,7 +657,19 @@ mod platform {
             let mut invocation =
                 naos_idl::submit_invocation(&self.endpoint, method_id, payload, table, 0)
                     .map_err(map_call_error)?;
-            if !naos::wait_for_completion(invocation.get(), u64::MAX) {
+            let completed = {
+                let mut cached = self.blocking_waiter.borrow_mut();
+                if cached.is_none() {
+                    *cached = Some(
+                        crate::naos_runtime::BlockingWaiter::new().map_err(|_| ClientError::Io)?,
+                    );
+                }
+                let Some(waiter) = cached.as_mut() else {
+                    return Err(ClientError::Io);
+                };
+                waiter.wait_for_completion(invocation.get(), u64::MAX)
+            };
+            if !completed {
                 return Err(ClientError::Io);
             }
             self.take_response(&mut invocation)

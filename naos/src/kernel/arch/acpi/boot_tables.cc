@@ -1,6 +1,7 @@
 #include "kernel/arch/acpi/boot_tables.hpp"
 
 #include "kernel/mm/memory.hpp"
+#include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__
 #include <cstring>
@@ -205,7 +206,7 @@ bool validate_facs(const physical_source &source, u64 address, table_header &res
         return false;
     }
     const u8 *prefix = nullptr;
-    if (!mapped(source, address, facs_header_bytes, prefix, failure) || memcmp(prefix, "FACS", 4) != 0)
+    if (!mapped(source, address, facs_header_bytes, prefix, failure) || !memory::intrinsic::equal(prefix, "FACS", 4))
     {
         failure = error::invalid_header;
         return false;
@@ -264,7 +265,7 @@ bool validate_rsdp(const physical_source &source, u64 address, rsdp_info &result
     const u8 *v1 = nullptr;
     if (!mapped(source, address, rsdp_v1_bytes, v1, failure))
         return false;
-    if (memcmp(v1, "RSD PTR ", 8) != 0 || checksum(v1, rsdp_v1_bytes) != 0)
+    if (!memory::intrinsic::equal(v1, "RSD PTR ", 8) || checksum(v1, rsdp_v1_bytes) != 0)
     {
         failure = error::invalid_checksum;
         return false;
@@ -605,7 +606,7 @@ bool read_u64(const table_header &table, u64 offset, u64 &value)
 bool madt_local_apic_base(const u8 *bytes, u64 length, u64 physical_address_width, u64 &base)
 {
     base = 0;
-    if (bytes == nullptr || length < 44 || memcmp(bytes, "APIC", 4) != 0 || physical_address_width < 12 ||
+    if (bytes == nullptr || length < 44 || !memory::intrinsic::equal(bytes, "APIC", 4) || physical_address_width < 12 ||
         physical_address_width > 64)
         return false;
 

@@ -104,6 +104,9 @@ struct process_kernel_handler
     invocation_state &state;
     task::process_t *target;
     task::process_t *caller;
+    void *dispatch_context;
+    bool (*defer_process_wait)(void *, task::wait_queue_t &);
+    void (*cancel_process_wait)(void *);
 
     na_status_t invalid_request() { return NA_STATUS_INVALID_MESSAGE; }
 
@@ -127,23 +130,62 @@ struct process_kernel_handler
         response.resident_pages = statistics.resident_pages;
     }
 
-    kernel_dispatch::method_result wait(const naos::system::Process::wait_request &request,
-                                        naos::system::Process::wait_response &response,
-                                        const capability::transfer_record_list &, capability::transfer_record_list &)
+    template <typename Response, typename Wait>
+    kernel_dispatch::method_result wait_common(Response &response, flag_t flags, task::wait_queue_t &queue, Wait &&wait)
     {
+        const bool blocking = (flags & NA_PROCESS_WAIT_FLAG_NOHANG) == 0;
+        const auto effective_flags = blocking ? flags | NA_PROCESS_WAIT_FLAG_NOHANG : flags;
         i64 status = 0;
         process_id waited_pid = 0;
         task::statistics_t statistics{};
-        const auto result = static_cast<i64>(task::wait_process_handle(
-            caller, target, static_cast<flag_t>(request.flags), status, waited_pid, statistics,
-            [this] { return state.execution_interrupted(); },
-            [this](task::wait_queue_t *queue) { state.set_execution_wait_queue(queue); }));
+
+        auto run_wait = [&] {
+            status = 0;
+            waited_pid = 0;
+            statistics = {};
+            return wait(effective_flags, status, waited_pid, statistics);
+        };
+
         if (state.execution_interrupted())
             return kernel_dispatch::method_result::interrupted();
+        auto result = run_wait();
+        if (result == 0 && blocking && waited_pid == 0)
+        {
+            if (state.execution_interrupted())
+                return kernel_dispatch::method_result::interrupted();
+            if (defer_process_wait == nullptr || !defer_process_wait(dispatch_context, queue))
+                return state.execution_interrupted() ? kernel_dispatch::method_result::interrupted()
+                                                     : kernel_dispatch::method_result::error(ENOMEM);
+
+            // Subscribe before rechecking so a state transition between the
+            // first check and registration cannot strand this invocation.
+            result = run_wait();
+            if (state.execution_interrupted())
+            {
+                if (cancel_process_wait != nullptr)
+                    cancel_process_wait(dispatch_context);
+                return kernel_dispatch::method_result::interrupted();
+            }
+            if (result == 0 && waited_pid == 0)
+                return kernel_dispatch::method_result::deferred_reply();
+            if (cancel_process_wait != nullptr)
+                cancel_process_wait(dispatch_context);
+        }
+
         if (result != 0)
             return kernel_dispatch::method_result::error(result < 0 ? result : -result);
         fill_wait_response(response, status, waited_pid, statistics);
         return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result wait(const naos::system::Process::wait_request &request,
+                                        naos::system::Process::wait_response &response,
+                                        const capability::transfer_record_list &, capability::transfer_record_list &)
+    {
+        return wait_common(response, static_cast<flag_t>(request.flags), target->wait_queue,
+                           [this](flag_t flags, i64 &status, process_id &waited_pid, task::statistics_t &statistics) {
+                               return task::wait_process_handle(caller, target, flags, status, waited_pid, statistics);
+                           });
     }
 
     kernel_dispatch::method_result wait_children(const naos::system::Process::wait_children_request &request,
@@ -153,19 +195,11 @@ struct process_kernel_handler
     {
         if (target != caller)
             return kernel_dispatch::method_result::error(EACCES);
-        i64 status = 0;
-        process_id waited_pid = 0;
-        task::statistics_t statistics{};
-        const auto result = task::wait_process_children(
-            caller, request.pid, static_cast<flag_t>(request.flags), status, waited_pid, statistics,
-            [this] { return state.execution_interrupted(); },
-            [this](task::wait_queue_t *queue) { state.set_execution_wait_queue(queue); });
-        if (state.execution_interrupted())
-            return kernel_dispatch::method_result::interrupted();
-        if (result != 0)
-            return kernel_dispatch::method_result::error(result < 0 ? result : -result);
-        fill_wait_response(response, status, waited_pid, statistics);
-        return kernel_dispatch::method_result::success();
+        return wait_common(
+            response, static_cast<flag_t>(request.flags), caller->child_wait_queue,
+            [this, &request](flag_t flags, i64 &status, process_id &waited_pid, task::statistics_t &statistics) {
+                return task::wait_process_children(caller, request.pid, flags, status, waited_pid, statistics);
+            });
     }
 
     kernel_dispatch::method_result get_info(const naos::system::Process::get_info_request &,
@@ -392,12 +426,14 @@ struct process_kernel_handler
 
 na_status_t publish_process_call(invocation_state &state, task::process_object &process, u64 method_id,
                                  const freelibcxx::vector<byte> &request, capability::transfer_record_list &resources,
-                                 task::process_t *caller)
+                                 task::process_t *caller, void *dispatch_context,
+                                 bool (*defer_process_wait)(void *, task::wait_queue_t &),
+                                 void (*cancel_process_wait)(void *))
 {
     auto *target = process.process();
     if (target == nullptr)
         return NA_STATUS_OBJECT_REVOKED;
-    process_kernel_handler handler{state, target, caller};
+    process_kernel_handler handler{state, target, caller, dispatch_context, defer_process_wait, cancel_process_wait};
     return naos::system::Process::ProcessKernelDispatcher::dispatch(handler, state, method_id, request, resources);
 }
 
@@ -408,7 +444,8 @@ namespace
 na_status_t dispatch_process_object(kernel_dispatch::kernel_view_context &context, task::process_object &process)
 {
     return publish_process_call(context.state, process, context.method_id, context.request, context.resources,
-                                context.caller);
+                                context.caller, context.dispatch_context, context.defer_process_wait,
+                                context.cancel_process_wait);
 }
 
 constexpr kernel_dispatch::kernel_view_route process_kernel_view_route_entries[] = {

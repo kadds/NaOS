@@ -976,7 +976,33 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
             );
             error
         })?;
-        let n = match self.service.lookup(&p) {
+        let measure_startup_lookup =
+            p.starts_with("/bin/sys/") || p == "/bin/sh" || p == "/etc/init.sh";
+        let lookup_started = std::time::Instant::now();
+        let lookup_stats_before = self.service.read_cache_stats();
+        let lookup_result = self.service.lookup(&p);
+        if measure_startup_lookup {
+            let lookup_stats_after = self.service.read_cache_stats();
+            log::info!(
+                "startup phase=exfat_directory_lookup path={} elapsed_us={} cache_hits={} cache_misses={} block_read_us={} block_read_bytes={} outcome={}",
+                p,
+                lookup_started.elapsed().as_micros(),
+                lookup_stats_after
+                    .hits
+                    .saturating_sub(lookup_stats_before.hits),
+                lookup_stats_after
+                    .misses
+                    .saturating_sub(lookup_stats_before.misses),
+                lookup_stats_after
+                    .block_read_us
+                    .saturating_sub(lookup_stats_before.block_read_us),
+                lookup_stats_after
+                    .block_read_bytes
+                    .saturating_sub(lookup_stats_before.block_read_bytes),
+                if lookup_result.is_ok() { "ok" } else { "error" }
+            );
+        }
+        let n = match lookup_result {
             Ok(n) => n,
             Err(e) if e.errno == Errno::ENoent && r.flags & OPEN_CREATE != 0 => {
                 if r.flags & OPEN_DIRECTORY != 0 {
@@ -1063,11 +1089,32 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
             }));
         }
         let handle = region_handle(self.region)?;
-        let (next, count, bytes) =
-            servicekit::memory::with_region_write(handle, 0, window, |out| {
-                self.service
-                    .list(&self.state.path, r.offset, r.requested_bytes, out)
-            })
+        let measure_list = matches!(
+            self.state.path.as_str(),
+            "/" | "/bin" | "/bin/sys" | "/etc"
+        );
+        let cache_before = measure_list.then(|| self.service.read_cache_stats());
+        let list_started = std::time::Instant::now();
+        let list_result = servicekit::memory::with_region_write(handle, 0, window, |out| {
+            self.service
+                .list(&self.state.path, r.offset, r.requested_bytes, out)
+        });
+        let list_elapsed_us = list_started.elapsed().as_micros();
+        if let Some(before) = cache_before {
+            if list_elapsed_us >= 10_000 {
+                let after = self.service.read_cache_stats();
+                log::info!(
+                    "filesystem phase=directory_list path={} elapsed_us={} cache_hits={} cache_misses={} block_read_us={} block_read_bytes={}",
+                    self.state.path,
+                    list_elapsed_us,
+                    after.hits.saturating_sub(before.hits),
+                    after.misses.saturating_sub(before.misses),
+                    after.block_read_us.saturating_sub(before.block_read_us),
+                    after.block_read_bytes.saturating_sub(before.block_read_bytes)
+                );
+            }
+        }
+        let (next, count, bytes) = list_result
             .map_err(|_| fail(FsError::new(Errno::EInval)))?
             .map_err(fail)?;
         Ok(MethodReply::new(directory::list_response {
@@ -1698,55 +1745,81 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
     ) -> Result<MethodReply<'s, file::materialize_response>, FailInvocation> {
         self.readable()?;
         let description = self.description()?;
-        let metadata = self.service.lookup(&description.path).map_err(fail)?;
-        if metadata.kind != NodeKind::File {
-            return Err(fail(FsError::new(Errno::EIsDir)));
-        }
-        if metadata.size == 0 {
+        // Open once for this snapshot and get the size from the same file
+        // view, avoiding a separate path lookup before the open.
+        let file_open_started = std::time::Instant::now();
+        #[cfg(target_os = "naos")]
+        let read_cache_before = self.service.read_cache_stats();
+        let mut file = self.service.open_file(&description.path).map_err(fail)?;
+        let size = file.size().map_err(fail)?;
+        let file_open_elapsed_us = file_open_started.elapsed().as_micros();
+        #[cfg(target_os = "naos")]
+        let read_cache_after = self.service.read_cache_stats();
+        if size == 0 {
             return Err(fail(FsError::new(Errno::EInval)));
         }
-        if metadata.size > sys::MEMORY_OBJECT_MAX_BYTES {
+        if size > sys::MEMORY_OBJECT_MAX_BYTES {
             return Err(fail(FsError::new(Errno::EFbig)));
         }
-        let length =
-            usize::try_from(metadata.size).map_err(|_| fail(FsError::new(Errno::EFbig)))?;
+        let length = usize::try_from(size).map_err(|_| fail(FsError::new(Errno::EFbig)))?;
         #[cfg(target_os = "naos")]
         let object = {
             // Fill the final MemoryObject directly.  The old path held a
             // complete file snapshot, then a second MemoryObject copy, and
             // then a read-back verification buffer during every exec.
+            let allocation_started = std::time::Instant::now();
             let object = servicekit::memory::MemoryObject::new_sealable(length)
                 .map_err(|_| fail(FsError::new(Errno::EIo)))?;
             let mut mapping = servicekit::memory::map_write(object.as_handle(), length)
                 .map_err(|_| fail(FsError::new(Errno::EIo)))?;
+            let allocation_elapsed_us = allocation_started.elapsed().as_micros();
+
+            let read_started = std::time::Instant::now();
             let mut offset = 0usize;
+            let mut read_chunks = 0usize;
             while offset < length {
                 let end = core::cmp::min(offset.saturating_add(64 * 1024), length);
-                let count = self
-                    .service
-                    .read_at(
-                        &description.path,
-                        offset as u64,
-                        &mut mapping.as_mut_slice()[offset..end],
-                    )
+                let count = file
+                    .read_at(offset as u64, &mut mapping.as_mut_slice()[offset..end])
                     .map_err(fail)?;
                 if count != end - offset {
                     return Err(fail(FsError::new(Errno::EIo)));
                 }
                 offset = end;
+                read_chunks += 1;
             }
+            let read_elapsed_us = read_started.elapsed().as_micros();
             drop(mapping);
-            object
+            let seal_started = std::time::Instant::now();
+            let object = object
                 .into_immutable_blocking()
-                .map_err(|_| fail(FsError::new(Errno::EIo)))?
+                .map_err(|_| fail(FsError::new(Errno::EIo)))?;
+            log::info!(
+                "startup phase=file_materialize path={} size={} memory_object_alloc_map_us={} file_open_us={} file_open_cache_hits={} file_open_cache_misses={} file_open_block_read_us={} file_open_block_read_bytes={} read_us={} read_chunks={} seal_us={}",
+                description.path,
+                length,
+                allocation_elapsed_us,
+                file_open_elapsed_us,
+                read_cache_after.hits.saturating_sub(read_cache_before.hits),
+                read_cache_after
+                    .misses
+                    .saturating_sub(read_cache_before.misses),
+                read_cache_after
+                    .block_read_us
+                    .saturating_sub(read_cache_before.block_read_us),
+                read_cache_after
+                    .block_read_bytes
+                    .saturating_sub(read_cache_before.block_read_bytes),
+                read_elapsed_us,
+                read_chunks,
+                seal_started.elapsed().as_micros()
+            );
+            object
         };
         #[cfg(not(target_os = "naos"))]
         let object = {
             let mut snapshot = vec![0u8; length];
-            let count = self
-                .service
-                .read_at(&description.path, 0, &mut snapshot)
-                .map_err(fail)?;
+            let count = file.read_at(0, &mut snapshot).map_err(fail)?;
             if count != length {
                 return Err(fail(FsError::new(Errno::EIo)));
             }
@@ -1762,7 +1835,7 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         Ok(MethodReply::with_resources(
             file::materialize_response {
                 object: slot,
-                length: metadata.size,
+                length: size,
                 generation,
             },
             resources,

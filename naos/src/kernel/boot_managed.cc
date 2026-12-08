@@ -3,6 +3,7 @@
 #include "kernel/arch/klib.hpp"
 #include "kernel/errno.hpp"
 #include "kernel/mm/data_plane.hpp"
+#include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/terminal_views.hpp"
 #include "naos/generated/system/Directory.hpp"
@@ -87,7 +88,7 @@ bool append(freelibcxx::vector<byte> &target, const byte *data, u64 length)
 bool binding_is(const capability::transferred_resource *ref, u32 binding, u64 scope, const na_uuid_t &uuid)
 {
     return ref != nullptr && ref->object() && ref->meta().binding == binding && ref->meta().scope == scope &&
-           memcmp(ref->meta().protocol_uuid.bytes, uuid.bytes, sizeof(uuid.bytes)) == 0;
+           memory::intrinsic::equal(ref->meta().protocol_uuid.bytes, uuid.bytes, sizeof(uuid.bytes));
 }
 
 bool valid_stdio(const capability::transferred_resource *ref)
@@ -239,6 +240,13 @@ na_status_t decode_arguments(const char *path, const capability::transferred_res
         const u64 offset = args->data.size();
         if (!reader.read_string(value, length))
             return NA_STATUS_INVALID_ARGUMENT;
+        if (i == 0)
+        {
+            // The early-role module token is boot metadata, not argv[0]. Match
+            // ordinary image launches by exposing the actual executable path.
+            args->argv.push_back(static_cast<u32>(strlen(path) + 1), 0);
+            continue;
+        }
         if (!append(args->data, value, length) || !append(args->data, &nul, 1))
             return NA_STATUS_RESOURCE_EXHAUSTED;
         args->argv.push_back(length + 1, offset);

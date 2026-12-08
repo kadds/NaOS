@@ -11,6 +11,7 @@
 #include "kernel/task/thread_lifecycle.hpp"
 #include "kernel/time.hpp"
 #include "lock.hpp"
+#include "naos/abi.h"
 #include "resource.hpp"
 #include "signal.hpp"
 #include "types.hpp"
@@ -60,6 +61,24 @@ struct thread_t;
 struct process_args_t;
 struct session_t;
 struct process_group_t;
+
+namespace scheduler
+{
+struct cfs_thread_metadata
+{
+    i64 vtime = 0;
+    u64 vtime_delta = 100;
+    thread_t *thread = nullptr;
+    cfs_thread_metadata *left = nullptr;
+    cfs_thread_metadata *right = nullptr;
+    cfs_thread_metadata *blocked_previous = nullptr;
+    cfs_thread_metadata *blocked_next = nullptr;
+    u64 subtree_affinity_mask = 0;
+    u8 height = 1;
+    bool queued = false;
+    bool blocked = false;
+};
+} // namespace scheduler
 
 namespace process_attributes
 {
@@ -355,6 +374,7 @@ struct thread_t
     process_t *process;
     scheduler::scheduler *scheduler;
     void *schedule_data;
+    scheduler::cfs_thread_metadata cfs_scheduler_data;
     ::arch::task::register_info_t *register_info;
     /// The kernel context RSP value
     void *kernel_stack_top;
@@ -387,6 +407,9 @@ struct thread_t
     preempt_t preempt_data;
     wait_queue_t wait_queue;
     std::atomic_int wait_counter;
+    // Per-thread epoll syscall scratch keeps the common readiness buffer alive
+    // across waits without sharing storage between concurrent waiters.
+    freelibcxx::vector<na_epoll_event_t> epoll_wait_events;
     u64 error_code = 0;
     wait_queue_t *do_wait_queue_now = nullptr;
     wait_context_t async_wait_context;
@@ -531,7 +554,7 @@ bool start_process(process_t *process, i64 *start_error = nullptr);
 /// Tear down a process that has a prepared but never scheduled main thread.
 void abort_unstarted_process(process_t *process);
 
-process_t *create_kernel_process(thread_start_func start_func, void *arg, flag_t flags);
+process_t *create_kernel_process(const char *name, thread_start_func start_func, void *arg, flag_t flags);
 
 int fork();
 

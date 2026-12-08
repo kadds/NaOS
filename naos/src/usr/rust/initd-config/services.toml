@@ -28,7 +28,9 @@ resolve = [
   { uri = "naos://service/boot/launch-control", protocol = "BootLaunchControl", rights = ["invoke"] },
 ]
 connect = [
+  { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
   { uri = "naos://service/fs/vfs/managed-launch", protocol = "ManagedServiceLauncher", rights = ["invoke"] },
+  { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke"] },
 ]
 observe = [
   { uri = "naos://service/boot/module/pdrv-vblk", protocol = "MemoryObject" },
@@ -61,7 +63,7 @@ frontend_uri = "naos://system/console"
 frontend_wait_ms = 30000
 
 [session.shell]
-path = "/bin/busybox"
+path = "/bin/sh"
 argv = ["sh", "-i"]
 env = { PATH = "/bin:/bin/sys" }
 restart = { policy = "always" }

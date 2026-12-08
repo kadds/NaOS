@@ -204,12 +204,8 @@ void naos_ipc_message_visit_resources(const naos_ipc_message_t *message, naos_ip
 {
     if (!naos_ipc_message_valid(message) || visitor == nullptr)
         return;
-    for (uint64_t index = 0; index < message->message->resource_count(); index++)
-    {
-        const auto *resource = message->message->resource_at(index);
-        if (resource != nullptr)
-            visitor(context, index, resource->context(), resource->value());
-    }
+    resource_visitor_context visitor_context{visitor, context};
+    message->message->visit_resources(visit_resource_slot, &visitor_context);
 }
 
 naos_ipc_status_t naos_ipc_message_take_resource(naos_ipc_message_t *message, uint64_t index,
@@ -350,6 +346,28 @@ void naos_ipc_channel_visit_queued_messages(const naos_ipc_channel_t *channel, n
     channel->channel->visit_queued_messages(visit_queued_message, &visitor_context);
 }
 
+naos_ipc_status_t naos_ipc_channel_visit_queued_messages_bounded(const naos_ipc_channel_t *channel, uint8_t side,
+                                                                 naos_ipc_channel_visit_cursor_t *cursor,
+                                                                 uint64_t max_messages,
+                                                                 naos_ipc_message_visitor_fn visitor, void *context,
+                                                                 int *complete, int *restart_required)
+{
+    if (complete != nullptr)
+        *complete = 0;
+    if (restart_required != nullptr)
+        *restart_required = 0;
+    if (!naos_ipc_channel_valid(channel) || cursor == nullptr || visitor == nullptr || complete == nullptr ||
+        restart_required == nullptr || side > 1)
+        return NAOS_IPC_STATUS_INVALID_ARGUMENT;
 
+    queued_message_visitor_context visitor_context{visitor, context};
+    bool is_complete = false;
+    bool must_restart = false;
+    const auto status = channel->channel->visit_queued_messages_bounded(
+        side, cursor->resource_generation, cursor->next_sequence, cursor->end_sequence, max_messages,
+        visit_queued_message, &visitor_context, is_complete, must_restart);
+    *complete = is_complete;
+    *restart_required = must_restart;
+    return status;
 }
-
+}

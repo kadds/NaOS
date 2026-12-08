@@ -52,7 +52,7 @@ TEST_CASE("kernel ACPI and PCI locators require a scoped ServiceDirectory view f
         REQUIRE(service::connect_uri_allowed(uri, size, true));
     }
 
-    constexpr char boot_module[] = NAOS_SERVICE_BOOT_MODULE_INIT;
+    constexpr char boot_module[] = "naos://service/boot/module/pdrv-vblk";
     REQUIRE(service::resolve_uri_allowed(boot_module, sizeof(boot_module) - 1, false));
     REQUIRE(service::connect_uri_allowed(boot_module, sizeof(boot_module) - 1, false));
     constexpr char filesystem[] = NAOS_SERVICE_VFS;

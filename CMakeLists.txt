@@ -42,6 +42,9 @@ option(NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE
 option(NAOS_BOOT_MEMORY_PROFILE
     "Record the physical buddy allocator high-water mark for boot measurement"
     OFF)
+option(NAOS_TEST_IRQ_LATENCY
+    "Sample per-CPU LAPIC and soft IRQ latency during boot"
+    OFF)
 option(NAOS_TEST_AMDVI_MEMORY_IOPF
     "Expect an AMD-spec-conforming QEMU to deliver a memory I/O page fault in the EDU smoke"
     OFF)
@@ -66,6 +69,26 @@ option(NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK
 option(NAOS_KASAN_SHADOW
     "Enable full-kernel KASAN instrumentation, shadow memory, allocator tracking, stack/global redzones, and supported lifetime checks"
     OFF)
+option(NAOS_TEST_KASAN_MEMORY
+    "Build an opt-in kernel KASAN negative smoke for memory/string primitives"
+    OFF)
+option(NAOS_TEST_RAW_CHANNEL_ORPHANS
+    "Build the opt-in RawChannel orphan-cycle guest smoke"
+    OFF)
+if(NAOS_TEST_RAW_CHANNEL_ORPHANS AND NOT NAOS_PACKAGE_SMOKE_ENABLED)
+    message(FATAL_ERROR "NAOS_TEST_RAW_CHANNEL_ORPHANS requires guest smoke packaging (NAOS_PACKAGE_SMOKE=ON)")
+endif()
+set(NAOS_TEST_KASAN_MEMORY_MODE "strcpy_write" CACHE STRING
+    "KASAN negative smoke case: strcpy_write, strstr_read, memcpy_read, or memcpy_write")
+set_property(CACHE NAOS_TEST_KASAN_MEMORY_MODE PROPERTY STRINGS strcpy_write strstr_read memcpy_read memcpy_write)
+if(NAOS_TEST_KASAN_MEMORY)
+    if(NOT NAOS_KASAN_SHADOW)
+        message(FATAL_ERROR "NAOS_TEST_KASAN_MEMORY requires NAOS_KASAN_SHADOW=ON")
+    endif()
+    if(NOT NAOS_TEST_KASAN_MEMORY_MODE MATCHES "^(strcpy_write|strstr_read|memcpy_read|memcpy_write)$")
+        message(FATAL_ERROR "Unsupported NAOS_TEST_KASAN_MEMORY_MODE=${NAOS_TEST_KASAN_MEMORY_MODE}")
+    endif()
+endif()
 set(NAOS_KASAN_QUARANTINE_BYTES "auto" CACHE STRING
     "KASAN slab quarantine byte ceiling: auto for min(RAM/64, 16 MiB), 0 disables")
 set(NAOS_KASAN_SHADOW_OFFSET "0xdfffe00000000000")

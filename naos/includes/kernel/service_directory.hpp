@@ -146,6 +146,8 @@ class directory final : public kobject
     void cleanup_owner(process_id owner);
 
   private:
+    static constexpr u64 invalid_slot = ~u64{0};
+
     struct entry
     {
         freelibcxx::string uri;
@@ -154,6 +156,9 @@ class directory final : public kobject
         bool one_shot;
         process_id owner;
         u64 publication_id;
+        u64 order_previous = invalid_slot;
+        u64 order_next = invalid_slot;
+        bool in_use = true;
 
         entry(freelibcxx::string &&uri, khandle &&object, capability::metadata metadata, bool one_shot,
               process_id owner, u64 publication_id)
@@ -175,6 +180,9 @@ class directory final : public kobject
         u64 max_pending;
         process_id owner;
         u64 publication_id;
+        u64 order_previous = invalid_slot;
+        u64 order_next = invalid_slot;
+        bool in_use = true;
 
         listener_entry(freelibcxx::string &&uri, khandle &&send_endpoint, khandle &&descriptor, u64 max_pending,
                        process_id owner, u64 publication_id)
@@ -186,6 +194,13 @@ class directory final : public kobject
             , publication_id(publication_id)
         {
         }
+    };
+
+    struct uri_index_entry
+    {
+        u64 hash = 0;
+        u64 slot = 0;
+        u8 state = 0;
     };
 
     struct watch_entry
@@ -228,6 +243,17 @@ class directory final : public kobject
     i64 inspect_publication_inner(const char *uri, u64 uri_size, publication_snapshot &snapshot, bool scoped_view);
     i64 find_locked(const char *uri, u64 uri_size) const;
     i64 find_listener_locked(const char *uri, u64 uri_size) const;
+    static u64 hash_uri(const char *uri, u64 uri_size);
+    bool ensure_entry_uri_index_capacity(u64 required_count);
+    bool ensure_listener_uri_index_capacity(u64 required_count);
+    bool insert_entry_uri_index_locked(u64 slot);
+    bool insert_listener_uri_index_locked(u64 slot);
+    void remove_entry_uri_index_locked(u64 slot, bool reusable_slot = true);
+    void remove_listener_uri_index_locked(u64 slot, bool reusable_slot = true);
+    void link_entry_slot_locked(u64 slot);
+    void unlink_entry_slot_locked(u64 slot, bool reusable_slot = true);
+    void link_listener_slot_locked(u64 slot);
+    void unlink_listener_slot_locked(u64 slot, bool reusable_slot = true);
     void release_entry(entry &value);
     void release_listener(listener_entry &value, bool peer_close_callback = false);
     static void listener_peer_closed_callback(void *context, u64 publication_id);
@@ -235,12 +261,28 @@ class directory final : public kobject
     void notify_publication_change(const char *uri, u64 uri_size);
 
     mutable lock::spinlock_t lock_;
-    // Capacity growth may allocate.  Keep it outside lock_, but serialize
-    // concurrent prepare phases so vector internals are never mutated by two
-    // registrations at once.
+    // Protects storage lifetime for entries_ and listeners_: every operation
+    // that reads or mutates either vector holds this mutex, including lookups
+    // and enumeration. Thus capacity growth can happen outside lock_ without
+    // racing readers, while lock_ keeps the logical slot/index commit atomic.
+    // Keep the lock order allocation_lock_ then lock_.
     mutable lock::mutex_t allocation_lock_;
     freelibcxx::vector<entry> entries_;
+    // Open-addressed auxiliary indexes point into stable slots. URI bytes
+    // remain authoritative in entries_; collisions use exact byte comparison.
+    freelibcxx::vector<uri_index_entry> entry_uri_index_;
+    u64 entry_uri_index_used_ = 0;
+    freelibcxx::vector<u64> free_entry_slots_;
     freelibcxx::vector<listener_entry> listeners_;
+    freelibcxx::vector<uri_index_entry> listener_uri_index_;
+    u64 listener_uri_index_used_ = 0;
+    freelibcxx::vector<u64> free_listener_slots_;
+    u64 entry_head_ = invalid_slot;
+    u64 entry_tail_ = invalid_slot;
+    u64 entry_count_ = 0;
+    u64 listener_head_ = invalid_slot;
+    u64 listener_tail_ = invalid_slot;
+    u64 listener_count_ = 0;
     watch_entry *watchers_ = nullptr;
     handle_t<directory> view_parent_;
     freelibcxx::vector<freelibcxx::string> view_uris_;

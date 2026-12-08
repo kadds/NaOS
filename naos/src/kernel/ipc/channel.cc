@@ -11,6 +11,7 @@
 #include "kernel/ucontext.hpp"
 #include "kernel/usercopy.hpp"
 #include <limits>
+#include <utility>
 
 namespace naos::ipc
 {
@@ -19,8 +20,50 @@ namespace
 {
 lock::spinlock_t registry_lock;
 lock::mutex_t registry_collection_lock;
+lock::mutex_t orphan_graph_lock;
 channel_state *registry = nullptr;
 std::atomic_uint64_t registry_count{0};
+std::atomic_bool orphan_collection_pending{true};
+std::atomic_bool orphan_collection_wakeup_queued{false};
+std::atomic_bool orphan_collection_worker_started{false};
+u64 orphan_collection_epoch = 0;
+constexpr u64 orphan_collection_retry_initial_us = 100'000;
+constexpr u64 orphan_collection_retry_max_us = 1'000'000;
+constexpr u64 orphan_collection_batch_states = 32;
+constexpr u64 orphan_collection_batch_messages = 16;
+std::atomic<u64> orphan_collection_retry_deadline{0};
+std::atomic<u64> orphan_collection_retry_delay{orphan_collection_retry_initial_us};
+std::atomic<u64> orphan_collection_start_failures{0};
+task::wait_queue_t orphan_collection_wait_queue;
+
+void mark_orphan_collection_pending() noexcept
+{
+    orphan_collection_pending.store(true, std::memory_order_release);
+    request_orphaned_channel_collection();
+}
+
+class conditional_mutex_guard
+{
+  public:
+    conditional_mutex_guard(lock::mutex_t &mutex, bool acquire)
+        : mutex_(acquire ? &mutex : nullptr)
+    {
+        if (mutex_ != nullptr)
+            mutex_->lock();
+    }
+
+    conditional_mutex_guard(const conditional_mutex_guard &) = delete;
+    conditional_mutex_guard &operator=(const conditional_mutex_guard &) = delete;
+
+    ~conditional_mutex_guard()
+    {
+        if (mutex_ != nullptr)
+            mutex_->unlock();
+    }
+
+  private:
+    lock::mutex_t *mutex_;
+};
 
 std::atomic<naos_ipc_domain_t *> core_domain{nullptr};
 core_lock core_domain_lock;
@@ -145,11 +188,17 @@ void restore_core_resource_batch(capability::transfer_record_list &records,
 
 bool register_state(channel_state *state)
 {
-    uctx::RawSpinLockUninterruptibleContext icu(registry_lock);
-    state->set_registry_next(registry);
-    state->set_registry_linked(true);
-    registry = state;
-    registry_count.fetch_add(1, std::memory_order_release);
+    {
+        uctx::RawSpinLockUninterruptibleContext icu(registry_lock);
+        state->set_registry_prev(nullptr);
+        state->set_registry_next(registry);
+        if (registry != nullptr)
+            registry->set_registry_prev(state);
+        state->set_registry_linked(true);
+        registry = state;
+        registry_count.fetch_add(1, std::memory_order_release);
+    }
+    mark_orphan_collection_pending();
     return true;
 }
 
@@ -157,19 +206,18 @@ void unregister_state_locked(channel_state *state)
 {
     if (state == nullptr || !state->registry_linked())
         return;
-    channel_state *previous = nullptr;
-    auto *current = registry;
-    while (current != nullptr && current != state)
-    {
-        previous = current;
-        current = current->registry_next();
-    }
-    if (current != state)
+    auto *previous = state->registry_prev();
+    auto *next = state->registry_next();
+    if ((previous == nullptr && registry != state) || (previous != nullptr && previous->registry_next() != state) ||
+        (next != nullptr && next->registry_prev() != state))
         return;
     if (previous != nullptr)
-        previous->set_registry_next(state->registry_next());
+        previous->set_registry_next(next);
     else
-        registry = state->registry_next();
+        registry = next;
+    if (next != nullptr)
+        next->set_registry_prev(previous);
+    state->set_registry_prev(nullptr);
     state->set_registry_next(nullptr);
     state->set_registry_linked(false);
     registry_count.fetch_sub(1, std::memory_order_release);
@@ -187,29 +235,113 @@ na_status_t copy_to_user(u64 destination, const void *source, u64 size)
 
 bool valid_struct_size(u32 actual, u64 expected) { return actual == expected; }
 
-bool contains_state(const freelibcxx::vector<channel_state *> &states, channel_state *needle, u64 *index = nullptr)
+struct reachable_states_context
 {
-    for (u64 i = 0; i < states.size(); i++)
+    u64 collection_epoch;
+    freelibcxx::vector<channel_state *> *work;
+    bool overflow = false;
+};
+
+struct queued_reference_count_context
+{
+    u64 collection_epoch;
+    bool overflow = false;
+};
+
+void count_queued_resource_target(void *context, u64, void *, void *value) noexcept
+{
+    auto *counts = static_cast<queued_reference_count_context *>(context);
+    auto *holder = static_cast<kernel_resource_holder *>(value);
+    if (holder == nullptr || !holder->resource.valid() || !holder->resource.object()->is<raw_channel_endpoint>())
+        return;
+    auto *endpoint = holder->resource.object()->get<raw_channel_endpoint>();
+    if (endpoint == nullptr)
+        return;
+    auto *target = endpoint->state();
+    if (target != nullptr && !target->add_queued_endpoint_reference_for_collection(counts->collection_epoch))
+        counts->overflow = true;
+}
+
+void count_queued_message_references(void *context, naos_ipc_message_t *message) noexcept
+{
+    if (message != nullptr)
+        naos_ipc_message_visit_resources(message, count_queued_resource_target, context);
+}
+
+bool count_queued_endpoint_references_batch(channel_state *source, u8 side, u64 collection_epoch,
+                                            naos_ipc_channel_visit_cursor_t &cursor, bool &complete,
+                                            bool &restart_required)
+{
+    queued_reference_count_context context{collection_epoch};
+    if (source == nullptr)
     {
-        if (states.data()[i] == needle)
-        {
-            if (index != nullptr)
-                *index = i;
-            return true;
-        }
+        complete = true;
+        restart_required = false;
+        return true;
     }
-    return false;
+    int visit_complete = 0;
+    int visit_restart = 0;
+    const auto status = naos_ipc_channel_visit_queued_messages_bounded(
+        source->core_channel(), side, &cursor, orphan_collection_batch_messages, count_queued_message_references,
+        &context, &visit_complete, &visit_restart);
+    complete = visit_complete != 0;
+    restart_required = visit_restart != 0;
+    return status == NAOS_IPC_STATUS_OK && !context.overflow;
+}
+
+struct queued_reference_release_context
+{
+    u64 collection_epoch;
+    bool valid = true;
+};
+
+void release_queued_resource_target(void *context, u64, void *, void *value) noexcept
+{
+    auto *release = static_cast<queued_reference_release_context *>(context);
+    auto *holder = static_cast<kernel_resource_holder *>(value);
+    if (holder == nullptr || !holder->resource.valid() || !holder->resource.object()->is<raw_channel_endpoint>())
+        return;
+    auto *endpoint = holder->resource.object()->get<raw_channel_endpoint>();
+    auto *target = endpoint == nullptr ? nullptr : endpoint->state();
+    if (target != nullptr && !target->remove_queued_endpoint_reference_for_collection(release->collection_epoch))
+        release->valid = false;
+}
+
+void release_queued_message_references(u64 collection_epoch, channel_message *message, bool &valid)
+{
+    if (collection_epoch == 0 || message == nullptr)
+        return;
+    queued_reference_release_context context{collection_epoch};
+    naos_ipc_message_visit_resources(message->core_message(), release_queued_resource_target, &context);
+    valid = valid && context.valid;
 }
 
 void collect_resource_target(void *context, u64, void *, void *value) noexcept
 {
-    auto *targets = static_cast<freelibcxx::vector<channel_state *> *>(context);
+    auto *targets = static_cast<reachable_states_context *>(context);
     auto *holder = static_cast<kernel_resource_holder *>(value);
     if (holder == nullptr || !holder->resource.valid() || !holder->resource.object()->is<raw_channel_endpoint>())
         return;
     auto *endpoint = holder->resource.object()->get<raw_channel_endpoint>();
     if (endpoint != nullptr)
-        targets->push_back(endpoint->state());
+    {
+        auto *target = endpoint->state();
+        if (target == nullptr || !target->in_collection_snapshot(targets->collection_epoch) ||
+            !target->mark_reachable_for_collection(targets->collection_epoch))
+            return;
+        if (targets->work->size() >= targets->work->capacity())
+        {
+            targets->overflow = true;
+            return;
+        }
+        const auto previous_size = targets->work->size();
+        targets->work->push_back(target);
+        if (targets->work->size() != previous_size + 1)
+        {
+            targets->overflow = true;
+            return;
+        }
+    }
 }
 
 void collect_message_targets(void *context, naos_ipc_message_t *message) noexcept
@@ -275,11 +407,19 @@ u64 channel_message::resource_capacity() const
     return message_ == nullptr ? 0 : naos_ipc_message_resource_capacity(message_);
 }
 
-channel_state::channel_state(u64 max_messages, u64 max_bytes, u64 max_resources)
+channel_state::channel_state(u64 max_messages, u64 max_bytes, u64 max_resources
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+                             ,
+                             bool test_orphan_marked
+#endif
+                             )
     : core_lock_()
     , core_lock_api_{&core_lock_, core_lock_acquire, core_lock_release}
     , core_notifier_api_{this, core_notify}
     , channel_(nullptr)
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+    , test_orphan_marked_(test_orphan_marked)
+#endif
 {
     const auto domain = get_core_domain();
     if (domain == nullptr)
@@ -337,10 +477,15 @@ na_status_t channel_state::enqueue(u8 sender, channel_message *message, capabili
     freelibcxx::vector<naos_ipc_resource_t> core_resources(memory::KernelCommonAllocatorV);
     if (!make_core_resource_batch(records, core_resources))
         return NA_STATUS_RESOURCE_EXHAUSTED;
+    conditional_mutex_guard graph_guard(orphan_graph_lock, records.size() != 0);
     const auto result = static_cast<na_status_t>(naos_ipc_channel_enqueue(
         channel_, sender, message->core_message(), core_resources.data(), core_resources.size(), 0));
     if (result == NA_STATUS_OK)
+    {
         resources.commit_native_batch(records);
+        if (records.size() != 0)
+            mark_orphan_collection_pending();
+    }
     else
     {
         restore_core_resource_batch(records, core_resources);
@@ -359,10 +504,13 @@ na_status_t channel_state::enqueue_kernel(u8 sender, channel_message *message,
     freelibcxx::vector<naos_ipc_resource_t> core_resources(memory::KernelCommonAllocatorV);
     if (!make_core_resource_batch(records, core_resources))
         return NA_STATUS_RESOURCE_EXHAUSTED;
+    conditional_mutex_guard graph_guard(orphan_graph_lock, records.size() != 0);
     const auto result = static_cast<na_status_t>(naos_ipc_channel_enqueue(
         channel_, sender, message->core_message(), core_resources.data(), core_resources.size(), max_queue_messages));
     if (result != NA_STATUS_OK)
         restore_core_resource_batch(records, core_resources);
+    else if (records.size() != 0)
+        mark_orphan_collection_pending();
     return result;
 }
 
@@ -408,21 +556,55 @@ void channel_state::endpoint_object_created(raw_channel_endpoint *endpoint)
 {
     if (channel_ == nullptr)
         return;
-    uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
-    endpoint_objects_++;
-    if (endpoint != nullptr && endpoint->side() <= 1)
-        endpoints_[endpoint->side()] = endpoint;
+    for (;;)
+    {
+        bool created = false;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+            if (!collection_reaping_)
+            {
+                endpoint_objects_++;
+                if (endpoint != nullptr && endpoint->side() <= 1)
+                {
+                    endpoints_[endpoint->side()] = endpoint;
+                    provisional_roots_[endpoint->side()]++;
+                }
+                created = true;
+            }
+        }
+        if (created)
+            break;
+        wait_for_collection_reap();
+    }
+    mark_orphan_collection_pending();
 }
 
 void channel_state::endpoint_object_destroyed(raw_channel_endpoint *endpoint)
 {
     if (channel_ == nullptr)
         return;
-    uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
-    if (endpoint_objects_ != 0)
-        endpoint_objects_--;
-    if (endpoint != nullptr && endpoint->side() <= 1 && endpoints_[endpoint->side()] == endpoint)
-        endpoints_[endpoint->side()] = nullptr;
+    bool last_endpoint_object = false;
+    bool provisional_root_removed = false;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+        if (endpoint_objects_ != 0)
+            endpoint_objects_--;
+        last_endpoint_object = endpoint_objects_ == 0;
+        if (endpoint != nullptr && endpoint->side() <= 1 && endpoints_[endpoint->side()] == endpoint)
+            endpoints_[endpoint->side()] = nullptr;
+        if (endpoint != nullptr && endpoint->side() <= 1 && endpoint->provisional_root_)
+        {
+            auto &provisional = provisional_roots_[endpoint->side()];
+            if (provisional != 0)
+            {
+                provisional--;
+                provisional_root_removed = true;
+            }
+            endpoint->provisional_root_ = false;
+        }
+    }
+    if (last_endpoint_object || provisional_root_removed)
+        mark_orphan_collection_pending();
 }
 
 void channel_state::notify_readiness()
@@ -440,17 +622,46 @@ void channel_state::notify_waiters() { wait_queue_.do_wake_up(); }
 
 void channel_state::kernel_owner_acquired(u8 side)
 {
-    if (side <= 1)
-        naos_ipc_channel_side_reference_acquired(channel_, side);
+    if (side > 1)
+        return;
+    for (;;)
+    {
+        bool acquired = false;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+            if (!collection_reaping_)
+            {
+                naos_ipc_channel_side_reference_acquired(channel_, side);
+                auto *endpoint = endpoints_[side];
+                if (endpoint != nullptr && endpoint->provisional_root_)
+                {
+                    if (provisional_roots_[side] != 0)
+                        provisional_roots_[side]--;
+                    endpoint->provisional_root_ = false;
+                }
+                kernel_roots_[side]++;
+                acquired = true;
+            }
+        }
+        if (acquired)
+            break;
+        wait_for_collection_reap();
+    }
+    mark_orphan_collection_pending();
 }
 
 void channel_state::kernel_owner_released(u8 side)
 {
-    if (side <= 1)
+    if (side > 1)
+        return;
+    naos_ipc_channel_side_reference_released(channel_, side);
+    dispatch_peer_closed(side);
     {
-        naos_ipc_channel_side_reference_released(channel_, side);
-        dispatch_peer_closed(side);
+        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+        if (kernel_roots_[side] != 0)
+            kernel_roots_[side]--;
     }
+    mark_orphan_collection_pending();
 }
 
 bool channel_state::register_peer_closed_callback(u8 watched_side, void *context, u64 token,
@@ -516,30 +727,66 @@ void channel_state::dispatch_peer_closed(u8 watched_side)
     peer_closed_[watched_side].in_flight.fetch_sub(1, std::memory_order_acq_rel);
 }
 
-void channel_state::capability_acquired(u8 side, capability::location where)
+void channel_state::capability_acquired(raw_channel_endpoint *endpoint, capability::location where)
 {
-    if (side > 1)
+    if (endpoint == nullptr || endpoint->side() > 1)
         return;
-    if (where == capability::location::table_root)
+    const auto side = endpoint->side();
+    for (;;)
     {
-        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
-        roots_[side]++;
+        bool acquired = false;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+            if (!collection_reaping_)
+            {
+                naos_ipc_channel_side_reference_acquired(channel_, side);
+                if (endpoint->provisional_root_)
+                {
+                    if (provisional_roots_[side] != 0)
+                        provisional_roots_[side]--;
+                    endpoint->provisional_root_ = false;
+                }
+                switch (where)
+                {
+                    case capability::location::table_root:
+                        roots_[side]++;
+                        break;
+                    case capability::location::in_transit:
+                        transit_roots_[side]++;
+                        break;
+                }
+                acquired = true;
+            }
+        }
+        if (acquired)
+            break;
+        wait_for_collection_reap();
     }
-    naos_ipc_channel_side_reference_acquired(channel_, side);
+    mark_orphan_collection_pending();
 }
 
 void channel_state::capability_released(u8 side, capability::location where)
 {
     if (side > 1)
         return;
-    if (where == capability::location::table_root)
-    {
-        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
-        if (roots_[side] != 0)
-            roots_[side]--;
-    }
     naos_ipc_channel_side_reference_released(channel_, side);
     dispatch_peer_closed(side);
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+        u64 *count = nullptr;
+        switch (where)
+        {
+            case capability::location::table_root:
+                count = &roots_[side];
+                break;
+            case capability::location::in_transit:
+                count = &transit_roots_[side];
+                break;
+        }
+        if (count != nullptr && *count != 0)
+            (*count)--;
+    }
+    mark_orphan_collection_pending();
 }
 
 void channel_state::begin_operation()
@@ -549,56 +796,169 @@ void channel_state::begin_operation()
         KLOG_WARN("channel operation on invalid state {}", log::hex(reinterpret_cast<u64>(this)));
         return;
     }
+    for (;;)
+    {
+        if (try_begin_operation())
+            return;
+        wait_for_collection_reap();
+    }
+}
+
+bool channel_state::try_begin_operation()
+{
+    if (channel_ == nullptr)
+        return false;
+    uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+    if (collection_reaping_)
+        return false;
     naos_ipc_channel_begin_operation(channel_);
+    return true;
+}
+
+void channel_state::wait_for_collection_reap()
+{
+    const auto gate_open = [this] {
+        uctx::RawSpinLockUninterruptibleContext guard(const_cast<lock::spinlock_t &>(lifecycle_lock_));
+        return !collection_reaping_;
+    };
+    while (!gate_open())
+    {
+        const auto result = collection_gate_wait_queue_.do_wait_result(gate_open);
+        if (result == task::wait_result::process_exit)
+            task::thread_yield();
+    }
 }
 
 void channel_state::end_operation()
 {
-    if (channel_ != nullptr)
+    if (channel_ == nullptr)
+        return;
+    bool retry_collection = false;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
         naos_ipc_channel_end_operation(channel_);
+        if (collection_retry_on_idle_ && naos_ipc_channel_can_reap(channel_))
+        {
+            collection_retry_on_idle_ = false;
+            retry_collection = true;
+        }
+    }
+    if (retry_collection)
+        mark_orphan_collection_pending();
 }
 
-bool channel_state::has_root() const
+bool channel_state::rooted_for_collection_locked(u64 queued_endpoint_references) const
+{
+    if (channel_ == nullptr)
+        return false;
+    // Transferred-resource hooks count every in-transit endpoint. Subtract the
+    // references currently owned by queued messages so they act as graph edges,
+    // while any unqueued transit resource remains an external root. A mismatch
+    // is treated as a root to fail conservatively during concurrent mutation.
+    u64 transit_references = transit_roots_[0] + transit_roots_[1];
+    u64 external_references =
+        roots_[0] + roots_[1] + kernel_roots_[0] + kernel_roots_[1] + provisional_roots_[0] + provisional_roots_[1];
+    if (external_references != 0 || transit_references != queued_endpoint_references)
+        return true;
+    return false;
+}
+
+bool channel_state::has_root(u64 queued_endpoint_references) const
 {
     if (channel_ == nullptr)
         return false;
     uctx::RawSpinLockUninterruptibleContext guard(const_cast<lock::spinlock_t &>(lifecycle_lock_));
-    return roots_[0] != 0 || roots_[1] != 0;
+    return rooted_for_collection_locked(queued_endpoint_references);
 }
 
-bool channel_state::can_reap() const
+bool channel_state::can_reap_operations() const { return channel_ != nullptr && naos_ipc_channel_can_reap(channel_); }
+
+bool channel_state::rooted_or_active_for_collection(u64 queued_endpoint_references)
 {
     if (channel_ == nullptr)
         return false;
+    uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+    if (rooted_for_collection_locked(queued_endpoint_references))
+        return true;
+    if (!naos_ipc_channel_can_reap(channel_))
     {
-        uctx::RawSpinLockUninterruptibleContext guard(const_cast<lock::spinlock_t &>(lifecycle_lock_));
-        if (endpoint_objects_ != 0 || roots_[0] != 0 || roots_[1] != 0)
-            return false;
+        collection_retry_on_idle_ = true;
+        return true;
     }
-    return naos_ipc_channel_can_reap(channel_);
+    return false;
 }
 
-void channel_state::collect_reachable_states(freelibcxx::vector<channel_state *> &targets) const
+bool channel_state::try_begin_collection_reap(u64 queued_endpoint_references)
 {
-    naos_ipc_channel_visit_queued_messages(channel_, collect_message_targets, &targets);
-}
-
-void channel_state::discard_orphan_messages()
-{
-    for (u8 side = 0; side < 2; side++)
+    if (channel_ == nullptr)
+        return false;
+    uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+    if (collection_reaping_ || rooted_for_collection_locked(queued_endpoint_references))
+        return false;
+    if (!naos_ipc_channel_can_reap(channel_))
     {
-        for (;;)
+        collection_retry_on_idle_ = true;
+        return false;
+    }
+    collection_reaping_ = true;
+    return true;
+}
+
+void channel_state::end_collection_reap()
+{
+    bool wake = false;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lifecycle_lock_);
+        if (collection_reaping_)
         {
-            naos_ipc_message_t *core_message = nullptr;
-            if (naos_ipc_channel_discard(channel_, side, &core_message) == 0)
-                break;
-            auto *message = static_cast<channel_message *>(naos_ipc_message_user_context(core_message));
-            if (message != nullptr)
-                memory::Delete<>(memory::KernelCommonAllocatorV, message);
-            else
-                naos_ipc_message_destroy(core_message);
+            collection_reaping_ = false;
+            wake = true;
         }
     }
+    if (wake)
+        collection_gate_wait_queue_.do_wake_up();
+}
+
+bool channel_state::collect_reachable_states(u64 collection_epoch, freelibcxx::vector<channel_state *> &work, u8 side,
+                                             naos_ipc_channel_visit_cursor_t &cursor, bool &complete,
+                                             bool &restart_required) const
+{
+    reachable_states_context context{collection_epoch, &work};
+    int visit_complete = 0;
+    int visit_restart = 0;
+    const auto status = naos_ipc_channel_visit_queued_messages_bounded(
+        channel_, side, &cursor, orphan_collection_batch_messages, collect_message_targets, &context, &visit_complete,
+        &visit_restart);
+    complete = visit_complete != 0;
+    restart_required = visit_restart != 0;
+    return status == NAOS_IPC_STATUS_OK && !context.overflow;
+}
+
+bool channel_state::discard_orphan_messages(u64 collection_epoch)
+{
+    bool complete = false;
+    return discard_orphan_messages(collection_epoch, ~u64(0), complete) && complete;
+}
+
+bool channel_state::discard_orphan_messages(u64 collection_epoch, u64 message_budget, bool &complete)
+{
+    complete = false;
+    bool references_valid = true;
+    u64 discarded = 0;
+    for (u8 side = 0; side < 2; side++)
+    {
+        while (discarded < message_budget)
+        {
+            channel_message *message = nullptr;
+            if (!discard(side, message))
+                break;
+            release_queued_message_references(collection_epoch, message, references_valid);
+            memory::Delete<>(memory::KernelCommonAllocatorV, message);
+            discarded++;
+        }
+    }
+    complete = queued_messages(0) == 0 && queued_messages(1) == 0;
+    return references_valid;
 }
 
 u8 channel_state::side_for(const raw_channel_endpoint *endpoint) const
@@ -624,7 +984,7 @@ raw_channel_endpoint::~raw_channel_endpoint()
 void raw_channel_endpoint::on_capability_acquire(capability::location where)
 {
     if (state_ != nullptr)
-        state_->capability_acquired(side_, where);
+        state_->capability_acquired(this, where);
 }
 
 void raw_channel_endpoint::on_capability_release(capability::location where)
@@ -665,7 +1025,12 @@ na_status_t create_raw_channel_with_options(khandle &left, khandle &right, na_ch
         return NA_STATUS_INVALID_ARGUMENT;
 
     auto *state = memory::New<channel_state>(memory::KernelCommonAllocatorV, values.max_messages, values.max_bytes,
-                                             values.max_resources);
+                                             values.max_resources
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+                                             ,
+                                             (values.flags & NA_CHANNEL_FLAG_TEST_ORPHAN_MARKER) != 0
+#endif
+    );
     if (state == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
     if (!state->valid())
@@ -707,7 +1072,13 @@ na_status_t create_raw_channel(khandle &left, khandle &right, const na_channel_o
         const auto status = naos::usercopy::copy_versioned(values, options);
         if (status != NA_STATUS_OK)
             return status;
-        if (!valid_struct_size(values.struct_size, sizeof(values)) || values.flags != 0 || values.reserved0 != 0)
+        if (!valid_struct_size(values.struct_size, sizeof(values)) || values.reserved0 != 0 ||
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+            (values.flags & ~NA_CHANNEL_FLAG_TEST_ORPHAN_MARKER) != 0
+#else
+            values.flags != 0
+#endif
+        )
             return NA_STATUS_INVALID_ARGUMENT;
     }
     if (values.max_messages == 0)
@@ -741,18 +1112,83 @@ na_status_t create_raw_channel_kernel(khandle &left, khandle &right, const na_ch
     return create_raw_channel_with_options(left, right, values);
 }
 
+namespace
+{
+struct raw_channel_operation_admission
+{
+    channel_state *state = nullptr;
+    na_meta_rights_t required_rights = 0;
+    na_status_t status = NA_STATUS_OK;
+};
+
+bool try_admit_raw_channel_operation(void *opaque, const capability::entry &entry)
+{
+    auto *admission = static_cast<raw_channel_operation_admission *>(opaque);
+    if (admission == nullptr)
+        return true;
+    if ((entry.meta.meta_rights & admission->required_rights) != admission->required_rights)
+    {
+        admission->status = NA_STATUS_ACCESS_DENIED;
+        return true;
+    }
+    if (entry.meta.binding != NA_BINDING_RAW_CHANNEL_END || !entry.object)
+    {
+        admission->status = NA_STATUS_WRONG_BINDING;
+        return true;
+    }
+    auto *endpoint = entry.object->get<raw_channel_endpoint>();
+    if (endpoint == nullptr || endpoint->state() == nullptr)
+    {
+        admission->status = NA_STATUS_WRONG_BINDING;
+        return true;
+    }
+    admission->state = endpoint->state();
+    if (!admission->state->valid())
+    {
+        admission->status = NA_STATUS_WRONG_BINDING;
+        return true;
+    }
+    if (!admission->state->try_begin_operation())
+        return false;
+    return true;
+}
+
+na_status_t lookup_raw_channel_for_operation(task::resource_table_t &resources, na_handle_t handle,
+                                             na_meta_rights_t required_rights, capability::entry &entry,
+                                             raw_channel_endpoint *&endpoint)
+{
+    for (;;)
+    {
+        raw_channel_operation_admission admission{};
+        admission.required_rights = required_rights;
+        const auto lookup =
+            resources.lookup_native_with_admission(handle, entry, try_admit_raw_channel_operation, &admission);
+        if (lookup == task::resource_table_t::native_lookup_result::not_found)
+            return NA_STATUS_INVALID_HANDLE;
+        if (lookup == task::resource_table_t::native_lookup_result::retry)
+        {
+            admission.state->wait_for_collection_reap();
+            entry.object.reset();
+            continue;
+        }
+        if (lookup != task::resource_table_t::native_lookup_result::ready)
+            return NA_STATUS_INVALID_HANDLE;
+        if (admission.status != NA_STATUS_OK)
+            return admission.status;
+        endpoint = entry.object ? entry.object->get<raw_channel_endpoint>() : nullptr;
+        return endpoint == nullptr ? NA_STATUS_WRONG_BINDING : NA_STATUS_OK;
+    }
+}
+} // namespace
+
 na_status_t send_raw_channel(task::resource_table_t &resources, na_handle_t endpoint,
                              const na_channel_send_frame_t *frame)
 {
     capability::entry target;
-    if (!resources.lookup_native(endpoint, target) || !target.object)
-        return NA_STATUS_INVALID_HANDLE;
-    if (target.meta.binding != NA_BINDING_RAW_CHANNEL_END)
-        return NA_STATUS_WRONG_BINDING;
-    auto *channel = target.object->get<raw_channel_endpoint>();
-    if (channel == nullptr)
-        return NA_STATUS_WRONG_BINDING;
-    channel->begin_operation();
+    raw_channel_endpoint *channel = nullptr;
+    const auto lookup_status = lookup_raw_channel_for_operation(resources, endpoint, 0, target, channel);
+    if (lookup_status != NA_STATUS_OK)
+        return lookup_status;
     auto finish = [&](na_status_t status) {
         channel->end_operation();
         return status;
@@ -826,7 +1262,6 @@ na_status_t send_raw_channel(task::resource_table_t &resources, na_handle_t endp
     status = channel->state()->enqueue(channel->side(), message, records, resources);
     if (status != NA_STATUS_OK)
         memory::Delete<>(memory::KernelCommonAllocatorV, message);
-    collect_orphaned_channels();
     return finish(status);
 }
 
@@ -834,14 +1269,10 @@ na_status_t send_raw_channel_kernel(task::resource_table_t &resources, na_handle
                                     u64 byte_count)
 {
     capability::entry target;
-    if (!resources.lookup_native(endpoint, target) || !target.object)
-        return NA_STATUS_INVALID_HANDLE;
-    if (target.meta.binding != NA_BINDING_RAW_CHANNEL_END)
-        return NA_STATUS_WRONG_BINDING;
-    auto *channel = target.object->get<raw_channel_endpoint>();
-    if (channel == nullptr)
-        return NA_STATUS_WRONG_BINDING;
-    channel->begin_operation();
+    raw_channel_endpoint *channel = nullptr;
+    const auto lookup_status = lookup_raw_channel_for_operation(resources, endpoint, 0, target, channel);
+    if (lookup_status != NA_STATUS_OK)
+        return lookup_status;
     auto finish = [&](na_status_t status) {
         channel->end_operation();
         return status;
@@ -864,7 +1295,6 @@ na_status_t send_raw_channel_kernel(task::resource_table_t &resources, na_handle
     const auto status = channel->state()->enqueue(channel->side(), message, records, resources);
     if (status != NA_STATUS_OK)
         memory::Delete<>(memory::KernelCommonAllocatorV, message);
-    collect_orphaned_channels();
     return finish(status);
 }
 
@@ -898,7 +1328,6 @@ na_status_t send_raw_channel_kernel(const khandle &endpoint, const byte *bytes, 
     const auto status = channel->state()->enqueue_kernel(channel->side(), message, records);
     if (status != NA_STATUS_OK)
         memory::Delete<>(memory::KernelCommonAllocatorV, message);
-    collect_orphaned_channels();
     return finish(status);
 }
 
@@ -906,14 +1335,10 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
                                 na_channel_receive_frame_t *frame)
 {
     capability::entry target;
-    if (!resources.lookup_native(endpoint, target) || !target.object)
-        return NA_STATUS_INVALID_HANDLE;
-    if (target.meta.binding != NA_BINDING_RAW_CHANNEL_END)
-        return NA_STATUS_WRONG_BINDING;
-    auto *channel = target.object->get<raw_channel_endpoint>();
-    if (channel == nullptr)
-        return NA_STATUS_WRONG_BINDING;
-    channel->begin_operation();
+    raw_channel_endpoint *channel = nullptr;
+    const auto lookup_status = lookup_raw_channel_for_operation(resources, endpoint, 0, target, channel);
+    if (lookup_status != NA_STATUS_OK)
+        return lookup_status;
     auto finish = [&](na_status_t status) {
         channel->end_operation();
         return status;
@@ -997,6 +1422,7 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
         return finish(status);
     }
 
+    conditional_mutex_guard graph_guard(orphan_graph_lock, message->resource_count() != 0);
     for (u64 i = 0; i < message->resource_count(); i++)
     {
         capability::transferred_resource resource;
@@ -1032,7 +1458,6 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
     memory::Delete<>(memory::KernelCommonAllocatorV, message);
-    collect_orphaned_channels();
     return finish(NA_STATUS_OK);
 }
 
@@ -1042,14 +1467,10 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
     actual_bytes = 0;
     handles.clear();
     capability::entry target;
-    if (!resources.lookup_native(endpoint, target) || !target.object)
-        return NA_STATUS_INVALID_HANDLE;
-    if (target.meta.binding != NA_BINDING_RAW_CHANNEL_END)
-        return NA_STATUS_WRONG_BINDING;
-    auto *channel = target.object->get<raw_channel_endpoint>();
-    if (channel == nullptr)
-        return NA_STATUS_WRONG_BINDING;
-    channel->begin_operation();
+    raw_channel_endpoint *channel = nullptr;
+    const auto lookup_status = lookup_raw_channel_for_operation(resources, endpoint, 0, target, channel);
+    if (lookup_status != NA_STATUS_OK)
+        return lookup_status;
     auto finish = [&](na_status_t status) {
         channel->end_operation();
         return status;
@@ -1073,6 +1494,8 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
     status = resources.reserve_native(handles, message->resource_count());
     if (status != NA_STATUS_OK)
     {
+        KLOG_ERROR("kernel channel receive could not reserve {} resource handles: status={}", message->resource_count(),
+                   status);
         actual_bytes = 0;
         cancel();
         return finish(status);
@@ -1080,11 +1503,13 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
     if (message->byte_count() != 0)
         memcpy(bytes, message->bytes(), message->byte_count());
 
+    conditional_mutex_guard graph_guard(orphan_graph_lock, message->resource_count() != 0);
     for (u64 i = 0; i < message->resource_count(); i++)
     {
         capability::transferred_resource resource;
         if (!take_kernel_resource(message, i, resource))
         {
+            KLOG_ERROR("kernel channel receive could not extract resource {} of {}", i, message->resource_count());
             for (u64 j = 0; j < i; j++)
                 resources.close_native(handles[j]);
             resources.rollback_native(handles);
@@ -1098,6 +1523,8 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
         status = resources.activate_native(handles[i], std::move(resource));
         if (status != NA_STATUS_OK)
         {
+            KLOG_ERROR("kernel channel receive could not activate resource {} of {}: status={}", i,
+                       message->resource_count(), status);
             for (u64 j = 0; j < i; j++)
                 resources.close_native(handles[j]);
             resources.rollback_native(handles);
@@ -1111,6 +1538,7 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
     }
     if (!channel->state()->commit_receive(channel->side(), message))
     {
+        KLOG_ERROR("kernel channel receive could not commit message with {} resources", message->resource_count());
         for (auto handle : handles)
             resources.close_native(handle);
         resources.rollback_native(handles);
@@ -1119,31 +1547,25 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
     memory::Delete<>(memory::KernelCommonAllocatorV, message);
-    collect_orphaned_channels();
     return finish(NA_STATUS_OK);
 }
 
 na_status_t discard_raw_channel(task::resource_table_t &resources, na_handle_t endpoint)
 {
     capability::entry target;
-    if (!resources.lookup_native(endpoint, target) || !target.object)
-        return NA_STATUS_INVALID_HANDLE;
-    if (target.meta.binding != NA_BINDING_RAW_CHANNEL_END)
-        return NA_STATUS_WRONG_BINDING;
-    auto *channel = target.object->get<raw_channel_endpoint>();
-    if (channel == nullptr)
-        return NA_STATUS_WRONG_BINDING;
-    channel->begin_operation();
+    raw_channel_endpoint *channel = nullptr;
+    const auto lookup_status = lookup_raw_channel_for_operation(resources, endpoint, 0, target, channel);
+    if (lookup_status != NA_STATUS_OK)
+        return lookup_status;
     channel_message *message = nullptr;
+    conditional_mutex_guard graph_guard(orphan_graph_lock, true);
     const bool discarded = channel->state()->discard(channel->side(), message);
     channel->end_operation();
     if (!discarded)
     {
-        collect_orphaned_channels();
         return NA_STATUS_WOULD_BLOCK;
     }
     memory::Delete<>(memory::KernelCommonAllocatorV, message);
-    collect_orphaned_channels();
     return NA_STATUS_OK;
 }
 
@@ -1224,130 +1646,429 @@ na_status_t wait_for_raw_channel(task::resource_table_t &resources, na_handle_t 
     if (handle == NA_HANDLE_INVALID || signals == 0)
         return NA_STATUS_INVALID_ARGUMENT;
     capability::entry entry;
-    if (!resources.lookup_native(handle, entry) || !entry.object)
-        return NA_STATUS_INVALID_HANDLE;
-    if ((entry.meta.meta_rights & NA_RIGHT_WAIT) == 0)
-        return NA_STATUS_ACCESS_DENIED;
-    if (entry.meta.binding != NA_BINDING_RAW_CHANNEL_END)
-        return NA_STATUS_WRONG_BINDING;
-    auto *endpoint = entry.object->get<raw_channel_endpoint>();
-    if (endpoint == nullptr || endpoint->state() == nullptr)
-        return NA_STATUS_WRONG_BINDING;
+    raw_channel_endpoint *endpoint = nullptr;
+    const auto lookup_status = lookup_raw_channel_for_operation(resources, handle, NA_RIGHT_WAIT, entry, endpoint);
+    if (lookup_status != NA_STATUS_OK)
+        return lookup_status;
 
     // `entry.object` keeps the endpoint alive while the borrowed state queue
     // and predicate are used. Closing the table slot concurrently therefore
     // becomes the normal peer-closed signal instead of invalidating a raw
     // pointer under the waiter.
     auto object = entry.object;
+    bool operation_active = true;
     auto exit_cleanup = [&] {
+        if (operation_active)
+        {
+            endpoint->end_operation();
+            operation_active = false;
+        }
         object.reset();
         entry.object.reset();
     };
-    return wait_for_condition(
+    const auto status = wait_for_condition(
         endpoint->state()->wait_queue(), [&] { return (object->capability_signals() & signals) != 0; }, deadline,
         exit_cleanup);
+    if (operation_active)
+        endpoint->end_operation();
+    return status;
 }
 
-void collect_orphaned_channels()
+static void collect_orphaned_channels_now()
 {
-    // Reachability walks and vector growth may allocate and may call into the
-    // channel core.  Serialize collectors, but hold the raw registry lock only
-    // for the bounded pointer snapshot and final unlink phase.
+    // Ordinary byte traffic reaches this function for lifecycle cleanup, but
+    // it does not change the channel graph. Leave the global registry walk and
+    // its scratch allocations to calls following a root/endpoint change.
+    if (!orphan_collection_pending.load(std::memory_order_acquire))
+        return;
+    bool expected_pending = true;
+    if (!orphan_collection_pending.compare_exchange_strong(expected_pending, false, std::memory_order_acq_rel,
+                                                           std::memory_order_acquire))
+        return;
+
+    // Serialize collectors, but hold the raw registry lock only for the bounded
+    // pointer snapshot and final unlink phase.
     registry_collection_lock.lock();
-    freelibcxx::vector<channel_state *> states(memory::KernelCommonAllocatorV);
+    struct retry_collection_on_failure
+    {
+        bool complete = false;
+        ~retry_collection_on_failure()
+        {
+            if (!complete)
+                orphan_collection_pending.store(true, std::memory_order_release);
+        }
+    } retry;
+
+    freelibcxx::vector<channel_state *> states(memory::MemoryAllocatorV);
     for (;;)
     {
         states.clear();
         const u64 expected = registry_count.load(std::memory_order_acquire);
-        states.ensure(expected);
-        if (states.capacity() < expected)
+        if (!states.ensure(expected) || states.capacity() < expected)
         {
             registry_collection_lock.unlock();
             return;
         }
-        uctx::RawSpinLockUninterruptibleContext registry_icu(registry_lock);
-        if (registry_count.load(std::memory_order_acquire) > states.capacity())
+        bool retry_snapshot = false;
+        bool complete_snapshot = true;
+        {
+            uctx::RawSpinLockUninterruptibleContext registry_icu(registry_lock);
+            if (registry_count.load(std::memory_order_acquire) > states.capacity())
+            {
+                retry_snapshot = true;
+            }
+            else
+            {
+                for (auto *state = registry; state != nullptr; state = state->registry_next())
+                {
+                    const auto previous_size = states.size();
+                    states.push_back(state);
+                    if (states.size() != previous_size + 1)
+                    {
+                        complete_snapshot = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (retry_snapshot)
             continue;
-        for (auto *state = registry; state != nullptr; state = state->registry_next())
-            states.push_back(state);
+        if (!complete_snapshot)
+        {
+            registry_collection_lock.unlock();
+            return;
+        }
         break;
     }
     if (states.empty())
     {
+        retry.complete = true;
         registry_collection_lock.unlock();
         return;
     }
 
-    freelibcxx::vector<u8> marked(memory::KernelCommonAllocatorV);
-    marked.ensure(states.size());
-    if (states.size() != 0 && marked.data() == nullptr)
+    freelibcxx::vector<channel_state *> work(memory::MemoryAllocatorV);
+    freelibcxx::vector<channel_state *> reap(memory::MemoryAllocatorV);
+    if (!work.ensure(states.size()) || work.capacity() < states.size() || !reap.ensure(states.size()) ||
+        reap.capacity() < states.size())
     {
         registry_collection_lock.unlock();
         return;
     }
-    for (u64 i = 0; i < states.size(); i++)
-        marked.push_back(0);
 
-    freelibcxx::vector<channel_state *> work(memory::KernelCommonAllocatorV);
-    for (u64 i = 0; i < states.size(); i++)
+    orphan_collection_epoch = (orphan_collection_epoch + 1) & channel_state::collection_epoch_mask;
+    if (orphan_collection_epoch == 0)
+        orphan_collection_epoch = 1;
+    const u64 collection_epoch = orphan_collection_epoch;
+    for (auto *state : states)
+        state->start_collection_snapshot(collection_epoch);
+
+    // Scan one source channel at a time under the graph gate, then let other
+    // threads run. Lifecycle and resource-edge changes set pending; any change
+    // invalidates this pass, which retries from a fresh snapshot.
+    for (u64 index = 0; index < states.size(); index++)
     {
-        if (states[i]->has_root() || !states[i]->can_reap())
+        if (orphan_collection_pending.load(std::memory_order_acquire))
         {
-            marked[i] = 1;
-            work.push_back(states[i]);
+            registry_collection_lock.unlock();
+            return;
         }
-    }
-    for (u64 index = 0; index < work.size(); index++)
-    {
-        freelibcxx::vector<channel_state *> targets(memory::KernelCommonAllocatorV);
-        work[index]->collect_reachable_states(targets);
-        for (auto target : targets)
+        bool references_valid = true;
+        for (u8 side = 0; references_valid && side < 2; side++)
         {
-            u64 target_index = 0;
-            if (contains_state(states, target, &target_index) && marked[target_index] == 0)
+            naos_ipc_channel_visit_cursor_t cursor{};
+            bool complete = false;
+            while (!complete)
             {
-                marked[target_index] = 1;
-                work.push_back(target);
+                bool batch_valid = false;
+                bool restart_required = false;
+                {
+                    conditional_mutex_guard graph_guard(orphan_graph_lock, true);
+                    if (!orphan_collection_pending.load(std::memory_order_acquire))
+                        batch_valid = count_queued_endpoint_references_batch(states[index], side, collection_epoch,
+                                                                             cursor, complete, restart_required);
+                }
+                if (!batch_valid || restart_required || orphan_collection_pending.load(std::memory_order_acquire))
+                {
+                    references_valid = false;
+                    break;
+                }
+                if (!complete)
+                    task::thread_yield();
             }
         }
+        if (!references_valid || orphan_collection_pending.load(std::memory_order_acquire))
+        {
+            registry_collection_lock.unlock();
+            return;
+        }
+        if ((index + 1) % orphan_collection_batch_states == 0)
+            task::thread_yield();
     }
 
-    // Drop messages for the whole unreachable set before deleting any state.
-    // An in-transit endpoint can point back to another orphaned channel; doing
-    // this one state at a time can destroy the target state while its endpoint
-    // object still holds the target's raw state pointer.
-    for (u64 i = 0; i < states.size(); i++)
+    bool traversal_complete = true;
+    for (u64 index = 0; index < states.size(); index++)
     {
-        if (marked[i] == 0 && states[i]->can_reap())
-            states[i]->discard_orphan_messages();
+        if (orphan_collection_pending.load(std::memory_order_acquire))
+        {
+            registry_collection_lock.unlock();
+            return;
+        }
+        auto *state = states[index];
+        if (state->rooted_or_active_for_collection(state->queued_endpoint_references_for_collection()))
+        {
+            state->mark_reachable_for_collection(collection_epoch);
+            const auto previous_size = work.size();
+            work.push_back(state);
+            if (work.size() != previous_size + 1)
+            {
+                traversal_complete = false;
+                break;
+            }
+        }
+        if ((index + 1) % orphan_collection_batch_states == 0)
+            task::thread_yield();
     }
-    freelibcxx::vector<channel_state *> reap(memory::KernelCommonAllocatorV);
-    reap.ensure(states.size());
-    if (reap.capacity() < states.size())
+    for (u64 index = 0; traversal_complete && index < work.size(); index++)
+    {
+        if (orphan_collection_pending.load(std::memory_order_acquire))
+        {
+            registry_collection_lock.unlock();
+            return;
+        }
+        bool source_valid = true;
+        for (u8 side = 0; source_valid && side < 2; side++)
+        {
+            naos_ipc_channel_visit_cursor_t cursor{};
+            bool complete = false;
+            while (!complete)
+            {
+                bool batch_valid = false;
+                bool restart_required = false;
+                {
+                    conditional_mutex_guard graph_guard(orphan_graph_lock, true);
+                    if (!orphan_collection_pending.load(std::memory_order_acquire))
+                        batch_valid = work[index]->collect_reachable_states(collection_epoch, work, side, cursor,
+                                                                            complete, restart_required);
+                }
+                if (!batch_valid || restart_required || orphan_collection_pending.load(std::memory_order_acquire))
+                {
+                    source_valid = false;
+                    break;
+                }
+                if (!complete)
+                    task::thread_yield();
+            }
+        }
+        if (!source_valid || orphan_collection_pending.load(std::memory_order_acquire))
+        {
+            traversal_complete = false;
+            break;
+        }
+        if ((index + 1) % orphan_collection_batch_states == 0)
+            task::thread_yield();
+    }
+    if (!traversal_complete)
     {
         registry_collection_lock.unlock();
         return;
     }
-    for (u64 i = 0; i < states.size(); i++)
+
+    struct collection_gate_guard
     {
-        auto *state = states[i];
-        if (marked[i] == 0 && state->can_reap() && state->endpoint_object_count() == 0)
-            reap.push_back(state);
-    }
-    {
-        uctx::RawSpinLockUninterruptibleContext registry_icu(registry_lock);
-        for (auto *state : reap)
+        explicit collection_gate_guard(freelibcxx::vector<channel_state *> &states)
+            : states_(states)
         {
-            if (state->can_reap() && state->endpoint_object_count() == 0)
-                unregister_state_locked(state);
         }
+
+        ~collection_gate_guard() { release(); }
+
+        void release()
+        {
+            if (!active_)
+                return;
+            for (auto *state : states_)
+                state->end_collection_reap();
+            active_ = false;
+        }
+
+        freelibcxx::vector<channel_state *> &states_;
+        bool active_ = true;
+    } gates(reap);
+
+    // Gate every candidate before mutating any queue. The graph lock is
+    // released between batches; a root or edge change aborts this preflight,
+    // so no candidate is partially discarded from a stale reachability pass.
+    u64 gate_index = 0;
+    while (gate_index < states.size())
+    {
+        bool gate_batch_complete = true;
+        {
+            conditional_mutex_guard graph_guard(orphan_graph_lock, true);
+            if (orphan_collection_pending.load(std::memory_order_acquire))
+            {
+                registry_collection_lock.unlock();
+                return;
+            }
+            const auto remaining = states.size() - gate_index;
+            const auto batch_end = remaining <= orphan_collection_batch_states
+                                       ? states.size()
+                                       : gate_index + orphan_collection_batch_states;
+            for (; gate_index < batch_end; gate_index++)
+            {
+                auto *state = states[gate_index];
+                if (state->reachable_for_collection(collection_epoch))
+                    continue;
+                if (!state->try_begin_collection_reap(state->queued_endpoint_references_for_collection()))
+                {
+                    gate_batch_complete = false;
+                    break;
+                }
+                const auto previous_size = reap.size();
+                reap.push_back(state);
+                if (reap.size() != previous_size + 1)
+                {
+                    state->end_collection_reap();
+                    gate_batch_complete = false;
+                    break;
+                }
+            }
+        }
+        if (!gate_batch_complete)
+        {
+            registry_collection_lock.unlock();
+            return;
+        }
+        if (gate_index < states.size())
+            task::thread_yield();
+    }
+    if (orphan_collection_pending.load(std::memory_order_acquire))
+    {
+        registry_collection_lock.unlock();
+        return;
     }
     for (auto *state : reap)
     {
-        if (!state->registry_linked())
-            memory::Delete<>(memory::KernelCommonAllocatorV, state);
+        bool complete = false;
+        while (!complete)
+        {
+            bool references_valid = false;
+            {
+                conditional_mutex_guard graph_guard(orphan_graph_lock, true);
+                references_valid =
+                    state->discard_orphan_messages(collection_epoch, orphan_collection_batch_messages, complete);
+            }
+            if (!references_valid)
+            {
+                registry_collection_lock.unlock();
+                return;
+            }
+            if (!complete)
+                task::thread_yield();
+        }
     }
+    {
+        conditional_mutex_guard graph_guard(orphan_graph_lock, true);
+        uctx::RawSpinLockUninterruptibleContext registry_icu(registry_lock);
+        for (auto *state : reap)
+            if (state->endpoint_object_count() == 0)
+                unregister_state_locked(state);
+    }
+    gates.release();
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+    u64 test_marked_reaped = 0;
+#endif
+    for (auto *state : reap)
+    {
+        if (!state->registry_linked())
+        {
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+            const bool test_orphan_marked = state->test_orphan_marked();
+#endif
+            memory::Delete<>(memory::KernelCommonAllocatorV, state);
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+            if (test_orphan_marked)
+                test_marked_reaped++;
+#endif
+        }
+    }
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+    if (test_marked_reaped == 2)
+        KLOG_INFO("rawchannel-orphan-test: PASS reaped=2");
+#endif
+    retry.complete = true;
     registry_collection_lock.unlock();
+}
+
+namespace
+{
+void orphan_collection_worker(task::thread_start_info_t *)
+{
+    for (;;)
+    {
+        orphan_collection_wait_queue.do_wait([] { return orphan_collection_pending.load(std::memory_order_acquire); });
+        orphan_collection_wakeup_queued.store(false, std::memory_order_release);
+        collect_orphaned_channels_now();
+        // Allocation failure or concurrent lifecycle changes may leave work
+        // pending. Avoid spinning while memory pressure prevents progress.
+        if (orphan_collection_pending.load(std::memory_order_acquire))
+            (void)task::do_sleep(1'000);
+    }
+}
+
+bool try_start_orphan_collection_worker() noexcept
+{
+    bool expected = false;
+    if (!orphan_collection_worker_started.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+                                                                  std::memory_order_acquire))
+        return true;
+    if (task::create_kernel_process("channel-gc", &orphan_collection_worker, nullptr, 0) != nullptr)
+    {
+        const auto failures = orphan_collection_start_failures.exchange(0, std::memory_order_relaxed);
+        orphan_collection_retry_deadline.store(0, std::memory_order_release);
+        orphan_collection_retry_delay.store(orphan_collection_retry_initial_us, std::memory_order_relaxed);
+        if (failures != 0)
+            KLOG_INFO("orphan channel collector started after allocation retries={}", failures);
+        return true;
+    }
+
+    orphan_collection_worker_started.store(false, std::memory_order_release);
+    const u64 delay = orphan_collection_retry_delay.load(std::memory_order_relaxed);
+    const u64 now = timer::get_high_resolution_time();
+    const u64 deadline = now > std::numeric_limits<u64>::max() - delay ? std::numeric_limits<u64>::max() : now + delay;
+    orphan_collection_retry_deadline.store(deadline, std::memory_order_release);
+    orphan_collection_retry_delay.store(delay >= orphan_collection_retry_max_us / 2 ? orphan_collection_retry_max_us
+                                                                                    : delay * 2,
+                                        std::memory_order_relaxed);
+    const u64 failures = orphan_collection_start_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (failures == 1 || (failures & (failures - 1)) == 0)
+        KLOG_WARN("unable to create orphan channel collector; retrying in {} us (failures={})", delay, failures);
+    return false;
+}
+} // namespace
+
+void request_orphaned_channel_collection() noexcept
+{
+    if (!orphan_collection_pending.load(std::memory_order_acquire))
+        return;
+    if (!orphan_collection_worker_started.load(std::memory_order_acquire))
+        // Lifecycle callbacks can run while a resource-table lock is held.
+        // Keep pre-worker registration/release paths bounded; init starts the
+        // collector and consumes the pending state after early services boot.
+        return;
+    if (!orphan_collection_wakeup_queued.exchange(true, std::memory_order_acq_rel))
+        orphan_collection_wait_queue.do_wake_up();
+}
+
+void init_orphaned_channel_collector() { (void)try_start_orphan_collection_worker(); }
+
+void retry_orphaned_channel_collector() noexcept
+{
+    if (orphan_collection_worker_started.load(std::memory_order_acquire))
+        return;
+    const u64 retry_deadline = orphan_collection_retry_deadline.load(std::memory_order_acquire);
+    if (retry_deadline == 0 || timer::get_high_resolution_time() >= retry_deadline)
+        (void)try_start_orphan_collection_worker();
 }
 
 } // namespace naos::ipc

@@ -94,6 +94,14 @@ impl block_device::BlockDeviceHandler for TestDevice {
         unreachable!("tests do not call write");
     }
 
+    fn readv<'s>(
+        &'s mut self,
+        _request: block_device::readv_request,
+        _request_resources: &mut naos_idl::ReceivedResources,
+    ) -> Result<MethodReply<'s, block_device::readv_response>, FailInvocation> {
+        unreachable!("tests do not call readv");
+    }
+
     fn flush<'s>(
         &'s mut self,
         _request: block_device::flush_request,

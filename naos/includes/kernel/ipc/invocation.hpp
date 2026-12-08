@@ -99,7 +99,10 @@ class invocation_state
     void bind_self_control(handle_control *control);
     handle_t<invocation_state> retain_self();
     using deferred_cancel_callback = void (*)(void *context, u64 token);
-    bool set_deferred_cancel(void *context, u64 token, deferred_cancel_callback callback, const khandle &owner);
+    using deferred_context_lifetime_callback = void (*)(void *context);
+    bool set_deferred_cancel(void *context, u64 token, deferred_cancel_callback callback, const khandle &owner,
+                             deferred_context_lifetime_callback retain_context = nullptr,
+                             deferred_context_lifetime_callback release_context = nullptr);
     void clear_deferred_cancel(void *context, u64 token);
     void clear_queue_owner();
     bool cancellation_requested() const;
@@ -153,6 +156,7 @@ class invocation_state
     void *deferred_cancel_context_ = nullptr;
     u64 deferred_cancel_token_ = 0;
     deferred_cancel_callback deferred_cancel_callback_ = nullptr;
+    deferred_context_lifetime_callback deferred_context_release_ = nullptr;
     khandle deferred_cancel_owner_;
     bool dispatch_deferred_ = false;
     core_lock core_lock_;

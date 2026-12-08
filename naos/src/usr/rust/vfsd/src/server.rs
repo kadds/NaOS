@@ -1206,14 +1206,24 @@ fn worker_clone_directory(anchor: &OwnedHandle) -> Result<OwnedHandle, FailInvoc
         .ok_or_else(|| fail(Errno::EIo))
 }
 
+#[derive(Default)]
+struct WorkerOpenTiming {
+    submit_us: u128,
+    wait_us: u128,
+    log_us: u128,
+    take_us: u128,
+}
+
 fn worker_open_directory(
     endpoint: &ProtocolClientEndpoint,
     path: &[u8],
     mode: u64,
     flags: u64,
+    timing: &mut WorkerOpenTiming,
 ) -> Result<OwnedHandle, FailInvocation> {
     let request = directory::open_request { mode, flags, path };
     let mut request_wire = [0_u8; 8192];
+    let submit_started = std::time::Instant::now();
     let mut invocation = directory::submit_open(
         endpoint,
         &request,
@@ -1222,10 +1232,31 @@ fn worker_open_directory(
         0,
     )
     .map_err(worker_call_failure)?;
-    wait_worker_call(&invocation)?;
+    timing.submit_us = submit_started.elapsed().as_micros();
+    let startup_path = matches!(
+        path.strip_prefix(b"/").unwrap_or(path),
+        b"bin/sys/initd" | b"bin/sys/ttyd" | b"bin/sys/consoled" | b"bin/sh" | b"etc/init.sh"
+    );
+    let wait_started = std::time::Instant::now();
+    let wait_result = wait_worker_call(&invocation);
+    timing.wait_us = wait_started.elapsed().as_micros();
+    if startup_path {
+        let log_started = std::time::Instant::now();
+        log::info!(
+            "startup phase=vfs_worker_open_wait path={} submit_us={} elapsed_us={} outcome={}",
+            core::str::from_utf8(path).unwrap_or("<non-utf8>"),
+            timing.submit_us,
+            timing.wait_us,
+            if wait_result.is_ok() { "ok" } else { "error" }
+        );
+        timing.log_us = log_started.elapsed().as_micros();
+    }
+    wait_result?;
+    let take_started = std::time::Instant::now();
     let mut response_wire = [0_u8; 8192];
-    let (response, mut resources) =
-        directory::take_open(&mut invocation, &mut response_wire).map_err(worker_call_failure)?;
+    let result = directory::take_open(&mut invocation, &mut response_wire);
+    timing.take_us = take_started.elapsed().as_micros();
+    let (response, mut resources) = result.map_err(worker_call_failure)?;
     resources
         .take(response.object)
         .ok_or_else(|| fail(Errno::EIo))
@@ -1458,7 +1489,13 @@ impl<'a> DirectoryContext<'a> {
         if relative.is_empty() {
             worker_stat_directory(&endpoint)?;
         } else {
-            let _directory = worker_open_directory(&endpoint, &relative, 0, walk_flags::DIRECTORY)?;
+            let _directory = worker_open_directory(
+                &endpoint,
+                &relative,
+                0,
+                walk_flags::DIRECTORY,
+                &mut WorkerOpenTiming::default(),
+            )?;
         }
         Ok(())
     }
@@ -1547,15 +1584,13 @@ impl<'a> DirectoryContext<'a> {
         relative: &[u8],
         flags: u64,
         mode: u64,
+        timing: &mut WorkerOpenTiming,
     ) -> Result<MethodReply<'a, directory::open_response>, FailInvocation> {
         let Some(anchor) = self.root_anchors.get(&mount) else {
             return Err(fail(Errno::ENodev));
         };
-        let cloned = match worker_clone_directory(anchor) {
-            Ok(cloned) => cloned,
-            Err(error) => return Err(error),
-        };
         if relative.is_empty() {
+            let cloned = worker_clone_directory(anchor)?;
             let mut resources = ResourceTransferBuilder::new();
             let slot = resources.push_move(cloned).map_err(|_| fail(Errno::EIo))?;
             return Ok(MethodReply::with_resources(
@@ -1563,8 +1598,8 @@ impl<'a> DirectoryContext<'a> {
                 resources,
             ));
         }
-        let endpoint = worker_endpoint(&cloned);
-        let object = worker_open_directory(&endpoint, relative, mode, flags)?;
+        let endpoint = worker_endpoint(anchor);
+        let object = worker_open_directory(&endpoint, relative, mode, flags, timing)?;
         let mut resources = ResourceTransferBuilder::new();
         let slot = resources.push_move(object).map_err(|_| fail(Errno::EIo))?;
         Ok(MethodReply::with_resources(
@@ -1655,8 +1690,29 @@ impl DirectoryHandler for DirectoryContext<'_> {
         let path = strip_nul(request.path);
         let flags = request.flags;
         let mode = request.mode;
+        let route_started = std::time::Instant::now();
         if let Some((mount, relative)) = self.external_mount_path(path)? {
-            return self.open_external(mount, &relative, flags, mode);
+            let route_elapsed_us = route_started.elapsed().as_micros();
+            let forward_started = std::time::Instant::now();
+            let mut timing = WorkerOpenTiming::default();
+            let open_result = self.open_external(mount, &relative, flags, mode, &mut timing);
+            let forward_elapsed_us = forward_started.elapsed().as_micros();
+            let elapsed_us = route_elapsed_us + forward_elapsed_us;
+            if elapsed_us >= 10_000 {
+                log::info!(
+                    "filesystem phase=vfs_external_open path={} route_us={} forward_us={} elapsed_us={} worker_submit_us={} worker_wait_us={} worker_log_us={} worker_take_us={} outcome={}",
+                    core::str::from_utf8(path).unwrap_or("<non-utf8>"),
+                    route_elapsed_us,
+                    forward_elapsed_us,
+                    elapsed_us,
+                    timing.submit_us,
+                    timing.wait_us,
+                    timing.log_us,
+                    timing.take_us,
+                    if open_result.is_ok() { "ok" } else { "error" }
+                );
+            }
+            return open_result;
         }
         let follow_final = flags & walk_flags::NOFOLLOW_FINAL == 0;
 

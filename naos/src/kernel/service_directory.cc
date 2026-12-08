@@ -6,6 +6,7 @@
 #include "kernel/ipc/invocation.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/memory.hpp"
+#include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/task.hpp"
 #include "kernel/ucontext.hpp"
@@ -22,6 +23,9 @@ handle_control *global_service_directory_control = nullptr;
 std::atomic<u64> active_watch_count{0};
 constexpr u64 max_directory_watches = 4096;
 constexpr u64 max_process_watches = 512;
+constexpr u8 uri_index_empty = 0;
+constexpr u8 uri_index_occupied = 1;
+constexpr u8 uri_index_tombstone = 2;
 
 bool connect_allowed(const char *uri, u64 uri_size, process_id listener_owner, const task::process_t *caller)
 {
@@ -64,7 +68,11 @@ i64 register_kernel_service(const char *uri, u64 uri_size, khandle object, capab
 directory::directory()
     : kobject(type_e::service_directory)
     , entries_(memory::MemoryAllocatorV)
+    , entry_uri_index_(memory::MemoryAllocatorV)
+    , free_entry_slots_(memory::MemoryAllocatorV)
     , listeners_(memory::MemoryAllocatorV)
+    , listener_uri_index_(memory::MemoryAllocatorV)
+    , free_listener_slots_(memory::MemoryAllocatorV)
     , view_uris_(memory::MemoryAllocatorV)
     , view_publish_uris_(memory::MemoryAllocatorV)
     , view_grants_(memory::MemoryAllocatorV)
@@ -106,8 +114,8 @@ handle_t<directory> directory::make_typed_view(const handle_t<directory> &parent
             return {};
         if (parent_grant != nullptr &&
             (grant.binding != parent_grant->binding ||
-             memcmp(grant.protocol_uuid.bytes, parent_grant->protocol_uuid.bytes, sizeof(grant.protocol_uuid.bytes)) !=
-                 0 ||
+             !memory::intrinsic::equal(grant.protocol_uuid.bytes, parent_grant->protocol_uuid.bytes,
+                                       sizeof(grant.protocol_uuid.bytes)) ||
              grant.min_revision < parent_grant->min_revision || grant.max_revision > parent_grant->max_revision ||
              (grant.features & ~parent_grant->features) != 0 ||
              (grant.protocol_rights & ~parent_grant->protocol_rights) != 0 ||
@@ -219,11 +227,21 @@ directory::~directory()
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
         for (auto &value : entries_)
-            objects.push_back(std::move(value.object));
+        {
+            if (value.in_use)
+                objects.push_back(std::move(value.object));
+        }
         entries_.clear();
+        entry_uri_index_.clear();
+        free_entry_slots_.clear();
         for (auto &value : listeners_)
-            retired_listeners.push_back(std::move(value));
+        {
+            if (value.in_use)
+                retired_listeners.push_back(std::move(value));
+        }
         listeners_.clear();
+        listener_uri_index_.clear();
+        free_listener_slots_.clear();
     }
     for (auto &object : objects)
     {
@@ -484,25 +502,357 @@ i64 directory::validate_view_uri(const char *uri, u64 uri_size) const
 
 i64 directory::find_locked(const char *uri, u64 uri_size) const
 {
-    const auto entries = entries_.cspan();
-    for (u64 i = 0; i < entries_.size(); i++)
+    const u64 hash = hash_uri(uri, uri_size);
+    const u64 capacity = entry_uri_index_.size();
+    if (capacity == 0)
+        return -1;
+    const u64 mask = capacity - 1;
+    u64 bucket_index = hash & mask;
+    for (u64 probes = 0; probes < capacity; ++probes)
     {
-        if (entries[i].uri.size() == uri_size && memcmp(entries[i].uri.data(), uri, static_cast<size_t>(uri_size)) == 0)
-            return static_cast<i64>(i);
+        const auto &bucket = entry_uri_index_[bucket_index];
+        if (bucket.state == uri_index_empty)
+            return -1;
+        if (bucket.state == uri_index_occupied && bucket.hash == hash && bucket.slot < entries_.size())
+        {
+            const auto &value = entries_[bucket.slot];
+            if (value.in_use && value.uri.size() == uri_size &&
+                memcmp(value.uri.data(), uri, static_cast<size_t>(uri_size)) == 0)
+                return static_cast<i64>(bucket.slot);
+        }
+        bucket_index = (bucket_index + 1) & mask;
     }
     return -1;
 }
 
 i64 directory::find_listener_locked(const char *uri, u64 uri_size) const
 {
-    const auto listeners = listeners_.cspan();
-    for (u64 i = 0; i < listeners_.size(); i++)
+    const u64 hash = hash_uri(uri, uri_size);
+    const u64 capacity = listener_uri_index_.size();
+    if (capacity == 0)
+        return -1;
+    const u64 mask = capacity - 1;
+    u64 bucket_index = hash & mask;
+    for (u64 probes = 0; probes < capacity; ++probes)
     {
-        if (listeners[i].uri.size() == uri_size &&
-            memcmp(listeners[i].uri.data(), uri, static_cast<size_t>(uri_size)) == 0)
-            return static_cast<i64>(i);
+        const auto &bucket = listener_uri_index_[bucket_index];
+        if (bucket.state == uri_index_empty)
+            return -1;
+        if (bucket.state == uri_index_occupied && bucket.hash == hash && bucket.slot < listeners_.size())
+        {
+            const auto &value = listeners_[bucket.slot];
+            if (value.in_use && value.uri.size() == uri_size &&
+                memcmp(value.uri.data(), uri, static_cast<size_t>(uri_size)) == 0)
+                return static_cast<i64>(bucket.slot);
+        }
+        bucket_index = (bucket_index + 1) & mask;
     }
     return -1;
+}
+
+u64 directory::hash_uri(const char *uri, u64 uri_size)
+{
+    // FNV-1a is only an index accelerator. Exact URI equality is always
+    // checked against the canonical bytes stored in the directory vectors.
+    u64 hash = 14695981039346656037ULL;
+    for (u64 i = 0; i < uri_size; ++i)
+    {
+        hash ^= static_cast<u8>(static_cast<unsigned char>(uri[i]));
+        hash *= 1099511628211ULL;
+    }
+    hash ^= uri_size;
+    hash *= 1099511628211ULL;
+    return hash;
+}
+
+bool directory::ensure_entry_uri_index_capacity(u64 required_count)
+{
+    const u64 old_capacity = entry_uri_index_.size();
+    if (old_capacity != 0 && required_count <= old_capacity / 2 &&
+        entry_uri_index_used_ + 1 <= old_capacity - old_capacity / 4)
+        return true;
+    u64 new_capacity = old_capacity;
+    if (required_count > old_capacity / 2 || new_capacity == 0)
+    {
+        if (required_count > (~u64{0} / 2))
+            return false;
+        new_capacity = new_capacity == 0 ? 8 : new_capacity;
+        while (new_capacity < required_count * 2)
+        {
+            if (new_capacity > (~u64{0} / 2))
+                return false;
+            new_capacity *= 2;
+        }
+    }
+
+    freelibcxx::vector<uri_index_entry> replacement(memory::MemoryAllocatorV);
+    if (!replacement.ensure(new_capacity) || replacement.capacity() < new_capacity)
+        return false;
+    for (u64 i = 0; i < new_capacity; ++i)
+        replacement.push_back(uri_index_entry{});
+
+    const u64 mask = new_capacity - 1;
+    for (u64 slot = 0; slot < entries_.size(); ++slot)
+    {
+        if (!entries_[slot].in_use)
+            continue;
+        const u64 hash = hash_uri(entries_[slot].uri.data(), entries_[slot].uri.size());
+        u64 bucket_index = hash & mask;
+        while (replacement[bucket_index].state == uri_index_occupied)
+            bucket_index = (bucket_index + 1) & mask;
+        replacement[bucket_index] = uri_index_entry{hash, slot, uri_index_occupied};
+    }
+
+    freelibcxx::vector<uri_index_entry> retired(memory::MemoryAllocatorV);
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        retired = std::move(entry_uri_index_);
+        entry_uri_index_ = std::move(replacement);
+        entry_uri_index_used_ = entry_count_;
+    }
+    return true;
+}
+
+bool directory::ensure_listener_uri_index_capacity(u64 required_count)
+{
+    const u64 old_capacity = listener_uri_index_.size();
+    if (old_capacity != 0 && required_count <= old_capacity / 2 &&
+        listener_uri_index_used_ + 1 <= old_capacity - old_capacity / 4)
+        return true;
+    u64 new_capacity = old_capacity;
+    if (required_count > old_capacity / 2 || new_capacity == 0)
+    {
+        if (required_count > (~u64{0} / 2))
+            return false;
+        new_capacity = new_capacity == 0 ? 8 : new_capacity;
+        while (new_capacity < required_count * 2)
+        {
+            if (new_capacity > (~u64{0} / 2))
+                return false;
+            new_capacity *= 2;
+        }
+    }
+
+    freelibcxx::vector<uri_index_entry> replacement(memory::MemoryAllocatorV);
+    if (!replacement.ensure(new_capacity) || replacement.capacity() < new_capacity)
+        return false;
+    for (u64 i = 0; i < new_capacity; ++i)
+        replacement.push_back(uri_index_entry{});
+
+    const u64 mask = new_capacity - 1;
+    for (u64 slot = 0; slot < listeners_.size(); ++slot)
+    {
+        if (!listeners_[slot].in_use)
+            continue;
+        const u64 hash = hash_uri(listeners_[slot].uri.data(), listeners_[slot].uri.size());
+        u64 bucket_index = hash & mask;
+        while (replacement[bucket_index].state == uri_index_occupied)
+            bucket_index = (bucket_index + 1) & mask;
+        replacement[bucket_index] = uri_index_entry{hash, slot, uri_index_occupied};
+    }
+
+    freelibcxx::vector<uri_index_entry> retired(memory::MemoryAllocatorV);
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        retired = std::move(listener_uri_index_);
+        listener_uri_index_ = std::move(replacement);
+        listener_uri_index_used_ = listener_count_;
+    }
+    return true;
+}
+
+bool directory::insert_entry_uri_index_locked(u64 slot)
+{
+    if (slot >= entries_.size())
+        return false;
+    const auto &uri = entries_[slot].uri;
+    const u64 hash = hash_uri(uri.data(), uri.size());
+    const u64 capacity = entry_uri_index_.size();
+    if (capacity == 0)
+        return false;
+    const u64 mask = capacity - 1;
+    u64 bucket_index = hash & mask;
+    u64 first_tombstone = invalid_slot;
+    for (u64 probes = 0; probes < capacity; ++probes)
+    {
+        auto &bucket = entry_uri_index_[bucket_index];
+        if (bucket.state == uri_index_empty)
+        {
+            const u64 target = first_tombstone == invalid_slot ? bucket_index : first_tombstone;
+            if (entry_uri_index_[target].state == uri_index_empty)
+                ++entry_uri_index_used_;
+            entry_uri_index_[target] = uri_index_entry{hash, slot, uri_index_occupied};
+            return true;
+        }
+        if (bucket.state == uri_index_tombstone)
+        {
+            if (first_tombstone == invalid_slot)
+                first_tombstone = bucket_index;
+        }
+        else if (bucket.hash == hash && bucket.slot < entries_.size() && entries_[bucket.slot].in_use &&
+                 entries_[bucket.slot].uri.size() == uri.size() &&
+                 memcmp(entries_[bucket.slot].uri.data(), uri.data(), uri.size()) == 0)
+            return false;
+        bucket_index = (bucket_index + 1) & mask;
+    }
+    if (first_tombstone == invalid_slot)
+        return false;
+    entry_uri_index_[first_tombstone] = uri_index_entry{hash, slot, uri_index_occupied};
+    return true;
+}
+
+bool directory::insert_listener_uri_index_locked(u64 slot)
+{
+    if (slot >= listeners_.size())
+        return false;
+    const auto &uri = listeners_[slot].uri;
+    const u64 hash = hash_uri(uri.data(), uri.size());
+    const u64 capacity = listener_uri_index_.size();
+    if (capacity == 0)
+        return false;
+    const u64 mask = capacity - 1;
+    u64 bucket_index = hash & mask;
+    u64 first_tombstone = invalid_slot;
+    for (u64 probes = 0; probes < capacity; ++probes)
+    {
+        auto &bucket = listener_uri_index_[bucket_index];
+        if (bucket.state == uri_index_empty)
+        {
+            const u64 target = first_tombstone == invalid_slot ? bucket_index : first_tombstone;
+            if (listener_uri_index_[target].state == uri_index_empty)
+                ++listener_uri_index_used_;
+            listener_uri_index_[target] = uri_index_entry{hash, slot, uri_index_occupied};
+            return true;
+        }
+        if (bucket.state == uri_index_tombstone)
+        {
+            if (first_tombstone == invalid_slot)
+                first_tombstone = bucket_index;
+        }
+        else if (bucket.hash == hash && bucket.slot < listeners_.size() && listeners_[bucket.slot].in_use &&
+                 listeners_[bucket.slot].uri.size() == uri.size() &&
+                 memcmp(listeners_[bucket.slot].uri.data(), uri.data(), uri.size()) == 0)
+            return false;
+        bucket_index = (bucket_index + 1) & mask;
+    }
+    if (first_tombstone == invalid_slot)
+        return false;
+    listener_uri_index_[first_tombstone] = uri_index_entry{hash, slot, uri_index_occupied};
+    return true;
+}
+
+void directory::remove_entry_uri_index_locked(u64 slot, bool reusable_slot)
+{
+    if (slot >= entries_.size() || !entries_[slot].in_use)
+        KLOG_PANIC("ServiceDirectory entry index removal is out of range slot={}", slot);
+    const auto &uri = entries_[slot].uri;
+    const u64 hash = hash_uri(uri.data(), uri.size());
+    const u64 capacity = entry_uri_index_.size();
+    const u64 mask = capacity - 1;
+    u64 bucket_index = hash & mask;
+    for (u64 probes = 0; probes < capacity; ++probes)
+    {
+        auto &bucket = entry_uri_index_[bucket_index];
+        if (bucket.state == uri_index_empty)
+            break;
+        if (bucket.state == uri_index_occupied && bucket.hash == hash && bucket.slot == slot)
+        {
+            bucket.state = uri_index_tombstone;
+            unlink_entry_slot_locked(slot, reusable_slot);
+            return;
+        }
+        bucket_index = (bucket_index + 1) & mask;
+    }
+    KLOG_PANIC("ServiceDirectory entry URI index is missing slot={}", slot);
+}
+
+void directory::remove_listener_uri_index_locked(u64 slot, bool reusable_slot)
+{
+    if (slot >= listeners_.size() || !listeners_[slot].in_use)
+        KLOG_PANIC("ServiceDirectory listener index removal is out of range slot={}", slot);
+    const auto &uri = listeners_[slot].uri;
+    const u64 hash = hash_uri(uri.data(), uri.size());
+    const u64 capacity = listener_uri_index_.size();
+    const u64 mask = capacity - 1;
+    u64 bucket_index = hash & mask;
+    for (u64 probes = 0; probes < capacity; ++probes)
+    {
+        auto &bucket = listener_uri_index_[bucket_index];
+        if (bucket.state == uri_index_empty)
+            break;
+        if (bucket.state == uri_index_occupied && bucket.hash == hash && bucket.slot == slot)
+        {
+            bucket.state = uri_index_tombstone;
+            unlink_listener_slot_locked(slot, reusable_slot);
+            return;
+        }
+        bucket_index = (bucket_index + 1) & mask;
+    }
+    KLOG_PANIC("ServiceDirectory listener URI index is missing slot={}", slot);
+}
+
+void directory::link_entry_slot_locked(u64 slot)
+{
+    auto &value = entries_[slot];
+    value.order_previous = entry_tail_;
+    value.order_next = invalid_slot;
+    if (entry_tail_ == invalid_slot)
+        entry_head_ = slot;
+    else
+        entries_[entry_tail_].order_next = slot;
+    entry_tail_ = slot;
+    ++entry_count_;
+}
+
+void directory::unlink_entry_slot_locked(u64 slot, bool reusable_slot)
+{
+    auto &value = entries_[slot];
+    if (value.order_previous == invalid_slot)
+        entry_head_ = value.order_next;
+    else
+        entries_[value.order_previous].order_next = value.order_next;
+    if (value.order_next == invalid_slot)
+        entry_tail_ = value.order_previous;
+    else
+        entries_[value.order_next].order_previous = value.order_previous;
+    value.order_previous = invalid_slot;
+    value.order_next = invalid_slot;
+    value.in_use = false;
+    if (reusable_slot)
+        free_entry_slots_.push_back(slot);
+    --entry_count_;
+}
+
+void directory::link_listener_slot_locked(u64 slot)
+{
+    auto &value = listeners_[slot];
+    value.order_previous = listener_tail_;
+    value.order_next = invalid_slot;
+    if (listener_tail_ == invalid_slot)
+        listener_head_ = slot;
+    else
+        listeners_[listener_tail_].order_next = slot;
+    listener_tail_ = slot;
+    ++listener_count_;
+}
+
+void directory::unlink_listener_slot_locked(u64 slot, bool reusable_slot)
+{
+    auto &value = listeners_[slot];
+    if (value.order_previous == invalid_slot)
+        listener_head_ = value.order_next;
+    else
+        listeners_[value.order_previous].order_next = value.order_next;
+    if (value.order_next == invalid_slot)
+        listener_tail_ = value.order_previous;
+    else
+        listeners_[value.order_next].order_previous = value.order_previous;
+    value.order_previous = invalid_slot;
+    value.order_next = invalid_slot;
+    value.in_use = false;
+    if (reusable_slot)
+        free_listener_slots_.push_back(slot);
+    --listener_count_;
 }
 
 void release_table_root(khandle &value)
@@ -541,7 +891,7 @@ void directory::listener_peer_closed(u64 publication_id)
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
         for (u64 index = 0; index < listeners_.size(); ++index)
         {
-            if (listeners_[index].publication_id != publication_id)
+            if (!listeners_[index].in_use || listeners_[index].publication_id != publication_id)
                 continue;
             auto endpoint = listeners_[index].send_endpoint.as<naos::ipc::raw_channel_endpoint>();
             if (!endpoint || endpoint->state() == nullptr ||
@@ -549,8 +899,8 @@ void directory::listener_peer_closed(u64 publication_id)
                 break;
             uri_size = listeners_[index].uri.size();
             memcpy(uri, listeners_[index].uri.data(), static_cast<size_t>(uri_size));
+            remove_listener_uri_index_locked(index);
             retired = std::move(listeners_[index]);
-            listeners_.remove_at(index);
             found = true;
             break;
         }
@@ -578,8 +928,8 @@ i64 directory::register_service(const char *uri, u64 uri_size, capability::trans
         {
             const auto &metadata = record.resource.meta();
             if (metadata.binding != grant->binding ||
-                memcmp(metadata.protocol_uuid.bytes, grant->protocol_uuid.bytes, sizeof(grant->protocol_uuid.bytes)) !=
-                    0 ||
+                !memory::intrinsic::equal(metadata.protocol_uuid.bytes, grant->protocol_uuid.bytes,
+                                          sizeof(grant->protocol_uuid.bytes)) ||
                 metadata.revision < grant->min_revision || metadata.revision > grant->max_revision ||
                 (metadata.features & ~grant->features) != 0 ||
                 (metadata.protocol_rights & ~grant->protocol_rights) != 0 ||
@@ -598,21 +948,24 @@ i64 directory::register_service(const char *uri, u64 uri_size, capability::trans
     if (stored_uri.size() != uri_size)
         return ENOMEM;
     allocation_lock_.lock();
-    u64 required_capacity = 0;
     bool full = false;
+    const bool reuse_slot = !free_entry_slots_.empty();
+    const u64 required_slot_capacity = entries_.size() + (reuse_slot ? 0 : 1);
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
-        required_capacity = entries_.size() + 1;
-        full = private_registry_ && (entries_.size() >= private_registry_entry_limit_ ||
-                                     listeners_.size() >= private_registry_entry_limit_ - entries_.size());
+        full = private_registry_ && (entry_count_ >= private_registry_entry_limit_ ||
+                                     listener_count_ >= private_registry_entry_limit_ - entry_count_);
     }
     if (full)
     {
         allocation_lock_.unlock();
         return ENOSPC;
     }
-    entries_.ensure(required_capacity);
-    if (entries_.capacity() < required_capacity)
+    if (!reuse_slot)
+        entries_.ensure(required_slot_capacity);
+    free_entry_slots_.ensure(entries_.capacity());
+    if (entries_.capacity() < required_slot_capacity || free_entry_slots_.capacity() < entries_.capacity() ||
+        !ensure_entry_uri_index_capacity(entry_count_ + 1))
     {
         allocation_lock_.unlock();
         return ENOMEM;
@@ -648,8 +1001,22 @@ i64 directory::register_service(const char *uri, u64 uri_size, capability::trans
                 result = ENOSPC;
             else
             {
-                entries_.push_back(std::move(stored_uri), std::move(object), metadata, one_shot, owner,
-                                   next_publication_id_++);
+                u64 slot = 0;
+                if (!free_entry_slots_.empty())
+                {
+                    slot = free_entry_slots_.pop_back();
+                    entries_[slot] = entry(std::move(stored_uri), std::move(object), metadata, one_shot, owner,
+                                           next_publication_id_++);
+                }
+                else
+                {
+                    entries_.push_back(std::move(stored_uri), std::move(object), metadata, one_shot, owner,
+                                       next_publication_id_++);
+                    slot = entries_.size() - 1;
+                }
+                if (!insert_entry_uri_index_locked(slot))
+                    KLOG_PANIC("ServiceDirectory failed to commit entry URI index");
+                link_entry_slot_locked(slot);
                 inserted = true;
             }
         }
@@ -697,6 +1064,7 @@ i64 directory::resolve_service_inner(const char *uri, u64 uri_size, capability::
 
     khandle object;
     capability::metadata metadata{};
+    entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, {}, false, 0, 0);
     bool one_shot = false;
     i64 result = 0;
     allocation_lock_.lock();
@@ -714,8 +1082,8 @@ i64 directory::resolve_service_inner(const char *uri, u64 uri_size, capability::
                 result = ESTALE;
             else if (limit != nullptr &&
                      (value.metadata.binding != limit->binding ||
-                      memcmp(value.metadata.protocol_uuid.bytes, limit->protocol_uuid.bytes,
-                             sizeof(limit->protocol_uuid.bytes)) != 0 ||
+                      !memory::intrinsic::equal(value.metadata.protocol_uuid.bytes, limit->protocol_uuid.bytes,
+                                                sizeof(limit->protocol_uuid.bytes)) ||
                       value.metadata.revision < limit->min_revision || value.metadata.revision > limit->max_revision ||
                       (value.metadata.features & limit->features) != limit->features))
                 result = EACCES;
@@ -733,7 +1101,8 @@ i64 directory::resolve_service_inner(const char *uri, u64 uri_size, capability::
                 if (one_shot)
                 {
                     object = std::move(value.object);
-                    entries_.remove_at(static_cast<u64>(index));
+                    remove_entry_uri_index_locked(static_cast<u64>(index));
+                    retired = std::move(value);
                 }
             }
         }
@@ -765,8 +1134,8 @@ i64 directory::listen_service(const char *uri, u64 uri_size, khandle send_endpoi
         {
             auto protocol = descriptor.as<naos::ipc::protocol_descriptor>();
             if (!protocol || grant->binding != NA_BINDING_SERVER_END ||
-                memcmp(protocol->descriptor().uuid.bytes, grant->protocol_uuid.bytes,
-                       sizeof(grant->protocol_uuid.bytes)) != 0 ||
+                !memory::intrinsic::equal(protocol->descriptor().uuid.bytes, grant->protocol_uuid.bytes,
+                                          sizeof(grant->protocol_uuid.bytes)) ||
                 protocol->descriptor().revision < grant->min_revision ||
                 protocol->descriptor().revision > grant->max_revision ||
                 (protocol->descriptor().features & ~grant->features) != 0)
@@ -808,13 +1177,13 @@ i64 directory::listen_service(const char *uri, u64 uri_size, khandle send_endpoi
         return ENOMEM;
     }
     allocation_lock_.lock();
-    u64 required_capacity = 0;
     bool full = false;
+    const bool reuse_slot = !free_listener_slots_.empty();
+    const u64 required_slot_capacity = listeners_.size() + (reuse_slot ? 0 : 1);
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
-        required_capacity = listeners_.size() + 1;
-        full = private_registry_ && (entries_.size() >= private_registry_entry_limit_ ||
-                                     listeners_.size() >= private_registry_entry_limit_ - entries_.size());
+        full = private_registry_ && (entry_count_ >= private_registry_entry_limit_ ||
+                                     listener_count_ >= private_registry_entry_limit_ - entry_count_);
     }
     if (full)
     {
@@ -822,8 +1191,11 @@ i64 directory::listen_service(const char *uri, u64 uri_size, khandle send_endpoi
         release_transferred();
         return ENOSPC;
     }
-    listeners_.ensure(required_capacity);
-    if (listeners_.capacity() < required_capacity)
+    if (!reuse_slot)
+        listeners_.ensure(required_slot_capacity);
+    free_listener_slots_.ensure(listeners_.capacity());
+    if (listeners_.capacity() < required_slot_capacity || free_listener_slots_.capacity() < listeners_.capacity() ||
+        !ensure_listener_uri_index_capacity(listener_count_ + 1))
     {
         allocation_lock_.unlock();
         release_transferred();
@@ -853,8 +1225,8 @@ i64 directory::listen_service(const char *uri, u64 uri_size, khandle send_endpoi
                     result = EEXIST;
                 else
                 {
+                    remove_listener_uri_index_locked(static_cast<u64>(existing));
                     retired = std::move(listeners_[static_cast<u64>(existing)]);
-                    listeners_.remove_at(static_cast<u64>(existing));
                     has_retired = true;
                 }
             }
@@ -865,9 +1237,23 @@ i64 directory::listen_service(const char *uri, u64 uri_size, khandle send_endpoi
                 else
                 {
                     publication_id = next_publication_id_++;
-                    listeners_.push_back(std::move(stored_uri), std::move(send_endpoint), std::move(descriptor),
-                                         max_pending, owner, publication_id);
-                    callback_endpoint = listeners_[listeners_.size() - 1].send_endpoint;
+                    u64 slot = 0;
+                    if (!free_listener_slots_.empty())
+                    {
+                        slot = free_listener_slots_.pop_back();
+                        listeners_[slot] = listener_entry(std::move(stored_uri), std::move(send_endpoint),
+                                                          std::move(descriptor), max_pending, owner, publication_id);
+                    }
+                    else
+                    {
+                        listeners_.push_back(std::move(stored_uri), std::move(send_endpoint), std::move(descriptor),
+                                             max_pending, owner, publication_id);
+                        slot = listeners_.size() - 1;
+                    }
+                    if (!insert_listener_uri_index_locked(slot))
+                        KLOG_PANIC("ServiceDirectory failed to commit listener URI index");
+                    link_listener_slot_locked(slot);
+                    callback_endpoint = listeners_[slot].send_endpoint;
                 }
             }
         }
@@ -895,7 +1281,7 @@ i64 directory::listen_service(const char *uri, u64 uri_size, khandle send_endpoi
             {
                 uctx::RawSpinLockUninterruptibleContext guard(lock_);
                 for (const auto &listener : listeners_)
-                    if (listener.publication_id == publication_id)
+                    if (listener.in_use && listener.publication_id == publication_id)
                     {
                         still_published = true;
                         break;
@@ -942,7 +1328,8 @@ i64 directory::connect_service_inner(const char *uri, u64 uri_size, const na_uui
         {
             const u64 effective_rights = requested_rights == 0 ? NA_PROTOCOL_RIGHT_INVOKE : requested_rights;
             if (grant->binding != NA_BINDING_SERVER_END ||
-                memcmp(expected_uuid.bytes, grant->protocol_uuid.bytes, sizeof(expected_uuid.bytes)) != 0 ||
+                !memory::intrinsic::equal(expected_uuid.bytes, grant->protocol_uuid.bytes,
+                                          sizeof(expected_uuid.bytes)) ||
                 (effective_rights & ~grant->protocol_rights) != 0 || (requested_features & ~grant->features) != 0)
                 return EACCES;
         }
@@ -974,8 +1361,8 @@ i64 directory::connect_service_inner(const char *uri, u64 uri_size, const na_uui
             if (!send || !protocol || send->state() == nullptr ||
                 (send->state()->signals(send->side()) & NA_SIGNAL_PEER_CLOSED) != 0)
             {
+                remove_listener_uri_index_locked(static_cast<u64>(index));
                 retired = std::move(listener);
-                listeners_.remove_at(static_cast<u64>(index));
                 stale_listener = true;
             }
             else
@@ -1020,7 +1407,7 @@ i64 directory::connect_service_inner(const char *uri, u64 uri_size, const na_uui
     }
 
     const auto &descriptor = protocol->descriptor();
-    if (memcmp(descriptor.uuid.bytes, expected_uuid.bytes, sizeof(expected_uuid.bytes)) != 0)
+    if (!memory::intrinsic::equal(descriptor.uuid.bytes, expected_uuid.bytes, sizeof(expected_uuid.bytes)))
         return EINVAL;
     if (requested_revision != 0 && requested_revision > descriptor.revision)
         return ENOTSUP;
@@ -1251,8 +1638,8 @@ i64 directory::unregister_service(const char *uri, u64 uri_size, process_id owne
                 result = EACCES;
             else
             {
+                remove_entry_uri_index_locked(static_cast<u64>(index));
                 retired = std::move(entries_[static_cast<u64>(index)]);
-                entries_.remove_at(static_cast<u64>(index));
                 removed_entry = true;
             }
         }
@@ -1265,8 +1652,8 @@ i64 directory::unregister_service(const char *uri, u64 uri_size, process_id owne
                 result = EACCES;
             else
             {
+                remove_listener_uri_index_locked(static_cast<u64>(listener_index));
                 retired_listener = std::move(listeners_[static_cast<u64>(listener_index)]);
-                listeners_.remove_at(static_cast<u64>(listener_index));
                 removed_listener = true;
             }
         }
@@ -1338,15 +1725,12 @@ i64 directory::list_services(const char *prefix, u64 prefix_size, u64 offset, u6
             next = matching_index;
             count++;
         };
-        const auto entries = entries_.cspan();
-        for (u64 i = 0; i < entries_.size() && !output_full; i++)
+        for (u64 i = entry_head_; i != invalid_slot && !output_full; i = entries_[i].order_next)
         {
-            append_if_matching(entries[i].uri);
+            append_if_matching(entries_[i].uri);
         }
-        const auto listeners = listeners_.cspan();
-        for (u64 i = 0; i < listeners_.size() && !output_full; i++)
+        for (u64 i = listener_head_; i != invalid_slot && !output_full; i = listeners_[i].order_next)
         {
-            append_if_matching(listeners[i].uri);
         }
         if (offset > matching_index && count == 0)
             result = EINVAL;
@@ -1362,58 +1746,93 @@ void directory::cleanup_owner(process_id owner)
 
     for (;;)
     {
-        entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, {}, false, 0, 0);
-        char uri[256]{};
-        u64 uri_size = 0;
-        bool found = false;
         allocation_lock_.lock();
+        if (!free_entry_slots_.ensure(entries_.capacity()) || free_entry_slots_.capacity() < entries_.capacity() ||
+            !free_listener_slots_.ensure(listeners_.capacity()) ||
+            free_listener_slots_.capacity() < listeners_.capacity())
+        {
+            allocation_lock_.unlock();
+            return;
+        }
+
+        u64 retired_entry_head = invalid_slot;
+        u64 retired_entry_tail = invalid_slot;
+        u64 retired_listener_head = invalid_slot;
+        u64 retired_listener_tail = invalid_slot;
         {
             uctx::RawSpinLockUninterruptibleContext guard(lock_);
             for (u64 i = 0; i < entries_.size(); ++i)
             {
-                if (entries_[i].owner != owner)
+                if (!entries_[i].in_use || entries_[i].owner != owner)
                     continue;
-                uri_size = entries_[i].uri.size();
-                memcpy(uri, entries_[i].uri.data(), static_cast<size_t>(uri_size));
-                retired = std::move(entries_[i]);
-                entries_.remove_at(i);
-                found = true;
-                break;
+                remove_entry_uri_index_locked(i, false);
+                if (retired_entry_tail == invalid_slot)
+                    retired_entry_head = i;
+                else
+                    entries_[retired_entry_tail].order_next = i;
+                retired_entry_tail = i;
             }
-        }
-        allocation_lock_.unlock();
-        if (!found)
-            break;
-        release_entry(retired);
-        notify_publication_change(uri, uri_size);
-    }
-
-    for (;;)
-    {
-        listener_entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, khandle{}, 0, 0, 0);
-        char uri[256]{};
-        u64 uri_size = 0;
-        bool found = false;
-        allocation_lock_.lock();
-        {
-            uctx::RawSpinLockUninterruptibleContext guard(lock_);
             for (u64 i = 0; i < listeners_.size(); ++i)
             {
-                if (listeners_[i].owner != owner)
+                if (!listeners_[i].in_use || listeners_[i].owner != owner)
                     continue;
-                uri_size = listeners_[i].uri.size();
-                memcpy(uri, listeners_[i].uri.data(), static_cast<size_t>(uri_size));
-                retired = std::move(listeners_[i]);
-                listeners_.remove_at(i);
-                found = true;
-                break;
+                remove_listener_uri_index_locked(i, false);
+                if (retired_listener_tail == invalid_slot)
+                    retired_listener_head = i;
+                else
+                    listeners_[retired_listener_tail].order_next = i;
+                retired_listener_tail = i;
+            }
+        }
+
+        if (retired_entry_head == invalid_slot && retired_listener_head == invalid_slot)
+        {
+            allocation_lock_.unlock();
+            break;
+        }
+
+        while (retired_entry_head != invalid_slot)
+        {
+            const u64 slot = retired_entry_head;
+            entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, {}, false, 0, 0);
+            {
+                uctx::RawSpinLockUninterruptibleContext guard(lock_);
+                retired_entry_head = entries_[slot].order_next;
+                retired = std::move(entries_[slot]);
+            }
+            allocation_lock_.unlock();
+            const auto uri_size = retired.uri.size();
+            release_entry(retired);
+            notify_publication_change(retired.uri.data(), uri_size);
+            allocation_lock_.lock();
+            {
+                uctx::RawSpinLockUninterruptibleContext guard(lock_);
+                entries_[slot].order_next = invalid_slot;
+                free_entry_slots_.push_back(slot);
+            }
+        }
+
+        while (retired_listener_head != invalid_slot)
+        {
+            const u64 slot = retired_listener_head;
+            listener_entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, khandle{}, 0, 0, 0);
+            {
+                uctx::RawSpinLockUninterruptibleContext guard(lock_);
+                retired_listener_head = listeners_[slot].order_next;
+                retired = std::move(listeners_[slot]);
+            }
+            allocation_lock_.unlock();
+            const auto uri_size = retired.uri.size();
+            release_listener(retired);
+            notify_publication_change(retired.uri.data(), uri_size);
+            allocation_lock_.lock();
+            {
+                uctx::RawSpinLockUninterruptibleContext guard(lock_);
+                listeners_[slot].order_next = invalid_slot;
+                free_listener_slots_.push_back(slot);
             }
         }
         allocation_lock_.unlock();
-        if (!found)
-            break;
-        release_listener(retired);
-        notify_publication_change(uri, uri_size);
     }
 
     for (;;)

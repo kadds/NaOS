@@ -8,6 +8,9 @@ file(GLOB_RECURSE DIR_SRCS_S CONFIGURE_DEPENDS *.S)
 if(NOT NAOS_KASAN_SHADOW)
     list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/mm/kasan.cc")
 endif()
+if(NOT NAOS_TEST_KASAN_MEMORY)
+    list(REMOVE_ITEM DIR_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/kasan_memory_test.cc")
+endif()
 
 if(NAOS_TEST_ACPI_FACS_RESERVATION_COLLISION)
     # Swap the production no-op provider for the boot-test fault fixture.
@@ -86,6 +89,10 @@ if(NAOS_BOOT_MEMORY_PROFILE)
     set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/mm/zone.cc
         APPEND PROPERTY COMPILE_DEFINITIONS NAOS_BOOT_MEMORY_PROFILE=1)
 endif()
+if(NAOS_TEST_IRQ_LATENCY)
+    set_property(SOURCE arch/interrupt.cc task/builtin/idle_task.cc log.cc terminal.cc timer.cc
+        APPEND PROPERTY COMPILE_DEFINITIONS NAOS_TEST_IRQ_LATENCY=1)
+endif()
 target_include_directories(kernel PRIVATE
     ${PROJECT_SOURCE_DIR}/naos/includes
     ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR}
@@ -103,6 +110,19 @@ if(NAOS_KASAN_SHADOW)
     else()
         target_compile_definitions(kernel PRIVATE NAOS_KASAN_QUARANTINE_BYTES=${NAOS_KASAN_QUARANTINE_BYTES})
     endif()
+endif()
+if(NAOS_TEST_KASAN_MEMORY)
+    string(TOUPPER "${NAOS_TEST_KASAN_MEMORY_MODE}" NAOS_TEST_KASAN_MEMORY_MODE_DEFINE)
+    set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_runtime_main.cc
+        PROPERTIES COMPILE_DEFINITIONS "NAOS_TEST_KASAN_MEMORY=1")
+    set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/kasan_memory_test.cc
+        PROPERTIES COMPILE_DEFINITIONS
+            "NAOS_TEST_KASAN_MEMORY=1;NAOS_TEST_KASAN_MEMORY_MODE_${NAOS_TEST_KASAN_MEMORY_MODE_DEFINE}=1")
+endif()
+if(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+    target_compile_definitions(kernel PRIVATE NAOS_TEST_RAW_CHANNEL_ORPHANS=1)
 endif()
 if(NAOS_TEST_ACPI_INIT_CAPABILITY_ROLLBACK)
     target_compile_definitions(kernel PRIVATE NAOS_TEST_ACPI_INIT_CAPABILITY_ROLLBACK=1)

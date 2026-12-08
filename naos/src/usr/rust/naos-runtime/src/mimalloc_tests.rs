@@ -5,7 +5,7 @@ use std::alloc::System;
 use std::sync::Arc;
 
 use crate::mimalloc::{
-    allocation_charge_bytes, HeapQuota, HeapQuotaAllocator, HeapQuotaScope, MimallocAllocator,
+    HeapQuota, HeapQuotaAllocator, HeapQuotaScope, MimallocAllocator, allocation_charge_bytes,
 };
 use naos_sys::MEMORY_MAP_MAX_BYTES;
 

@@ -41,6 +41,15 @@ class framebuffer_backend
 
     void commit(u32 row, u32 col, cell_t cell);
 
+    u64 row_buffer_pixels() const
+    {
+        const u32 columns = font_width_ == 0 ? 0 : fb_.width / font_width_;
+        return static_cast<u64>(columns) * font_width_ * font_height_;
+    }
+
+    bool render_text_row(const cell_t *cells, u32 count, u32 *pixels, u64 pixel_capacity) const;
+    bool commit_text_row(u32 row, u32 col, u32 count, const u32 *pixels) const;
+
     void commit_placeholder(u32 row, u32 col, bool show);
 
     freelibcxx::tuple<u32, u32> rows_cols()
@@ -55,7 +64,6 @@ class framebuffer_backend
 
     u32 frame_bytes() const { return fb_.pitch * fb_.height; }
 
-    u64 read_bytes(i64 &offset, byte *data, u64 max_size) const;
     u64 write_bytes(i64 &offset, const byte *data, u64 size) const;
 
   private:

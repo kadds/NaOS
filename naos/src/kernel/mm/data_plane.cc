@@ -1052,7 +1052,7 @@ void init_pager_worker()
     pager_queue = memory::New<pager_fault_queue>(memory::KernelCommonAllocatorV);
     if (pager_queue == nullptr)
         KLOG_PANIC("Unable to allocate pager fault queue");
-    if (task::create_kernel_process(pager_worker, nullptr, 0) == nullptr)
+    if (task::create_kernel_process("memory-pager", pager_worker, nullptr, 0) == nullptr)
         KLOG_PANIC("Unable to create pager fault worker");
 }
 

@@ -8,6 +8,21 @@ namespace task
 struct process_t;
 
 struct thread_t;
+struct wait_queue_t;
+
+/// A nonblocking notification registered against a wait queue. The owner
+/// retains the context before subscribing; the queue releases that reference
+/// after either notification or successful removal.
+struct wait_queue_subscription_t
+{
+    void *context = nullptr;
+    void (*notify)(void *) = nullptr;
+    void (*release)(void *) = nullptr;
+    wait_queue_subscription_t *prev = nullptr;
+    wait_queue_subscription_t *next = nullptr;
+    std::atomic<wait_queue_t *> queue{nullptr};
+    bool queued = false;
+};
 
 enum class wait_result : unsigned char
 {
@@ -60,6 +75,8 @@ struct wait_queue_t
     wait_context_t *tail = nullptr;
     wait_context_t *pending_head = nullptr;
     wait_context_t *pending_tail = nullptr;
+    wait_queue_subscription_t *subscription_head = nullptr;
+    wait_queue_subscription_t *subscription_tail = nullptr;
 
     ///
     /// \brief wait current task for condition at the wait queue
@@ -101,6 +118,17 @@ struct wait_queue_t
     /// selected domain. Used for page-state ranges completed by one pager job.
     u64 do_wake_up_matching_range(const void *key_domain, const void *key_address_begin, const void *key_address_end,
                                   u64 count = 0xFFFFFFFFFFFFFFFFUL);
+
+    /// Subscribe an allocation-free notification to this queue. Notifications
+    /// run after the queue lock is released. The caller must retain the
+    /// context before subscribing; the release callback drops that reference.
+    bool subscribe(wait_queue_subscription_t &subscription);
+    /// Remove a queued subscription. Returns true only when this call removed
+    /// it and invoked its release callback. A detached notification owns the
+    /// reference and will release it after its callback returns.
+    bool unsubscribe(wait_queue_subscription_t &subscription);
+    /// Notify every asynchronous subscriber without changing thread waiters.
+    void notify_subscribers();
 
     void remove(thread_t *thread);
 

@@ -21,6 +21,9 @@ struct kernel_view_context
     task::process_t *caller;
     thread_id caller_tid;
     u64 caller_io_lease_generation;
+    void *dispatch_context = nullptr;
+    bool (*defer_process_wait)(void *, task::wait_queue_t &) = nullptr;
+    void (*cancel_process_wait)(void *) = nullptr;
 };
 
 using kernel_view_handler = na_status_t (*)(kernel_view_context &context);

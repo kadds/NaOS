@@ -48,6 +48,7 @@ struct worker_state
     u64 gap_offset = 0;
     u64 gap_length = 0;
     task::wait_queue_t *wait = nullptr;
+    std::atomic_bool console_flush_pending{false};
     bool started = false;
     bool gap_pending = false;
     char rendered[max_rendered_record]{};
@@ -916,8 +917,10 @@ bool write_gap(sink_id sink, worker_state &worker)
     return false;
 }
 
-bool has_pending(sink_id, const worker_state &worker)
+bool has_pending(sink_id sink, const worker_state &worker)
 {
+    if (sink == sink_id::console && worker.console_flush_pending.load(std::memory_order_acquire))
+        return true;
     const u64 committed = committed_sequence.load(std::memory_order_acquire);
     return worker.retry_after != 0 ? committed >= worker.retry_after : worker.cursor <= committed;
 }
@@ -934,6 +937,12 @@ void worker_entry(task::thread_start_info_t *info)
         bool failed = false;
         for (;;)
         {
+            // Do not let a boot-time backlog of log records postpone a
+            // framebuffer refresh indefinitely. The timer coalesces requests;
+            // this worker services one as soon as the current record ends.
+            if (sink == sink_id::console && worker.console_flush_pending.load(std::memory_order_acquire))
+                break;
+
             if (worker.gap_pending)
             {
                 progressed = true;
@@ -980,6 +989,15 @@ void worker_entry(task::thread_start_info_t *info)
         }
         if (failed)
             progressed = false;
+        if (!failed && sink == sink_id::console &&
+            worker.console_flush_pending.exchange(false, std::memory_order_acq_rel))
+        {
+#if defined(NAOS_TEST_IRQ_LATENCY)
+            timer::record_console_flush_worker_run();
+#endif
+            term::flush_pending();
+            progressed = true;
+        }
         if (!progressed && worker.wait != nullptr)
             worker.wait->do_wait([&worker, sink] { return has_pending(sink, worker); });
     }
@@ -1092,6 +1110,17 @@ void flush_sinks()
             continue;
         workers[index].wait->do_wake_up();
     }
+}
+
+void request_console_flush()
+{
+    auto &worker = workers[static_cast<u8>(sink_id::console)];
+#if defined(NAOS_TEST_IRQ_LATENCY)
+    timer::record_console_flush_request();
+#endif
+    worker.console_flush_pending.store(true, std::memory_order_release);
+    if (worker.wait != nullptr)
+        worker.wait->do_wake_up();
 }
 
 void detail::emit_runtime_message(level severity, module source, const char *file, u32 line, bool raw,

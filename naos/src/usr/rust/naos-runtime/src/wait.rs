@@ -44,6 +44,106 @@ fn deadline_after(timeout_us: Option<u64>) -> Result<Option<sys::TimeClock>, sys
     }))
 }
 
+/// Reusable owner for the synchronous compatibility wait path.
+///
+/// A waiter keeps one epoll capability alive across calls. It removes every
+/// temporary registration before returning, so the watched invocation can be
+/// consumed or closed immediately and the next call starts with an empty set.
+pub struct BlockingWaiter {
+    epoll: sys::Handle,
+}
+
+impl BlockingWaiter {
+    pub fn new() -> Result<Self, sys::Status> {
+        let mut epoll = sys::HANDLE_INVALID;
+        let status = unsafe { sys::_na_epoll_create(&mut epoll) };
+        if status != sys::STATUS_OK {
+            return Err(status);
+        }
+        Ok(Self { epoll })
+    }
+
+    pub fn wait_ready(
+        &mut self,
+        handles: &[sys::Handle],
+        timeout_us: Option<u64>,
+    ) -> Result<ReadyEvent, sys::Status> {
+        if handles.is_empty() {
+            return Err(sys::STATUS_INVALID_ARGUMENT);
+        }
+
+        let deadline = deadline_after(timeout_us)?;
+        let mut registered = 0;
+        let mut status = sys::STATUS_OK;
+        for (index, handle) in handles.iter().copied().enumerate() {
+            let event = sys::EpollEvent {
+                events: sys::EPOLL_EVENT_READABLE | sys::EPOLL_EVENT_WRITABLE,
+                data: index as u64,
+            };
+            status = unsafe { sys::_na_epoll_ctl(self.epoll, sys::EPOLL_CTL_ADD, handle, &event) };
+            if status != sys::STATUS_OK {
+                break;
+            }
+            registered += 1;
+        }
+
+        let mut returned = [sys::EpollEvent::default(); 1];
+        let mut actual = 0;
+        if status == sys::STATUS_OK {
+            status = unsafe {
+                sys::_na_epoll_wait(
+                    self.epoll,
+                    returned.as_mut_ptr(),
+                    returned.len() as u64,
+                    &mut actual,
+                    deadline.as_ref().map_or(core::ptr::null(), |value| {
+                        value as *const sys::TimeClock as *const u8
+                    }),
+                )
+            };
+        }
+
+        // Do this before returning on every path. The caller may close the
+        // invocation as soon as the wait completes.
+        for handle in handles.iter().take(registered).copied() {
+            let _ = unsafe {
+                sys::_na_epoll_ctl(self.epoll, sys::EPOLL_CTL_DEL, handle, core::ptr::null())
+            };
+        }
+
+        if status != sys::STATUS_OK {
+            return Err(status);
+        }
+        if actual == 0 {
+            return Err(sys::STATUS_WOULD_BLOCK);
+        }
+
+        let event = returned[0];
+        Ok(ReadyEvent {
+            index: event.data as usize,
+            readable: event.events & sys::EPOLL_EVENT_READABLE != 0,
+            writable: event.events & sys::EPOLL_EVENT_WRITABLE != 0,
+            read_closed: event.events & sys::EPOLL_EVENT_HANGUP != 0,
+            write_closed: event.events & sys::EPOLL_EVENT_HANGUP != 0,
+            error: event.events & sys::EPOLL_EVENT_ERROR != 0,
+        })
+    }
+
+    pub fn wait_for_completion(&mut self, handle: sys::Handle, timeout_us: u64) -> bool {
+        self.wait_ready(&[handle], Some(timeout_us))
+            .is_ok_and(|event| event.readable)
+    }
+}
+
+impl Drop for BlockingWaiter {
+    fn drop(&mut self) {
+        if self.epoll != sys::HANDLE_INVALID {
+            unsafe { sys::_na_handle_close(self.epoll) };
+            self.epoll = sys::HANDLE_INVALID;
+        }
+    }
+}
+
 /// Wait for one handle to become ready through the kernel runtime adapter.
 ///
 /// This is deliberately below servicekit. It is not the service event loop;
@@ -53,60 +153,7 @@ pub fn wait_ready(
     handles: &[sys::Handle],
     timeout_us: Option<u64>,
 ) -> Result<ReadyEvent, sys::Status> {
-    if handles.is_empty() {
-        return Err(sys::STATUS_INVALID_ARGUMENT);
-    }
-
-    let deadline = deadline_after(timeout_us)?;
-    let mut epoll = sys::HANDLE_INVALID;
-    let mut status = unsafe { sys::_na_epoll_create(&mut epoll) };
-    if status != sys::STATUS_OK {
-        return Err(status);
-    }
-
-    for (index, handle) in handles.iter().copied().enumerate() {
-        let event = sys::EpollEvent {
-            events: sys::EPOLL_EVENT_READABLE | sys::EPOLL_EVENT_WRITABLE,
-            data: index as u64,
-        };
-        status = unsafe { sys::_na_epoll_ctl(epoll, sys::EPOLL_CTL_ADD, handle, &event) };
-        if status != sys::STATUS_OK {
-            unsafe { sys::_na_handle_close(epoll) };
-            return Err(status);
-        }
-    }
-
-    let mut returned = [sys::EpollEvent::default(); 1];
-    let mut actual = 0;
-    status = unsafe {
-        sys::_na_epoll_wait(
-            epoll,
-            returned.as_mut_ptr(),
-            returned.len() as u64,
-            &mut actual,
-            deadline.as_ref().map_or(core::ptr::null(), |value| {
-                value as *const sys::TimeClock as *const u8
-            }),
-        )
-    };
-    unsafe { sys::_na_handle_close(epoll) };
-
-    if status != sys::STATUS_OK {
-        return Err(status);
-    }
-    if actual == 0 {
-        return Err(sys::STATUS_WOULD_BLOCK);
-    }
-
-    let event = returned[0];
-    Ok(ReadyEvent {
-        index: event.data as usize,
-        readable: event.events & sys::EPOLL_EVENT_READABLE != 0,
-        writable: event.events & sys::EPOLL_EVENT_WRITABLE != 0,
-        read_closed: event.events & sys::EPOLL_EVENT_HANGUP != 0,
-        write_closed: event.events & sys::EPOLL_EVENT_HANGUP != 0,
-        error: event.events & sys::EPOLL_EVENT_ERROR != 0,
-    })
+    BlockingWaiter::new()?.wait_ready(handles, timeout_us)
 }
 
 pub fn wait_for_completion(handle: sys::Handle, timeout_us: u64) -> bool {

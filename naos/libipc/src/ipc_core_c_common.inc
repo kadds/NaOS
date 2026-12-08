@@ -431,5 +431,16 @@ void visit_queued_message(void *raw_context, core_message &message) noexcept
     if (wrapper != nullptr && context->visitor != nullptr)
         context->visitor(context->context, wrapper);
 }
-} // namespace
 
+struct resource_visitor_context
+{
+    naos_ipc_resource_visitor_fn visitor;
+    void *context;
+};
+
+void visit_resource_slot(void *raw_context, std::uint64_t index, void *resource_context, void *resource_value) noexcept
+{
+    auto *context = static_cast<resource_visitor_context *>(raw_context);
+    context->visitor(context->context, index, resource_context, resource_value);
+}
+} // namespace

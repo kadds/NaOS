@@ -19,13 +19,12 @@ use naos_idl::pci_dma_fault_source;
 use naos_idl::pci_fabric_admin;
 use naos_idl::pci_function;
 use naos_idl::platform_pci_topology;
-use naos_idl::process as process_idl;
 use naos_idl::{CallError, OwnedHandle, ProtocolClientEndpoint, ResourceTransferBuilder};
 use pci_types::{ConfigRegionAccess, HeaderType, PciAddress, PciHeader, PciPciBridgeHeader};
 use servicekit::Context;
 use servicekit::memory::{MappedMemory, MemoryObject};
 use servicekit::server::{ServeHandler, ServerError};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 #[cfg(feature = "pci-msi-route-smoke")]
 mod smoke;
@@ -606,11 +605,6 @@ async fn start_pci_driver(
             ));
         }
     };
-    if let Err(error) = verify_process_start_is_idempotent(&wait_capability, address, pid).await {
-        log::warn!(
-            "PCI driver Process.start idempotence probe failed after confirmed start address={address} pid={pid}: {error}"
-        );
-    }
     Ok(StartedPciDriver {
         address,
         pid,
@@ -883,32 +877,6 @@ async fn wait_for_pci_driver_exit(
         .map_err(|error| format!("wait for PCI driver {address}: {error:?}"))
 }
 
-async fn verify_process_start_is_idempotent(
-    process: &OwnedHandle,
-    address: PciAddress,
-    pid: u64,
-) -> Result<(), String> {
-    let duplicate = process
-        .duplicate(0)
-        .map_err(|error| format!("duplicate Process.start verifier for {address}: {error}"))?;
-    let endpoint = unsafe { ProtocolClientEndpoint::from_raw(duplicate.into_raw()) };
-    let mut request_wire = [0u8; 64];
-    let mut invocation = process_idl::submit_start(
-        &endpoint,
-        &process_idl::start_request {},
-        ResourceTransferBuilder::new(),
-        &mut request_wire,
-        0,
-    )
-    .map_err(|error| format!("repeat Process.start submit for {address}: {error:?}"))?;
-    wait_for_call(invocation.get(), "repeat Process.start").await?;
-    let mut response_wire = [0u8; 64];
-    process_idl::take_start(&mut invocation, &mut response_wire)
-        .map_err(|error| format!("repeat Process.start take for {address}: {error:?}"))?;
-    log::info!("PCI child Process.start retry confirmed idempotent address={address} pid={pid}");
-    Ok(())
-}
-
 async fn scan_region(
     endpoint: &ProtocolClientEndpoint,
     root: &PlatformPciRootSnapshot,
@@ -917,6 +885,7 @@ async fn scan_region(
     platform_device_paths: &[PlatformPciDeviceFunctionPath],
     function_count: &mut usize,
 ) -> Result<Vec<PciFunctionNode>, String> {
+    let scan_started = tokio::time::Instant::now();
     if start_bus > end_bus || end_bus > u32::from(u8::MAX) {
         return Err("invalid ECAM bus intersection".into());
     }
@@ -951,6 +920,7 @@ async fn scan_region(
     let mapping = object
         .map_all(servicekit::sys::MEMORY_MAP_READ)
         .map_err(|error| format!("map ECAM: {error:?}"))?;
+    let ecam_mapping_elapsed_us = scan_started.elapsed().as_micros();
     let start_bus = u8::try_from(response.start_bus)
         .map_err(|_| "ECAM region start bus does not fit in a PCI bus number")?;
     let end_bus = u8::try_from(response.end_bus)
@@ -965,7 +935,12 @@ async fn scan_region(
     };
     let mut functions = Vec::new();
     let mut bridge_ranges = Vec::new();
-    for bus in start_bus..=end_bus {
+    let mut pending_buses = VecDeque::new();
+    let mut scheduled_buses = BTreeSet::new();
+    pending_buses.push_back(start_bus);
+    scheduled_buses.insert(start_bus);
+    let inventory_started = tokio::time::Instant::now();
+    while let Some(bus) = pending_buses.pop_front() {
         for device in 0..32_u8 {
             for function in 0..8_u8 {
                 let address = PciAddress::new(segment, bus, device, function);
@@ -1010,6 +985,16 @@ async fn scan_region(
                     _ => None,
                 };
                 if let Some(bridge_range) = bridge_range {
+                    if bridge_range.secondary >= start_bus
+                        && bridge_range.secondary <= bridge_range.subordinate
+                        && bridge_range.subordinate <= end_bus
+                    {
+                        for downstream_bus in bridge_range.secondary..=bridge_range.subordinate {
+                            if scheduled_buses.insert(downstream_bus) {
+                                pending_buses.push_back(downstream_bus);
+                            }
+                        }
+                    }
                     bridge_ranges.push(bridge_range);
                 }
                 functions.push(PciFunctionNode {
@@ -1035,7 +1020,16 @@ async fn scan_region(
             }
         }
     }
+    log::info!(
+        "startup phase=pci_ecam_function_scan root_id={:016x} buses_scanned={} functions={} elapsed_us={} elapsed_since_scan_start_us={}",
+        root.root_id,
+        scheduled_buses.len(),
+        functions.len(),
+        inventory_started.elapsed().as_micros(),
+        scan_started.elapsed().as_micros()
+    );
 
+    let association_started = tokio::time::Instant::now();
     let addresses: Vec<_> = functions.iter().map(|function| function.address).collect();
     let parents = assign_bridge_parents(start_bus, end_bus, &addresses, &bridge_ranges)
         .map_err(|error| format!("PCI bridge hierarchy validation failed: {error:?}"))?;
@@ -1079,6 +1073,18 @@ async fn scan_region(
         "pci function inventory built root_id={:016x} functions={}",
         root.root_id,
         functions.len()
+    );
+    log::info!(
+        "startup phase=pci_ecam_map_and_open root_id={:016x} elapsed_us={}",
+        root.root_id,
+        ecam_mapping_elapsed_us
+    );
+    log::info!(
+        "startup phase=pci_inventory_association root_id={:016x} functions={} elapsed_us={} elapsed_since_scan_start_us={}",
+        root.root_id,
+        functions.len(),
+        association_started.elapsed().as_micros(),
+        scan_started.elapsed().as_micros()
     );
     Ok(functions)
 }
@@ -1348,9 +1354,16 @@ async fn discover_tree(
     platform_roots: &[PlatformPciRootSnapshot],
     platform_resource_windows: &[platform_pci_topology::PlatformPciResourceWindow],
 ) -> Result<(PciFabricTree, usize), String> {
+    let device_paths_started = tokio::time::Instant::now();
     let platform_device_paths =
         acquire_platform_device_paths(topology_endpoint, &platform_generation, platform_roots)
             .await?;
+    log::info!(
+        "startup phase=platform_pci_device_paths snapshots={} elapsed_us={}",
+        platform_device_paths.len(),
+        device_paths_started.elapsed().as_micros()
+    );
+    let root_features_started = tokio::time::Instant::now();
     for root in platform_roots {
         let feature = negotiate_read_only_root_features(topology_endpoint, root).await?;
         if let Some(feature) = feature {
@@ -1374,7 +1387,13 @@ async fn discover_tree(
             ));
         }
     }
+    log::info!(
+        "startup phase=pci_root_feature_negotiation roots={} elapsed_us={}",
+        platform_roots.len(),
+        root_features_started.elapsed().as_micros()
+    );
 
+    let list_regions_started = tokio::time::Instant::now();
     let request = pci_discovery_fabric::list_regions_request {};
     let mut request_wire = [0_u8; pci_discovery_fabric::LIST_REGIONS_REQUEST_HEADER_BYTES];
     let mut invocation = pci_discovery_fabric::submit_list_regions(
@@ -1390,6 +1409,11 @@ async fn discover_tree(
     let response = pci_discovery_fabric::take_list_regions(&mut invocation, &mut response_wire)
         .map_err(|error| format!("list_regions failed: {error:?}"))?;
     let region_count = response.regions.len();
+    log::info!(
+        "startup phase=pci_discovery_regions regions={} elapsed_us={}",
+        region_count,
+        list_regions_started.elapsed().as_micros()
+    );
     if response.firmware_version != platform_generation.firmware_version
         || response
             .regions
@@ -1427,6 +1451,7 @@ async fn discover_tree(
             {
                 return Err("PlatformPciTopology root identity changed after validation".into());
             }
+            let root_startup_started = tokio::time::Instant::now();
             let Some(attestation) = take_root_resource_attestation(topology_endpoint, root).await?
             else {
                 log::warn!(
@@ -1454,6 +1479,12 @@ async fn discover_tree(
                 &mut function_count,
             )
             .await?;
+            log::info!(
+                "startup phase=pci_root_bind_and_scan root_id={:016x} functions={} elapsed_us={}",
+                root.root_id,
+                functions.len(),
+                root_startup_started.elapsed().as_micros()
+            );
             let window_start = root.resource_window_start as usize;
             let window_end = window_start + root.resource_window_count as usize;
             roots.push(BoundPciRoot {
@@ -1489,6 +1520,7 @@ async fn discover_tree(
 }
 
 pub async fn run(context: Context) -> i64 {
+    let startup_started = tokio::time::Instant::now();
     #[cfg(feature = "pci-msi-route-smoke")]
     {
         use servicekit::managed_boot::{self as boot, Grant, GrantOperation};
@@ -1578,6 +1610,7 @@ pub async fn run(context: Context) -> i64 {
         log::info!("single-URI PCI ServiceDirectory view denied unrelated locator");
     }
 
+    let discovery_resolve_started = tokio::time::Instant::now();
     let resource =
         match servicekit::resolve_resource(context.service_directory_handle(), PCI_DISCOVERY_URI) {
             Ok(resource) => resource,
@@ -1586,8 +1619,13 @@ pub async fn run(context: Context) -> i64 {
                 return 1;
             }
         };
+    log::info!(
+        "startup phase=pci_discovery_service_resolve elapsed_us={}",
+        discovery_resolve_started.elapsed().as_micros()
+    );
     let endpoint =
         PciDiscoveryFabricClient(unsafe { ProtocolClientEndpoint::from_raw(resource.into_raw()) });
+    let topology_connect_started = tokio::time::Instant::now();
     let topology_endpoint = match connect_platform_topology(context.service_directory_handle())
         .await
     {
@@ -1597,6 +1635,10 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
+    log::info!(
+        "startup phase=platform_topology_connect elapsed_us={}",
+        topology_connect_started.elapsed().as_micros()
+    );
     let topology_handles = [topology_endpoint.0.get()];
     let mut topology_readiness = servicekit::ReadinessSet::new();
     if let Err(status) = topology_readiness.refresh(&topology_handles) {
@@ -1604,6 +1646,7 @@ pub async fn run(context: Context) -> i64 {
         return 1;
     }
 
+    let generation_started = tokio::time::Instant::now();
     let platform_generation = match acquire_platform_generation(&topology_endpoint).await {
         Ok(generation) => generation,
         Err(error) => {
@@ -1611,6 +1654,10 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
+    log::info!(
+        "startup phase=platform_generation elapsed_us={}",
+        generation_started.elapsed().as_micros()
+    );
     if !health_allows_pci_discovery(platform_generation.health) {
         log::warn!(
             "PlatformPciTopology health={:#x} forbids PCI discovery; keeping an empty block catalog online",
@@ -1658,16 +1705,39 @@ pub async fn run(context: Context) -> i64 {
     }
 
     let discovery = async {
+        let roots_started = tokio::time::Instant::now();
         let (platform_roots, platform_resource_windows) =
             acquire_platform_roots(&topology_endpoint, &platform_generation).await?;
-        discover_tree(
+        log::info!(
+            "startup phase=platform_pci_roots roots={} resource_windows={} elapsed_us={}",
+            platform_roots.len(),
+            platform_resource_windows.len(),
+            roots_started.elapsed().as_micros()
+        );
+        let discovery_started = tokio::time::Instant::now();
+        let result = discover_tree(
             &topology_endpoint,
             &endpoint,
             platform_generation,
             &platform_roots,
             &platform_resource_windows,
         )
-        .await
+        .await;
+        if let Ok((tree, _)) = &result {
+            let devices = tree
+                .roots
+                .iter()
+                .map(|root| root.functions.len())
+                .sum::<usize>();
+            log::info!(
+                "startup phase=pci_topology_discovery roots={} devices={} elapsed_us={} elapsed_since_service_entry_us={}",
+                tree.roots.len(),
+                devices,
+                discovery_started.elapsed().as_micros(),
+                startup_started.elapsed().as_micros()
+            );
+        }
+        result
     };
     let topology_closed = async {
         match topology_readiness.wait(None).await {
@@ -1751,6 +1821,10 @@ pub async fn run(context: Context) -> i64 {
         tree.roots.len(),
         devices,
         tree.generation.platform_topology_generation
+    );
+    log::info!(
+        "startup phase=pci_service_ready elapsed_since_entry_us={}",
+        startup_started.elapsed().as_micros()
     );
     log::info!("PlatformPciTopology lifecycle watch active");
     let (driver_exit_sender, mut driver_exit_receiver) = tokio::sync::mpsc::unbounded_channel();

@@ -12,6 +12,24 @@ namespace naos::ipc
 constexpr u64 event_mask = NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_WRITABLE;
 constexpr u64 allowed_registration_bits =
     event_mask | NA_EPOLL_EVENT_ERROR | NA_EPOLL_EVENT_HANGUP | NA_EPOLL_EVENT_EDGE_TRIGGERED;
+constexpr u8 index_empty = 0;
+constexpr u8 index_used = 1;
+constexpr u8 index_tombstone = 2;
+// Synchronous wait helpers commonly create an epoll for a single handle.
+// Start small for that case; the open-addressed indexes grow on demand for
+// long-lived selectors that watch many handles.
+constexpr u64 initial_handle_index_capacity = 8;
+
+u64 handle_hash(na_handle_t handle)
+{
+    u64 value = static_cast<u64>(handle);
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9ULL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebULL;
+    value ^= value >> 31;
+    return value;
+}
 
 u64 epoll::observed_events(const khandle &target)
 {
@@ -54,63 +72,365 @@ epoll::epoll()
     if (registration_chunks_.capacity() < max_registration_chunks)
         return;
     registration_chunks_.expand(max_registration_chunks, static_cast<registration_chunk *>(nullptr));
+    handle_index_ = memory::MemoryAllocatorV->NewArray<handle_index_entry>(initial_handle_index_capacity);
+    if (handle_index_ == nullptr)
+        return;
+    handle_index_capacity_ = initial_handle_index_capacity;
+    watcher_index_ = memory::MemoryAllocatorV->NewArray<handle_index_entry>(initial_handle_index_capacity);
+    if (watcher_index_ == nullptr)
+        return;
+    watcher_index_capacity_ = initial_handle_index_capacity;
     registration_chunk *initial_chunk = allocate_registration_chunk();
     if (initial_chunk == nullptr)
         return;
     registration_chunks_[0] = initial_chunk;
     registration_chunk_count_ = 1;
     registration_count_ = initial_chunk->size();
+    for (u64 index = 0; index < registration_count_; index++)
+        (*initial_chunk)[index].free_next = index + 1 < registration_count_ ? index + 1 : invalid_slot;
+    free_registration_head_ = registration_count_ == 0 ? invalid_slot : 0;
     initialized_ = registration_count_ != 0;
 }
 
 epoll::~epoll()
 {
-    freelibcxx::vector<khandle> targets(memory::KernelCommonAllocatorV);
-    freelibcxx::vector<u64> tokens(memory::KernelCommonAllocatorV);
-    // Reserve before taking the non-sleepable epoll lock.  The destructor is
-    // the last owner, so the registration count cannot grow here.
-    const u64 registration_count = registration_count_;
-    targets.ensure(registration_count);
-    tokens.ensure(registration_count);
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
         for (u64 index = 0; index < registration_count_; index++)
-        {
-            registration &slot = registration_at_locked(index);
-            if (!slot.in_use)
-                continue;
-            targets.push_back(slot.target);
-            tokens.push_back(slot.watcher_token);
-            slot.in_use = false;
-            slot.queued = false;
-            slot.retiring = false;
-        }
+            registration_at_locked(index).in_use = false;
         ready_head_ = invalid_slot;
         ready_tail_ = invalid_slot;
         ready_count_ = 0;
     }
-    for (u64 index = 0; index < targets.size(); index++)
+
+    // Detach one watcher at a time. This needs no temporary storage and keeps
+    // every target/token pair intact even when the system is low on memory.
+    for (u64 index = 0; index < registration_count_; index++)
     {
-        if (targets[index])
-            targets[index]->remove_readiness_watcher(this, tokens[index]);
+        khandle target;
+        u64 token = 0;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(lock_);
+            registration &slot = registration_at_locked(index);
+            target = std::move(slot.target);
+            token = slot.watcher_token;
+            slot.queued = false;
+            slot.retiring = false;
+        }
+        if (target)
+            target->remove_readiness_watcher(this, token);
     }
     for (u64 index = 0; index < registration_chunk_count_; index++)
         memory::MemoryAllocatorV->Delete(registration_chunks_[index]);
     registration_chunks_.clear();
+    memory::MemoryAllocatorV->DeleteArray(handle_index_capacity_, handle_index_);
+    handle_index_ = nullptr;
+    handle_index_capacity_ = 0;
+    memory::MemoryAllocatorV->DeleteArray(watcher_index_capacity_, watcher_index_);
+    watcher_index_ = nullptr;
+    watcher_index_capacity_ = 0;
     wait_queue_.do_wake_up();
 }
 
 void epoll::notify() { wait_queue_.do_wake_up(); }
 
-u64 epoll::find_registration_locked(na_handle_t handle) const
+u64 epoll::find_registration_locked(na_handle_t handle) const { return find_handle_index(handle); }
+
+u64 epoll::find_handle_index(na_handle_t handle) const
 {
-    for (u64 index = 0; index < registration_count_; index++)
+    if (handle_index_ == nullptr || handle_index_capacity_ == 0)
+        return invalid_slot;
+    const u64 mask = handle_index_capacity_ - 1;
+    u64 index = handle_hash(handle) & mask;
+    for (u64 probe = 0; probe < handle_index_capacity_; probe++)
     {
-        const registration &slot = registration_at_locked(index);
-        if (slot.in_use && slot.handle == handle)
-            return index;
+        const handle_index_entry &entry = handle_index_[index];
+        if (entry.state == index_empty)
+            return invalid_slot;
+        if (entry.state == index_used && entry.key == handle)
+            return entry.slot;
+        index = (index + 1) & mask;
     }
     return invalid_slot;
+}
+
+void epoll::insert_handle_index_locked(na_handle_t handle, u64 slot)
+{
+    CXXASSERT(handle_index_ != nullptr && handle_index_capacity_ != 0);
+    const u64 mask = handle_index_capacity_ - 1;
+    u64 index = handle_hash(handle) & mask;
+    u64 first_tombstone = invalid_slot;
+    for (u64 probe = 0; probe < handle_index_capacity_; probe++)
+    {
+        handle_index_entry &entry = handle_index_[index];
+        if (entry.state == index_used && entry.key == handle)
+        {
+            entry.slot = slot;
+            return;
+        }
+        if (entry.state == index_tombstone && first_tombstone == invalid_slot)
+            first_tombstone = index;
+        if (entry.state == index_empty)
+        {
+            if (first_tombstone != invalid_slot)
+            {
+                index = first_tombstone;
+                CXXASSERT(handle_index_[index].state == index_tombstone);
+                handle_index_tombstones_--;
+            }
+            handle_index_[index] = handle_index_entry{handle, slot, index_used};
+            handle_index_size_++;
+            return;
+        }
+        index = (index + 1) & mask;
+    }
+    CXXASSERT(first_tombstone != invalid_slot);
+    if (first_tombstone != invalid_slot)
+    {
+        handle_index_[first_tombstone] = handle_index_entry{handle, slot, index_used};
+        handle_index_size_++;
+        handle_index_tombstones_--;
+    }
+}
+
+void epoll::remove_handle_index_locked(na_handle_t handle)
+{
+    if (handle_index_ == nullptr || handle_index_capacity_ == 0)
+        return;
+    const u64 mask = handle_index_capacity_ - 1;
+    u64 index = handle_hash(handle) & mask;
+    for (u64 probe = 0; probe < handle_index_capacity_; probe++)
+    {
+        handle_index_entry &entry = handle_index_[index];
+        if (entry.state == index_empty)
+            return;
+        if (entry.state == index_used && entry.key == handle)
+        {
+            entry.state = index_tombstone;
+            entry.slot = invalid_slot;
+            handle_index_size_--;
+            handle_index_tombstones_++;
+            return;
+        }
+        index = (index + 1) & mask;
+    }
+}
+
+bool epoll::ensure_handle_index_capacity(na_handle_t handle)
+{
+    u64 current_count = 0;
+    u64 current_capacity = 0;
+    bool compact_tombstones = false;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        if (find_registration_locked(handle) != invalid_slot)
+            return true;
+        current_count = handle_index_size_;
+        current_capacity = handle_index_capacity_;
+        if (current_count == static_cast<u64>(-1))
+            return false;
+        const u64 required_count = current_count + 1;
+        const u64 half_capacity = current_capacity / 2;
+        const bool tombstones_fit_without_rehash =
+            current_count <= half_capacity && handle_index_tombstones_ < half_capacity - current_count;
+        if (current_capacity != 0 && tombstones_fit_without_rehash && required_count <= half_capacity)
+            return true;
+        compact_tombstones = current_capacity != 0 && required_count <= half_capacity;
+    }
+
+    const u64 maximum_capacity = 1ULL << 18;
+    u64 new_capacity = current_capacity;
+    if (!compact_tombstones)
+    {
+        new_capacity = current_capacity == 0 ? initial_handle_index_capacity : current_capacity;
+        const u64 required_count = current_count + 1;
+        while (required_count > new_capacity / 2)
+        {
+            if (new_capacity >= maximum_capacity)
+                return false;
+            new_capacity *= 2;
+        }
+        if (new_capacity > maximum_capacity)
+            return false;
+    }
+    handle_index_entry *candidate = memory::MemoryAllocatorV->NewArray<handle_index_entry>(new_capacity);
+    if (candidate == nullptr)
+        return false;
+
+    // EPOLL_CTL operations are serialized by registration_growth_lock_. The
+    // readiness callback never consults this index, so the existing table is
+    // stable while we rehash into the candidate outside lock_.
+    for (u64 entry_index = 0; entry_index < current_capacity; entry_index++)
+    {
+        const handle_index_entry &entry = handle_index_[entry_index];
+        if (entry.state != index_used)
+            continue;
+        const u64 mask = new_capacity - 1;
+        u64 index = handle_hash(entry.key) & mask;
+        while (candidate[index].state == index_used)
+            index = (index + 1) & mask;
+        candidate[index] = entry;
+    }
+
+    handle_index_entry *old_index = nullptr;
+    u64 old_capacity = 0;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        old_index = handle_index_;
+        old_capacity = handle_index_capacity_;
+        handle_index_ = candidate;
+        handle_index_capacity_ = new_capacity;
+        handle_index_tombstones_ = 0;
+    }
+    memory::MemoryAllocatorV->DeleteArray(old_capacity, old_index);
+    return true;
+}
+
+u64 epoll::find_watcher_index(u64 token) const
+{
+    if (watcher_index_ == nullptr || watcher_index_capacity_ == 0)
+        return invalid_slot;
+    const u64 mask = watcher_index_capacity_ - 1;
+    u64 index = handle_hash(token) & mask;
+    for (u64 probe = 0; probe < watcher_index_capacity_; probe++)
+    {
+        const handle_index_entry &entry = watcher_index_[index];
+        if (entry.state == index_empty)
+            return invalid_slot;
+        if (entry.state == index_used && entry.key == token)
+            return entry.slot;
+        index = (index + 1) & mask;
+    }
+    return invalid_slot;
+}
+
+void epoll::insert_watcher_index_locked(u64 token, u64 slot)
+{
+    CXXASSERT(watcher_index_ != nullptr && watcher_index_capacity_ != 0);
+    const u64 mask = watcher_index_capacity_ - 1;
+    u64 index = handle_hash(token) & mask;
+    u64 first_tombstone = invalid_slot;
+    for (u64 probe = 0; probe < watcher_index_capacity_; probe++)
+    {
+        handle_index_entry &entry = watcher_index_[index];
+        if (entry.state == index_used && entry.key == token)
+        {
+            entry.slot = slot;
+            return;
+        }
+        if (entry.state == index_tombstone && first_tombstone == invalid_slot)
+            first_tombstone = index;
+        if (entry.state == index_empty)
+        {
+            if (first_tombstone != invalid_slot)
+            {
+                index = first_tombstone;
+                watcher_index_tombstones_--;
+            }
+            watcher_index_[index] = handle_index_entry{token, slot, index_used};
+            watcher_index_size_++;
+            return;
+        }
+        index = (index + 1) & mask;
+    }
+    CXXASSERT(first_tombstone != invalid_slot);
+    if (first_tombstone != invalid_slot)
+    {
+        watcher_index_[first_tombstone] = handle_index_entry{token, slot, index_used};
+        watcher_index_size_++;
+        watcher_index_tombstones_--;
+    }
+}
+
+void epoll::remove_watcher_index_locked(u64 token)
+{
+    if (watcher_index_ == nullptr || watcher_index_capacity_ == 0)
+        return;
+    const u64 mask = watcher_index_capacity_ - 1;
+    u64 index = handle_hash(token) & mask;
+    for (u64 probe = 0; probe < watcher_index_capacity_; probe++)
+    {
+        handle_index_entry &entry = watcher_index_[index];
+        if (entry.state == index_empty)
+            return;
+        if (entry.state == index_used && entry.key == token)
+        {
+            entry.state = index_tombstone;
+            entry.slot = invalid_slot;
+            watcher_index_size_--;
+            watcher_index_tombstones_++;
+            return;
+        }
+        index = (index + 1) & mask;
+    }
+}
+
+bool epoll::ensure_watcher_index_capacity()
+{
+    u64 current_count = 0;
+    u64 current_capacity = 0;
+    bool compact_tombstones = false;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        current_count = watcher_index_size_;
+        current_capacity = watcher_index_capacity_;
+        if (current_count == static_cast<u64>(-1))
+            return false;
+        const u64 required_count = current_count + 1;
+        const u64 half_capacity = current_capacity / 2;
+        const bool tombstones_fit_without_rehash =
+            current_count <= half_capacity && watcher_index_tombstones_ < half_capacity - current_count;
+        if (current_capacity != 0 && tombstones_fit_without_rehash && required_count <= half_capacity)
+            return true;
+        compact_tombstones = current_capacity != 0 && required_count <= half_capacity;
+    }
+
+    const u64 maximum_capacity = 1ULL << 18;
+    u64 new_capacity = current_capacity;
+    if (!compact_tombstones)
+    {
+        new_capacity = current_capacity == 0 ? initial_handle_index_capacity : current_capacity;
+        const u64 required_count = current_count + 1;
+        while (required_count > new_capacity / 2)
+        {
+            if (new_capacity >= maximum_capacity)
+                return false;
+            new_capacity *= 2;
+        }
+        if (new_capacity > maximum_capacity)
+            return false;
+    }
+    handle_index_entry *candidate = memory::MemoryAllocatorV->NewArray<handle_index_entry>(new_capacity);
+    if (candidate == nullptr)
+        return false;
+
+    // Readiness callbacks also use this index, but only while holding lock_.
+    // Rehash reads the stable old table and publishes the replacement under
+    // the same lock before the old storage is released.
+    for (u64 entry_index = 0; entry_index < current_capacity; entry_index++)
+    {
+        const handle_index_entry &entry = watcher_index_[entry_index];
+        if (entry.state != index_used)
+            continue;
+        const u64 mask = new_capacity - 1;
+        u64 index = handle_hash(entry.key) & mask;
+        while (candidate[index].state == index_used)
+            index = (index + 1) & mask;
+        candidate[index] = entry;
+    }
+
+    handle_index_entry *old_index = nullptr;
+    u64 old_capacity = 0;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        old_index = watcher_index_;
+        old_capacity = watcher_index_capacity_;
+        watcher_index_ = candidate;
+        watcher_index_capacity_ = new_capacity;
+        watcher_index_tombstones_ = 0;
+    }
+    memory::MemoryAllocatorV->DeleteArray(old_capacity, old_index);
+    return true;
 }
 
 epoll::registration &epoll::registration_at_locked(u64 index)
@@ -129,16 +449,7 @@ const epoll::registration &epoll::registration_at_locked(u64 index) const
     return (*registration_chunks_.at(chunk_index))[slot_index];
 }
 
-bool epoll::has_free_registration_locked() const
-{
-    for (u64 index = 0; index < registration_count_; index++)
-    {
-        const registration &slot = registration_at_locked(index);
-        if (!slot.in_use && !slot.retiring)
-            return true;
-    }
-    return false;
-}
+bool epoll::has_free_registration_locked() const { return free_registration_head_ != invalid_slot; }
 
 epoll::registration_chunk *epoll::allocate_registration_chunk()
 {
@@ -180,9 +491,14 @@ bool epoll::ensure_registration_capacity(na_handle_t target)
         else if (registration_count_ < max_registrations && registration_chunk_count_ < max_registration_chunks)
         {
             registration_chunks_[registration_chunk_count_++] = candidate;
+            const u64 first_new_slot = registration_count_;
             registration_count_ += registration_chunk_size;
             if (registration_count_ > max_registrations)
                 registration_count_ = max_registrations;
+            for (u64 index = first_new_slot; index < registration_count_; index++)
+                registration_at_locked(index).free_next =
+                    index + 1 < registration_count_ ? index + 1 : free_registration_head_;
+            free_registration_head_ = first_new_slot;
             attached = true;
             available = true;
         }
@@ -256,14 +572,14 @@ void epoll::on_readiness_change(u64 token)
 {
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
-        for (u64 index = 0; index < registration_count_; index++)
+        const u64 index = find_watcher_index(token);
+        if (index != invalid_slot && index < registration_count_)
         {
             registration &slot = registration_at_locked(index);
             if (slot.in_use && slot.watcher_token == token && !slot.queued)
             {
                 slot.queued = true;
                 queue_ready_locked(index);
-                break;
             }
         }
     }
@@ -303,7 +619,8 @@ na_status_t epoll::control(task::resource_table_t &resources, na_handle_t target
 
     if (operation == NA_EPOLL_CTL_DEL)
     {
-        u64 token = invalid_slot;
+        u64 slot_index = invalid_slot;
+        u64 watcher_token = 0;
         khandle removed_target;
         {
             uctx::RawSpinLockUninterruptibleContext guard(lock_);
@@ -312,6 +629,9 @@ na_status_t epoll::control(task::resource_table_t &resources, na_handle_t target
             {
                 registration &slot = registration_at_locked(index);
                 removed_target = slot.target;
+                watcher_token = slot.watcher_token;
+                remove_handle_index_locked(target);
+                remove_watcher_index_locked(slot.watcher_token);
                 if (slot.queued)
                     unqueue_ready_locked(index);
                 slot.in_use = false;
@@ -320,16 +640,19 @@ na_status_t epoll::control(task::resource_table_t &resources, na_handle_t target
                 // Drop the slot's own reference while the local copy keeps the
                 // object alive, so this cannot run a destructor under lock_.
                 slot.target.reset();
-                token = index;
+                slot_index = index;
             }
         }
-        if (token == invalid_slot)
+        if (slot_index == invalid_slot)
             return NA_STATUS_INVALID_HANDLE;
         if (removed_target)
-            removed_target->remove_readiness_watcher(this, token);
+            removed_target->remove_readiness_watcher(this, watcher_token);
         {
             uctx::RawSpinLockUninterruptibleContext guard(lock_);
-            registration_at_locked(token).retiring = false;
+            registration &slot = registration_at_locked(slot_index);
+            slot.retiring = false;
+            slot.free_next = free_registration_head_;
+            free_registration_head_ = slot_index;
         }
         notify();
         return NA_STATUS_OK;
@@ -340,6 +663,10 @@ na_status_t epoll::control(task::resource_table_t &resources, na_handle_t target
     if (operation != NA_EPOLL_CTL_ADD && operation != NA_EPOLL_CTL_MOD)
         return NA_STATUS_INVALID_ARGUMENT;
     if (operation == NA_EPOLL_CTL_ADD && !ensure_registration_capacity(target))
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    if (operation == NA_EPOLL_CTL_ADD && !ensure_handle_index_capacity(target))
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    if (operation == NA_EPOLL_CTL_ADD && !ensure_watcher_index_capacity())
         return NA_STATUS_RESOURCE_EXHAUSTED;
 
     na_status_t result = NA_STATUS_OK;
@@ -378,15 +705,7 @@ na_status_t epoll::control(task::resource_table_t &resources, na_handle_t target
         {
             // Reuse a fully retired slot so repeated add/remove cycles do not
             // grow the table; otherwise append a new stable index.
-            for (u64 candidate = 0; candidate < registration_count_; candidate++)
-            {
-                const registration &slot = registration_at_locked(candidate);
-                if (!slot.in_use && !slot.retiring)
-                {
-                    added_slot = candidate;
-                    break;
-                }
-            }
+            added_slot = free_registration_head_;
             if (added_slot == invalid_slot)
             {
                 if (registration_count_ >= max_registrations)
@@ -402,6 +721,7 @@ na_status_t epoll::control(task::resource_table_t &resources, na_handle_t target
             }
             if (result == NA_STATUS_OK)
             {
+                free_registration_head_ = registration_at_locked(added_slot).free_next;
                 added_target = target_entry.object;
                 registration slot{};
                 slot.handle = target;
@@ -417,7 +737,10 @@ na_status_t epoll::control(task::resource_table_t &resources, na_handle_t target
                 slot.in_use = true;
                 slot.queued = false;
                 slot.retiring = false;
+                slot.free_next = invalid_slot;
                 registration_at_locked(added_slot) = std::move(slot);
+                insert_handle_index_locked(target, added_slot);
+                insert_watcher_index_locked(added_token, added_slot);
 
                 // Queue links live in the stable slot, so enqueue cannot
                 // allocate or overflow.
@@ -449,6 +772,10 @@ na_status_t epoll::control(task::resource_table_t &resources, na_handle_t target
                     registration_at_locked(added_slot).in_use = false;
                     registration_at_locked(added_slot).queued = false;
                     registration_at_locked(added_slot).retiring = false;
+                    remove_handle_index_locked(target);
+                    remove_watcher_index_locked(added_token);
+                    registration_at_locked(added_slot).free_next = free_registration_head_;
+                    free_registration_head_ = added_slot;
                 }
             }
             notify();

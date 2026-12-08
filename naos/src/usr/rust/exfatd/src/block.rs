@@ -37,6 +37,17 @@ pub enum BlockError {
     Io,
 }
 
+/// One independent sector-aligned read and its destination span in a packed
+/// batch buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockReadRange {
+    pub offset: u64,
+    pub length: usize,
+    pub buffer_offset: usize,
+}
+
+pub const MAX_BLOCK_READ_RANGES: usize = 16;
+
 impl fmt::Display for BlockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
@@ -55,6 +66,40 @@ impl core::error::Error for BlockError {}
 pub trait BlockClient {
     fn get_info(&self) -> Result<BlockInfo, BlockError>;
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), BlockError>;
+    fn read_many(&self, ranges: &[BlockReadRange], buffer: &mut [u8]) -> Result<(), BlockError> {
+        if ranges.is_empty() || ranges.len() > MAX_BLOCK_READ_RANGES {
+            return Err(BlockError::OutOfRange);
+        }
+        for (index, range) in ranges.iter().enumerate() {
+            if range.length == 0 {
+                return Err(BlockError::OutOfRange);
+            }
+            let end = range
+                .buffer_offset
+                .checked_add(range.length)
+                .ok_or(BlockError::OutOfRange)?;
+            if end > buffer.len() {
+                return Err(BlockError::OutOfRange);
+            }
+            for previous in &ranges[..index] {
+                let previous_end = previous
+                    .buffer_offset
+                    .checked_add(previous.length)
+                    .ok_or(BlockError::OutOfRange)?;
+                if range.buffer_offset < previous_end && previous.buffer_offset < end {
+                    return Err(BlockError::OutOfRange);
+                }
+            }
+        }
+        for range in ranges {
+            let end = range
+                .buffer_offset
+                .checked_add(range.length)
+                .ok_or(BlockError::OutOfRange)?;
+            self.read(range.offset, &mut buffer[range.buffer_offset..end])?;
+        }
+        Ok(())
+    }
     fn write(&self, offset: u64, buf: &[u8]) -> Result<(), BlockError>;
     fn flush(&self, fua: bool) -> Result<(), BlockError>;
 }

@@ -6,6 +6,7 @@
 #include "kernel/ipc/epoll.hpp"
 #include "kernel/ipc/invocation.hpp"
 #include "kernel/mm/memory.hpp"
+#include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/service_directory.hpp"
 #include "kernel/service_directory_policy.hpp"
 #include "kernel/syscall.hpp"
@@ -30,9 +31,11 @@ namespace naos::syscall
 KLOG_MODULE(ipc);
 namespace
 {
+constexpr u64 max_epoll_wait_scratch_events = memory::page_size / sizeof(na_epoll_event_t);
+
 bool protocol_uuid_matches(const na_uuid_t &left, const na_uuid_t &right)
 {
-    return memcmp(left.bytes, right.bytes, sizeof(left.bytes)) == 0;
+    return memory::intrinsic::equal(left.bytes, right.bytes, sizeof(left.bytes));
 }
 
 bool valid_output_handle(na_handle_t *handle)
@@ -147,10 +150,9 @@ bool valid_bootstrap_contract(task::resource_table_t &resources, const bootstrap
     // The exec descriptor snapshot is the complete post-exec fd table. Its
     // stdio entries may be pipes, files, or closed, so the process-level
     // console handles are neither required nor installed as fd 0-2.
-    if (!exec_fd_snapshot &&
-        (!valid_bootstrap_stream(resources, contract.stdin_stream) ||
-         !valid_bootstrap_stream(resources, contract.stdout_stream) ||
-         !valid_bootstrap_stream(resources, contract.stderr_stream)))
+    if (!exec_fd_snapshot && (!valid_bootstrap_stream(resources, contract.stdin_stream) ||
+                              !valid_bootstrap_stream(resources, contract.stdout_stream) ||
+                              !valid_bootstrap_stream(resources, contract.stderr_stream)))
         return false;
 
     if (contract.kind == bootstrap_kind::early_service)
@@ -489,7 +491,7 @@ na_status_t handle_close(na_handle_t handle)
 {
     const auto status = task::current_process()->resource.close_native(handle);
     if (status == NA_STATUS_OK)
-        ipc::collect_orphaned_channels();
+        ipc::request_orphaned_channel_collection();
     return status;
 }
 
@@ -550,7 +552,7 @@ na_status_t channel_create(const na_channel_options_t *options, na_handle_t *lef
     {
         left_object.reset();
         right_object.reset();
-        ipc::collect_orphaned_channels();
+        ipc::request_orphaned_channel_collection();
         return NA_STATUS_INVALID_ARGUMENT;
     }
     if (options != nullptr && naos::usercopy::ranges_overlap(reinterpret_cast<u64>(options), sizeof(*options),
@@ -558,7 +560,7 @@ na_status_t channel_create(const na_channel_options_t *options, na_handle_t *lef
     {
         left_object.reset();
         right_object.reset();
-        ipc::collect_orphaned_channels();
+        ipc::request_orphaned_channel_collection();
         return NA_STATUS_INVALID_ARGUMENT;
     }
     if (naos::usercopy::ranges_overlap(reinterpret_cast<u64>(left), sizeof(*left), reinterpret_cast<u64>(right),
@@ -566,7 +568,7 @@ na_status_t channel_create(const na_channel_options_t *options, na_handle_t *lef
     {
         left_object.reset();
         right_object.reset();
-        ipc::collect_orphaned_channels();
+        ipc::request_orphaned_channel_collection();
         return NA_STATUS_INVALID_ARGUMENT;
     }
 
@@ -577,7 +579,7 @@ na_status_t channel_create(const na_channel_options_t *options, na_handle_t *lef
     {
         left_object.reset();
         right_object.reset();
-        ipc::collect_orphaned_channels();
+        ipc::request_orphaned_channel_collection();
         return status;
     }
 
@@ -705,13 +707,22 @@ na_status_t epoll_wait(na_handle_t epoll_handle, na_epoll_event_t *events, u64 c
     if (object == nullptr)
         return NA_STATUS_WRONG_BINDING;
 
-    freelibcxx::vector<na_epoll_event_t> ready(memory::MemoryAllocatorV);
-    ready.ensure(capacity);
-    if (ready.data() == nullptr)
+    // Returning fewer than the caller's maximum is valid for epoll_wait. Keep
+    // each wait's temporary result storage within one slab-sized page so a
+    // large userspace capacity cannot force a vmalloc/vfree and TLB shootdown
+    // on every poll. Remaining ready registrations stay queued for the next
+    // call.
+    const u64 ready_capacity = capacity < max_epoll_wait_scratch_events ? capacity : max_epoll_wait_scratch_events;
+    auto *thread = task::current();
+    if (thread == nullptr)
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    auto &ready = thread->epoll_wait_events;
+    ready.clear();
+    if (!ready.ensure(ready_capacity) || ready.data() == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
     auto exit_cleanup = [&] {
         entry.object.reset();
-        ready = freelibcxx::vector<na_epoll_event_t>(memory::MemoryAllocatorV);
+        ready = freelibcxx::vector<na_epoll_event_t>(memory::KernelCommonAllocatorV);
     };
     const auto status = object->wait(ready, deadline_us, exit_cleanup);
     u64 count = ready.size();

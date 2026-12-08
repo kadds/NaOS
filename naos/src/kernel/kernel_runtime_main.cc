@@ -18,8 +18,16 @@ KLOG_MODULE(kernel);
 
 namespace kernel
 {
+#if defined(NAOS_TEST_KASAN_MEMORY)
+void run_kasan_memory_negative_test();
+#endif
+
 NoReturn void bsp_runtime_main()
 {
+    KLOG_INFO("BSP runtime main entry");
+#if defined(NAOS_TEST_KASAN_MEMORY)
+    run_kasan_memory_negative_test();
+#endif
     cpu::init();
     irq::init();
     memory::listen_page_fault();

@@ -125,6 +125,7 @@ thread_t::thread_t()
     , user_stack_top(nullptr)
     , user_stack_bottom(nullptr)
     , wait_counter(0)
+    , epoll_wait_events(memory::KernelCommonAllocatorV)
 {
 }
 void switch_thread(thread_t *, thread_t *next)
@@ -187,7 +188,6 @@ struct scheduler_fixture
             backend.remove(&first);
         if (second_owned)
             backend.remove(&second);
-        memory::KernelCommonAllocatorV->deallocate(idle.schedule_data);
         rr.destroy_cpu();
         cfs.destroy_cpu();
         host_cpu = nullptr;
@@ -210,6 +210,35 @@ TEST_CASE("RR expires a time slice without duplicating the outgoing runnable", "
     fixture.backend.schedule();
     REQUIRE(fixture.cpu.get_task() == &fixture.second);
     REQUIRE(fixture.backend.scheduleable_task_count() == 1);
+}
+
+TEST_CASE("CFS keeps the current runnable in place when no ready task outranks it", "[scheduler][cfs]")
+{
+    scheduler_fixture fixture(false);
+    fixture.remove_second();
+    REQUIRE(fixture.cfs.scheduleable_task_count() == 0);
+
+    fixture.first.attributes |= task::thread_attributes::need_schedule;
+    REQUIRE_FALSE(fixture.cfs.schedule());
+
+    REQUIRE(fixture.cpu.get_task() == &fixture.first);
+    REQUIRE(fixture.first.state == task::thread_state::running);
+    REQUIRE_FALSE(fixture.first.cfs_scheduler_data.queued);
+    REQUIRE(fixture.cfs.scheduleable_task_count() == 0);
+}
+
+TEST_CASE("CFS switches when a ready task has an earlier vruntime", "[scheduler][cfs]")
+{
+    scheduler_fixture fixture(false);
+    fixture.first.cfs_scheduler_data.vtime = 1;
+    fixture.first.attributes |= task::thread_attributes::need_schedule;
+
+    REQUIRE(fixture.cfs.schedule());
+
+    REQUIRE(fixture.cpu.get_task() == &fixture.second);
+    REQUIRE(fixture.first.state == task::thread_state::ready);
+    REQUIRE(fixture.first.cfs_scheduler_data.queued);
+    REQUIRE(fixture.cfs.scheduleable_task_count() == 1);
 }
 
 TEST_CASE("scheduler block requests are idempotent", "[scheduler]")
@@ -423,7 +452,6 @@ TEST_CASE("migration transfers queue membership and policy metadata", "[schedule
         REQUIRE(target_cpu.get_task() == &fixture.second);
         REQUIRE(fixture.backend.scheduleable_task_count() == 0);
         fixture.remove_second();
-        memory::KernelCommonAllocatorV->deallocate(target_idle.schedule_data);
         fixture.rr.destroy_cpu();
         fixture.cfs.destroy_cpu();
         host_cpu = &fixture.cpu;

@@ -2280,6 +2280,184 @@ void pty_shell_smoke()
     close(master);
 }
 
+int capability_capacity_child_smoke(uint64_t bootstrap_resources)
+{
+    constexpr uint64_t source_resources = 1;
+    if (bootstrap_resources != NA_BOOTSTRAP_MIN_RESOURCE_COUNT && bootstrap_resources != NA_BOOTSTRAP_RESOURCE_COUNT)
+    {
+        smoke_printf("capability-capacity: invalid bootstrap resource count=%llu\n",
+                     static_cast<unsigned long long>(bootstrap_resources));
+        return 1;
+    }
+    constexpr uint64_t channel_resources = 2;
+    const uint64_t duplicate_capacity =
+        NA_CAPABILITY_MAX_PER_PROCESS - bootstrap_resources - source_resources - channel_resources;
+
+    na_handle_t sender = NA_HANDLE_INVALID;
+    na_handle_t receiver = NA_HANDLE_INVALID;
+    if (_na_channel_create(nullptr, &sender, &receiver) != NA_STATUS_OK)
+    {
+        smoke_log("capability-capacity: channel creation failed\n");
+        return 1;
+    }
+    na_handle_t object = NA_HANDLE_INVALID;
+    if (_na_memory_create(64, 0, &object) != NA_STATUS_OK)
+    {
+        (void)_na_handle_close(sender);
+        (void)_na_handle_close(receiver);
+        smoke_log("capability-capacity: source object creation failed\n");
+        return 1;
+    }
+
+    auto *duplicates = static_cast<na_handle_t *>(calloc(static_cast<size_t>(duplicate_capacity), sizeof(na_handle_t)));
+    if (duplicates == nullptr)
+    {
+        (void)_na_handle_close(object);
+        (void)_na_handle_close(sender);
+        (void)_na_handle_close(receiver);
+        smoke_log("capability-capacity: handle storage allocation failed\n");
+        return 1;
+    }
+
+    size_t duplicated = 0;
+    for (; duplicated < duplicate_capacity; duplicated++)
+    {
+        const auto status = _na_handle_duplicate(object, 0, &duplicates[duplicated]);
+        if (status == NA_STATUS_OK)
+            continue;
+
+        smoke_printf("capability-capacity: duplicate stopped at %zu of %llu status=%lld\n", duplicated,
+                     static_cast<unsigned long long>(duplicate_capacity), static_cast<long long>(status));
+        for (size_t index = 0; index < duplicated; index++)
+            (void)_na_handle_close(duplicates[index]);
+        free(duplicates);
+        (void)_na_handle_close(object);
+        (void)_na_handle_close(sender);
+        (void)_na_handle_close(receiver);
+        return 1;
+    }
+
+    na_handle_t overflow = NA_HANDLE_INVALID;
+    const auto overflow_status = _na_handle_duplicate(object, 0, &overflow);
+    const bool overflow_rejected = overflow_status == NA_STATUS_RESOURCE_EXHAUSTED && overflow == NA_HANDLE_INVALID;
+
+    na_resource_disposition_t disposition{};
+    disposition.handle = object;
+    disposition.operation = NA_RESOURCE_DUPLICATE;
+    na_channel_send_frame_t send_frame{};
+    send_frame.struct_size = sizeof(send_frame);
+    send_frame.resources = reinterpret_cast<uint64_t>(&disposition);
+    send_frame.resource_count = 1;
+    const auto send_status = _na_channel_send(sender, &send_frame);
+
+    na_handle_t received = NA_HANDLE_INVALID;
+    na_channel_receive_frame_t receive_frame{};
+    receive_frame.struct_size = sizeof(receive_frame);
+    receive_frame.resources = reinterpret_cast<uint64_t>(&received);
+    receive_frame.resource_capacity = 1;
+    const auto full_receive_status =
+        send_status == NA_STATUS_OK ? _na_channel_receive(receiver, &receive_frame) : send_status;
+
+    // A full receiver must leave the message queued. Freeing one unrelated
+    // slot and retrying should deliver the duplicated resource exactly once.
+    bool close_ok = _na_handle_close(duplicates[0]) == NA_STATUS_OK;
+    if (close_ok)
+        duplicates[0] = NA_HANDLE_INVALID;
+
+    receive_frame = {};
+    receive_frame.struct_size = sizeof(receive_frame);
+    receive_frame.resources = reinterpret_cast<uint64_t>(&received);
+    receive_frame.resource_capacity = 1;
+    const auto retry_receive_status = _na_channel_receive(receiver, &receive_frame);
+    na_handle_info_t received_info{};
+    received_info.struct_size = sizeof(received_info);
+    const bool receive_recovered = retry_receive_status == NA_STATUS_OK && received != NA_HANDLE_INVALID &&
+                                   receive_frame.actual_resources == 1 &&
+                                   _na_handle_get_info(received, &received_info) == NA_STATUS_OK;
+    if (received != NA_HANDLE_INVALID)
+        close_ok = _na_handle_close(received) == NA_STATUS_OK && close_ok;
+
+    na_channel_receive_frame_t empty_receive{};
+    empty_receive.struct_size = sizeof(empty_receive);
+    const auto empty_receive_status = _na_channel_receive(receiver, &empty_receive);
+
+    na_handle_t after_close = NA_HANDLE_INVALID;
+    const auto after_close_status = _na_handle_duplicate(object, 0, &after_close);
+    const bool recovered = after_close_status == NA_STATUS_OK && after_close != NA_HANDLE_INVALID;
+    if (recovered)
+        close_ok = _na_handle_close(after_close) == NA_STATUS_OK && close_ok;
+    for (size_t index = 0; index < duplicated; index++)
+    {
+        if (duplicates[index] != NA_HANDLE_INVALID)
+            close_ok = _na_handle_close(duplicates[index]) == NA_STATUS_OK && close_ok;
+    }
+    free(duplicates);
+    close_ok = _na_handle_close(object) == NA_STATUS_OK && close_ok;
+    close_ok = _na_handle_close(sender) == NA_STATUS_OK && close_ok;
+    close_ok = _na_handle_close(receiver) == NA_STATUS_OK && close_ok;
+
+    const bool exact_limit = duplicated == duplicate_capacity && overflow_rejected && recovered && close_ok;
+    if (!exact_limit)
+    {
+        smoke_printf("capability-capacity: failed duplicated=%zu expected=%llu overflow_status=%lld recovered=%d "
+                     "close_ok=%d\n",
+                     duplicated, static_cast<unsigned long long>(duplicate_capacity),
+                     static_cast<long long>(overflow_status), recovered, close_ok);
+        return 1;
+    }
+    if (send_status != NA_STATUS_OK || full_receive_status != NA_STATUS_RESOURCE_EXHAUSTED || !receive_recovered ||
+        empty_receive_status != NA_STATUS_WOULD_BLOCK)
+    {
+        smoke_printf("capability-capacity: receive rollback failed send=%lld full=%lld retry=%lld resources=%llu "
+                     "empty=%lld recovered=%d\n",
+                     static_cast<long long>(send_status), static_cast<long long>(full_receive_status),
+                     static_cast<long long>(retry_receive_status),
+                     static_cast<unsigned long long>(receive_frame.actual_resources),
+                     static_cast<long long>(empty_receive_status), receive_recovered);
+        return 1;
+    }
+
+    smoke_printf(
+        "capability-capacity: PASS entries=%llu limit=%llu receive-rollback=PASS\n",
+        static_cast<unsigned long long>(bootstrap_resources + source_resources + channel_resources + duplicated),
+        static_cast<unsigned long long>(NA_CAPABILITY_MAX_PER_PROCESS));
+    return 0;
+}
+
+int capability_capacity_smoke()
+{
+    if (isatty(STDIN_FILENO))
+    {
+        smoke_log("capability-capacity: must run from the non-terminal opt-in init hook\n");
+        return 1;
+    }
+
+    char program[] = "naos-smoke-suite";
+    char mode[] = "--capability-capacity-child";
+    char bootstrap_count[4]{};
+    // The opt-in hook has EOF stdin and Klog output. Passing stdin as all three
+    // child streams therefore duplicates the three streams independently.
+    constexpr uint64_t bootstrap_resources = NA_BOOTSTRAP_RESOURCE_COUNT;
+    snprintf(bootstrap_count, sizeof(bootstrap_count), "%llu", static_cast<unsigned long long>(bootstrap_resources));
+    char *arguments[] = {program, mode, bootstrap_count, nullptr};
+    pid_t child = -1;
+    const int spawn_error = naos_native_spawn_stdio(&child, "/bin/naos-smoke-suite", arguments, environ, STDIN_FILENO,
+                                                    STDIN_FILENO, STDIN_FILENO);
+    int child_status = 0;
+    const pid_t waited = spawn_error == 0 ? waitpid(child, &child_status, 0) : -1;
+    const bool passed =
+        spawn_error == 0 && waited == child && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
+    if (!passed)
+    {
+        smoke_printf("capability-capacity: child failed spawn_error=%d child=%d waited=%d status=%d\n", spawn_error,
+                     child, waited, child_status);
+        return 1;
+    }
+
+    smoke_log("capability-capacity: guest acceptance passed\n");
+    return 0;
+}
+
 int service_directory_scope_smoke()
 {
     constexpr const char *protected_uris[] = {
@@ -2312,6 +2490,68 @@ int service_directory_scope_smoke()
     smoke_log(ok ? "service-directory-scope: PASS\n" : "service-directory-scope: FAIL\n");
     return ok ? 0 : 1;
 }
+
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+int rawchannel_orphan_cycle_smoke()
+{
+    na_handle_t first_left = NA_HANDLE_INVALID;
+    na_handle_t first_right = NA_HANDLE_INVALID;
+    na_handle_t second_left = NA_HANDLE_INVALID;
+    na_handle_t second_right = NA_HANDLE_INVALID;
+    auto cleanup = [&]() {
+        na_handle_t *handles[] = {&first_left, &first_right, &second_left, &second_right};
+        for (auto *handle : handles)
+        {
+            if (*handle != NA_HANDLE_INVALID)
+            {
+                (void)_na_handle_close(*handle);
+                *handle = NA_HANDLE_INVALID;
+            }
+        }
+    };
+    auto fail = [&](const char *operation, na_status_t status) {
+        smoke_printf("rawchannel-orphan: %s failed status=%lld\n", operation, static_cast<long long>(status));
+        cleanup();
+        return 1;
+    };
+
+    na_channel_options_t options{};
+    options.struct_size = sizeof(options);
+    options.flags = NA_CHANNEL_FLAG_TEST_ORPHAN_MARKER;
+    if (const auto status = _na_channel_create(&options, &first_left, &first_right); status != NA_STATUS_OK)
+        return fail("first channel create", status);
+    if (const auto status = _na_channel_create(&options, &second_left, &second_right); status != NA_STATUS_OK)
+        return fail("second channel create", status);
+
+    auto move_endpoint = [&](na_handle_t sender, na_handle_t &endpoint) {
+        na_resource_disposition_t disposition{};
+        disposition.handle = endpoint;
+        disposition.operation = NA_RESOURCE_MOVE;
+        na_channel_send_frame_t frame{};
+        frame.struct_size = sizeof(frame);
+        frame.resources = reinterpret_cast<uint64_t>(&disposition);
+        frame.resource_count = 1;
+        const auto status = _na_channel_send(sender, &frame);
+        if (status == NA_STATUS_OK)
+            endpoint = NA_HANDLE_INVALID;
+        return status;
+    };
+    if (const auto status = move_endpoint(second_left, first_right); status != NA_STATUS_OK)
+        return fail("move first opposite endpoint", status);
+    if (const auto status = move_endpoint(first_left, second_right); status != NA_STATUS_OK)
+        return fail("move second opposite endpoint", status);
+
+    if (const auto status = _na_handle_close(first_left); status != NA_STATUS_OK)
+        return fail("close first root", status);
+    first_left = NA_HANDLE_INVALID;
+    if (const auto status = _na_handle_close(second_left); status != NA_STATUS_OK)
+        return fail("close second root", status);
+    second_left = NA_HANDLE_INVALID;
+
+    smoke_log("rawchannel-orphan: guest acceptance passed\n");
+    return 0;
+}
+#endif
 
 int run_smoke_suite()
 {
@@ -2362,6 +2602,14 @@ extern "C" int main(int argc, char **argv)
         return vfs_data_plane_smoke();
     if (argc == 2 && strcmp(argv[1], "--service-directory-scope") == 0)
         return service_directory_scope_smoke();
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+    if (argc == 2 && strcmp(argv[1], "--rawchannel-orphan-cycle") == 0)
+        return rawchannel_orphan_cycle_smoke();
+#endif
+    if (argc == 2 && strcmp(argv[1], "--capability-capacity") == 0)
+        return capability_capacity_smoke();
+    if (argc == 3 && strcmp(argv[1], "--capability-capacity-child") == 0)
+        return capability_capacity_child_smoke(strtoull(argv[2], nullptr, 10));
     if (argc == 2 && strcmp(argv[1], "--initd-fd-stdio-child") == 0)
         return initd_fd_stdio_child_smoke();
     if (argc == 3 && strcmp(argv[1], "--root-peer-exit") == 0)

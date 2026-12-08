@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,10 +53,13 @@ Q35_TEST_ROOT_LAYOUTS = {
     "edu-multi": ("NAOS_EXTRA_PCI", "NAOS_EDU", "NAOS_EDU_MULTI"),
     "rocker": ("NAOS_EXTRA_PCI", "NAOS_ROCKER"),
 }
-OPTIONAL_SMOKE_PATHS = (
+# Remove these opt-in files from a reused FAT image when the build root omits
+# them. `/etc/init.sh` is only installed for an explicit smoke run.
+OPTIONAL_ROOTFS_FILES = (
     "/bin/naos-smoke-suite",
     "/bin/rust-smoke-suite",
     "/bin/virtio-block-smoke",
+    "/etc/init.sh",
 )
 # Exact paths owned by the former initramfs/root-image boot layout. Reconcile
 # only these paths so existing user files elsewhere on a persistent volume stay
@@ -287,7 +291,9 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
     # -nographic muxes the serial port onto stdio and conflicts with an
     # explicit `-serial file:` capture; keep headless mode display-only.
     if args.nographic:
-        argv.extend(["-display", "none", "-monitor", "none"])
+        argv.extend(["-display", "none"])
+        if args.monitor is None:
+            argv.extend(["-monitor", "none"])
     else:
         argv.extend(QEMU_GRAPHIC_ARGS)
     if getattr(args, "no_vga", False):
@@ -452,7 +458,7 @@ def prepare_iso(
 def _stage_rootfs_on_disk(paths: BuildPaths) -> None:
     if not paths.rootfs_dir.is_dir():
         raise FileNotFoundError(f"{paths.rootfs_dir} does not exist; build the system root first")
-    for guest in OPTIONAL_SMOKE_PATHS:
+    for guest in OPTIONAL_ROOTFS_FILES:
         if not (paths.rootfs_dir / guest.lstrip("/")).is_file():
             disk.remove_file(paths.disk_image, guest)
     for source in sorted(paths.rootfs_dir.rglob("*")):
@@ -553,6 +559,15 @@ def run_qemu(args: argparse.Namespace, paths: BuildPaths) -> QemuResult:
     """Run QEMU with an optional wall-clock bound."""
     paths.serial_log.parent.mkdir(parents=True, exist_ok=True)
     paths.serial_log.write_text("", encoding="utf-8")
+    started_ns = time.monotonic_ns()
+    started_file = getattr(args, "qemu_start_time_file", None)
+    if started_file is not None:
+        started_path = Path(started_file).expanduser().resolve()
+        try:
+            started_path.relative_to(paths.build_dir)
+        except ValueError as error:
+            raise RunError("QEMU start-time output must be inside the selected build directory") from error
+        started_path.write_text(f"{started_ns}\n", encoding="ascii")
     trace_events = getattr(args, "qemu_trace_event", ())
     trace_log = None
     if trace_events:
@@ -698,6 +713,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     gdb_group.add_argument("--no-gdb", action="store_true", help="do not start a GDB server")
     parser.add_argument("--qemu-debug", action="store_true", help="write QEMU debug output into the build dir")
     parser.add_argument("--monitor", help="QEMU monitor Unix socket path")
+    parser.add_argument("--qemu-start-time-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--no-reboot", action="store_true", help="keep QEMU stopped after guest shutdown or reset")
     parser.add_argument("--timeout", type=positive_timeout, help="stop QEMU after this many seconds")
     parser.add_argument(

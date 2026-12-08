@@ -10,6 +10,7 @@
 #include "kernel/errno.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/memory.hpp"
+#include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/task.hpp"
 #include "kernel/ucontext.hpp"
@@ -31,6 +32,19 @@ std::atomic_uint64_t global_protocol_messages{0};
 std::atomic_uint64_t global_protocol_bytes{0};
 std::atomic_uint64_t global_protocol_resources{0};
 
+enum class dispatch_request_state : u8
+{
+    idle,
+    queued,
+    running,
+    waiting,
+    complete,
+};
+
+struct kernel_dispatch_request;
+void process_wait_subscription_notify(void *context);
+void process_wait_subscription_release(void *context);
+
 struct kernel_dispatch_request
 {
     handle_t<invocation_state> state;
@@ -43,6 +57,12 @@ struct kernel_dispatch_request
     capability::transfer_record_list resources;
     kernel_dispatch_request *prev = nullptr;
     kernel_dispatch_request *next = nullptr;
+    std::atomic_uint64_t references{1};
+    std::atomic<dispatch_request_state> schedule_state{dispatch_request_state::idle};
+    std::atomic_bool wait_wake_pending{false};
+    task::wait_queue_subscription_t wait_subscription;
+    bool process_wait_deferred = false;
+    bool resuming_process_wait = false;
 
     kernel_dispatch_request(handle_t<invocation_state> state, capability::entry target,
                             handle_t<task::process_object> caller, thread_id caller_tid, u64 caller_io_lease_generation,
@@ -56,6 +76,16 @@ struct kernel_dispatch_request
         , bytes(memory::MemoryAllocatorV)
         , resources(memory::KernelCommonAllocatorV)
     {
+        wait_subscription.context = this;
+        wait_subscription.notify = process_wait_subscription_notify;
+        wait_subscription.release = process_wait_subscription_release;
+    }
+
+    void retain() { references.fetch_add(1, std::memory_order_relaxed); }
+    void release()
+    {
+        if (references.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            memory::Delete<>(memory::KernelCommonAllocatorV, this);
     }
 
     kernel_dispatch_request(const kernel_dispatch_request &) = delete;
@@ -69,18 +99,12 @@ struct kernel_dispatch_queue
     kernel_dispatch_request *head = nullptr;
     kernel_dispatch_request *tail = nullptr;
     std::atomic_uint64_t pending{0};
-    std::atomic_uint64_t active{0};
 
-    bool enqueue(kernel_dispatch_request *request, u64 active_limit)
+    void enqueue(kernel_dispatch_request *request)
     {
         {
             uctx::RawSpinLockUninterruptibleContext guard(lock);
-            if (active_limit != 0)
-            {
-                if (active.load(std::memory_order_acquire) >= active_limit)
-                    return false;
-                active.fetch_add(1, std::memory_order_relaxed);
-            }
+            request->retain();
             request->prev = tail;
             request->next = nullptr;
             if (tail != nullptr)
@@ -91,7 +115,6 @@ struct kernel_dispatch_queue
             pending.fetch_add(1, std::memory_order_release);
         }
         wait.do_wake_up(1);
-        return true;
     }
 
     kernel_dispatch_request *pop()
@@ -107,35 +130,107 @@ struct kernel_dispatch_queue
             tail = nullptr;
         request->prev = nullptr;
         request->next = nullptr;
+        request->schedule_state.store(dispatch_request_state::running, std::memory_order_release);
         pending.fetch_sub(1, std::memory_order_release);
         return request;
     }
 };
 
 kernel_dispatch_queue *kernel_dispatcher = nullptr;
-kernel_dispatch_queue *process_wait_dispatcher = nullptr;
-constexpr u64 process_wait_worker_count = 8;
+void schedule_process_wait_resume(kernel_dispatch_request &request);
+bool defer_process_wait(kernel_dispatch_request &request, task::wait_queue_t &queue);
+void cancel_process_wait(kernel_dispatch_request &request);
 
-bool is_blocking_process_wait(const kernel_dispatch_request &request)
+u64 process_wait_cancel_token(const kernel_dispatch_request &request) { return reinterpret_cast<u64>(&request); }
+
+void cancel_process_wait_from_invocation(void *context, u64 token)
 {
-    if (request.target.meta.scope != NA_SCOPE_PROCESS ||
-        request.target.object->get_ktype() != task::process_object::type_of())
+    auto *request = static_cast<kernel_dispatch_request *>(context);
+    if (request == nullptr || token != process_wait_cancel_token(*request))
+        return;
+    request->retain();
+    if (auto *queue = request->wait_subscription.queue.load(std::memory_order_acquire); queue != nullptr)
+        queue->unsubscribe(request->wait_subscription);
+    schedule_process_wait_resume(*request);
+    request->release();
+}
+
+void process_wait_subscription_notify(void *context)
+{
+    auto *request = static_cast<kernel_dispatch_request *>(context);
+    if (request != nullptr)
+        schedule_process_wait_resume(*request);
+}
+
+void process_wait_subscription_release(void *context)
+{
+    auto *request = static_cast<kernel_dispatch_request *>(context);
+    if (request != nullptr)
+        request->release();
+}
+
+void process_wait_context_retain(void *context)
+{
+    auto *request = static_cast<kernel_dispatch_request *>(context);
+    if (request != nullptr)
+        request->retain();
+}
+
+void process_wait_context_release(void *context) { process_wait_subscription_release(context); }
+
+void schedule_process_wait_resume(kernel_dispatch_request &request)
+{
+    request.wait_wake_pending.store(true, std::memory_order_release);
+    auto expected = dispatch_request_state::waiting;
+    if (!request.schedule_state.compare_exchange_strong(expected, dispatch_request_state::queued,
+                                                        std::memory_order_acq_rel, std::memory_order_acquire))
+        return;
+
+    request.resuming_process_wait = true;
+    request.wait_wake_pending.store(false, std::memory_order_release);
+    if (kernel_dispatcher != nullptr)
+        kernel_dispatcher->enqueue(&request);
+}
+
+bool defer_process_wait(kernel_dispatch_request &request, task::wait_queue_t &queue)
+{
+    if (kernel_dispatcher == nullptr || request.state->execution_interrupted())
         return false;
 
-    const auto *wire = reinterpret_cast<const u8 *>(request.bytes.data());
-    if (request.method_id == NA_METHOD_PROCESS_WAIT)
+    request.state->mark_dispatch_deferred();
+    khandle owner(request.state.get_control());
+    if (!request.state->set_deferred_cancel(&request, process_wait_cancel_token(request),
+                                            cancel_process_wait_from_invocation, owner, process_wait_context_retain,
+                                            process_wait_context_release))
     {
-        naos::system::Process::wait_request value{};
-        return naos::system::Process::decode_wait_request(wire, request.bytes.size(), value) &&
-               (value.flags & NA_PROCESS_WAIT_FLAG_NOHANG) == 0;
+        request.state->clear_dispatch_deferred();
+        return false;
     }
-    if (request.method_id == NA_METHOD_PROCESS_WAIT_CHILDREN)
+
+    request.retain();
+    if (!queue.subscribe(request.wait_subscription))
     {
-        naos::system::Process::wait_children_request value{};
-        return naos::system::Process::decode_wait_children_request(wire, request.bytes.size(), value) &&
-               (value.flags & NA_PROCESS_WAIT_FLAG_NOHANG) == 0;
+        request.release();
+        request.state->clear_deferred_cancel(&request, process_wait_cancel_token(request));
+        request.state->clear_dispatch_deferred();
+        return false;
     }
-    return false;
+    request.process_wait_deferred = true;
+    if (request.state->execution_interrupted())
+    {
+        cancel_process_wait(request);
+        return false;
+    }
+    return true;
+}
+
+void cancel_process_wait(kernel_dispatch_request &request)
+{
+    request.state->clear_deferred_cancel(&request, process_wait_cancel_token(request));
+    if (auto *queue = request.wait_subscription.queue.load(std::memory_order_acquire); queue != nullptr)
+        queue->unsubscribe(request.wait_subscription);
+    request.process_wait_deferred = false;
+    request.state->clear_dispatch_deferred();
 }
 
 void kernel_dispatch_worker(task::thread_start_info_t *info);
@@ -250,11 +345,23 @@ na_status_t snapshot_request(const na_submit_frame_t &frame, freelibcxx::vector<
 na_status_t dispatch_kernel_view(capability::entry &target, invocation_state &state, u64 method_id,
                                  const freelibcxx::vector<byte> &request, capability::transfer_record_list &resources,
                                  task::process_t *caller, thread_id caller_tid, u64 caller_io_lease_generation,
-                                 handle_t<invocation_state> &)
+                                 kernel_dispatch_request &dispatch_request)
 {
     state.mark_dispatched();
-    kernel_dispatch::kernel_view_context context{target,    state,  method_id,  request,
-                                                 resources, caller, caller_tid, caller_io_lease_generation};
+    kernel_dispatch::kernel_view_context context{
+        target,
+        state,
+        method_id,
+        request,
+        resources,
+        caller,
+        caller_tid,
+        caller_io_lease_generation,
+        &dispatch_request,
+        [](void *opaque, task::wait_queue_t &queue) {
+            return defer_process_wait(*static_cast<kernel_dispatch_request *>(opaque), queue);
+        },
+        [](void *opaque) { cancel_process_wait(*static_cast<kernel_dispatch_request *>(opaque)); }};
     const kernel_dispatch::kernel_view_route_table routes[] = {
         io_kernel_view_routes(),      process_kernel_view_routes(),       boot_launch_control_kernel_view_routes(),
         service_kernel_view_routes(), firmware_root_kernel_view_routes(), acpi_kernel_view_routes(),
@@ -263,42 +370,61 @@ na_status_t dispatch_kernel_view(capability::entry &target, invocation_state &st
     return kernel_dispatch::dispatch_kernel_view(context, routes);
 }
 
-void execute_kernel_dispatch(kernel_dispatch_request &request)
+bool execute_kernel_dispatch(kernel_dispatch_request &request)
 {
     auto &state = *request.state;
     auto *caller = request.caller ? request.caller->process() : nullptr;
 
-    if (!state.begin_receive())
+    if (request.resuming_process_wait)
+    {
+        request.resuming_process_wait = false;
+        state.clear_deferred_cancel(&request, process_wait_cancel_token(request));
+        if (auto *queue = request.wait_subscription.queue.load(std::memory_order_acquire); queue != nullptr)
+            queue->unsubscribe(request.wait_subscription);
+        request.process_wait_deferred = false;
+        state.clear_dispatch_deferred();
+    }
+    else if (!state.begin_receive())
     {
         if (caller != nullptr)
             (void)caller->resource.restore_native_batch(request.resources);
-        return;
+        return false;
     }
 
     if (caller == nullptr)
     {
         state.complete_reply(empty_bytes(), empty_resources(), ECHILD);
-        return;
+        return false;
     }
-    const auto status =
-        dispatch_kernel_view(request.target, state, request.method_id, request.bytes, request.resources, caller,
-                             request.caller_tid, request.caller_io_lease_generation, request.state);
+    const auto status = dispatch_kernel_view(request.target, state, request.method_id, request.bytes, request.resources,
+                                             caller, request.caller_tid, request.caller_io_lease_generation, request);
     const auto restore_status = caller->resource.restore_native_batch(request.resources);
     if (restore_status != NA_STATUS_OK)
     {
+        if (request.process_wait_deferred)
+            cancel_process_wait(request);
         state.complete_reply(empty_bytes(), empty_resources(), EIO);
-        return;
+        return false;
     }
 
     if (state.cancellation_requested())
     {
+        if (request.process_wait_deferred)
+            cancel_process_wait(request);
         state.complete_failure(NA_EXECUTION_OUTCOME_UNKNOWN, NA_OUTCOME_REASON_CANCEL_REQUESTED);
-        return;
+        return false;
     }
     if (state.execution_interrupted())
-        return;
+    {
+        if (request.process_wait_deferred)
+            cancel_process_wait(request);
+        return false;
+    }
     if (state.dispatch_deferred())
-        return;
+        return request.process_wait_deferred;
+
+    if (request.process_wait_deferred)
+        cancel_process_wait(request);
 
     if (status == NA_STATUS_NOT_SUPPORTED)
     {
@@ -314,6 +440,7 @@ void execute_kernel_dispatch(kernel_dispatch_request &request)
     {
         state.complete_reply(empty_bytes(), empty_resources(), EINVAL);
     }
+    return false;
 }
 
 void kernel_dispatch_worker(task::thread_start_info_t *arg)
@@ -325,10 +452,26 @@ void kernel_dispatch_worker(task::thread_start_info_t *arg)
         auto *request = dispatcher.pop();
         if (request == nullptr)
             continue;
-        execute_kernel_dispatch(*request);
-        memory::Delete<>(memory::KernelCommonAllocatorV, request);
-        if (&dispatcher == process_wait_dispatcher)
-            dispatcher.active.fetch_sub(1, std::memory_order_release);
+        const bool waiting = execute_kernel_dispatch(*request);
+        if (waiting)
+        {
+            request->schedule_state.store(dispatch_request_state::waiting, std::memory_order_release);
+            if (request->wait_wake_pending.exchange(false, std::memory_order_acq_rel))
+            {
+                auto expected = dispatch_request_state::waiting;
+                if (request->schedule_state.compare_exchange_strong(
+                        expected, dispatch_request_state::queued, std::memory_order_acq_rel, std::memory_order_acquire))
+                {
+                    request->resuming_process_wait = true;
+                    dispatcher.enqueue(request);
+                }
+            }
+        }
+        else
+        {
+            request->schedule_state.store(dispatch_request_state::complete, std::memory_order_release);
+        }
+        request->release();
     }
 }
 
@@ -399,19 +542,13 @@ void init_kernel_dispatch_worker()
     if (kernel_dispatcher != nullptr)
         return;
     kernel_dispatcher = memory::New<kernel_dispatch_queue>(memory::KernelCommonAllocatorV);
-    process_wait_dispatcher = memory::New<kernel_dispatch_queue>(memory::KernelCommonAllocatorV);
-    if (kernel_dispatcher == nullptr || process_wait_dispatcher == nullptr)
+    if (kernel_dispatcher == nullptr)
         KLOG_PANIC("Unable to allocate kernel invocation dispatcher");
     constexpr u64 worker_count = 4;
     for (u64 worker = 0; worker < worker_count; worker++)
     {
-        if (task::create_kernel_process(kernel_dispatch_worker, kernel_dispatcher, 0) == nullptr)
+        if (task::create_kernel_process("ipc-dispatch", kernel_dispatch_worker, kernel_dispatcher, 0) == nullptr)
             KLOG_PANIC("Unable to create kernel invocation dispatcher");
-    }
-    for (u64 worker = 0; worker < process_wait_worker_count; worker++)
-    {
-        if (task::create_kernel_process(kernel_dispatch_worker, process_wait_dispatcher, 0) == nullptr)
-            KLOG_PANIC("Unable to create process wait dispatcher");
     }
 }
 
@@ -423,7 +560,7 @@ protocol_descriptor::protocol_descriptor(const na_protocol_descriptor_t &descrip
 
 bool protocol_descriptor::matches(const na_uuid_t &uuid) const
 {
-    return memcmp(descriptor_.uuid.bytes, uuid.bytes, sizeof(uuid.bytes)) == 0;
+    return memory::intrinsic::equal(descriptor_.uuid.bytes, uuid.bytes, sizeof(uuid.bytes));
 }
 
 protocol_endpoint::protocol_endpoint(handle_t<protocol_state> state, endpoint_role role)
@@ -1299,18 +1436,9 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
     }
     request->bytes = std::move(bytes);
     request->resources = std::move(records);
-    // A parent can wait for a child that needs kernel RPCs before it can
-    // exit. Reserve a separate worker for each admitted blocking wait.
-    const bool blocking_wait = is_blocking_process_wait(*request);
-    auto *dispatcher = blocking_wait ? process_wait_dispatcher : kernel_dispatcher;
-    if (!dispatcher->enqueue(request, blocking_wait ? process_wait_worker_count : 0))
-    {
-        const auto restore_status = resources.restore_native_batch(request->resources);
-        memory::Delete<>(memory::KernelCommonAllocatorV, request);
-        if (!oneway)
-            resources.close_native(invocation_handle);
-        return restore_status == NA_STATUS_OK ? NA_STATUS_RESOURCE_EXHAUSTED : restore_status;
-    }
+    request->schedule_state.store(dispatch_request_state::queued, std::memory_order_release);
+    kernel_dispatcher->enqueue(request);
+    request->release();
 
     if (!oneway)
     {

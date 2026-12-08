@@ -287,15 +287,20 @@ handle_t<invocation_state> invocation_state::retain_self()
 }
 
 bool invocation_state::set_deferred_cancel(void *context, u64 token, deferred_cancel_callback callback,
-                                           const khandle &owner)
+                                           const khandle &owner, deferred_context_lifetime_callback retain_context,
+                                           deferred_context_lifetime_callback release_context)
 {
     uctx::RawSpinLockUninterruptibleContext guard(lock_);
     if (core_ == nullptr || (naos_ipc_invocation_signals(core_) & NA_SIGNAL_COMPLETED) != 0 ||
-        naos_ipc_invocation_execution_interrupted(core_) != 0)
+        naos_ipc_invocation_execution_interrupted(core_) != 0 ||
+        ((retain_context == nullptr) != (release_context == nullptr)))
         return false;
+    if (retain_context != nullptr)
+        retain_context(context);
     deferred_cancel_context_ = context;
     deferred_cancel_token_ = token;
     deferred_cancel_callback_ = callback;
+    deferred_context_release_ = release_context;
     deferred_cancel_owner_ = owner;
     return true;
 }
@@ -303,14 +308,21 @@ bool invocation_state::set_deferred_cancel(void *context, u64 token, deferred_ca
 void invocation_state::clear_deferred_cancel(void *context, u64 token)
 {
     khandle retired;
-    uctx::RawSpinLockUninterruptibleContext guard(lock_);
-    if (deferred_cancel_context_ == context && deferred_cancel_token_ == token)
+    deferred_context_lifetime_callback release_context = nullptr;
     {
-        deferred_cancel_context_ = nullptr;
-        deferred_cancel_token_ = 0;
-        deferred_cancel_callback_ = nullptr;
-        retired = std::move(deferred_cancel_owner_);
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        if (deferred_cancel_context_ == context && deferred_cancel_token_ == token)
+        {
+            deferred_cancel_context_ = nullptr;
+            deferred_cancel_token_ = 0;
+            deferred_cancel_callback_ = nullptr;
+            release_context = deferred_context_release_;
+            deferred_context_release_ = nullptr;
+            retired = std::move(deferred_cancel_owner_);
+        }
     }
+    if (release_context != nullptr)
+        release_context(context);
 }
 
 void invocation_state::cancel_deferred_watch()
@@ -318,6 +330,7 @@ void invocation_state::cancel_deferred_watch()
     void *context = nullptr;
     u64 token = 0;
     deferred_cancel_callback callback = nullptr;
+    deferred_context_lifetime_callback release_context = nullptr;
     khandle owner;
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
@@ -327,10 +340,14 @@ void invocation_state::cancel_deferred_watch()
         deferred_cancel_context_ = nullptr;
         deferred_cancel_token_ = 0;
         deferred_cancel_callback_ = nullptr;
+        release_context = deferred_context_release_;
+        deferred_context_release_ = nullptr;
         owner = std::move(deferred_cancel_owner_);
     }
     if (callback != nullptr)
         callback(context, token);
+    if (release_context != nullptr)
+        release_context(context);
 }
 
 void invocation_state::clear_queue_owner()

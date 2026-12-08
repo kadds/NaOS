@@ -16,7 +16,7 @@ pub const SYSTEM_PREFIX: &str = "naos://system/";
 pub const PCI_BLOCK_DEVICE_CATALOG: &str = "naos://system/pci/block-device-catalog";
 /// Kernel-published one-shot executable image consumed by the boot manager.
 pub const BOOT_MODULE_ROOTFSD: &str = "naos://service/boot/module/rootfsd";
-pub const BOOT_CONFIGSET: &str = "naos://service/boot/configset";
+pub const BOOT_CONFIGSET: &str = "naos://service/boot/module/configset";
 pub const BOOT_LAUNCH_CONTROL: &str = "naos://service/boot/launch-control";
 /// Kernel-published one-shot prepared block image consumed by blockd.
 pub const BOOT_ROOT_IMAGE: &str = "naos://service/boot/root-image";

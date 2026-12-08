@@ -1,6 +1,22 @@
 use super::*;
+use std::time::Instant;
 
 pub(super) async fn run(context: Context) -> i64 {
+    let startup_started = Instant::now();
+    let mut phase_started = startup_started;
+    macro_rules! log_startup_phase {
+        ($phase:literal) => {{
+            let now = Instant::now();
+            log::info!(
+                "startup phase={} elapsed_us={} total_us={}",
+                $phase,
+                now.duration_since(phase_started).as_micros(),
+                now.duration_since(startup_started).as_micros()
+            );
+            phase_started = now;
+        }};
+    }
+
     let resource =
         match servicekit::resolve_resource(context.service_directory_handle(), FIRMWARE_ROOT_URI) {
             Ok(resource) => resource,
@@ -9,6 +25,7 @@ pub(super) async fn run(context: Context) -> i64 {
                 return 1;
             }
         };
+    log_startup_phase!("firmware_root_resolve");
     let endpoint = unsafe { ProtocolClientEndpoint::from_raw(resource.into_raw()) };
     let request = firmware_root::describe_request {};
     let mut request_wire = [0_u8; firmware_root::DESCRIBE_REQUEST_HEADER_BYTES];
@@ -29,6 +46,7 @@ pub(super) async fn run(context: Context) -> i64 {
         log::error!("FirmwareRoot describe did not complete");
         return 1;
     }
+    log_startup_phase!("firmware_root_describe");
     // The unbounded IDL string contains the 32-byte kernel identity token in
     // addition to kind, revision, and PCI-fabric metadata.
     let mut response_wire = [0_u8; 64];
@@ -64,6 +82,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     .await;
                 }
             };
+            log_startup_phase!("firmware_root_list_objects");
             let relations = match list_relations(&endpoint).await {
                 Ok(relations) => relations,
                 Err(error) => {
@@ -77,6 +96,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     .await;
                 }
             };
+            log_startup_phase!("firmware_root_list_relations");
             if let Err(error) = catalog::validate_graph(&objects, &relations) {
                 log::error!("firmware relation graph rejected: {error:?}");
                 return serve_firmware_unavailable(
@@ -214,6 +234,7 @@ pub(super) async fn run(context: Context) -> i64 {
                 };
                 aml_tables.push((object.signature, bytes));
             }
+            log_startup_phase!("firmware_aml_tables_snapshot");
             let mut dsdt = None;
             let mut ssdts = Vec::new();
             if ssdts
@@ -287,6 +308,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     .await;
                 }
             };
+            log_startup_phase!("aml_executor_spawn");
             macro_rules! publish_unavailable {
                 ($reason : expr) => {{
                     return stop_executor_and_serve_unavailable(
@@ -321,6 +343,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     None
                 }
             };
+            log_startup_phase!("aml_s5_probe");
             let mut region_activation_failed = false;
             let mut discovery_failed = false;
             let aml_namespace_generation = match executor.summary() {
@@ -432,6 +455,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     ));
                 }
             }
+            log_startup_phase!("aml_initial_resource_preflight");
             if let Err(error) = executor.activate_native_regions() {
                 if error.contains("CleanupFailed") {
                     log::error!(
@@ -452,6 +476,7 @@ pub(super) async fn run(context: Context) -> i64 {
                 discovery_failed = true;
                 log::warn!("ACPI native OperationRegion _REG activation degraded: {error:?}");
             }
+            log_startup_phase!("aml_region_activation");
             let snapshot_policy = rust_acpi_naos::DeviceSnapshotPolicy {
                 hardware: hardware_side_effect_profile,
                 ..rust_acpi_naos::DeviceSnapshotPolicy::offline_default()
@@ -476,6 +501,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     }
                 }
             });
+            log_startup_phase!("acpi_device_snapshot");
             let pci_discovery = if region_activation_failed || devices.is_empty() {
                 rust_acpi_naos::PciRootDiscovery {
                     roots: Vec::new(),
@@ -511,6 +537,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     }
                 }
             };
+            log_startup_phase!("acpi_pci_root_discovery");
             let mut pci_root_descriptors = pci_discovery.roots;
             let filtered_roots = platform_topology::retain_functional_pci_roots(
                 &mut pci_root_descriptors,
@@ -576,6 +603,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     Vec::new()
                 }
             };
+            log_startup_phase!("pci_config_selector_and_device_path_discovery");
             if devices.len() > 256 {
                 log::error!("ACPI device snapshot exceeded the platform topology bound");
                 publish_unavailable!("ACPI device snapshot exceeded the platform topology bound");
@@ -594,7 +622,7 @@ pub(super) async fn run(context: Context) -> i64 {
                         "ACPI device snapshot violated topology identity or collection bounds"
                     );
                 }
-                log::info!(
+                log::debug!(
                     "ACPI device path={} status={:x} initialized={} degraded={} resources={} routing_entries={}",
                     device.path,
                     device.status,
@@ -604,7 +632,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     device.routing_entries
                 );
                 for identifier in &device.identifiers {
-                    log::info!(
+                    log::debug!(
                         "ACPI device identifier path={} kind={:?} value={:?}",
                         device.path,
                         identifier.kind,
@@ -778,6 +806,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     }
                 }
             }
+            log_startup_phase!("acpi_pci_metadata_and_osc_negotiation");
 
             let mut health = compute_platform_health(PlatformHealthInputs {
                 pic_degraded: namespace.pic_degraded,
@@ -1016,6 +1045,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     publish_unavailable!(format!("PlatformPciTopology publish failed: {error:?}"));
                 }
             };
+            log_startup_phase!("platform_pci_topology_publish");
             let topology_state_for_service = topology_state.clone();
             tokio::spawn(async move {
                 let mut handler = TopologyHandler {
@@ -1048,6 +1078,12 @@ pub(super) async fn run(context: Context) -> i64 {
                 platform_topology_generation,
                 pci_roots.len(),
                 if degraded { "degraded" } else { "healthy" }
+            );
+            let now = Instant::now();
+            log::info!(
+                "startup phase=platform_topology_ready elapsed_us={} total_us={}",
+                now.duration_since(phase_started).as_micros(),
+                now.duration_since(startup_started).as_micros()
             );
 
             let sci_blocked_health = crate::topology_health::HEALTH_AML_DEADLINE_EXCEEDED

@@ -682,6 +682,12 @@ typedef struct na_channel_options
     uint64_t reserved0;
 } na_channel_options_t;
 
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+/* Test builds mark channels so the orphan collector smoke can identify its
+ * states without changing the production ABI. */
+#define NA_CHANNEL_FLAG_TEST_ORPHAN_MARKER ((uint32_t)0x80000000U)
+#endif
+
 typedef struct na_resource_disposition
 {
     na_handle_t handle;

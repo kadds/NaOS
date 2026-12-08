@@ -18,6 +18,9 @@
 
 namespace term
 {
+bool begin_kernel_framebuffer_render();
+void end_kernel_framebuffer_render();
+
 namespace term_flags
 {
 enum
@@ -150,7 +153,11 @@ constexpr u32 placeholder_freq_us = 1300 * 1000;
 template <typename CHILD, typename CHAR> class terminal
 {
   public:
-    terminal() = default;
+    terminal()
+        : render_cells_(memory::KernelCommonAllocatorV)
+        , render_pixels_(memory::KernelCommonAllocatorV)
+    {
+    }
     terminal(const terminal &) = delete;
 
     terminal(terminal &&rhs) noexcept
@@ -173,6 +180,8 @@ template <typename CHILD, typename CHAR> class terminal
         , placeholder_col_(rhs.placeholder_col_)
         , placeholder_valid_(rhs.placeholder_valid_)
         , drop_(rhs.drop_)
+        , render_cells_(std::move(rhs.render_cells_))
+        , render_pixels_(std::move(rhs.render_pixels_))
     {
     }
     terminal &operator=(terminal &&rhs) noexcept
@@ -196,6 +205,8 @@ template <typename CHILD, typename CHAR> class terminal
         placeholder_col_ = rhs.placeholder_col_;
         placeholder_valid_ = rhs.placeholder_valid_;
         drop_ = rhs.drop_;
+        render_cells_ = std::move(rhs.render_cells_);
+        render_pixels_ = std::move(rhs.render_pixels_);
         return *this;
     }
 
@@ -203,13 +214,44 @@ template <typename CHILD, typename CHAR> class terminal
 
     void attach_backend(fb::framebuffer_backend *backend)
     {
-        uctx::RawSpinLockUninterruptibleContext icu(lock_);
         auto [rows, cols] = backend->rows_cols();
+        uctx::RawSpinLockUninterruptibleContext icu(lock_);
         backend_ = backend;
         rows_ = rows;
         cols_ = cols;
         dirty_ = viewport();
         placeholder_valid_ = false;
+    }
+
+    bool prepare_render_buffers()
+    {
+        fb::framebuffer_backend *backend = nullptr;
+        u32 columns = 0;
+        {
+            uctx::RawSpinLockUninterruptibleContext icu(lock_);
+            backend = backend_;
+            columns = cols_;
+            if (backend == nullptr)
+                return false;
+            if (render_cells_.size() >= columns && render_pixels_.size() >= backend->row_buffer_pixels())
+                return true;
+        }
+
+        if (memory::MemoryAllocatorV == nullptr)
+            return false;
+        freelibcxx::vector<fb::cell_t> render_cells(memory::MemoryAllocatorV);
+        freelibcxx::vector<u32> render_pixels(memory::MemoryAllocatorV);
+        render_cells.resize(columns, fb::cell_t{});
+        render_pixels.resize(backend->row_buffer_pixels(), u32{});
+        if (render_cells.size() != columns || render_pixels.size() != backend->row_buffer_pixels())
+            return false;
+
+        uctx::RawSpinLockUninterruptibleContext icu(lock_);
+        if (backend_ != backend || cols_ != static_cast<int>(columns))
+            return false;
+        render_cells_ = std::move(render_cells);
+        render_pixels_ = std::move(render_pixels);
+        return true;
     }
     void reattach_backend()
     {
@@ -249,8 +291,34 @@ template <typename CHILD, typename CHAR> class terminal
         flush_dirty();
     }
 
+    void mark_all_dirty()
+    {
+        uctx::RawSpinLockUninterruptibleContext icu(lock_);
+        dirty_ = viewport();
+        placeholder_valid_ = false;
+    }
+
     void flush_dirty()
     {
+#if defined(NAOS_TEST_IRQ_LATENCY)
+        const auto flush_started_ns = timer::get_high_resolution_time_ns();
+        u64 rendered_cells = 0;
+        u64 ram_render_ns = 0;
+        u64 framebuffer_commit_ns = 0;
+#endif
+        if (!begin_kernel_framebuffer_render())
+        {
+#if defined(NAOS_TEST_IRQ_LATENCY)
+            timer::record_terminal_flush(flush_started_ns, 0, 0, 0);
+#endif
+            return;
+        }
+
+        struct framebuffer_render_guard
+        {
+            ~framebuffer_render_guard() { end_kernel_framebuffer_render(); }
+        } render_guard;
+
         bool update_placeholder = false;
         rectangle dirty;
         rectangle view;
@@ -291,7 +359,12 @@ template <typename CHILD, typename CHAR> class terminal
             }
 
             if (dirty_.empty() || backend_ == nullptr)
+            {
+#if defined(NAOS_TEST_IRQ_LATENCY)
+                timer::record_terminal_flush(flush_started_ns, 0, 0, 0);
+#endif
                 return;
+            }
 
             view = viewport();
             dirty = dirty_;
@@ -311,31 +384,92 @@ template <typename CHILD, typename CHAR> class terminal
         }
 
         auto child = static_cast<CHILD *>(this);
+        const u32 cell_count = static_cast<u32>(dirty.right - dirty.left);
+        const bool has_row_buffers =
+            render_cells_.size() >= cell_count && render_pixels_.size() >= backend->row_buffer_pixels();
+        if (!has_row_buffers)
+        {
+            for (int row = dirty.top; row < dirty.bottom; row++)
+            {
+                for (int col = dirty.left; col < dirty.right; col++)
+                {
+                    fb::cell_t cell;
+                    {
+                        uctx::RawSpinLockUninterruptibleContext icu(lock_);
+                        if (backend_ != backend)
+                            return;
+                        cell = child->to_cell(child->get_char(row, col));
+                    }
+                    if (update_placeholder && row == placeholder_row && col == placeholder_col)
+                    {
+                        const u32 color = placeholder_show ? 0xA0A0A0 : 0;
+                        cell = {0, color, color, 0};
+                    }
+                    backend->commit(row - view.top, col - view.left, cell);
+#if defined(NAOS_TEST_IRQ_LATENCY)
+                    ++rendered_cells;
+#endif
+                }
+            }
+#if defined(NAOS_TEST_IRQ_LATENCY)
+            timer::record_terminal_flush(flush_started_ns, rendered_cells, 0,
+                                         timer::get_high_resolution_time_ns() - flush_started_ns);
+#endif
+            return;
+        }
         for (int row = dirty.top; row < dirty.bottom; row++)
         {
-            for (int col = dirty.left; col < dirty.right; col++)
+#if defined(NAOS_TEST_IRQ_LATENCY)
+            const auto ram_started_ns = timer::get_high_resolution_time_ns();
+#endif
             {
-                fb::cell_t cell;
-                {
-                    uctx::RawSpinLockUninterruptibleContext icu(lock_);
-                    if (backend_ != backend)
-                        return;
-                    cell = child->to_cell(child->get_char(row, col));
-                }
-                backend->commit(row - view.top, col - view.left, cell);
+                uctx::RawSpinLockUninterruptibleContext icu(lock_);
+                if (backend_ != backend)
+                    return;
+                for (u32 col = 0; col < cell_count; ++col)
+                    render_cells_[col] = child->to_cell(child->get_char(row, dirty.left + static_cast<int>(col)));
             }
-        }
-        if (update_placeholder && placeholder_row >= view.top && placeholder_row < view.bottom &&
-            placeholder_col >= view.left && placeholder_col < view.right)
-        {
+
+            if (update_placeholder && row == placeholder_row && placeholder_col >= dirty.left &&
+                placeholder_col < dirty.right)
+            {
+                const u32 color = placeholder_show ? 0xA0A0A0 : 0;
+                render_cells_[static_cast<u32>(placeholder_col - dirty.left)] = {0, color, color, 0};
+            }
+
+            const bool row_rendered = backend->render_text_row(render_cells_.data(), cell_count, render_pixels_.data(),
+                                                               render_pixels_.size());
             bool backend_attached = false;
             {
                 uctx::RawSpinLockUninterruptibleContext icu(lock_);
                 backend_attached = backend_ == backend;
             }
-            if (backend_attached)
-                backend->commit_placeholder(placeholder_row - view.top, placeholder_col - view.left, placeholder_show);
+            if (!backend_attached)
+                return;
+
+#if defined(NAOS_TEST_IRQ_LATENCY)
+            const auto framebuffer_started_ns = timer::get_high_resolution_time_ns();
+#endif
+            if (row_rendered)
+            {
+                (void)backend->commit_text_row(row - view.top, dirty.left - view.left, cell_count,
+                                               render_pixels_.data());
+            }
+            else
+            {
+                for (u32 col = 0; col < cell_count; ++col)
+                    backend->commit(row - view.top, dirty.left - view.left + col, render_cells_[col]);
+            }
+#if defined(NAOS_TEST_IRQ_LATENCY)
+            const auto row_done_ns = timer::get_high_resolution_time_ns();
+            ram_render_ns += framebuffer_started_ns - ram_started_ns;
+            framebuffer_commit_ns += row_done_ns - framebuffer_started_ns;
+            rendered_cells += cell_count;
+#endif
         }
+#if defined(NAOS_TEST_IRQ_LATENCY)
+        timer::record_terminal_flush(flush_started_ns, rendered_cells, ram_render_ns, framebuffer_commit_ns);
+#endif
     }
 
     void scroll(int lines)
@@ -590,6 +724,8 @@ template <typename CHILD, typename CHAR> class terminal
     int placeholder_col_ = -1;
     bool placeholder_valid_ = false;
     bool drop_ = false;
+    freelibcxx::vector<fb::cell_t> render_cells_;
+    freelibcxx::vector<u32> render_pixels_;
 };
 
 template <typename CHILD, typename CHAR>
@@ -971,6 +1107,7 @@ bool framebuffer_user_enabled();
 
 void write_to(freelibcxx::const_string_view sv, int index);
 void write_to_klog(freelibcxx::const_string_view sv);
+void flush_pending();
 void commit_changes(int index);
 void flush_active_terminal();
 

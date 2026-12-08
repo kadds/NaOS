@@ -289,8 +289,8 @@ void MemoryAllocator::deallocate(void *p) noexcept
         kasan::reject_nmi_allocator_use(nmi_message, sizeof(nmi_message) - 1);
     }
 #endif
-    auto vm = kernel_vm_info->vma().get_vm_area((u64)p);
-    if (vm)
+    const u64 address = reinterpret_cast<u64>(p);
+    if (address >= kernel_mmap_bottom_address && address < kernel_mmap_top_address)
     {
         vfree(p);
         return;

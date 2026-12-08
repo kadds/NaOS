@@ -635,9 +635,9 @@ unsafe fn release_state(state: *mut JoinState) {
 #[cfg(test)]
 mod tests {
     use super::{
-        discover_static_tls, release_state, slot_address, tcb_layout, Elf64ProgramHeader,
-        JoinState, ThreadControlBlock, TlsError, TlsTcbPrefix, TLS_AREA_SIZE, TLS_SLOT_COUNT,
-        TLS_SLOT_SIZE,
+        Elf64ProgramHeader, JoinState, TLS_AREA_SIZE, TLS_SLOT_COUNT, TLS_SLOT_SIZE,
+        ThreadControlBlock, TlsError, TlsTcbPrefix, discover_static_tls, release_state,
+        slot_address, tcb_layout,
     };
     use core::mem::{align_of, size_of};
     use core::sync::atomic::Ordering;

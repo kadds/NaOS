@@ -11,6 +11,7 @@ use alloc::string::String;
 
 use crate::block::BlockClient;
 use crate::errno::FsError;
+use crate::volume::ReadCacheStats;
 use crate::worker::{DirCursor, FatWorker, NodeKind, NodeStat};
 use naos_idl::{directory, file};
 
@@ -59,6 +60,10 @@ impl<D: BlockClient + Clone> FatService<D> {
 
     pub fn device_id(&self) -> u64 {
         self.worker.dev()
+    }
+
+    pub fn read_cache_stats(&self) -> ReadCacheStats {
+        self.worker.read_cache_stats()
     }
 
     pub fn allocate_resource_id(&mut self) -> u64 {

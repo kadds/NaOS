@@ -11,12 +11,14 @@
 #include "kernel/input_event_source.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/lock.hpp"
+#include "kernel/log.hpp"
 #include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/vm.hpp"
 #include "kernel/timer.hpp"
 #include "kernel/ucontext.hpp"
+#include "kernel/wait.hpp"
 #include <atomic>
 #include <limits>
 
@@ -28,12 +30,37 @@ terminal_manager *manager = nullptr;
 std::atomic_bool use_stand_terminal = false;
 std::atomic_bool framebuffer_user_writer = false;
 std::atomic_bool framebuffer_user_enabled_state = true;
+std::atomic_bool framebuffer_kernel_rendering = false;
+task::wait_queue_t framebuffer_render_wait;
 lock::spinlock_t flush_timer_lock;
 timer::watcher_id flush_timer_watcher = timer::invalid_watcher_id;
 bool panic_mode = false;
 
 constexpr u8 default_bg_index = 0;
 constexpr u8 default_fg_index = 7;
+
+bool begin_kernel_framebuffer_render()
+{
+    if (framebuffer_user_writer.load(std::memory_order_acquire))
+        return false;
+
+    bool expected = false;
+    if (!framebuffer_kernel_rendering.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        return false;
+
+    if (framebuffer_user_writer.load(std::memory_order_acquire))
+    {
+        end_kernel_framebuffer_render();
+        return false;
+    }
+    return true;
+}
+
+void end_kernel_framebuffer_render()
+{
+    framebuffer_kernel_rendering.store(false, std::memory_order_release);
+    framebuffer_render_wait.do_wake_up();
+}
 
 constexpr static u32 color16[] = {0x000000, 0xAA0000, 0x00AA00, 0xAA5500, 0x0000AA, 0xAA00AA, 0x00AAAA, 0xAAAAAA,
                                   0x555555, 0xFF5555, 0x55FF55, 0xFFFF55, 0x5555FF, 0xFF55FF, 0x55FFFF, 0xFFFFFF};
@@ -476,17 +503,8 @@ void flush_terminal(timeclock::microsecond_t) noexcept
         uctx::RawSpinLockUninterruptibleContext icu(flush_timer_lock);
         stopped = panic_mode;
     }
-    if (!stopped && use_stand_terminal)
-    {
-        manager->flush_active_terminal();
-    }
-    else if (!stopped && !framebuffer_user_writer.load(std::memory_order_acquire) && early_terminal != nullptr)
-    {
-        // Runtime kernel logs still use the early terminal until consoled owns
-        // the framebuffer.  Flush the accumulated damage at the display rate
-        // instead of making every log record pay for a full framebuffer walk.
-        early_terminal->flush_dirty();
-    }
+    if (!stopped && !framebuffer_user_writer.load(std::memory_order_acquire))
+        log::request_console_flush();
     schedule_flush_timer();
 }
 
@@ -576,8 +594,7 @@ bool terminal_manager::switch_term(int index)
     if (index == kernel_console_index)
     {
         reset_panic_term();
-        if (early_terminal != nullptr)
-            early_terminal->flush_dirty();
+        log::request_console_flush();
     }
     return true;
 }
@@ -602,8 +619,7 @@ void terminal_manager::framebuffer_writer_released()
     if (pending == kernel_console_index)
     {
         reset_panic_term();
-        if (early_terminal != nullptr)
-            early_terminal->flush_dirty();
+        log::request_console_flush();
     }
 }
 
@@ -621,11 +637,13 @@ void terminal_manager::force_framebuffer_handoff(timeclock::microsecond_t expira
 
 void terminal_manager::flush_active_terminal()
 {
-    uctx::RawSpinLockUninterruptibleContext icu(manager_lock_);
-    if (valid_index(cur_))
+    int active = -1;
     {
-        terms_[cur_].flush_dirty();
+        uctx::RawSpinLockUninterruptibleContext icu(manager_lock_);
+        active = cur_;
     }
+    if (valid_index(active))
+        terms_[active].flush_dirty();
 }
 
 void terminal_manager::push_string(int index, freelibcxx::const_string_view str)
@@ -664,10 +682,9 @@ void set_framebuffer_user_writer(bool active)
     framebuffer_user_writer.store(active, std::memory_order_release);
     if (!active)
     {
-        if (early_terminal != nullptr)
-            early_terminal->flush_dirty();
         if (manager != nullptr)
             manager->framebuffer_writer_released();
+        log::request_console_flush();
     }
 }
 
@@ -678,6 +695,10 @@ bool try_acquire_framebuffer_user_writer()
     bool expected = false;
     if (!framebuffer_user_writer.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
         return false;
+    if (framebuffer_kernel_rendering.load(std::memory_order_acquire))
+    {
+        framebuffer_render_wait.do_wait([] { return !framebuffer_kernel_rendering.load(std::memory_order_acquire); });
+    }
     if (!framebuffer_user_enabled_state.load(std::memory_order_acquire))
     {
         set_framebuffer_user_writer(false);
@@ -756,7 +777,7 @@ void enter_panic_mode()
 void reset_panic_term()
 {
     early_terminal->reattach_backend();
-    early_terminal->flush_all();
+    early_terminal->mark_all_dirty();
     use_stand_terminal = false;
     framebuffer_user_enabled_state.store(false, std::memory_order_release);
     framebuffer_user_writer.store(false, std::memory_order_release);
@@ -766,6 +787,9 @@ void init()
 {
     if (early_terminal == nullptr)
         return;
+
+    if (!early_terminal->prepare_render_buffers())
+        KLOG_WARN("unable to allocate early terminal row-render buffers; using per-cell framebuffer writes");
 
     manager = memory::MemoryAllocatorV->New<terminal_manager>(terminal_manager::default_terminal_count,
                                                               *early_terminal->backend());
@@ -790,6 +814,27 @@ void write_to(freelibcxx::const_string_view sv, int index)
 }
 
 void write_to_klog(freelibcxx::const_string_view sv) { write_to(sv, 0); }
+
+void flush_pending()
+{
+    bool stopped = false;
+    {
+        uctx::RawSpinLockUninterruptibleContext icu(flush_timer_lock);
+        stopped = panic_mode;
+    }
+    if (stopped || framebuffer_user_writer.load(std::memory_order_acquire))
+        return;
+
+    if (use_stand_terminal)
+    {
+        if (manager != nullptr)
+            manager->flush_active_terminal();
+    }
+    else if (early_terminal != nullptr)
+    {
+        early_terminal->flush_dirty();
+    }
+}
 
 void commit_changes(int index)
 {

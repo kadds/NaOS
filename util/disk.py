@@ -186,13 +186,15 @@ def add_file(
     *,
     replace: bool = False,
 ) -> None:
-    """Copy a host file into an image partition and flush it through fstool."""
+    """Copy a host file into p1, preserving identical entries on replacement."""
     if not guest_path.startswith("/"):
         raise DiskError(f"guest path must be absolute: {guest_path}")
     source = Path(host_file).expanduser().resolve()
     if not source.is_file():
         raise DiskError(f"host source is not a file: {source}")
     if replace and entry_exists(image_file, guest_path):
+        if read_file(image_file, guest_path) == source.read_bytes():
+            return
         run([fstool_command(), "rm", image_target(image_file), guest_path])
     run([fstool_command(), "add", image_target(image_file), str(source), guest_path])
 

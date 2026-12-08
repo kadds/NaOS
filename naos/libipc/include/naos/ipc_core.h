@@ -125,6 +125,23 @@ typedef void (*naos_ipc_resource_visitor_fn)(void *context, uint64_t index, void
                                              void *resource_value);
 typedef void (*naos_ipc_message_visitor_fn)(void *context, naos_ipc_message_t *message);
 
+/*
+ * Cursor for bounded queue inspection. Initialize resource_generation to zero
+ * before the first call. The first call captures an end sequence. Byte-only
+ * queue changes do not invalidate the scan; resource-bearing enqueue/dequeue
+ * changes set restart_required and reset the cursor to the current queue
+ * bounds. Callers must then discard prior results and restart. The visitor
+ * runs under the channel lock and must not re-enter or mutate that channel.
+ * A zero message budget is invalid and returns NAOS_IPC_STATUS_INVALID_ARGUMENT.
+ * The visitor must not take or restore resources on the current message.
+ */
+typedef struct naos_ipc_channel_visit_cursor
+{
+    uint64_t resource_generation;
+    uint64_t next_sequence;
+    uint64_t end_sequence;
+} naos_ipc_channel_visit_cursor_t;
+
 enum
 {
     NAOS_IPC_EXECUTION_NONE = 0,
@@ -234,6 +251,9 @@ uint64_t naos_ipc_message_resource_count(const naos_ipc_message_t *message);
 uint64_t naos_ipc_message_resource_capacity(const naos_ipc_message_t *message);
 void naos_ipc_message_set_user_context(naos_ipc_message_t *message, void *context);
 void *naos_ipc_message_user_context(const naos_ipc_message_t *message);
+/* Visitor callbacks run under the message resource-slot lock. They may visit other messages,
+ * but must not recursively visit resources on this same message, take or restore its resources,
+ * or re-enter its owner channel. */
 void naos_ipc_message_visit_resources(const naos_ipc_message_t *message, naos_ipc_resource_visitor_fn visitor,
                                       void *context);
 naos_ipc_status_t naos_ipc_message_take_resource(naos_ipc_message_t *message, uint64_t index,
@@ -254,6 +274,11 @@ int naos_ipc_channel_commit_receive(naos_ipc_channel_t *channel, uint8_t side, n
 int naos_ipc_channel_discard(naos_ipc_channel_t *channel, uint8_t side, naos_ipc_message_t **message);
 void naos_ipc_channel_visit_queued_messages(const naos_ipc_channel_t *channel, naos_ipc_message_visitor_fn visitor,
                                             void *context);
+naos_ipc_status_t naos_ipc_channel_visit_queued_messages_bounded(const naos_ipc_channel_t *channel, uint8_t side,
+                                                                 naos_ipc_channel_visit_cursor_t *cursor,
+                                                                 uint64_t max_messages,
+                                                                 naos_ipc_message_visitor_fn visitor, void *context,
+                                                                 int *complete, int *restart_required);
 
 /*
  * Optional single-producer/single-consumer byte ring transport.

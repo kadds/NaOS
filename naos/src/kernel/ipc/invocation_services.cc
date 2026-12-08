@@ -10,6 +10,7 @@
 #include "kernel/log.hpp"
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/memory.hpp"
+#include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/service_directory.hpp"
 #include "kernel/service_directory_policy.hpp"
@@ -118,7 +119,8 @@ struct service_directory_kernel_handler
         response.value.publication_id = snapshot.publication_id;
         response.value.kind = snapshot.kind;
         response.value.binding = snapshot.binding;
-        memcpy(response.value.protocol_uuid.data(), snapshot.protocol_uuid.bytes, sizeof(snapshot.protocol_uuid.bytes));
+        memory::intrinsic::copy(response.value.protocol_uuid.data(), snapshot.protocol_uuid.bytes,
+                                sizeof(snapshot.protocol_uuid.bytes));
         response.value.revision = snapshot.revision;
         response.value.features = snapshot.features;
         response.value.owner_pid = snapshot.owner_pid;
@@ -299,7 +301,7 @@ struct service_directory_kernel_handler
                                            capability::transfer_record_list &response_resources)
     {
         na_uuid_t expected_uuid{};
-        memcpy(expected_uuid.bytes, request.expected_uuid.data(), sizeof(expected_uuid.bytes));
+        memory::intrinsic::copy(expected_uuid.bytes, request.expected_uuid.data(), sizeof(expected_uuid.bytes));
         capability::transferred_resource client_resource;
         response.client.value = 0;
         const auto *uri = reinterpret_cast<const char *>(request.uri.data);
@@ -319,7 +321,7 @@ struct service_directory_kernel_handler
                      const capability::transfer_record_list &, capability::transfer_record_list &response_resources)
     {
         na_uuid_t expected_uuid{};
-        memcpy(expected_uuid.bytes, request.expected_uuid.data(), sizeof(expected_uuid.bytes));
+        memory::intrinsic::copy(expected_uuid.bytes, request.expected_uuid.data(), sizeof(expected_uuid.bytes));
         capability::transferred_resource client_resource;
         response.client.value = 0;
         const auto *uri = reinterpret_cast<const char *>(request.uri.data);
@@ -349,7 +351,8 @@ struct service_directory_kernel_handler
         response.value.publication_id = snapshot.publication_id;
         response.value.kind = snapshot.kind;
         response.value.binding = snapshot.binding;
-        memcpy(response.value.protocol_uuid.data(), snapshot.protocol_uuid.bytes, sizeof(snapshot.protocol_uuid.bytes));
+        memory::intrinsic::copy(response.value.protocol_uuid.data(), snapshot.protocol_uuid.bytes,
+                                sizeof(snapshot.protocol_uuid.bytes));
         response.value.revision = snapshot.revision;
         response.value.features = snapshot.features;
         response.value.owner_pid = snapshot.owner_pid;
@@ -494,7 +497,7 @@ struct service_directory_kernel_handler
             const auto operation = static_cast<service::directory::grant_operation>(static_cast<u8>(table[offset + 2]));
             const u8 binding = static_cast<u8>(table[offset + 3]);
             na_uuid_t uuid{};
-            memcpy(uuid.bytes, table.data() + offset + 4, sizeof(uuid.bytes));
+            memory::intrinsic::copy(uuid.bytes, table.data() + offset + 4, sizeof(uuid.bytes));
             const u32 fields = offset + 20;
             const u64 min_revision = read_u64(fields);
             const u64 max_revision = read_u64(fields + 8);
@@ -765,7 +768,7 @@ struct boot_launch_handler
             const auto operation = static_cast<service::directory::grant_operation>(static_cast<u8>(table[offset + 2]));
             const u8 binding = static_cast<u8>(table[offset + 3]);
             na_uuid_t uuid{};
-            memcpy(uuid.bytes, table.data() + offset + 4, sizeof(uuid.bytes));
+            memory::intrinsic::copy(uuid.bytes, table.data() + offset + 4, sizeof(uuid.bytes));
             const u32 fields = offset + 20;
             const u64 min_revision = read_u64(fields);
             const u64 max_revision = read_u64(fields + 8);

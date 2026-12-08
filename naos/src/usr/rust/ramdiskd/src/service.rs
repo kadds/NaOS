@@ -316,6 +316,65 @@ fn serve_read_request(
     Ok(())
 }
 
+fn serve_readv_request(
+    shared: &Shared,
+    request: &Request,
+    value: device_idl::readv_request,
+) -> Result<(), i64> {
+    const MAX_RANGES: usize = 4;
+    const MAX_TRANSFER_BLOCKS: u64 = 128;
+    const BLOCK_BYTES: usize = 512;
+
+    if value.flags != 0 || value.ranges.is_empty() || value.ranges.len() > MAX_RANGES {
+        return Err(ERR_EINVAL);
+    }
+    let lease = target_lease(shared, request, RIGHT_BLOCK_READ)?;
+    if !request.validate_memory(value.buffer, false) {
+        return Err(ERR_EACCES);
+    }
+
+    let mut spans = [(0usize, 0usize); MAX_RANGES];
+    let mut buffer_bytes = 0usize;
+    for (index, range) in value.ranges.iter().enumerate() {
+        if range.block_count == 0 || range.block_count > MAX_TRANSFER_BLOCKS {
+            return Err(ERR_EINVAL);
+        }
+        let length = usize::try_from(
+            range
+                .block_count
+                .checked_mul(BLOCK_BYTES as u64)
+                .ok_or(ERR_EINVAL)?,
+        )
+        .map_err(|_| ERR_EINVAL)?;
+        let start = usize::try_from(range.buffer_offset).map_err(|_| ERR_EINVAL)?;
+        if start % BLOCK_BYTES != 0 {
+            return Err(ERR_EINVAL);
+        }
+        let end = start.checked_add(length).ok_or(ERR_EINVAL)?;
+        if spans[..index]
+            .iter()
+            .any(|&(previous_start, previous_end)| start < previous_end && previous_start < end)
+        {
+            return Err(ERR_EINVAL);
+        }
+        spans[index] = (start, end);
+        buffer_bytes = buffer_bytes.max(end);
+    }
+
+    request
+        .with_write_memory(value.buffer, 0, buffer_bytes, |destination| {
+            for (range, &(start, end)) in value.ranges.iter().zip(&spans) {
+                let output = destination.get_mut(start..end).ok_or(ERR_EINVAL)?;
+                shared
+                    .disk
+                    .read_blocks(lease, range.lba, range.block_count, 0, output)?;
+            }
+            Ok(())
+        })
+        .map_err(region_failure)??;
+    Ok(())
+}
+
 /// A write that has been authorised and given its place in the device order.
 ///
 /// Separating this from the application is what lets the dispatcher admit a
@@ -598,6 +657,15 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for SharedProtocol<'_> {
         Ok(RpcMethodReply::new(device_idl::read_response {}))
     }
 
+    async fn readv<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        value: device_idl::readv_request,
+    ) -> Result<RpcMethodReply<device_idl::readv_response, Self::Resource>, RpcOutcome> {
+        serve_readv_request(self.shared, request, value).map_err(service_outcome)?;
+        Ok(RpcMethodReply::new(device_idl::readv_response {}))
+    }
+
     async fn write<'s>(
         &'s mut self,
         _request: &mut &Request,
@@ -719,6 +787,15 @@ impl device_idl::BlockDeviceServiceKitHandler<ExclusiveContext<'_>> for Exclusiv
     ) -> Result<RpcMethodReply<device_idl::read_response, Self::Resource>, RpcOutcome> {
         serve_read_request(self.shared, context.request, value).map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::read_response {}))
+    }
+
+    async fn readv<'s>(
+        &'s mut self,
+        context: &mut ExclusiveContext<'_>,
+        value: device_idl::readv_request,
+    ) -> Result<RpcMethodReply<device_idl::readv_response, Self::Resource>, RpcOutcome> {
+        serve_readv_request(self.shared, context.request, value).map_err(service_outcome)?;
+        Ok(RpcMethodReply::new(device_idl::readv_response {}))
     }
 
     async fn write<'s>(

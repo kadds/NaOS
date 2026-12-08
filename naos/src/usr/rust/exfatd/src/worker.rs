@@ -15,15 +15,18 @@
 //! FNV-1a hashes of the absolute path (FAT has no native inode numbers).
 //! A rename changes the pseudo inode — acceptable for v1, documented here.
 
+use alloc::collections::BTreeMap;
 use alloc::format as aformat;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
 
 use fatfs::{DateTime, DirEntry, FatType, FileSystem, FsOptions, Time, TimeProvider};
 
 use crate::block::{BlockClient, BlockError};
 use crate::errno::{Errno, FsError};
-use crate::volume::VolumeAdapter;
+use crate::volume::{ReadCacheStats, VolumeAdapter};
 
 /// Deterministic time source used until the NaOS runtime clock is wired.
 ///
@@ -113,6 +116,8 @@ impl DirCursor {
 /// The FAT-family filesystem worker.
 pub struct FatWorker<D: BlockClient> {
     fs: FileSystem<VolumeAdapter<D>>,
+    read_cache_stats: Rc<Cell<ReadCacheStats>>,
+    directory_index: RefCell<DirectoryIndex>,
     /// Cheap handle copy used for flush/FUA barriers (channel clients are
     /// capability handles; the RAM reference device derives Clone).
     client: D,
@@ -245,6 +250,40 @@ fn find_entry<'a, 'b, D: BlockClient>(
     Ok(None)
 }
 
+#[derive(Clone)]
+struct CachedDirectoryEntry {
+    name: String,
+    short_name: Vec<u8>,
+    size: u64,
+    kind: NodeKind,
+}
+
+type DirectoryIndex = BTreeMap<String, Rc<Vec<CachedDirectoryEntry>>>;
+
+fn scan_directory_index<D: BlockClient>(
+    dir: &fatfs::Dir<'_, VolumeAdapter<D>>,
+) -> Result<Vec<CachedDirectoryEntry>, FsError> {
+    let mut entries = Vec::new();
+    for item in dir.iter() {
+        let entry = item.map_err(|err| map_io_error(&err))?;
+        let name = entry.file_name();
+        if name == "." || name == ".." {
+            continue;
+        }
+        entries.push(CachedDirectoryEntry {
+            name,
+            short_name: entry.short_file_name_as_bytes().to_vec(),
+            size: entry.len(),
+            kind: if entry.is_dir() {
+                NodeKind::Dir
+            } else {
+                NodeKind::File
+            },
+        });
+    }
+    Ok(entries)
+}
+
 impl<D: BlockClient + Clone> FatWorker<D> {
     /// Format a fresh lease as FAT32 and mount it as a worker.
     ///
@@ -283,14 +322,38 @@ impl<D: BlockClient + Clone> FatWorker<D> {
     pub fn mount(client: D) -> Result<Self, FsError> {
         let adapter = VolumeAdapter::new(client.clone()).map_err(map_block_error)?;
         let info = *adapter.info();
+        let read_cache_stats = adapter.read_cache_stats();
         let fs = FileSystem::new(adapter, FsOptions::new().time_provider(&FIXED_TIME_SOURCE))
             .map_err(|e| map_io_error(&e))?;
         Ok(Self {
             fs,
+            read_cache_stats,
+            directory_index: RefCell::new(BTreeMap::new()),
             client,
             medium_id: info.medium_id,
             read_only: info.read_only,
         })
+    }
+
+    pub fn read_cache_stats(&self) -> ReadCacheStats {
+        self.read_cache_stats.get()
+    }
+
+    fn invalidate_directory_index(&self) {
+        self.directory_index.borrow_mut().clear();
+    }
+
+    fn indexed_directory(&self, path: &str) -> Result<Rc<Vec<CachedDirectoryEntry>>, FsError> {
+        if let Some(entries) = self.directory_index.borrow().get(path).cloned() {
+            return Ok(entries);
+        }
+        let dir = self.dir_for(path)?;
+        let entries = Rc::new(scan_directory_index(&dir)?);
+        drop(dir);
+        self.directory_index
+            .borrow_mut()
+            .insert(path.to_string(), Rc::clone(&entries));
+        Ok(entries)
     }
 
     /// Pseudo device number derived from the lease medium id (appendix A).
@@ -331,16 +394,17 @@ impl<D: BlockClient + Clone> FatWorker<D> {
             });
         }
         let (parent, name) = split_parent(&rel);
-        let dir = self.dir_for(&parent)?;
-        let entry = find_entry(&dir, &name)?.ok_or(FsError::new(Errno::ENoent))?;
+        let entries = self.indexed_directory(&parent)?;
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry.name == name || entry.short_name.eq_ignore_ascii_case(name.as_bytes())
+            })
+            .ok_or(FsError::new(Errno::ENoent))?;
         Ok(NodeStat {
             ino: pseudo_ino(&rel),
-            size: entry.len(),
-            kind: if entry.is_dir() {
-                NodeKind::Dir
-            } else {
-                NodeKind::File
-            },
+            size: entry.size,
+            kind: entry.kind,
         })
     }
 
@@ -353,16 +417,14 @@ impl<D: BlockClient + Clone> FatWorker<D> {
         } else {
             aformat!("/{}/", rel)
         };
-        let dir = self.dir_for(&rel)?;
-        for e in dir.iter() {
-            let entry = e.map_err(|err| map_io_error(&err))?;
-            // FAT subdirectories carry "." / ".." pseudo entries; POSIX
-            // readdir on this backend hides them.
-            let probe = entry.file_name();
-            if probe == "." || probe == ".." {
-                continue;
-            }
-            entries.push(dir_entry_info(&entry, &prefix));
+        for entry in self.indexed_directory(&rel)?.iter() {
+            let full = aformat!("{}{}", prefix, entry.name);
+            entries.push(DirEntryInfo {
+                name: entry.name.clone(),
+                ino: pseudo_ino(&full),
+                size: entry.size,
+                kind: entry.kind,
+            });
         }
         Ok(DirCursor { entries, pos: 0 })
     }
@@ -373,10 +435,11 @@ impl<D: BlockClient + Clone> FatWorker<D> {
         if rel.is_empty() {
             return Err(FsError::new(Errno::EExist));
         }
-        self.dir_for("")?
-            .create_dir(&rel)
-            .map(|_| ())
-            .map_err(|e| map_io_error(&e))
+        let result = self.dir_for("")?.create_dir(&rel).map(|_| ());
+        if result.is_ok() {
+            self.invalidate_directory_index();
+        }
+        result.map_err(|e| map_io_error(&e))
     }
 
     pub fn rmdir(&self, path: &str) -> Result<(), FsError> {
@@ -384,7 +447,11 @@ impl<D: BlockClient + Clone> FatWorker<D> {
         if rel.is_empty() {
             return Err(FsError::new(Errno::EInval));
         }
-        self.dir_for("")?.remove(&rel).map_err(|e| map_io_error(&e))
+        let result = self.dir_for("")?.remove(&rel);
+        if result.is_ok() {
+            self.invalidate_directory_index();
+        }
+        result.map_err(|e| map_io_error(&e))
     }
 
     pub fn unlink(&self, path: &str) -> Result<(), FsError> {
@@ -399,7 +466,11 @@ impl<D: BlockClient + Clone> FatWorker<D> {
             return Err(FsError::new(Errno::EIsDir));
         }
         drop(dir);
-        self.dir_for("")?.remove(&rel).map_err(|e| map_io_error(&e))
+        let result = self.dir_for("")?.remove(&rel);
+        if result.is_ok() {
+            self.invalidate_directory_index();
+        }
+        result.map_err(|e| map_io_error(&e))
     }
 
     /// Truncate an existing regular file to zero bytes.  The caller owns the
@@ -419,6 +490,7 @@ impl<D: BlockClient + Clone> FatWorker<D> {
         if length > u64::from(u32::MAX) {
             return Err(FsError::new(Errno::EInval));
         }
+        self.invalidate_directory_index();
         let mut file = self.open_file(path)?;
         let current = file.size()?;
         if length > current {
@@ -443,7 +515,11 @@ impl<D: BlockClient + Clone> FatWorker<D> {
             return Err(FsError::new(Errno::EInval));
         }
         let root = self.fs.root_dir();
-        root.rename(&src, &root, &dst).map_err(|e| map_io_error(&e))
+        let result = root.rename(&src, &root, &dst);
+        if result.is_ok() {
+            self.invalidate_directory_index();
+        }
+        result.map_err(|e| map_io_error(&e))
     }
 
     /// Appendix A rows "hard link"/"symlink/readlink": deterministic
@@ -495,6 +571,7 @@ impl<D: BlockClient + Clone> FatWorker<D> {
             file,
             client: self.client.clone(),
             read_only: self.read_only,
+            directory_index: &self.directory_index,
         })
     }
 
@@ -520,10 +597,12 @@ impl<D: BlockClient + Clone> FatWorker<D> {
             .root_dir()
             .create_file(&rel)
             .map_err(|e| map_io_error(&e))?;
+        self.invalidate_directory_index();
         Ok(FileHandle {
             file,
             client: self.client.clone(),
             read_only: self.read_only,
+            directory_index: &self.directory_index,
         })
     }
 
@@ -558,29 +637,12 @@ impl<D: BlockClient + Clone> FatWorker<D> {
     }
 }
 
-fn dir_entry_info<D: BlockClient>(
-    entry: &DirEntry<'_, VolumeAdapter<D>>,
-    parent_prefix: &str,
-) -> DirEntryInfo {
-    let name = entry.file_name();
-    let full = aformat!("{}{}", parent_prefix, name);
-    DirEntryInfo {
-        ino: pseudo_ino(&full),
-        size: entry.len(),
-        kind: if entry.is_dir() {
-            NodeKind::Dir
-        } else {
-            NodeKind::File
-        },
-        name,
-    }
-}
-
 /// Handle to an open file: POSIX-ish positional I/O over the FAT library.
 pub struct FileHandle<'a, D: BlockClient> {
     file: fatfs::File<'a, VolumeAdapter<D>>,
     client: D,
     read_only: bool,
+    directory_index: &'a RefCell<DirectoryIndex>,
 }
 
 impl<'a, D: BlockClient + Clone> FileHandle<'a, D> {
@@ -600,6 +662,7 @@ impl<'a, D: BlockClient + Clone> FileHandle<'a, D> {
 
     /// Positional write (`pwrite`). Extends the file as needed.
     pub fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        self.directory_index.borrow_mut().clear();
         std::io::Seek::seek(&mut self.file, std::io::SeekFrom::Start(offset))
             .map_err(|e| map_io_error(&e))?;
         let mut total = 0usize;
@@ -633,6 +696,7 @@ impl<'a, D: BlockClient + Clone> FileHandle<'a, D> {
         if self.read_only {
             return Err(FsError::new(Errno::ERofs));
         }
+        self.directory_index.borrow_mut().clear();
         std::io::Seek::seek(&mut self.file, std::io::SeekFrom::Start(offset))
             .map_err(|e| map_io_error(&e))?;
         self.file.truncate().map_err(|e| map_io_error(&e))?;

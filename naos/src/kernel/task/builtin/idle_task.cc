@@ -2,6 +2,7 @@
 #include "kernel/arch/idt.hpp"
 #include "kernel/boot_launch_control.hpp"
 #include "kernel/boot_managed.hpp"
+#include "kernel/ipc/channel.hpp"
 #include "kernel/ipc/invocation.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/log.hpp"
@@ -15,6 +16,7 @@
 #include "kernel/task/binary_handle/elf_format.hpp"
 #include "kernel/task/builtin/input_task.hpp"
 #include "kernel/task/builtin/soft_irq_task.hpp"
+#include "kernel/timer.hpp"
 #include "naos/generated/system/BootLaunchControl.hpp"
 #include "naos/generated/system/MemoryObject.hpp"
 #include "naos/generated/system/ServiceDirectory.hpp"
@@ -222,11 +224,11 @@ void main(void *arg)
     if (cpu::current().is_bsp())
     {
         log::start_workers();
-        auto p = task::create_kernel_process(builtin::softirq::main, 0, create_thread_flags::real_time_rr);
+        auto p = task::create_kernel_process("softirqd", builtin::softirq::main, 0, create_thread_flags::real_time_rr);
         KLOG_DEBUG("softirqd created tid={}", p->main_thread->tid);
         kassert(p->pid == 1, "BUG check failed.");
         is_init = true;
-        task::create_kernel_process(builtin::input::main, 0, create_thread_flags::real_time_rr);
+        task::create_kernel_process("inputd", builtin::input::main, 0, create_thread_flags::real_time_rr);
         naos::ipc::init_kernel_dispatch_worker();
         naos::data_plane::init_pager_worker();
 
@@ -280,6 +282,8 @@ void main(void *arg)
         set_init_process(vfsd_process);
 
         start_early_module(vfsd_process);
+        KLOG_INFO("vfsd early module started pid={}", vfsd_process->pid);
+        naos::ipc::init_orphaned_channel_collector();
     }
     else
     {
@@ -297,6 +301,13 @@ void main(void *arg)
     while (1)
     {
         kassert(arch::idt::is_enable(), "Bug check failed.");
+        // BSP's scheduler timer wakes this HLT loop every 5 ms. Poll retries
+        // here so allocation and process creation stay out of timer context.
+        if (cpu::current().is_bsp())
+            naos::ipc::retry_orphaned_channel_collector();
+#if defined(NAOS_TEST_IRQ_LATENCY)
+        timer::report_irq_latency();
+#endif
         cpu_halt();
     }
 }

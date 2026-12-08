@@ -7,6 +7,7 @@
 #include "kernel/log.hpp"
 #include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
+#include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/slab.hpp"
 #include "kernel/task.hpp"
@@ -67,7 +68,7 @@ u64 create_thread(::task::thread_t *thd, void *function, u64 arg0, u64 arg1, u64
     register_info.rsp = (void *)((u64)thd->kernel_stack_top - sizeof(regs));
     register_info.task = thd;
 
-    memcpy((void *)((u64)thd->kernel_stack_top - sizeof(regs)), &regs, sizeof(regs_t));
+    memory::intrinsic::copy((void *)((u64)thd->kernel_stack_top - sizeof(regs)), &regs, sizeof(regs_t));
 
     return 0;
 }
@@ -145,7 +146,7 @@ void get_syscall_regs(regs_t &regs)
 {
     uctx::UninterruptibleContext icu;
     auto thread = ::task::current();
-    memcpy(&regs, reinterpret_cast<byte *>(thread->kernel_stack_top) - sizeof(regs), sizeof(regs));
+    memory::intrinsic::copy(&regs, reinterpret_cast<byte *>(thread->kernel_stack_top) - sizeof(regs), sizeof(regs));
 }
 
 void update_fs(::task::thread_t *thd)

@@ -13,7 +13,9 @@
 //!   [`VolumeAdapter::sync_fua`] — `flush(true)` — which must not return
 //!   before data survives restart.
 
-use crate::block::{BlockClient, BlockError, BlockInfo};
+use crate::block::{BlockClient, BlockError, BlockInfo, BlockReadRange, MAX_BLOCK_READ_RANGES};
+use alloc::rc::Rc;
+use core::cell::Cell;
 use std::io::{Read, Result as IoResult, Seek, SeekFrom, Write};
 
 /// Sector-aligned block I/O view over a [`BlockClient`], implementing the
@@ -28,18 +30,37 @@ pub struct VolumeAdapter<D: BlockClient> {
     cached_sectors: [Option<u64>; 2],
     cached_buffers: [alloc::vec::Vec<u8>; 2],
     cached_dirty: [bool; 2],
-    read_cache_offsets: [Option<u64>; 2],
-    read_cache_lengths: [usize; 2],
+    read_cache_offsets: [Option<u64>; READ_AHEAD_CACHE_WINDOWS],
+    read_cache_lengths: [usize; READ_AHEAD_CACHE_WINDOWS],
     read_cache_next: usize,
-    read_caches: [alloc::vec::Vec<u8>; 2],
+    read_caches: [alloc::vec::Vec<u8>; READ_AHEAD_CACHE_WINDOWS],
+    read_cache_batch: alloc::vec::Vec<u8>,
+    read_ahead_window_bytes: usize,
+    small_window_misses: u64,
+    read_cache_stats: Rc<Cell<ReadCacheStats>>,
     write_back: bool,
     max_transfer_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReadCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub block_read_us: u64,
+    pub block_read_bytes: u64,
 }
 
 /// Keep the transport request within the block protocol's advertised limit
 /// and the MemoryObject implementation's bounded transfer size.
 const MEMORY_OBJECT_TRANSFER_LIMIT: usize = 127 * 512;
-const READ_AHEAD_WINDOW_BYTES: usize = 16 * 1024;
+const READ_AHEAD_WINDOW_BYTES: usize = MEMORY_OBJECT_TRANSFER_LIMIT;
+const READ_AHEAD_INITIAL_WINDOW_BYTES: usize = 4096;
+const READ_AHEAD_PROMOTE_AFTER_MISSES: u64 = 16;
+// Retain the fragmented FAT directory scan across the subsequent open and
+// materialize operations. Cache slots use at most 16 MiB at the transfer cap,
+// plus the 1 MiB readv staging buffer below.
+const READ_AHEAD_CACHE_WINDOWS: usize = 256;
+const READ_AHEAD_BATCH_RANGES: usize = 8;
 
 impl<D: BlockClient> VolumeAdapter<D> {
     pub fn new(client: D) -> Result<Self, BlockError> {
@@ -73,13 +94,14 @@ impl<D: BlockClient> VolumeAdapter<D> {
             cached_sectors: [None; 2],
             cached_buffers: [alloc::vec![0u8; ss as usize], alloc::vec![0u8; ss as usize]],
             cached_dirty: [false; 2],
-            read_cache_offsets: [None; 2],
-            read_cache_lengths: [0; 2],
+            read_cache_offsets: [None; READ_AHEAD_CACHE_WINDOWS],
+            read_cache_lengths: [0; READ_AHEAD_CACHE_WINDOWS],
             read_cache_next: 0,
-            read_caches: [
-                alloc::vec![0u8; max_transfer_bytes],
-                alloc::vec![0u8; max_transfer_bytes],
-            ],
+            read_caches: core::array::from_fn(|_| alloc::vec![0u8; max_transfer_bytes]),
+            read_cache_batch: alloc::vec![0u8; max_transfer_bytes * MAX_BLOCK_READ_RANGES],
+            read_ahead_window_bytes: max_transfer_bytes.min(READ_AHEAD_INITIAL_WINDOW_BYTES),
+            small_window_misses: 0,
+            read_cache_stats: Rc::new(Cell::new(ReadCacheStats::default())),
             write_back: false,
             max_transfer_bytes,
         })
@@ -98,6 +120,10 @@ impl<D: BlockClient> VolumeAdapter<D> {
 
     pub fn info(&self) -> &BlockInfo {
         &self.info
+    }
+
+    pub fn read_cache_stats(&self) -> Rc<Cell<ReadCacheStats>> {
+        Rc::clone(&self.read_cache_stats)
     }
 
     fn flush_pending(&mut self) -> Result<(), BlockError> {
@@ -121,8 +147,8 @@ impl<D: BlockClient> VolumeAdapter<D> {
     }
 
     fn invalidate_read_cache(&mut self) {
-        self.read_cache_offsets = [None; 2];
-        self.read_cache_lengths = [0; 2];
+        self.read_cache_offsets = [None; READ_AHEAD_CACHE_WINDOWS];
+        self.read_cache_lengths = [0; READ_AHEAD_CACHE_WINDOWS];
         self.read_cache_next = 0;
     }
 
@@ -151,19 +177,100 @@ impl<D: BlockClient> VolumeAdapter<D> {
             .ok_or(BlockError::OutOfRange)?;
         let window = self
             .max_transfer_bytes
-            .min(READ_AHEAD_WINDOW_BYTES)
+            .min(self.read_ahead_window_bytes)
             .min(usize::try_from(remaining).unwrap_or(usize::MAX));
         let length = window / self.scratch.len() * self.scratch.len();
         if length == 0 {
             return Err(BlockError::OutOfRange);
         }
-        let slot = self.read_cache_next;
-        self.client
-            .read(offset, &mut self.read_caches[slot][..length])?;
-        self.read_cache_offsets[slot] = Some(offset);
-        self.read_cache_lengths[slot] = length;
-        self.read_cache_next = (slot + 1) % self.read_caches.len();
-        Ok(slot)
+        let mut ranges = [BlockReadRange {
+            offset: 0,
+            length: 0,
+            buffer_offset: 0,
+        }; READ_AHEAD_BATCH_RANGES];
+        let mut slots = [0usize; READ_AHEAD_BATCH_RANGES];
+        let mut range_count = 0usize;
+        let mut batch_bytes = 0usize;
+        let mut next_offset = offset;
+        for _ in 0..READ_AHEAD_BATCH_RANGES {
+            let range_remaining = medium_bytes
+                .checked_sub(next_offset)
+                .ok_or(BlockError::OutOfRange)?;
+            if range_remaining == 0 {
+                break;
+            }
+            if let Some(cached_slot) = self.read_cache_slot(next_offset, self.scratch.len()) {
+                let cached_offset = self.read_cache_offsets[cached_slot]
+                    .expect("read-cache hit has a start offset");
+                next_offset = cached_offset
+                    .checked_add(self.read_cache_lengths[cached_slot] as u64)
+                    .ok_or(BlockError::OutOfRange)?;
+                continue;
+            }
+            let range_window = self
+                .max_transfer_bytes
+                .min(self.read_ahead_window_bytes)
+                .min(usize::try_from(range_remaining).unwrap_or(usize::MAX));
+            let range_length = range_window / self.scratch.len() * self.scratch.len();
+            if range_length == 0 {
+                break;
+            }
+            let batch_end = batch_bytes
+                .checked_add(range_length)
+                .ok_or(BlockError::OutOfRange)?;
+            if batch_end > self.read_cache_batch.len() {
+                return Err(BlockError::OutOfRange);
+            }
+            let slot = (self.read_cache_next + range_count) % self.read_caches.len();
+            slots[range_count] = slot;
+            ranges[range_count] = BlockReadRange {
+                offset: next_offset,
+                length: range_length,
+                buffer_offset: batch_bytes,
+            };
+            range_count += 1;
+            batch_bytes = batch_end;
+            next_offset = next_offset
+                .checked_add(range_length as u64)
+                .ok_or(BlockError::OutOfRange)?;
+        }
+        if range_count == 0 {
+            return self
+                .read_cache_slot(offset, self.scratch.len())
+                .ok_or(BlockError::Io);
+        }
+
+        let read_started = std::time::Instant::now();
+        self.client.read_many(
+            &ranges[..range_count],
+            &mut self.read_cache_batch[..batch_bytes],
+        )?;
+        let elapsed_us = read_started.elapsed().as_micros() as u64;
+        for index in 0..range_count {
+            let range = ranges[index];
+            let batch_end = range
+                .buffer_offset
+                .checked_add(range.length)
+                .ok_or(BlockError::OutOfRange)?;
+            self.read_caches[slots[index]][..range.length]
+                .copy_from_slice(&self.read_cache_batch[range.buffer_offset..batch_end]);
+            self.read_cache_offsets[slots[index]] = Some(range.offset);
+            self.read_cache_lengths[slots[index]] = range.length;
+        }
+        self.read_cache_next = (self.read_cache_next + range_count) % self.read_caches.len();
+        if self.read_ahead_window_bytes < READ_AHEAD_WINDOW_BYTES {
+            self.small_window_misses = self.small_window_misses.saturating_add(range_count as u64);
+            if self.small_window_misses >= READ_AHEAD_PROMOTE_AFTER_MISSES {
+                self.read_ahead_window_bytes = self.max_transfer_bytes.min(READ_AHEAD_WINDOW_BYTES);
+            }
+        }
+        let mut stats = self.read_cache_stats.get();
+        stats.misses = stats.misses.saturating_add(range_count as u64);
+        stats.block_read_us = stats.block_read_us.saturating_add(elapsed_us);
+        stats.block_read_bytes = stats.block_read_bytes.saturating_add(batch_bytes as u64);
+        self.read_cache_stats.set(stats);
+        self.read_cache_slot(offset, self.scratch.len())
+            .ok_or(BlockError::Io)
     }
 
     fn flush_cached_slot(&mut self, slot: usize) -> Result<(), BlockError> {
@@ -264,7 +371,12 @@ impl<D: BlockClient> VolumeAdapter<D> {
                     .copy_from_slice(&self.cached_buffers[slot][in_sector..in_sector + take]);
             } else {
                 let slot = match self.read_cache_slot(sector_base, take) {
-                    Some(slot) => slot,
+                    Some(slot) => {
+                        let mut stats = self.read_cache_stats.get();
+                        stats.hits = stats.hits.saturating_add(1);
+                        self.read_cache_stats.set(stats);
+                        slot
+                    }
                     None => self.read_ahead(sector_base)?,
                 };
                 let cache_start =
@@ -456,15 +568,16 @@ mod tests {
 
     #[test]
     fn read_ahead_keeps_interleaved_ranges_cached() {
-        let dev = RamBlockDevice::new(vec![0u8; 64 * 1024], 512);
+        let dev = RamBlockDevice::new(vec![0u8; 256 * 1024], 512);
         let mut ad = VolumeAdapter::new(dev).unwrap();
-        assert_eq!(ad.read_ahead(0).unwrap(), 0);
-        assert_eq!(ad.read_ahead(READ_AHEAD_WINDOW_BYTES as u64).unwrap(), 1);
-        assert_eq!(ad.read_ahead(512).unwrap(), 0);
-        assert_eq!(
-            ad.read_ahead(READ_AHEAD_WINDOW_BYTES as u64 + 512).unwrap(),
-            1
-        );
+        let second_range = READ_AHEAD_INITIAL_WINDOW_BYTES as u64 * READ_AHEAD_BATCH_RANGES as u64;
+        let first_slot = ad.read_ahead(0).unwrap();
+        let second_slot = ad.read_ahead(second_range).unwrap();
+        assert_ne!(first_slot, second_slot);
+        let misses = ad.read_cache_stats.get().misses;
+        assert_eq!(ad.read_ahead(512).unwrap(), first_slot);
+        assert_eq!(ad.read_ahead(second_range + 512).unwrap(), second_slot);
+        assert_eq!(ad.read_cache_stats.get().misses, misses);
     }
 
     #[test]

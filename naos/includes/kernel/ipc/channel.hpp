@@ -62,15 +62,24 @@ class raw_channel_endpoint : public kobject
     void end_operation();
 
   private:
+    friend class channel_state;
     channel_state *state_;
     u8 side_;
+    bool provisional_root_ = true;
 };
 
 class channel_state
 {
   public:
     using peer_closed_callback = void (*)(void *context, u64 token);
-    channel_state(u64 max_messages, u64 max_bytes, u64 max_resources);
+    static constexpr u64 collection_reachable_bit = u64(1) << 63;
+    static constexpr u64 collection_epoch_mask = ~collection_reachable_bit;
+    channel_state(u64 max_messages, u64 max_bytes, u64 max_resources
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+                  ,
+                  bool test_orphan_marked = false
+#endif
+    );
     ~channel_state();
 
     channel_state(const channel_state &) = delete;
@@ -92,30 +101,81 @@ class channel_state
     void kernel_owner_released(u8 side);
     bool register_peer_closed_callback(u8 watched_side, void *context, u64 token, peer_closed_callback callback);
     void unregister_peer_closed_callback(u8 watched_side, void *context, u64 token);
-    void capability_acquired(u8 side, capability::location where);
+    void capability_acquired(raw_channel_endpoint *endpoint, capability::location where);
     void capability_released(u8 side, capability::location where);
     void begin_operation();
+    bool try_begin_operation();
+    void wait_for_collection_reap();
     void end_operation();
 
-    bool has_root() const;
-    bool can_reap() const;
+    bool has_root(u64 queued_endpoint_references = 0) const;
+    bool can_reap_operations() const;
+    bool rooted_or_active_for_collection(u64 queued_endpoint_references);
+    bool try_begin_collection_reap(u64 queued_endpoint_references);
+    void end_collection_reap();
     u64 queued_messages(u8 side) const;
     u64 max_messages() const;
-    void collect_reachable_states(freelibcxx::vector<channel_state *> &targets) const;
-    void discard_orphan_messages();
+    bool collect_reachable_states(u64 collection_epoch, freelibcxx::vector<channel_state *> &work, u8 side,
+                                  naos_ipc_channel_visit_cursor_t &cursor, bool &complete,
+                                  bool &restart_required) const;
+    bool in_collection_snapshot(u64 collection_epoch) const
+    {
+        return (collection_state_epoch_ & collection_epoch_mask) == collection_epoch;
+    }
+    bool mark_reachable_for_collection(u64 collection_epoch)
+    {
+        if (!in_collection_snapshot(collection_epoch) || (collection_state_epoch_ & collection_reachable_bit) != 0)
+            return false;
+        collection_state_epoch_ |= collection_reachable_bit;
+        return true;
+    }
+    bool reachable_for_collection(u64 collection_epoch) const
+    {
+        return in_collection_snapshot(collection_epoch) && (collection_state_epoch_ & collection_reachable_bit) != 0;
+    }
+    u64 queued_endpoint_references_for_collection() const { return collection_queued_endpoint_references_; }
+    bool add_queued_endpoint_reference_for_collection(u64 collection_epoch)
+    {
+        if (!in_collection_snapshot(collection_epoch))
+            return true;
+        if (collection_queued_endpoint_references_ == ~u64(0))
+            return false;
+        collection_queued_endpoint_references_++;
+        return true;
+    }
+    bool remove_queued_endpoint_reference_for_collection(u64 collection_epoch)
+    {
+        if (!in_collection_snapshot(collection_epoch))
+            return true;
+        if (collection_queued_endpoint_references_ == 0)
+            return false;
+        collection_queued_endpoint_references_--;
+        return true;
+    }
+    void start_collection_snapshot(u64 collection_epoch)
+    {
+        collection_state_epoch_ = collection_epoch;
+        collection_queued_endpoint_references_ = 0;
+    }
+    bool discard_orphan_messages(u64 collection_epoch = 0);
+    bool discard_orphan_messages(u64 collection_epoch, u64 message_budget, bool &complete);
     u64 endpoint_object_count() const;
     void notify_readiness();
     void notify_waiters();
     task::wait_queue_t &wait_queue() { return wait_queue_; }
 
-    // The orphan collector owns this intrusive registry linkage.  Keeping it
-    // in the state object makes registry insertion/removal allocation-free
+    // The orphan collector owns this intrusive registry linkage. Keeping both
+    // links in the state makes insertion and unlink allocation-free and O(1)
     // while its raw spinlock is held.
+    channel_state *registry_prev() const { return registry_prev_; }
+    void set_registry_prev(channel_state *previous) { registry_prev_ = previous; }
     channel_state *registry_next() const { return registry_next_; }
     void set_registry_next(channel_state *next) { registry_next_ = next; }
     bool registry_linked() const { return registry_linked_; }
     void set_registry_linked(bool linked) { registry_linked_ = linked; }
-
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+    bool test_orphan_marked() const { return test_orphan_marked_; }
+#endif
     u8 side_for(const raw_channel_endpoint *endpoint) const;
 
   private:
@@ -123,9 +183,13 @@ class channel_state
     naos_ipc_lock_t core_lock_api_;
     ::lock::spinlock_t lifecycle_lock_;
     task::wait_queue_t wait_queue_;
+    task::wait_queue_t collection_gate_wait_queue_;
     u64 endpoint_objects_ = 0;
     raw_channel_endpoint *endpoints_[2] = {};
     u64 roots_[2] = {};
+    u64 transit_roots_[2] = {};
+    u64 kernel_roots_[2] = {};
+    u64 provisional_roots_[2] = {};
     naos_ipc_wait_notifier_t core_notifier_api_;
     naos_ipc_channel_t *channel_;
     struct peer_closed_registration
@@ -137,10 +201,20 @@ class channel_state
         bool dispatched = false;
         std::atomic<u64> in_flight{0};
     } peer_closed_[2];
+    channel_state *registry_prev_ = nullptr;
     channel_state *registry_next_ = nullptr;
     bool registry_linked_ = false;
-
+    bool collection_reaping_ = false;
+    bool collection_retry_on_idle_ = false;
+    // Collector scratch is protected by registry_collection_lock and
+    // orphan_graph_lock. Epoch tags replace per-pass membership/mark arrays.
+    u64 collection_state_epoch_ = 0;
+    u64 collection_queued_endpoint_references_ = 0;
+#if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
+    bool test_orphan_marked_ = false;
+#endif
     void dispatch_peer_closed(u8 watched_side);
+    bool rooted_for_collection_locked(u64 queued_endpoint_references) const;
 
   public:
     bool valid() const;
@@ -168,6 +242,8 @@ na_status_t wait_for_condition(task::wait_queue_t &queue, freelibcxx::function_r
 na_status_t wait_for_raw_channel(task::resource_table_t &resources, na_handle_t handle, na_signal_t signals,
                                  timeclock::microsecond_t deadline);
 
-void collect_orphaned_channels();
+void init_orphaned_channel_collector();
+void retry_orphaned_channel_collector() noexcept;
+void request_orphaned_channel_collection() noexcept;
 
 } // namespace naos::ipc

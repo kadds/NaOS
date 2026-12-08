@@ -35,8 +35,8 @@ void log(const char *message)
     };
 
     constexpr u64 max_log_bytes = 4096;
-    constexpr u64 output_chunk_bytes = 127;
-    char buffer[128];
+    constexpr u64 output_chunk_bytes = log::max_message_length;
+    char buffer[log::max_message_length + 1];
     const u64 user_begin = reinterpret_cast<u64>(message);
     u64 user_offset = 0;
     u64 buffered = 0;

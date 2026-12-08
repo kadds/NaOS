@@ -297,6 +297,85 @@ u64 wait_queue_t::do_wake_up_matching_range(const void *key_domain, const void *
     return woken;
 }
 
+bool wait_queue_t::subscribe(wait_queue_subscription_t &subscription)
+{
+    if (subscription.notify == nullptr || subscription.release == nullptr ||
+        subscription.queue.load(std::memory_order_acquire) != nullptr)
+        return false;
+
+    uctx::RawSpinLockUninterruptibleContext ctx(lock);
+    if (subscription.queue.load(std::memory_order_acquire) != nullptr)
+        return false;
+
+    subscription.prev = subscription_tail;
+    subscription.next = nullptr;
+    if (subscription_tail != nullptr)
+        subscription_tail->next = &subscription;
+    else
+        subscription_head = &subscription;
+    subscription_tail = &subscription;
+    subscription.queued = true;
+    subscription.queue.store(this, std::memory_order_release);
+    return true;
+}
+
+bool wait_queue_t::unsubscribe(wait_queue_subscription_t &subscription)
+{
+    if (subscription.queue.load(std::memory_order_acquire) != this)
+        return false;
+
+    bool removed = false;
+    {
+        uctx::RawSpinLockUninterruptibleContext ctx(lock);
+        if (subscription.queue.load(std::memory_order_relaxed) == this && subscription.queued)
+        {
+            if (subscription.prev != nullptr)
+                subscription.prev->next = subscription.next;
+            else
+                subscription_head = subscription.next;
+            if (subscription.next != nullptr)
+                subscription.next->prev = subscription.prev;
+            else
+                subscription_tail = subscription.prev;
+            subscription.prev = nullptr;
+            subscription.next = nullptr;
+            subscription.queued = false;
+            subscription.queue.store(nullptr, std::memory_order_release);
+            removed = true;
+        }
+    }
+
+    if (removed)
+        subscription.release(subscription.context);
+    return removed;
+}
+
+void wait_queue_t::notify_subscribers()
+{
+    wait_queue_subscription_t *subscribers = nullptr;
+    {
+        uctx::RawSpinLockUninterruptibleContext ctx(lock);
+        subscribers = subscription_head;
+        subscription_head = nullptr;
+        subscription_tail = nullptr;
+        for (auto *subscription = subscribers; subscription != nullptr; subscription = subscription->next)
+        {
+            subscription->queued = false;
+            subscription->queue.store(nullptr, std::memory_order_release);
+            subscription->prev = nullptr;
+        }
+    }
+
+    while (subscribers != nullptr)
+    {
+        auto *subscription = subscribers;
+        subscribers = subscription->next;
+        subscription->next = nullptr;
+        subscription->notify(subscription->context);
+        subscription->release(subscription->context);
+    }
+}
+
 void wait_queue_t::remove(thread_t *thread)
 {
     uctx::RawSpinLockUninterruptibleContext ctx(lock);

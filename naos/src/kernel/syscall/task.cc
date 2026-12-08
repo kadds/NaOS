@@ -143,10 +143,17 @@ futex_bucket *ensure_futex_buckets()
     return buckets;
 }
 
-futex_bucket &bucket_for(futex_bucket *buckets, const int *ptr)
+futex_bucket &bucket_for(futex_bucket *buckets, const task::process_t *process, const int *ptr)
 {
-    const auto key = reinterpret_cast<u64>(ptr) >> 2;
-    return buckets[key % futex_bucket_count];
+    u64 key = reinterpret_cast<u64>(process);
+    const u64 address = reinterpret_cast<u64>(ptr) >> 2;
+    key ^= address + 0x9e3779b97f4a7c15ULL + (key << 6) + (key >> 2);
+    key ^= key >> 30;
+    key *= 0xbf58476d1ce4e5b9ULL;
+    key ^= key >> 27;
+    key *= 0x94d049bb133111ebULL;
+    key ^= key >> 31;
+    return buckets[key & (futex_bucket_count - 1)];
 }
 
 int futex(int *ptr, int op, int val, const timeclock::time *timeout, int val2)
@@ -155,13 +162,13 @@ int futex(int *ptr, int op, int val, const timeclock::time *timeout, int val2)
     if (ptr == nullptr || !is_user_space_range(ptr, sizeof(*ptr)))
         return EFAULT;
 
-    auto *buckets = ensure_futex_buckets();
-    if (buckets == nullptr)
-        return EFAILED;
-    auto &bucket = bucket_for(buckets, ptr);
     auto *process = task::current_process();
     if (process == nullptr)
         return EFAILED;
+    auto *buckets = ensure_futex_buckets();
+    if (buckets == nullptr)
+        return EFAILED;
+    auto &bucket = bucket_for(buckets, process, ptr);
     if (op == futex_op::futex_wait)
     {
         int observed = 0;

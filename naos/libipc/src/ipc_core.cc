@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <utility>
 
@@ -26,6 +27,37 @@ class lock_guard
   private:
     lock &value_;
 };
+
+class atomic_flag_guard
+{
+  public:
+    explicit atomic_flag_guard(std::atomic_flag &value) noexcept
+        : value_(value)
+    {
+        while (value_.test_and_set(std::memory_order_acquire))
+        {
+        }
+    }
+
+    ~atomic_flag_guard() { value_.clear(std::memory_order_release); }
+
+    atomic_flag_guard(const atomic_flag_guard &) = delete;
+    atomic_flag_guard &operator=(const atomic_flag_guard &) = delete;
+
+  private:
+    std::atomic_flag &value_;
+};
+
+void advance_generation(std::atomic<std::uint64_t> &generation) noexcept
+{
+    auto current = generation.load(std::memory_order_relaxed);
+    for (;;)
+    {
+        const auto next = current == std::numeric_limits<std::uint64_t>::max() ? 1 : current + 1;
+        if (generation.compare_exchange_weak(current, next, std::memory_order_release, std::memory_order_relaxed))
+            return;
+    }
+}
 
 bool valid_allocator(const allocator *value) noexcept { return value != nullptr; }
 bool valid_lock(const lock *value) noexcept { return value != nullptr; }
@@ -150,28 +182,42 @@ void message::destroy() noexcept
     memory.deallocate(this, sizeof(message), alignof(message));
 }
 
-const resource *message::resource_at(std::uint64_t index) const noexcept
+void message::visit_resources(resource_visitor visitor, void *context) const noexcept
 {
-    if (!valid_ || index >= resource_count_)
-        return nullptr;
-    return &resources_[index];
+    if (!valid_ || visitor == nullptr)
+        return;
+    atomic_flag_guard guard(resource_lock_);
+    for (std::uint64_t index = 0; index < resource_count_; index++)
+    {
+        const auto &value = resources_[index];
+        if (value.valid())
+            visitor(context, index, value.context(), value.value());
+    }
 }
 
 na_status_t message::take_resource(std::uint64_t index, resource &result) noexcept
 {
-    if (!valid_ || index >= resource_count_)
+    if (!valid_ || index >= resource_count_ || result.valid())
         return NA_STATUS_INVALID_ARGUMENT;
+    atomic_flag_guard guard(resource_lock_);
     if (!resources_[index].valid())
         return NA_STATUS_INVALID_HANDLE;
     result = std::move(resources_[index]);
+    if (auto *generation = queued_resource_generation_.load(std::memory_order_acquire); generation != nullptr)
+        advance_generation(*generation);
     return NA_STATUS_OK;
 }
 
 na_status_t message::restore_resource(std::uint64_t index, resource &&value) noexcept
 {
-    if (!valid_ || index >= resource_count_ || resources_[index].valid() || !value.valid())
+    if (!valid_ || index >= resource_count_ || !value.valid())
+        return NA_STATUS_INVALID_ARGUMENT;
+    atomic_flag_guard guard(resource_lock_);
+    if (resources_[index].valid() || !value.valid())
         return NA_STATUS_INVALID_ARGUMENT;
     resources_[index] = std::move(value);
+    if (auto *generation = queued_resource_generation_.load(std::memory_order_acquire); generation != nullptr)
+        advance_generation(*generation);
     return NA_STATUS_OK;
 }
 
@@ -181,6 +227,8 @@ struct channel::queue
     std::uint64_t capacity = 0;
     std::uint64_t head = 0;
     std::uint64_t count = 0;
+    std::atomic<std::uint64_t> resource_generation{1};
+    std::uint64_t next_sequence = 1;
     std::uint64_t bytes = 0;
     std::uint64_t resources = 0;
     bool claimed = false;
@@ -386,14 +434,22 @@ na_status_t channel::enqueue(std::uint8_t sender, message &value, resource *reso
         if (queue.count >= limit || queue.count >= queue.capacity || value.byte_count() > max_bytes_ - queue.bytes ||
             resource_count > max_resources_ - queue.resources)
             return NA_STATUS_WOULD_BLOCK;
+        if (queue.next_sequence == std::numeric_limits<std::uint64_t>::max())
+            return NA_STATUS_RESOURCE_EXHAUSTED;
         if (!reserve_global(value.byte_count(), resource_count))
             return NA_STATUS_RESOURCE_EXHAUSTED;
+        atomic_flag_guard resource_guard(value.resource_lock_);
         for (std::size_t index = 0; index < resource_count; index++)
             value.resources_[index] = std::move(resources[index]);
         value.resource_count_ = resource_count;
+        value.queued_resource_generation_.store(resource_count == 0 ? nullptr : &queue.resource_generation,
+                                                std::memory_order_release);
         const auto tail = (queue.head + queue.count) % queue.capacity;
+        value.queue_sequence_ = queue.next_sequence++;
         queue.storage[tail] = &value;
         queue.count++;
+        if (resource_count != 0)
+            advance_generation(queue.resource_generation);
         queue.bytes += value.byte_count();
         queue.resources += resource_count;
     }
@@ -449,9 +505,13 @@ bool channel::commit_receive(std::uint8_t side, message &value) noexcept
         committed = queue.claimed && queue.count != 0 && queue.storage[queue.head] == &value;
         if (committed)
         {
+            atomic_flag_guard resource_guard(value.resource_lock_);
+            value.queued_resource_generation_.store(nullptr, std::memory_order_release);
             queue.storage[queue.head] = nullptr;
             queue.head = (queue.head + 1) % queue.capacity;
             queue.count--;
+            if (value.resource_count() != 0)
+                advance_generation(queue.resource_generation);
             queue.bytes -= value.byte_count();
             queue.resources -= value.resource_count();
             queue.claimed = false;
@@ -475,9 +535,13 @@ bool channel::discard(std::uint8_t side, message *&value) noexcept
         if (queue.count == 0 || queue.claimed)
             return false;
         value = queue.storage[queue.head];
+        atomic_flag_guard resource_guard(value->resource_lock_);
+        value->queued_resource_generation_.store(nullptr, std::memory_order_release);
         queue.storage[queue.head] = nullptr;
         queue.head = (queue.head + 1) % queue.capacity;
         queue.count--;
+        if (value->resource_count() != 0)
+            advance_generation(queue.resource_generation);
         queue.bytes -= value->byte_count();
         queue.resources -= value->resource_count();
         release_global(value->byte_count(), value->resource_count());
@@ -501,6 +565,80 @@ void channel::visit_queued_messages(message_visitor visitor, void *context) cons
                 visitor(context, *value);
         }
     }
+}
+
+na_status_t channel::visit_queued_messages_bounded(std::uint8_t side, std::uint64_t &resource_generation,
+                                                   std::uint64_t &next_sequence, std::uint64_t &end_sequence,
+                                                   std::uint64_t max_messages, message_visitor visitor, void *context,
+                                                   bool &complete, bool &restart_required) const noexcept
+{
+    complete = false;
+    restart_required = false;
+    if (!valid_ || side > 1 || visitor == nullptr || max_messages == 0)
+        return NA_STATUS_INVALID_ARGUMENT;
+
+    lock_guard guard(*config_.synchronization);
+    const auto &queue = queues_[side];
+    const auto current_generation = queue.resource_generation.load(std::memory_order_acquire);
+    if (resource_generation == 0)
+    {
+        resource_generation = current_generation;
+        next_sequence = queue.count == 0 ? queue.next_sequence : queue.storage[queue.head]->queue_sequence_;
+        end_sequence = queue.next_sequence;
+    }
+    else if (resource_generation != current_generation)
+    {
+        resource_generation = current_generation;
+        next_sequence = queue.count == 0 ? queue.next_sequence : queue.storage[queue.head]->queue_sequence_;
+        end_sequence = queue.next_sequence;
+        restart_required = true;
+        return NA_STATUS_OK;
+    }
+    if (next_sequence > end_sequence)
+        return NA_STATUS_INVALID_ARGUMENT;
+
+    std::uint64_t index = 0;
+    if (queue.count != 0)
+    {
+        const auto head_sequence = queue.storage[queue.head]->queue_sequence_;
+        if (next_sequence > head_sequence)
+            index = next_sequence - head_sequence;
+        if (index > queue.count)
+            index = queue.count;
+    }
+
+    std::uint64_t visited = 0;
+    while (index < queue.count && visited < max_messages)
+    {
+        auto *value = queue.storage[(queue.head + index) % queue.capacity];
+        const auto sequence = value->queue_sequence_;
+        if (sequence >= end_sequence)
+        {
+            next_sequence = end_sequence;
+            complete = true;
+            break;
+        }
+        visitor(context, *value);
+        visited++;
+        next_sequence = sequence + 1;
+        index++;
+    }
+
+    if (index == queue.count || queue.storage[(queue.head + index) % queue.capacity]->queue_sequence_ >= end_sequence)
+    {
+        next_sequence = end_sequence;
+        complete = true;
+    }
+    const auto ending_generation = queue.resource_generation.load(std::memory_order_acquire);
+    if (ending_generation != current_generation)
+    {
+        resource_generation = ending_generation;
+        next_sequence = queue.count == 0 ? queue.next_sequence : queue.storage[queue.head]->queue_sequence_;
+        end_sequence = queue.next_sequence;
+        complete = false;
+        restart_required = true;
+    }
+    return NA_STATUS_OK;
 }
 
 namespace

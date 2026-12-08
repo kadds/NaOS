@@ -16,6 +16,7 @@
 #include "kernel/mm/zone.hpp"
 #include "kernel/smp.hpp"
 #include "kernel/task.hpp"
+#include "kernel/timer.hpp"
 #include "kernel/ucontext.hpp"
 KLOG_MODULE(arch);
 extern volatile char interrupt_code_end[], interrupt_code_start[];
@@ -139,6 +140,11 @@ ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void do_irq(c
 
 ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void __do_irq(const regs_t *regs)
 {
+#if defined(NAOS_TEST_IRQ_LATENCY)
+    const auto entered_ns = timer::get_high_resolution_time_ns();
+    if (regs->vector == irq::hard_vector::local_apic_timer)
+        timer::record_lapic_irq(entered_ns);
+#endif
     irq::irq_context_guard irq_depth_guard;
     kassert(!idt::is_enable(), "Should never enable interrupt");
 
@@ -152,6 +158,9 @@ ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void __do_irq
         do_irq(regs);
     }
     kassert(!idt::is_enable(), "Should never enable interrupt");
+#if defined(NAOS_TEST_IRQ_LATENCY)
+    timer::record_irq_duration(regs->vector, entered_ns);
+#endif
 }
 
 } // namespace arch::interrupt
