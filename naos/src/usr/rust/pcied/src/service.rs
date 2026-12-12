@@ -199,7 +199,7 @@ async fn bind_root(
     let handle = resources
         .take(response.admin)
         .ok_or_else(|| "bind_root omitted PciFabricAdmin capability".to_string())?;
-    log::info!(
+    log::debug!(
         "PciFabricAdmin bound root_id={:016x} segment={} buses={}..{}",
         root.root_id,
         root.segment,
@@ -388,7 +388,7 @@ async fn open_bound_function(
                     function.address
                 );
             } else {
-                log::info!(
+                log::debug!(
                     "PCI device resource attestation bound address={} device_id={:016x}",
                     function.address,
                     device_id
@@ -445,12 +445,12 @@ async fn grant_pci_driver_with_bar_mask(
     bar_mask: u32,
 ) -> Result<PreparedPciDriver, String> {
     match driver.compatible_id {
-        DriverCompatibleId::Text(identifier) => log::info!(
+        DriverCompatibleId::Text(identifier) => log::debug!(
             "PCI driver match address={} compatible_id={identifier} image={}",
             function.address,
             driver.executable_path.trim_start_matches('/')
         ),
-        DriverCompatibleId::Integer(identifier) => log::info!(
+        DriverCompatibleId::Integer(identifier) => log::debug!(
             "PCI driver match address={} compatible_id={identifier:#x} image={}",
             function.address,
             driver.executable_path.trim_start_matches('/')
@@ -458,7 +458,7 @@ async fn grant_pci_driver_with_bar_mask(
         DriverCompatibleId::Pci {
             vendor_id,
             device_id,
-        } => log::info!(
+        } => log::debug!(
             "PCI driver match address={} vendor={vendor_id:04x} device={device_id:04x} image={}",
             function.address,
             driver.executable_path.trim_start_matches('/')
@@ -500,7 +500,7 @@ async fn grant_pci_driver_with_bar_mask(
         .ok_or_else(|| "grant_driver omitted the private ServiceDirectory".to_string())?;
     let (service_directory, manager_directory) =
         narrow_driver_directory(service_directory, driver, bar_mask).await?;
-    log::info!("PCI driver PciFunction grant returned private ServiceDirectory");
+    log::debug!("PCI driver PciFunction grant returned private ServiceDirectory");
 
     let wait_capability = prepared
         .process_capability()
@@ -667,7 +667,7 @@ async fn start_virtio_block_drivers(
         }
     };
     if plan.is_empty() {
-        log::info!("Virtio block driver manager found no supported PCI function");
+        log::debug!("Virtio block driver manager found no supported PCI function");
         return Vec::new();
     }
     let expected_prepared_count = plan.len();
@@ -814,7 +814,7 @@ async fn start_virtio_block_drivers(
                             });
                             registered_factory_id = Some(identity.factory_id);
                             next_factory_id = next_id;
-                            log::info!(
+                            log::debug!(
                                 "Virtio block provider registered address={} factory_id={}",
                                 address,
                                 identity.factory_id
@@ -885,7 +885,6 @@ async fn scan_region(
     platform_device_paths: &[PlatformPciDeviceFunctionPath],
     function_count: &mut usize,
 ) -> Result<Vec<PciFunctionNode>, String> {
-    let scan_started = tokio::time::Instant::now();
     if start_bus > end_bus || end_bus > u32::from(u8::MAX) {
         return Err("invalid ECAM bus intersection".into());
     }
@@ -920,7 +919,6 @@ async fn scan_region(
     let mapping = object
         .map_all(servicekit::sys::MEMORY_MAP_READ)
         .map_err(|error| format!("map ECAM: {error:?}"))?;
-    let ecam_mapping_elapsed_us = scan_started.elapsed().as_micros();
     let start_bus = u8::try_from(response.start_bus)
         .map_err(|_| "ECAM region start bus does not fit in a PCI bus number")?;
     let end_bus = u8::try_from(response.end_bus)
@@ -939,7 +937,6 @@ async fn scan_region(
     let mut scheduled_buses = BTreeSet::new();
     pending_buses.push_back(start_bus);
     scheduled_buses.insert(start_bus);
-    let inventory_started = tokio::time::Instant::now();
     while let Some(bus) = pending_buses.pop_front() {
         for device in 0..32_u8 {
             for function in 0..8_u8 {
@@ -1007,7 +1004,7 @@ async fn scan_region(
                     platform_device_id: None,
                     compatible_identifiers: Vec::new(),
                 });
-                log::info!(
+                log::debug!(
                     "pci found address={} vendor={:04x} device={:04x} header={:?}",
                     address,
                     vendor,
@@ -1020,16 +1017,6 @@ async fn scan_region(
             }
         }
     }
-    log::info!(
-        "startup phase=pci_ecam_function_scan root_id={:016x} buses_scanned={} functions={} elapsed_us={} elapsed_since_scan_start_us={}",
-        root.root_id,
-        scheduled_buses.len(),
-        functions.len(),
-        inventory_started.elapsed().as_micros(),
-        scan_started.elapsed().as_micros()
-    );
-
-    let association_started = tokio::time::Instant::now();
     let addresses: Vec<_> = functions.iter().map(|function| function.address).collect();
     let parents = assign_bridge_parents(start_bus, end_bus, &addresses, &bridge_ranges)
         .map_err(|error| format!("PCI bridge hierarchy validation failed: {error:?}"))?;
@@ -1069,22 +1056,10 @@ async fn scan_region(
         functions[parent_index].children.push(address);
     }
 
-    log::info!(
+    log::debug!(
         "pci function inventory built root_id={:016x} functions={}",
         root.root_id,
         functions.len()
-    );
-    log::info!(
-        "startup phase=pci_ecam_map_and_open root_id={:016x} elapsed_us={}",
-        root.root_id,
-        ecam_mapping_elapsed_us
-    );
-    log::info!(
-        "startup phase=pci_inventory_association root_id={:016x} functions={} elapsed_us={} elapsed_since_scan_start_us={}",
-        root.root_id,
-        functions.len(),
-        association_started.elapsed().as_micros(),
-        scan_started.elapsed().as_micros()
     );
     Ok(functions)
 }
@@ -1092,7 +1067,7 @@ async fn scan_region(
 async fn connect_platform_topology(
     service_directory: naos_sys::Handle,
 ) -> Result<PlatformPciTopologyClient, String> {
-    log::info!("waiting for PlatformPciTopology listener");
+    log::debug!("waiting for PlatformPciTopology listener");
     let descriptor = platform_pci_topology::protocol_descriptor();
     let endpoint = servicekit::connect_until(
         service_directory,
@@ -1105,7 +1080,7 @@ async fn connect_platform_topology(
     )
     .await
     .map_err(|error| format!("PlatformPciTopology connect: {error:?}"))?;
-    log::info!("connected to PlatformPciTopology listener");
+    log::debug!("connected to PlatformPciTopology listener");
     Ok(PlatformPciTopologyClient(endpoint))
 }
 
@@ -1272,7 +1247,7 @@ async fn acquire_platform_device_paths(
         }
         cursor = response.next_cursor;
     }
-    log::info!(
+    log::debug!(
         "PlatformPciTopology ACPI PCI device paths snapshots={} associated={}",
         seen_device_ids.len(),
         paths.len()
@@ -1354,20 +1329,13 @@ async fn discover_tree(
     platform_roots: &[PlatformPciRootSnapshot],
     platform_resource_windows: &[platform_pci_topology::PlatformPciResourceWindow],
 ) -> Result<(PciFabricTree, usize), String> {
-    let device_paths_started = tokio::time::Instant::now();
     let platform_device_paths =
         acquire_platform_device_paths(topology_endpoint, &platform_generation, platform_roots)
             .await?;
-    log::info!(
-        "startup phase=platform_pci_device_paths snapshots={} elapsed_us={}",
-        platform_device_paths.len(),
-        device_paths_started.elapsed().as_micros()
-    );
-    let root_features_started = tokio::time::Instant::now();
     for root in platform_roots {
         let feature = negotiate_read_only_root_features(topology_endpoint, root).await?;
         if let Some(feature) = feature {
-            log::info!(
+            log::debug!(
                 "PCI root _OSC cached root_id={:016x} requested_support={:08x} query_support={:08x} commit_support={:08x} granted_control={:08x}",
                 feature.root_id,
                 feature.requested_support,
@@ -1387,13 +1355,6 @@ async fn discover_tree(
             ));
         }
     }
-    log::info!(
-        "startup phase=pci_root_feature_negotiation roots={} elapsed_us={}",
-        platform_roots.len(),
-        root_features_started.elapsed().as_micros()
-    );
-
-    let list_regions_started = tokio::time::Instant::now();
     let request = pci_discovery_fabric::list_regions_request {};
     let mut request_wire = [0_u8; pci_discovery_fabric::LIST_REGIONS_REQUEST_HEADER_BYTES];
     let mut invocation = pci_discovery_fabric::submit_list_regions(
@@ -1409,11 +1370,6 @@ async fn discover_tree(
     let response = pci_discovery_fabric::take_list_regions(&mut invocation, &mut response_wire)
         .map_err(|error| format!("list_regions failed: {error:?}"))?;
     let region_count = response.regions.len();
-    log::info!(
-        "startup phase=pci_discovery_regions regions={} elapsed_us={}",
-        region_count,
-        list_regions_started.elapsed().as_micros()
-    );
     if response.firmware_version != platform_generation.firmware_version
         || response
             .regions
@@ -1451,7 +1407,6 @@ async fn discover_tree(
             {
                 return Err("PlatformPciTopology root identity changed after validation".into());
             }
-            let root_startup_started = tokio::time::Instant::now();
             let Some(attestation) = take_root_resource_attestation(topology_endpoint, root).await?
             else {
                 log::warn!(
@@ -1479,12 +1434,6 @@ async fn discover_tree(
                 &mut function_count,
             )
             .await?;
-            log::info!(
-                "startup phase=pci_root_bind_and_scan root_id={:016x} functions={} elapsed_us={}",
-                root.root_id,
-                functions.len(),
-                root_startup_started.elapsed().as_micros()
-            );
             let window_start = root.resource_window_start as usize;
             let window_end = window_start + root.resource_window_count as usize;
             roots.push(BoundPciRoot {
@@ -1557,7 +1506,7 @@ pub async fn run(context: Context) -> i64 {
                 return 1;
             }
         }
-        log::info!("scoped PCI ServiceDirectory view resolved PciDiscoveryFabric");
+        log::debug!("scoped PCI ServiceDirectory view resolved PciDiscoveryFabric");
 
         let scoped_source = match boot::duplicate(scoped_view.get()) {
             Ok(view) => boot::endpoint(view),
@@ -1588,7 +1537,7 @@ pub async fn run(context: Context) -> i64 {
                 return 1;
             }
         }
-        log::info!("single-URI PCI ServiceDirectory view rejected nested view creation");
+        log::debug!("single-URI PCI ServiceDirectory view rejected nested view creation");
 
         match servicekit::resolve_resource(scoped_view.get(), PLATFORM_PCI_TOPOLOGY_URI) {
             Err(CallError::Outcome {
@@ -1607,10 +1556,9 @@ pub async fn run(context: Context) -> i64 {
                 return 1;
             }
         }
-        log::info!("single-URI PCI ServiceDirectory view denied unrelated locator");
+        log::debug!("single-URI PCI ServiceDirectory view denied unrelated locator");
     }
 
-    let discovery_resolve_started = tokio::time::Instant::now();
     let resource =
         match servicekit::resolve_resource(context.service_directory_handle(), PCI_DISCOVERY_URI) {
             Ok(resource) => resource,
@@ -1619,13 +1567,8 @@ pub async fn run(context: Context) -> i64 {
                 return 1;
             }
         };
-    log::info!(
-        "startup phase=pci_discovery_service_resolve elapsed_us={}",
-        discovery_resolve_started.elapsed().as_micros()
-    );
     let endpoint =
         PciDiscoveryFabricClient(unsafe { ProtocolClientEndpoint::from_raw(resource.into_raw()) });
-    let topology_connect_started = tokio::time::Instant::now();
     let topology_endpoint = match connect_platform_topology(context.service_directory_handle())
         .await
     {
@@ -1635,10 +1578,6 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
-        "startup phase=platform_topology_connect elapsed_us={}",
-        topology_connect_started.elapsed().as_micros()
-    );
     let topology_handles = [topology_endpoint.0.get()];
     let mut topology_readiness = servicekit::ReadinessSet::new();
     if let Err(status) = topology_readiness.refresh(&topology_handles) {
@@ -1646,7 +1585,6 @@ pub async fn run(context: Context) -> i64 {
         return 1;
     }
 
-    let generation_started = tokio::time::Instant::now();
     let platform_generation = match acquire_platform_generation(&topology_endpoint).await {
         Ok(generation) => generation,
         Err(error) => {
@@ -1654,10 +1592,6 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
-        "startup phase=platform_generation elapsed_us={}",
-        generation_started.elapsed().as_micros()
-    );
     if !health_allows_pci_discovery(platform_generation.health) {
         log::warn!(
             "PlatformPciTopology health={:#x} forbids PCI discovery; keeping an empty block catalog online",
@@ -1681,7 +1615,7 @@ pub async fn run(context: Context) -> i64 {
                 return 1;
             }
         };
-        log::info!(
+        log::debug!(
             "empty PCI block catalog online firmware_version={} pci_fabric_generation={:016x}",
             platform_generation.firmware_version,
             platform_generation.pci_fabric_generation
@@ -1705,16 +1639,8 @@ pub async fn run(context: Context) -> i64 {
     }
 
     let discovery = async {
-        let roots_started = tokio::time::Instant::now();
         let (platform_roots, platform_resource_windows) =
             acquire_platform_roots(&topology_endpoint, &platform_generation).await?;
-        log::info!(
-            "startup phase=platform_pci_roots roots={} resource_windows={} elapsed_us={}",
-            platform_roots.len(),
-            platform_resource_windows.len(),
-            roots_started.elapsed().as_micros()
-        );
-        let discovery_started = tokio::time::Instant::now();
         let result = discover_tree(
             &topology_endpoint,
             &endpoint,
@@ -1723,20 +1649,6 @@ pub async fn run(context: Context) -> i64 {
             &platform_resource_windows,
         )
         .await;
-        if let Ok((tree, _)) = &result {
-            let devices = tree
-                .roots
-                .iter()
-                .map(|root| root.functions.len())
-                .sum::<usize>();
-            log::info!(
-                "startup phase=pci_topology_discovery roots={} devices={} elapsed_us={} elapsed_since_service_entry_us={}",
-                tree.roots.len(),
-                devices,
-                discovery_started.elapsed().as_micros(),
-                startup_started.elapsed().as_micros()
-            );
-        }
         result
     };
     let topology_closed = async {
@@ -1785,9 +1697,9 @@ pub async fn run(context: Context) -> i64 {
         .flat_map(|root| &root.functions)
         .filter(|function| function.platform_device_id.is_some())
         .count();
-    log::info!("pci ACPI function associations matched={associated_functions}/{devices}");
+    log::debug!("pci ACPI function associations matched={associated_functions}/{devices}");
     for root in &tree.roots {
-        log::info!(
+        log::debug!(
             "pci root bound id={:016x} device_id={:016x} segment={} bus={}..{} functions={} resource_windows={} firmware_version={} aml_namespace_generation={:016x} platform_topology_generation={:016x} pci_fabric_generation={:016x}",
             root.root_id,
             root.device_id,
@@ -1815,7 +1727,7 @@ pub async fn run(context: Context) -> i64 {
             );
         }
     }
-    log::info!(
+    log::debug!(
         "ready regions={} roots={} devices={} read_only=true platform_topology_generation={:016x}",
         region_count,
         tree.roots.len(),
@@ -1848,7 +1760,7 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
+    log::debug!(
         "PCI block catalog online entries={} firmware_version={} pci_fabric_generation={:016x}",
         block_catalog.entry_count(),
         tree.generation.firmware_version,

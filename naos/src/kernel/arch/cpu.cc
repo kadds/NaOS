@@ -192,7 +192,8 @@ void map(u64 &base, u64 pg, bool preserve_boot_stack = false)
 {
     u64 size = pg * memory::page_size;
     base += memory::page_size;
-    void *const backing = memory::KernelBuddyAllocatorV->allocate(size, 0);
+    void *const backing =
+        memory::KernelBuddyAllocatorV->allocate_category(size, 0, memory::physical_page_category::kernel_stack);
     if (preserve_boot_stack)
     {
         const phy_addr_t old_stack = phy_addr_t::from(0x90000 - size);

@@ -46,6 +46,8 @@ provider_bootstrap_report initialize_firmware_provider_backends(const provider_b
     if (has_ivrs)
         result.providers[static_cast<u32>(provider_kind::amd_vi)] =
             initialize_provider_backend(provider_kind::amd_vi, configuration);
+    result.providers[static_cast<u32>(provider_kind::intel_vtd)].firmware_generation = catalog.firmware_generation;
+    result.providers[static_cast<u32>(provider_kind::amd_vi)].firmware_generation = catalog.firmware_generation;
     return result;
 }
 } // namespace iommu

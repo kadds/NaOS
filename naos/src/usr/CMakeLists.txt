@@ -15,8 +15,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/busybox-build.cmake)
 
 add_custom_target(make-rfs-symbol ALL
     COMMAND ${UTIL_LN} ${ROOT_FS_DIR}
-    DEPENDS kernel nanobox initd ttyd consoled busybox vfsd exfatd platformd pcied edud virtioblkd
-            ld-naos reboot make-kernel-symbol ${UTIL_LN} ${NAOS_GUEST_SMOKE_TARGETS}
+    DEPENDS kernel initd ttyd consoled busybox vfsd exfatd platformd pcied edud virtioblkd
+            ld-naos free ps poweroff reboot make-kernel-symbol ${UTIL_LN} ${NAOS_GUEST_SMOKE_TARGETS}
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
 add_custom_target(update-fake-resource ALL

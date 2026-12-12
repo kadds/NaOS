@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <naos/abi.h>
+#include <naos/ipc_metrics.h>
 
 #if defined(__cplusplus)
 #define NAOS_SYSCALL_NORETURN [[noreturn]]
@@ -79,6 +80,9 @@ na_status_t _na_handle_get_info(na_handle_t handle, na_handle_info_t *result);
 na_status_t _na_protocol_descriptor_create(const na_protocol_descriptor_t *input, na_handle_t *result);
 na_status_t _na_protocol_endpoint_create(na_handle_t descriptor, const na_protocol_endpoint_options_t *options,
                                          na_handle_t *client, na_handle_t *server);
+na_status_t _na_protocol_endpoint_metrics_get(na_handle_t endpoint, na_ipc_endpoint_metrics_t *metrics);
+na_status_t _na_protocol_endpoint_metrics_control(na_handle_t endpoint,
+                                                  na_ipc_endpoint_metrics_control_action_t action);
 na_status_t _na_invoke_submit(na_handle_t target, const na_submit_frame_t *frame, na_handle_t *invocation);
 na_status_t _na_invoke_oneway(na_handle_t target, const na_submit_frame_t *frame);
 na_status_t _na_invocation_cancel(na_handle_t invocation);

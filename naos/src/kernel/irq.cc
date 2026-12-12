@@ -117,6 +117,16 @@ constexpr u32 max_soft_irq_drain_passes = 8;
 
 bool _ctx_interrupt_ do_irq(const regs_t *regs, u64 extra_data)
 {
+    if (cpu::current_is_initialized())
+    {
+        auto &metrics = cpu::current().edit_metrics();
+        metrics.interrupts.fetch_add(1, std::memory_order_relaxed);
+        if (regs->vector == irq::hard_vector::IPI_call || regs->vector == irq::hard_vector::IPI_reschedule ||
+            regs->vector == irq::hard_vector::IPI_tlb)
+            metrics.ipis.fetch_add(1, std::memory_order_relaxed);
+        if (regs->vector == irq::hard_vector::IPI_reschedule)
+            metrics.reschedule_ipis.fetch_add(1, std::memory_order_relaxed);
+    }
     interrupt_info inter;
     inter.kernel_space = (regs->cs & 0x3) == 0;
     inter.regs = (void *)regs;
@@ -204,7 +214,8 @@ bool wakeup_condition()
 
 void wakeup_soft_irq_daemon()
 {
-    cpu::current().get_soft_irq_wait_queue()->do_wait(wakeup_condition);
+    cpu::current().get_soft_irq_wait_queue()->do_wait(wakeup_condition, nullptr, nullptr, nullptr, false,
+                                                      task::block_reason::notification);
     do_soft_irq();
 }
 

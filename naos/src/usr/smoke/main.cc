@@ -1,14 +1,22 @@
 #include <abi-bits/ioctls.h>
+#include <algorithm>
+#include <atomic>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <naos/generated/system/ConsoleFrontend_client.hpp>
+#include <naos/generated/system/ConsoleFrontend_server.hpp>
+#include <naos/generated/system/Directory.hpp>
 #include <naos/generated/system/MemoryObject_client.hpp>
+#include <naos/generated/system/SystemInfo_client.hpp>
+#include <naos/generated/system/SystemStatus.hpp>
 #include <naos/generated/system/TerminalManager.hpp>
 #include <naos/generated/system/TerminalManager_client.hpp>
 #include <naos/generated/system/TerminalMaster.hpp>
 #include <naos/generated/system/TerminalMaster_client.hpp>
 #include <naos/generated/system/TerminalSlave.hpp>
 #include <naos/generated/system/TerminalSlave_client.hpp>
+#include <naos/ipc_metrics.h>
 #include <naos/libnao.hpp>
 #include <naos/service_directory.hpp>
 #include <naos/syscall.h>
@@ -68,6 +76,35 @@ void smoke_printf(const char *format, ...)
 
 namespace
 {
+void *system_metrics_cpu_load_worker(void *opaque)
+{
+    auto &stop = *static_cast<std::atomic<bool> *>(opaque);
+    while (!stop.load(std::memory_order_relaxed))
+    {
+    }
+    return nullptr;
+}
+
+struct system_metrics_futex_context
+{
+    volatile int value = 0;
+    std::atomic_uint64_t tid{0};
+    std::atomic_uint64_t started_at_ns{0};
+    int result = -1;
+};
+
+void *system_metrics_futex_wait_worker(void *opaque)
+{
+    auto &context = *static_cast<system_metrics_futex_context *>(opaque);
+    timespec started{};
+    if (clock_gettime(CLOCK_MONOTONIC, &started) == 0)
+        context.started_at_ns.store(static_cast<uint64_t>(started.tv_sec) * 1'000'000'000 + started.tv_nsec,
+                                    std::memory_order_release);
+    context.tid.store(static_cast<uint64_t>(_s_current_tid()), std::memory_order_release);
+    context.result = _s_futex(const_cast<int *>(&context.value), 2, 0, nullptr);
+    return nullptr;
+}
+
 uint64_t find_single_live_process(na_handle_t system, const char *name, uint64_t parent, na_handle_t buffer,
                                   void *names, uint64_t names_size)
 {
@@ -2478,17 +2515,1749 @@ int service_directory_scope_smoke()
     }
 
     na_handle_t vfs = NA_HANDLE_INVALID;
-    const int vfs_error = naos_service_resolve(NAOS_SERVICE_VFS, &vfs);
-    if (vfs_error != 0 || vfs == NA_HANDLE_INVALID)
+    const int vfs_resolve_error = naos_service_resolve(NAOS_SERVICE_VFS, &vfs);
+    if (vfs_resolve_error != EACCES || vfs != NA_HANDLE_INVALID)
     {
-        smoke_printf("service-directory-scope: public VFS resolve failed error=%d\n", vfs_error);
+        smoke_printf("service-directory-scope: VFS resolve should be denied error=%d\n", vfs_resolve_error);
+        ok = false;
+    }
+
+    const int vfs_connect_error = naos_service_connect_versioned(
+        NAOS_SERVICE_VFS, &naos::system::Directory::protocol_uuid, NA_PROTOCOL_RIGHT_INVOKE,
+        naos::system::Directory::revision, naos::system::Directory::features, &vfs);
+    if (vfs_connect_error != 0 || vfs == NA_HANDLE_INVALID)
+    {
+        smoke_printf("service-directory-scope: granted VFS connect failed error=%d\n", vfs_connect_error);
         ok = false;
     }
     if (vfs != NA_HANDLE_INVALID)
-        (void)_na_handle_close(vfs);
+        (void)naos_handle_close(vfs);
 
     smoke_log(ok ? "service-directory-scope: PASS\n" : "service-directory-scope: FAIL\n");
     return ok ? 0 : 1;
+}
+
+int endpoint_histogram_permission_smoke()
+{
+    na_handle_t descriptor = NA_HANDLE_INVALID;
+    na_handle_t client = NA_HANDLE_INVALID;
+    na_handle_t server = NA_HANDLE_INVALID;
+    na_handle_t no_inspect = NA_HANDLE_INVALID;
+    auto fail = [&](const char *operation, na_status_t status) {
+        smoke_printf("system-metrics: endpoint histogram %s failed status=%lld\n", operation,
+                     static_cast<long long>(status));
+        if (server != NA_HANDLE_INVALID)
+            (void)_na_handle_close(server);
+        if (no_inspect != NA_HANDLE_INVALID)
+            (void)_na_handle_close(no_inspect);
+        if (client != NA_HANDLE_INVALID)
+            (void)_na_handle_close(client);
+        if (descriptor != NA_HANDLE_INVALID)
+            (void)_na_handle_close(descriptor);
+        return 1;
+    };
+
+    auto status = _na_protocol_descriptor_create(&naos::system::SystemStatus::descriptor, &descriptor);
+    if (status != NA_STATUS_OK)
+        return fail("descriptor create", status);
+
+    na_protocol_endpoint_options_t options{};
+    options.struct_size = sizeof(options);
+    options.client_meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+    options.server_meta_rights = NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_RIGHT_METRICS_CONTROL;
+    status = _na_protocol_endpoint_create(descriptor, &options, &client, &server);
+    (void)_na_handle_close(descriptor);
+    descriptor = NA_HANDLE_INVALID;
+    if (status != NA_STATUS_OK)
+        return fail("endpoint create", status);
+
+    na_handle_info_t client_info{};
+    client_info.struct_size = sizeof(client_info);
+    na_handle_info_t server_info{};
+    server_info.struct_size = sizeof(server_info);
+    if (_na_handle_get_info(client, &client_info) != NA_STATUS_OK ||
+        _na_handle_get_info(server, &server_info) != NA_STATUS_OK ||
+        (client_info.meta_rights & NA_RIGHT_METRICS_CONTROL) != 0 ||
+        (server_info.meta_rights & NA_RIGHT_METRICS_CONTROL) == 0 ||
+        (server_info.meta_rights & NA_RIGHT_DUPLICATE) != 0)
+        return fail("endpoint metadata rights", NA_STATUS_INVALID_ARGUMENT);
+
+    na_ipc_endpoint_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    metrics.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    status = _na_protocol_endpoint_metrics_get(client, &metrics);
+    if (status != NA_STATUS_OK || (metrics.validity & NA_IPC_ENDPOINT_METRICS_VALID_COUNTERS) == 0)
+        return fail("inspect snapshot", status == NA_STATUS_OK ? NA_STATUS_INVALID_ARGUMENT : status);
+    status = _na_protocol_endpoint_metrics_control(client, NA_IPC_METRICS_HISTOGRAMS_ENABLE);
+    if (status != NA_STATUS_ACCESS_DENIED)
+        return fail("INSPECT must not control histograms", status);
+
+    status = _na_protocol_endpoint_metrics_control(server, NA_IPC_METRICS_HISTOGRAMS_ENABLE);
+    if (status != NA_STATUS_OK)
+        return fail("METRICS_CONTROL enable", status);
+    metrics = {};
+    metrics.struct_size = sizeof(metrics);
+    metrics.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    status = _na_protocol_endpoint_metrics_get(server, &metrics);
+    constexpr uint64_t supported_histograms = NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_ROUND_TRIP) |
+                                              NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_QUEUE_WAIT) |
+                                              NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_RECEIVER_WAKEUP) |
+                                              NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_MESSAGE_COPY) |
+                                              NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_CAPABILITY_TRANSFER);
+    if (status != NA_STATUS_OK || metrics.histogram_validity != supported_histograms ||
+        (metrics.histogram_validity & NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_SCHEDULER_HANDOFF)) != 0)
+        return fail("enabled histogram validity", status == NA_STATUS_OK ? NA_STATUS_INVALID_ARGUMENT : status);
+
+    status = _na_protocol_endpoint_metrics_control(server, NA_IPC_METRICS_HISTOGRAMS_DISABLE);
+    if (status != NA_STATUS_OK)
+        return fail("METRICS_CONTROL disable", status);
+    metrics = {};
+    metrics.struct_size = sizeof(metrics);
+    metrics.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    status = _na_protocol_endpoint_metrics_get(server, &metrics);
+    if (status != NA_STATUS_OK || metrics.histogram_validity != 0)
+        return fail("disabled histogram validity", status == NA_STATUS_OK ? NA_STATUS_INVALID_ARGUMENT : status);
+
+    na_handle_restriction_t restriction{};
+    restriction.struct_size = sizeof(restriction);
+    restriction.flags = NA_RESTRICTION_META_RIGHTS;
+    restriction.meta_rights = NA_RIGHT_TRANSFER | NA_RIGHT_WAIT;
+    status = _na_handle_restrict(client, &restriction, &no_inspect);
+    if (status != NA_STATUS_OK)
+        return fail("restrict endpoint without INSPECT", status);
+    client = NA_HANDLE_INVALID;
+    metrics = {};
+    metrics.struct_size = sizeof(metrics);
+    metrics.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    status = _na_protocol_endpoint_metrics_get(no_inspect, &metrics);
+    if (status != NA_STATUS_ACCESS_DENIED)
+        return fail("endpoint metrics require INSPECT", status);
+    (void)_na_handle_close(no_inspect);
+    no_inspect = NA_HANDLE_INVALID;
+
+    (void)_na_handle_close(server);
+    smoke_log("system-metrics: endpoint histogram permission and control PASS\n");
+    return 0;
+}
+
+int endpoint_invocation_outcome_metrics_smoke()
+{
+    na_handle_t descriptor = NA_HANDLE_INVALID;
+    na_handle_t client_handle = NA_HANDLE_INVALID;
+    na_handle_t server_handle = NA_HANDLE_INVALID;
+    na_handle_t invocation = NA_HANDLE_INVALID;
+    auto cleanup = [&]() {
+        if (invocation != NA_HANDLE_INVALID)
+        {
+            (void)_na_handle_close(invocation);
+            invocation = NA_HANDLE_INVALID;
+        }
+        if (client_handle != NA_HANDLE_INVALID)
+        {
+            (void)_na_handle_close(client_handle);
+            client_handle = NA_HANDLE_INVALID;
+        }
+        if (server_handle != NA_HANDLE_INVALID)
+        {
+            (void)_na_handle_close(server_handle);
+            server_handle = NA_HANDLE_INVALID;
+        }
+        if (descriptor != NA_HANDLE_INVALID)
+        {
+            (void)_na_handle_close(descriptor);
+            descriptor = NA_HANDLE_INVALID;
+        }
+    };
+    auto fail = [&](const char *operation, int error) {
+        smoke_printf("system-metrics: endpoint invocation outcomes %s failed error=%d\n", operation, error);
+        cleanup();
+        return 1;
+    };
+
+    auto status = _na_protocol_descriptor_create(&naos::system::ConsoleFrontend::descriptor, &descriptor);
+    if (status != NA_STATUS_OK)
+        return fail("descriptor create", static_cast<int>(status));
+    na_protocol_endpoint_options_t options{};
+    options.struct_size = sizeof(options);
+    options.client_meta_rights =
+        NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_RIGHT_METRICS_CONTROL;
+    options.server_meta_rights = NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+    status = _na_protocol_endpoint_create(descriptor, &options, &client_handle, &server_handle);
+    (void)_na_handle_close(descriptor);
+    descriptor = NA_HANDLE_INVALID;
+    if (status != NA_STATUS_OK)
+        return fail("endpoint create", static_cast<int>(status));
+
+    naoidl::native_transport transport = make_native_transport();
+    naos::system::ConsoleFrontend::client client(transport.async(), client_handle);
+    const naos::system::ConsoleFrontend::get_status_request request{};
+    std::uint8_t response_bytes[128]{};
+    naos::system::ConsoleFrontend::get_status_response response{};
+    na_result_frame_t result{};
+
+    status = client.submit_get_status(request, nullptr, 0, &invocation, nullptr, 0);
+    if (status != NA_STATUS_OK)
+        return fail("submit cancellable invocation", static_cast<int>(status));
+    status = _na_invocation_cancel(invocation);
+    if (status != NA_STATUS_OK)
+        return fail("cancel queued invocation", static_cast<int>(status));
+    if (wait_invocation(invocation) != 0)
+        return fail("wait cancelled invocation", EIO);
+    status = client.take_get_status(invocation, response, response_bytes, sizeof(response_bytes), nullptr, 0, result);
+    (void)_na_handle_close(invocation);
+    invocation = NA_HANDLE_INVALID;
+    if (status != NA_STATUS_OK || result.execution_outcome != NA_EXECUTION_NOT_DELIVERED ||
+        result.outcome_reason != NA_OUTCOME_REASON_CANCEL_REQUESTED)
+    {
+        smoke_printf("system-metrics: cancel result status=%d outcome=%u reason=%u\n", static_cast<int>(status),
+                     result.execution_outcome, result.outcome_reason);
+        return fail("cancelled invocation result", status == NA_STATUS_OK ? EPROTO : static_cast<int>(status));
+    }
+
+    constexpr std::uint64_t operation_budget_us = 100'000;
+    status = client.submit_get_status(request, nullptr, 0, &invocation, nullptr, 0, operation_budget_us);
+    if (status != NA_STATUS_OK)
+        return fail("submit deadline invocation", static_cast<int>(status));
+    if (wait_invocation(invocation) != 0)
+        return fail("wait deadline invocation", EIO);
+    result = {};
+    status = client.take_get_status(invocation, response, response_bytes, sizeof(response_bytes), nullptr, 0, result);
+    (void)_na_handle_close(invocation);
+    invocation = NA_HANDLE_INVALID;
+    if (status != NA_STATUS_OK || result.execution_outcome != NA_EXECUTION_NOT_DELIVERED ||
+        result.outcome_reason != NA_OUTCOME_REASON_OPERATION_DEADLINE)
+    {
+        smoke_printf("system-metrics: deadline result status=%d outcome=%u reason=%u\n", static_cast<int>(status),
+                     result.execution_outcome, result.outcome_reason);
+        return fail("deadline invocation result", status == NA_STATUS_OK ? EPROTO : static_cast<int>(status));
+    }
+
+    na_ipc_endpoint_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    metrics.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    status = _na_protocol_endpoint_metrics_get(client_handle, &metrics);
+    if (status != NA_STATUS_OK || metrics.calls != 2 || metrics.failed_calls != 1 || metrics.timed_out_calls != 1)
+        return fail("failure and timeout counters", status == NA_STATUS_OK ? EPROTO : static_cast<int>(status));
+
+    cleanup();
+    smoke_log("system-metrics: endpoint invocation outcome metrics PASS\n");
+    return 0;
+}
+
+int endpoint_backpressure_resource_rollback_smoke()
+{
+    na_handle_t descriptor = NA_HANDLE_INVALID;
+    na_handle_t client = NA_HANDLE_INVALID;
+    na_handle_t server = NA_HANDLE_INVALID;
+    na_handle_t queued_invocation = NA_HANDLE_INVALID;
+    na_handle_t moved_object = NA_HANDLE_INVALID;
+    auto cleanup = [&]() {
+        if (queued_invocation != NA_HANDLE_INVALID)
+        {
+            (void)_na_invocation_cancel(queued_invocation);
+            (void)wait_invocation(queued_invocation);
+            (void)_na_handle_close(queued_invocation);
+            queued_invocation = NA_HANDLE_INVALID;
+        }
+        na_handle_t *handles[] = {&moved_object, &client, &server, &descriptor};
+        for (auto *handle : handles)
+        {
+            if (*handle != NA_HANDLE_INVALID)
+            {
+                (void)_na_handle_close(*handle);
+                *handle = NA_HANDLE_INVALID;
+            }
+        }
+    };
+    auto fail = [&](const char *operation, int error) {
+        smoke_printf("system-metrics: endpoint backpressure %s failed error=%d\n", operation, error);
+        cleanup();
+        return 1;
+    };
+
+    auto protocol = naos::system::ConsoleFrontend::descriptor;
+    protocol.max_resources = 2;
+    auto status = _na_protocol_descriptor_create(&protocol, &descriptor);
+    if (status != NA_STATUS_OK)
+        return fail("descriptor create", static_cast<int>(status));
+    na_protocol_endpoint_options_t options{};
+    options.struct_size = sizeof(options);
+    options.client_meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+    options.server_meta_rights = NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+    options.max_messages = 2;
+    options.max_bytes = 128;
+    options.max_resources = 2;
+    status = _na_protocol_endpoint_create(descriptor, &options, &client, &server);
+    (void)_na_handle_close(descriptor);
+    descriptor = NA_HANDLE_INVALID;
+    if (status != NA_STATUS_OK)
+        return fail("endpoint create", static_cast<int>(status));
+
+    if ((status = _na_memory_create(4096, 0, &moved_object)) != NA_STATUS_OK)
+        return fail("create resource fixture", static_cast<int>(status));
+
+    na_submit_frame_t submit{};
+    submit.struct_size = sizeof(submit);
+    submit.method_id = naos::system::ConsoleFrontend::method_get_status;
+    status = _na_invoke_submit(client, &submit, &queued_invocation);
+    if (status != NA_STATUS_OK)
+        return fail("queue first invocation", static_cast<int>(status));
+
+    na_resource_disposition_t rejected_move{};
+    rejected_move.handle = moved_object;
+    rejected_move.operation = NA_RESOURCE_MOVE;
+    rejected_move.scope = NA_SCOPE_MEMORY_OBJECT;
+    submit.resources = reinterpret_cast<std::uint64_t>(&rejected_move);
+    submit.resource_count = 1;
+    // The rejected submission also races an effectively expired deadline. It
+    // was never admitted, so it must remain a backpressure event only.
+    submit.operation_budget = 1;
+    na_handle_t rejected_invocation = NA_HANDLE_INVALID;
+    status = _na_invoke_submit(client, &submit, &rejected_invocation);
+    if (status != NA_STATUS_WOULD_BLOCK || rejected_invocation != NA_HANDLE_INVALID)
+        return fail("reject full queue without admitting MOVE",
+                    status == NA_STATUS_OK ? EPROTO : static_cast<int>(status));
+
+    na_handle_info_t moved_info{};
+    moved_info.struct_size = sizeof(moved_info);
+    if (_na_handle_get_info(moved_object, &moved_info) != NA_STATUS_OK ||
+        moved_info.binding != NA_BINDING_MEMORY_OBJECT || moved_info.scope != NA_SCOPE_MEMORY_OBJECT)
+        return fail("preserve rejected MOVE source", EPROTO);
+
+    na_ipc_endpoint_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    metrics.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    status = _na_protocol_endpoint_metrics_get(client, &metrics);
+    if (status != NA_STATUS_OK || metrics.calls != 1 || metrics.sends != 1 || metrics.blocked_calls != 1 ||
+        metrics.failed_calls != 0 || metrics.timed_out_calls != 0)
+    {
+        smoke_printf("system-metrics: endpoint counters status=%d calls=%llu sends=%llu blocked=%llu failed=%llu "
+                     "timed_out=%llu validity=%llu\n",
+                     static_cast<int>(status), static_cast<unsigned long long>(metrics.calls),
+                     static_cast<unsigned long long>(metrics.sends),
+                     static_cast<unsigned long long>(metrics.blocked_calls),
+                     static_cast<unsigned long long>(metrics.failed_calls),
+                     static_cast<unsigned long long>(metrics.timed_out_calls),
+                     static_cast<unsigned long long>(metrics.validity));
+        return fail("separate backpressure from accepted calls",
+                    status == NA_STATUS_OK ? EPROTO : static_cast<int>(status));
+    }
+
+    status = _na_invocation_cancel(queued_invocation);
+    if (status != NA_STATUS_OK)
+        return fail("cancel queued resource invocation", static_cast<int>(status));
+    if (wait_invocation(queued_invocation) != 0)
+        return fail("wait canceled resource invocation", EIO);
+    na_result_frame_t result{};
+    result.struct_size = sizeof(result);
+    status = _na_invocation_take_result(queued_invocation, &result);
+    (void)_na_handle_close(queued_invocation);
+    queued_invocation = NA_HANDLE_INVALID;
+    if (status != NA_STATUS_OK || result.execution_outcome != NA_EXECUTION_NOT_DELIVERED ||
+        result.outcome_reason != NA_OUTCOME_REASON_CANCEL_REQUESTED)
+        return fail("complete queued resource cancellation",
+                    status == NA_STATUS_OK ? EPROTO : static_cast<int>(status));
+
+    metrics = {};
+    metrics.struct_size = sizeof(metrics);
+    metrics.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    status = _na_protocol_endpoint_metrics_get(client, &metrics);
+    if (status != NA_STATUS_OK || metrics.calls != 1 || metrics.blocked_calls != 1 || metrics.failed_calls != 1 ||
+        metrics.timed_out_calls != 0)
+    {
+        smoke_printf("system-metrics: endpoint final counters status=%d calls=%llu sends=%llu blocked=%llu "
+                     "failed=%llu timed_out=%llu validity=%llu\n",
+                     static_cast<int>(status), static_cast<unsigned long long>(metrics.calls),
+                     static_cast<unsigned long long>(metrics.sends),
+                     static_cast<unsigned long long>(metrics.blocked_calls),
+                     static_cast<unsigned long long>(metrics.failed_calls),
+                     static_cast<unsigned long long>(metrics.timed_out_calls),
+                     static_cast<unsigned long long>(metrics.validity));
+        return fail("verify accepted/canceled/backpressured counters",
+                    status == NA_STATUS_OK ? EPROTO : static_cast<int>(status));
+    }
+
+    cleanup();
+    smoke_log("system-metrics: endpoint backpressure and resource rollback PASS\n");
+    return 0;
+}
+
+struct histogram_benchmark_server_context
+{
+    na_handle_t endpoint = NA_HANDLE_INVALID;
+    std::atomic<bool> ready{false};
+    int result = 0;
+};
+
+constexpr std::uint8_t histogram_transport_probe_request[] = {0x48, 0x49, 0x53, 0x54, 0x01, 0x02, 0x03, 0x04};
+constexpr std::uint8_t histogram_transport_probe_response[] = {0x52, 0x45, 0x50, 0x4c, 0x01, 0x02, 0x03, 0x04};
+
+class histogram_benchmark_handler
+{
+  public:
+    void set_dispatch_context(na_handle_t, na_resource_disposition_t *, std::uint64_t, const na_handle_t *,
+                              std::uint64_t, std::uint64_t)
+    {
+    }
+
+    naoidl::dispatch_outcome dispatch_outcome() const { return naoidl::dispatch_outcome::failed; }
+    na_outcome_reason_t dispatch_failure_reason() const { return NA_OUTCOME_REASON_PROTOCOL_VIOLATION; }
+    std::int64_t dispatch_failure_error() const { return 0; }
+    void rollback_dispatch() {}
+    void commit_dispatch() {}
+
+    bool get_status(const naos::system::ConsoleFrontend::get_status_request &,
+                    naos::system::ConsoleFrontend::get_status_response &response)
+    {
+        response.rows = 24;
+        response.columns = 80;
+        response.display_online = 1;
+        response.input_online = 1;
+        return true;
+    }
+};
+
+void *histogram_benchmark_server(void *opaque)
+{
+    auto &context = *static_cast<histogram_benchmark_server_context *>(opaque);
+    na_handle_t epoll = NA_HANDLE_INVALID;
+    auto status = nao::event_loop::create(epoll);
+    if (status != NA_STATUS_OK)
+    {
+        context.result = static_cast<int>(status);
+        context.ready.store(true, std::memory_order_release);
+        return nullptr;
+    }
+    const na_epoll_event_t interest{NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP, 0};
+    status = nao::event_loop::control(epoll, NA_EPOLL_CTL_ADD, context.endpoint, &interest);
+    if (status != NA_STATUS_OK)
+    {
+        context.result = static_cast<int>(status);
+        context.ready.store(true, std::memory_order_release);
+        (void)_na_handle_close(epoll);
+        return nullptr;
+    }
+    context.ready.store(true, std::memory_order_release);
+
+    naoidl::native_transport_api api{};
+    api.handle_close = [](void *, na_handle_t handle) { return static_cast<na_status_t>(_na_handle_close(handle)); };
+    api.handle_get_info = [](void *, na_handle_t handle, na_handle_info_t *info) {
+        return static_cast<na_status_t>(_na_handle_get_info(handle, info));
+    };
+    api.responder_reply = [](void *, na_handle_t responder, const na_reply_frame_t *frame) {
+        return static_cast<na_status_t>(_na_responder_reply(responder, frame));
+    };
+    api.responder_fail = [](void *, na_handle_t responder, const na_fail_frame_t *frame) {
+        return static_cast<na_status_t>(_na_responder_fail(responder, frame));
+    };
+    naoidl::native_transport transport(api);
+
+    std::uint8_t request_bytes[128]{};
+    std::uint8_t response_bytes[128]{};
+    na_handle_t request_resources[NA_CHANNEL_MAX_RESOURCES]{};
+    for (;;)
+    {
+        na_epoll_event_t observed{};
+        std::uint64_t actual = 0;
+        status = nao::event_loop::wait(epoll, &observed, 1, actual, nullptr);
+        if (status != NA_STATUS_OK)
+        {
+            context.result = static_cast<int>(status);
+            break;
+        }
+        if ((observed.events & NA_EPOLL_EVENT_HANGUP) != 0)
+            break;
+        if (actual == 0 || (observed.events & NA_EPOLL_EVENT_READABLE) == 0)
+            continue;
+
+        na_channel_receive_frame_t frame{};
+        frame.struct_size = sizeof(frame);
+        frame.byte_capacity = sizeof(request_bytes);
+        frame.resource_capacity = NA_CHANNEL_MAX_RESOURCES;
+        frame.bytes = reinterpret_cast<std::uint64_t>(request_bytes);
+        frame.resources = reinterpret_cast<std::uint64_t>(request_resources);
+        status = _na_channel_receive(context.endpoint, &frame);
+        if (status == NA_STATUS_PEER_CLOSED)
+            break;
+        if (status == NA_STATUS_WOULD_BLOCK)
+            continue;
+        if (status != NA_STATUS_OK)
+        {
+            context.result = static_cast<int>(status);
+            break;
+        }
+
+        if (frame.method_id == naos::system::ConsoleFrontend::method_get_status &&
+            frame.actual_bytes == sizeof(histogram_transport_probe_request) &&
+            memcmp(request_bytes, histogram_transport_probe_request, sizeof(histogram_transport_probe_request)) == 0)
+        {
+            na_reply_frame_t reply{};
+            reply.struct_size = sizeof(reply);
+            reply.bytes = reinterpret_cast<std::uint64_t>(histogram_transport_probe_response);
+            reply.byte_count = sizeof(histogram_transport_probe_response);
+            status = _na_responder_reply(frame.responder, &reply);
+            (void)_na_handle_close(frame.responder);
+            if (status != NA_STATUS_OK)
+            {
+                context.result = static_cast<int>(status);
+                break;
+            }
+            continue;
+        }
+
+        histogram_benchmark_handler handler;
+        status = naos::system::ConsoleFrontend::server::dispatch(
+            handler, transport.responder(), context.endpoint, frame.responder, frame.method_id, request_bytes,
+            frame.actual_bytes, request_resources, frame.actual_resources, response_bytes, sizeof(response_bytes),
+            nullptr, 0, frame.caller_pid);
+        for (std::uint64_t index = 0; index < frame.actual_resources && index < NA_CHANNEL_MAX_RESOURCES; ++index)
+        {
+            if (request_resources[index] != NA_HANDLE_INVALID)
+                (void)_na_handle_close(request_resources[index]);
+            request_resources[index] = NA_HANDLE_INVALID;
+        }
+        if (status != NA_STATUS_OK)
+        {
+            context.result = static_cast<int>(status);
+            break;
+        }
+    }
+    (void)_na_handle_close(epoll);
+    return nullptr;
+}
+
+std::uint64_t monotonic_time_ns()
+{
+    timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 0;
+    return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000 + static_cast<std::uint64_t>(now.tv_nsec);
+}
+
+int histogram_benchmark_batch(const naos::system::ConsoleFrontend::client &client, std::uint64_t *samples,
+                              std::uint32_t count, std::uint64_t &elapsed_ns)
+{
+    const auto batch_start_ns = monotonic_time_ns();
+    if (batch_start_ns == 0)
+        return EIO;
+    std::uint8_t response_bytes[128]{};
+    for (std::uint32_t index = 0; index < count; ++index)
+    {
+        const auto start_ns = monotonic_time_ns();
+        if (start_ns == 0)
+            return EIO;
+        na_handle_t invocation = NA_HANDLE_INVALID;
+        naos::system::ConsoleFrontend::get_status_request request{};
+        auto status = client.submit_get_status(request, nullptr, 0, &invocation, nullptr, 0);
+        if (status != NA_STATUS_OK)
+            return static_cast<int>(status);
+        if (wait_invocation(invocation) != 0)
+        {
+            (void)_na_handle_close(invocation);
+            return EIO;
+        }
+        naos::system::ConsoleFrontend::get_status_response response{};
+        na_result_frame_t result{};
+        status =
+            client.take_get_status(invocation, response, response_bytes, sizeof(response_bytes), nullptr, 0, result);
+        (void)_na_handle_close(invocation);
+        if (status != NA_STATUS_OK || result.execution_outcome != NA_EXECUTION_NONE || result.protocol_error != 0 ||
+            response.rows != 24 || response.columns != 80 || response.display_online == 0 || response.input_online == 0)
+            return status == NA_STATUS_OK ? EPROTO : static_cast<int>(status);
+        if (samples != nullptr)
+        {
+            const auto finish_ns = monotonic_time_ns();
+            if (finish_ns <= start_ns)
+                return EPROTO;
+            samples[index] = finish_ns - start_ns;
+        }
+    }
+    const auto batch_finish_ns = monotonic_time_ns();
+    if (batch_finish_ns <= batch_start_ns)
+        return EPROTO;
+    elapsed_ns = batch_finish_ns - batch_start_ns;
+    return 0;
+}
+
+int histogram_transport_probe(na_handle_t endpoint)
+{
+    na_submit_frame_t submit{};
+    submit.struct_size = sizeof(submit);
+    submit.method_id = naos::system::ConsoleFrontend::method_get_status;
+    submit.request = reinterpret_cast<std::uint64_t>(histogram_transport_probe_request);
+    submit.request_bytes = sizeof(histogram_transport_probe_request);
+    na_handle_t invocation = NA_HANDLE_INVALID;
+    auto status = _na_invoke_submit(endpoint, &submit, &invocation);
+    if (status != NA_STATUS_OK)
+        return static_cast<int>(status);
+    const int wait_error = wait_invocation(invocation);
+    if (wait_error != 0)
+    {
+        (void)_na_handle_close(invocation);
+        return wait_error;
+    }
+
+    std::uint8_t response_bytes[sizeof(histogram_transport_probe_response)]{};
+    na_result_frame_t result{};
+    result.struct_size = sizeof(result);
+    result.bytes = reinterpret_cast<std::uint64_t>(response_bytes);
+    result.byte_capacity = sizeof(response_bytes);
+    status = _na_invocation_take_result(invocation, &result);
+    (void)_na_handle_close(invocation);
+    if (status != NA_STATUS_OK)
+        return static_cast<int>(status);
+    if (result.actual_bytes != sizeof(histogram_transport_probe_response) ||
+        result.execution_outcome != NA_EXECUTION_NONE || result.protocol_error != 0 ||
+        memcmp(response_bytes, histogram_transport_probe_response, sizeof(response_bytes)) != 0)
+        return EPROTO;
+    return 0;
+}
+
+bool histogram_metrics_snapshot(na_handle_t endpoint, na_ipc_endpoint_metrics_t &metrics)
+{
+    metrics = {};
+    metrics.struct_size = sizeof(metrics);
+    metrics.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    return _na_protocol_endpoint_metrics_get(endpoint, &metrics) == NA_STATUS_OK;
+}
+
+int endpoint_histogram_overhead_smoke()
+{
+    constexpr std::uint32_t batch_count = 15;
+    constexpr std::uint32_t batch_size = 1024;
+    constexpr std::uint32_t warmup_count = 64;
+    constexpr std::uint32_t total_samples = batch_count * batch_size;
+    static std::uint64_t disabled_samples[total_samples];
+    static std::uint64_t enabled_samples[total_samples];
+    na_handle_t descriptor = NA_HANDLE_INVALID;
+    na_handle_t client_handle = NA_HANDLE_INVALID;
+    na_handle_t server_handle = NA_HANDLE_INVALID;
+    histogram_benchmark_server_context server_context{};
+    pthread_t server_thread{};
+    bool server_started = false;
+    auto cleanup = [&]() {
+        if (client_handle != NA_HANDLE_INVALID)
+        {
+            (void)_na_handle_close(client_handle);
+            client_handle = NA_HANDLE_INVALID;
+        }
+        if (server_started)
+        {
+            (void)pthread_join(server_thread, nullptr);
+            server_started = false;
+        }
+        if (server_handle != NA_HANDLE_INVALID)
+        {
+            (void)_na_handle_close(server_handle);
+            server_handle = NA_HANDLE_INVALID;
+        }
+        if (descriptor != NA_HANDLE_INVALID)
+        {
+            (void)_na_handle_close(descriptor);
+            descriptor = NA_HANDLE_INVALID;
+        }
+    };
+    auto fail = [&](const char *operation, int error) {
+        smoke_printf("system-metrics: histogram overhead %s failed error=%d\n", operation, error);
+        cleanup();
+        return 1;
+    };
+
+    auto status = _na_protocol_descriptor_create(&naos::system::ConsoleFrontend::descriptor, &descriptor);
+    if (status != NA_STATUS_OK)
+        return fail("descriptor create", static_cast<int>(status));
+    na_protocol_endpoint_options_t options{};
+    options.struct_size = sizeof(options);
+    options.client_meta_rights =
+        NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_RIGHT_METRICS_CONTROL;
+    options.server_meta_rights = NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+    status = _na_protocol_endpoint_create(descriptor, &options, &client_handle, &server_handle);
+    (void)_na_handle_close(descriptor);
+    descriptor = NA_HANDLE_INVALID;
+    if (status != NA_STATUS_OK)
+        return fail("endpoint create", static_cast<int>(status));
+    status = _na_protocol_endpoint_metrics_control(client_handle, NA_IPC_METRICS_HISTOGRAMS_DISABLE);
+    if (status != NA_STATUS_OK)
+        return fail("disable before warmup", static_cast<int>(status));
+
+    server_context.endpoint = server_handle;
+    if (pthread_create(&server_thread, nullptr, histogram_benchmark_server, &server_context) != 0)
+        return fail("start responder", EAGAIN);
+    server_started = true;
+    for (std::uint32_t attempt = 0; attempt < 100 && !server_context.ready.load(std::memory_order_acquire); ++attempt)
+        usleep(1'000);
+    if (!server_context.ready.load(std::memory_order_acquire))
+        return fail("responder startup timeout", ETIMEDOUT);
+    if (server_context.result != 0)
+        return fail("responder startup", server_context.result);
+
+    naoidl::native_transport transport = make_native_transport();
+    naos::system::ConsoleFrontend::client client(transport.async(), client_handle);
+    std::uint64_t elapsed_ns = 0;
+    auto error = histogram_benchmark_batch(client, nullptr, warmup_count, elapsed_ns);
+    if (error != 0)
+        return fail("disabled warmup", error);
+    na_ipc_endpoint_metrics_t metrics{};
+    if (!histogram_metrics_snapshot(client_handle, metrics) ||
+        metrics.histogram_samples[NA_IPC_HISTOGRAM_ROUND_TRIP] != 0)
+        return fail("disabled histogram sample count", EPROTO);
+
+    status = _na_protocol_endpoint_metrics_control(client_handle, NA_IPC_METRICS_HISTOGRAMS_ENABLE);
+    if (status != NA_STATUS_OK)
+        return fail("enable warmup", static_cast<int>(status));
+    error = histogram_benchmark_batch(client, nullptr, warmup_count, elapsed_ns);
+    if (error != 0)
+        return fail("enabled warmup", error);
+    status = _na_protocol_endpoint_metrics_control(client_handle, NA_IPC_METRICS_HISTOGRAMS_DISABLE);
+    if (status != NA_STATUS_OK)
+        return fail("disable after warmup", static_cast<int>(status));
+    if (!histogram_metrics_snapshot(client_handle, metrics) ||
+        metrics.histogram_samples[NA_IPC_HISTOGRAM_ROUND_TRIP] != warmup_count)
+        return fail("enabled warmup histogram count", EPROTO);
+
+    std::uint64_t disabled_elapsed_total_ns = 0;
+    std::uint64_t enabled_elapsed_total_ns = 0;
+    std::uint32_t enabled_samples_completed = warmup_count;
+    for (std::uint32_t batch = 0; batch < batch_count; ++batch)
+    {
+        auto run_disabled_batch = [&]() {
+            std::uint64_t elapsed_ns = 0;
+            const auto batch_samples = disabled_samples + batch * batch_size;
+            const auto batch_error = histogram_benchmark_batch(client, batch_samples, batch_size, elapsed_ns);
+            if (batch_error != 0)
+                return fail("disabled measurement batch", batch_error);
+            disabled_elapsed_total_ns += elapsed_ns;
+            if (!histogram_metrics_snapshot(client_handle, metrics) ||
+                metrics.histogram_samples[NA_IPC_HISTOGRAM_ROUND_TRIP] != enabled_samples_completed)
+                return fail("disabled measurement changed histogram samples", EPROTO);
+            return 0;
+        };
+        auto run_enabled_batch = [&]() {
+            status = _na_protocol_endpoint_metrics_control(client_handle, NA_IPC_METRICS_HISTOGRAMS_ENABLE);
+            if (status != NA_STATUS_OK)
+                return fail("enable measurement", static_cast<int>(status));
+            std::uint64_t elapsed_ns = 0;
+            const auto batch_samples = enabled_samples + batch * batch_size;
+            const auto batch_error = histogram_benchmark_batch(client, batch_samples, batch_size, elapsed_ns);
+            if (batch_error != 0)
+                return fail("enabled measurement batch", batch_error);
+            enabled_elapsed_total_ns += elapsed_ns;
+            enabled_samples_completed += batch_size;
+            status = _na_protocol_endpoint_metrics_control(client_handle, NA_IPC_METRICS_HISTOGRAMS_DISABLE);
+            if (status != NA_STATUS_OK)
+                return fail("disable measurement", static_cast<int>(status));
+            if (!histogram_metrics_snapshot(client_handle, metrics) ||
+                metrics.histogram_samples[NA_IPC_HISTOGRAM_ROUND_TRIP] != enabled_samples_completed)
+                return fail("enabled measurement histogram count", EPROTO);
+            return 0;
+        };
+
+        // Alternate measurement order so a short scheduler or clock-frequency shift does not
+        // systematically favor one histogram state.
+        if ((batch & 1U) == 0)
+        {
+            error = run_disabled_batch();
+            if (error != 0)
+                return error;
+            error = run_enabled_batch();
+        }
+        else
+        {
+            error = run_enabled_batch();
+            if (error != 0)
+                return error;
+            error = run_disabled_batch();
+        }
+        if (error != 0)
+            return error;
+    }
+
+    std::sort(disabled_samples, disabled_samples + total_samples);
+    std::sort(enabled_samples, enabled_samples + total_samples);
+    constexpr std::uint32_t p95_index = (total_samples * 95 + 99) / 100 - 1;
+    const auto disabled_p95 = disabled_samples[p95_index];
+    const auto enabled_p95 = enabled_samples[p95_index];
+    const auto disabled_rate = total_samples * 1'000'000'000ULL / disabled_elapsed_total_ns;
+    const auto enabled_rate = total_samples * 1'000'000'000ULL / enabled_elapsed_total_ns;
+    const auto throughput_delta_ns =
+        static_cast<std::int64_t>(enabled_elapsed_total_ns) - static_cast<std::int64_t>(disabled_elapsed_total_ns);
+    const auto p95_delta_ns = static_cast<std::int64_t>(enabled_p95) - static_cast<std::int64_t>(disabled_p95);
+    const auto throughput_regression_basis_points =
+        throughput_delta_ns * 10'000 / static_cast<std::int64_t>(enabled_elapsed_total_ns);
+    const auto p95_regression_basis_points = p95_delta_ns * 10'000 / static_cast<std::int64_t>(disabled_p95);
+    const bool overhead_within_budget =
+        throughput_delta_ns * 100 <= static_cast<std::int64_t>(enabled_elapsed_total_ns) * 2 &&
+        p95_delta_ns * 100 <= static_cast<std::int64_t>(disabled_p95) * 5;
+    if (!overhead_within_budget)
+    {
+        smoke_printf("system-metrics: histogram overhead exceeds budget throughput_regression_basis_points=%lld "
+                     "p95_regression_basis_points=%lld disabled_ops_per_sec=%llu enabled_ops_per_sec=%llu "
+                     "disabled_p95_ns=%llu enabled_p95_ns=%llu\n",
+                     static_cast<long long>(throughput_regression_basis_points),
+                     static_cast<long long>(p95_regression_basis_points),
+                     static_cast<unsigned long long>(disabled_rate), static_cast<unsigned long long>(enabled_rate),
+                     static_cast<unsigned long long>(disabled_p95), static_cast<unsigned long long>(enabled_p95));
+    }
+
+    status = _na_protocol_endpoint_metrics_control(client_handle, NA_IPC_METRICS_HISTOGRAMS_ENABLE);
+    if (status != NA_STATUS_OK)
+        return fail("enable transport lifecycle probe", static_cast<int>(status));
+    error = histogram_transport_probe(client_handle);
+    if (error != 0)
+        return fail("transport lifecycle probe", error);
+    status = _na_protocol_endpoint_metrics_control(client_handle, NA_IPC_METRICS_HISTOGRAMS_DISABLE);
+    if (status != NA_STATUS_OK)
+        return fail("disable transport lifecycle probe", static_cast<int>(status));
+    if (!histogram_metrics_snapshot(client_handle, metrics) ||
+        metrics.histogram_samples[NA_IPC_HISTOGRAM_ROUND_TRIP] == 0 ||
+        metrics.histogram_samples[NA_IPC_HISTOGRAM_QUEUE_WAIT] == 0 ||
+        metrics.histogram_samples[NA_IPC_HISTOGRAM_RECEIVER_WAKEUP] == 0 ||
+        metrics.histogram_samples[NA_IPC_HISTOGRAM_MESSAGE_COPY] == 0 ||
+        metrics.histogram_samples[NA_IPC_HISTOGRAM_CAPABILITY_TRANSFER] == 0)
+        return fail("supported histogram lifecycle samples", EPROTO);
+    smoke_printf(
+        "system-metrics: histogram overhead measurement complete budget=%s "
+        "throughput_regression_basis_points=%lld p95_regression_basis_points=%lld "
+        "disabled_ops_per_sec=%llu enabled_ops_per_sec=%llu "
+        "disabled_p95_ns=%llu enabled_p95_ns=%llu samples=%llu queue=%llu wakeup=%llu copy=%llu transfer=%llu\n",
+        overhead_within_budget ? "met" : "exceeded", static_cast<long long>(throughput_regression_basis_points),
+        static_cast<long long>(p95_regression_basis_points), static_cast<unsigned long long>(disabled_rate),
+        static_cast<unsigned long long>(enabled_rate), static_cast<unsigned long long>(disabled_p95),
+        static_cast<unsigned long long>(enabled_p95),
+        static_cast<unsigned long long>(metrics.histogram_samples[NA_IPC_HISTOGRAM_ROUND_TRIP]),
+        static_cast<unsigned long long>(metrics.histogram_samples[NA_IPC_HISTOGRAM_QUEUE_WAIT]),
+        static_cast<unsigned long long>(metrics.histogram_samples[NA_IPC_HISTOGRAM_RECEIVER_WAKEUP]),
+        static_cast<unsigned long long>(metrics.histogram_samples[NA_IPC_HISTOGRAM_MESSAGE_COPY]),
+        static_cast<unsigned long long>(metrics.histogram_samples[NA_IPC_HISTOGRAM_CAPABILITY_TRANSFER]));
+
+    cleanup();
+    if (server_context.result != 0)
+        return fail("responder shutdown", server_context.result);
+    return 0;
+}
+
+int system_metrics_smoke()
+{
+    constexpr uint32_t memory_probe_count = 8;
+    constexpr uint32_t channel_probe_count = 32;
+    na_handle_t system = NA_HANDLE_INVALID;
+    na_handle_t system_info = NA_HANDLE_INVALID;
+    na_handle_t buffer = NA_HANDLE_INVALID;
+    na_handle_t process = NA_HANDLE_INVALID;
+    na_handle_t topology_invocation = NA_HANDLE_INVALID;
+    system_metrics_futex_context blocked_context{};
+    pthread_t blocked_thread{};
+    bool blocked_thread_started = false;
+    na_handle_t memory_probes[memory_probe_count];
+    na_memory_map_frame_t memory_probe_mappings[memory_probe_count]{};
+    bool memory_probe_mapped[memory_probe_count]{};
+    na_handle_t channel_probes[channel_probe_count][2];
+    uint64_t *cpu_accounted_before = nullptr;
+    for (uint32_t index = 0; index < memory_probe_count; ++index)
+        memory_probes[index] = NA_HANDLE_INVALID;
+    for (uint32_t index = 0; index < channel_probe_count; ++index)
+        channel_probes[index][0] = channel_probes[index][1] = NA_HANDLE_INVALID;
+    std::uint8_t *wire = nullptr;
+    na_memory_map_frame_t mapping{};
+    bool mapped = false;
+    auto unmap_memory_probe = [&](uint32_t index) {
+        if (!memory_probe_mapped[index])
+            return NA_STATUS_OK;
+        na_memory_unmap_frame_t unmap{};
+        unmap.struct_size = sizeof(unmap);
+        unmap.address = memory_probe_mappings[index].address;
+        unmap.length = memory_probe_mappings[index].length;
+        const auto status = _na_memory_unmap(&unmap);
+        if (status == NA_STATUS_OK)
+            memory_probe_mapped[index] = false;
+        return status;
+    };
+    auto cleanup = [&]() {
+        if (mapped)
+        {
+            na_memory_unmap_frame_t unmap{};
+            unmap.struct_size = sizeof(unmap);
+            unmap.address = mapping.address;
+            unmap.length = mapping.length;
+            (void)_na_memory_unmap(&unmap);
+            mapped = false;
+        }
+        for (uint32_t index = 0; index < memory_probe_count; ++index)
+            (void)unmap_memory_probe(index);
+        for (uint32_t index = 0; index < channel_probe_count; ++index)
+            for (uint32_t endpoint = 0; endpoint < 2; ++endpoint)
+                if (channel_probes[index][endpoint] != NA_HANDLE_INVALID)
+                {
+                    (void)_na_handle_close(channel_probes[index][endpoint]);
+                    channel_probes[index][endpoint] = NA_HANDLE_INVALID;
+                }
+        for (uint32_t index = 0; index < memory_probe_count; ++index)
+            if (memory_probes[index] != NA_HANDLE_INVALID)
+            {
+                (void)_na_handle_close(memory_probes[index]);
+                memory_probes[index] = NA_HANDLE_INVALID;
+            }
+        if (blocked_thread_started)
+        {
+            __atomic_store_n(&blocked_context.value, 1, __ATOMIC_RELEASE);
+            (void)_s_futex(const_cast<int *>(&blocked_context.value), 1, 1, nullptr);
+            (void)pthread_join(blocked_thread, nullptr);
+            blocked_thread_started = false;
+        }
+        if (process != NA_HANDLE_INVALID)
+        {
+            (void)naos_handle_close(process);
+            process = NA_HANDLE_INVALID;
+        }
+        if (topology_invocation != NA_HANDLE_INVALID)
+        {
+            (void)naos_handle_close(topology_invocation);
+            topology_invocation = NA_HANDLE_INVALID;
+        }
+        if (buffer != NA_HANDLE_INVALID)
+        {
+            (void)naos_handle_close(buffer);
+            buffer = NA_HANDLE_INVALID;
+        }
+        if (system_info != NA_HANDLE_INVALID)
+        {
+            (void)naos_handle_close(system_info);
+            system_info = NA_HANDLE_INVALID;
+        }
+        if (system != NA_HANDLE_INVALID)
+        {
+            (void)naos_handle_close(system);
+            system = NA_HANDLE_INVALID;
+        }
+        free(wire);
+        wire = nullptr;
+        free(cpu_accounted_before);
+        cpu_accounted_before = nullptr;
+    };
+    auto fail = [&](const char *operation, int error) {
+        smoke_printf("system-metrics: %s failed error=%d\n", operation, error);
+        cleanup();
+        return 1;
+    };
+    auto read_status = [&](na_system_status_t &snapshot) {
+        snapshot = {};
+        snapshot.struct_size = sizeof(snapshot);
+        snapshot.version = NA_SYSTEM_STATUS_API_VERSION;
+        return naos_system_status_get(system, &snapshot);
+    };
+
+    if (const auto error = naos_system_status_open(&system); error != 0)
+        return fail("open SystemStatus", error);
+
+    na_system_status_t status{};
+    status.struct_size = sizeof(status);
+    status.version = NA_SYSTEM_STATUS_API_VERSION;
+    if (const auto error = naos_system_status_get(system, &status); error != 0)
+        return fail("get SystemStatus", error);
+
+    na_handle_t inspect_only_source = NA_HANDLE_INVALID;
+    na_handle_t inspect_only = NA_HANDLE_INVALID;
+    if (const auto error = naos_system_status_open(&inspect_only_source); error != 0)
+        return fail("reopen SystemStatus for permission check", error);
+    na_handle_restriction_t inspect_only_restriction{};
+    inspect_only_restriction.struct_size = sizeof(inspect_only_restriction);
+    inspect_only_restriction.flags = NA_RESTRICTION_PROTOCOL_RIGHTS;
+    inspect_only_restriction.protocol_rights = NA_PROTOCOL_RIGHT_INVOKE | NA_SYSTEM_STATUS_RIGHT_INSPECT;
+    const auto restrict_status = _na_handle_restrict(inspect_only_source, &inspect_only_restriction, &inspect_only);
+    if (restrict_status != NA_STATUS_OK)
+    {
+        (void)naos_handle_close(inspect_only_source);
+        return fail("restrict SystemStatus for permission check", EIO);
+    }
+    na_system_process_list_t denied_process_list{};
+    denied_process_list.struct_size = sizeof(denied_process_list);
+    denied_process_list.version = NA_SYSTEM_PROCESS_LIST_API_VERSION;
+    const int denied_list_error = naos_system_status_list_processes(inspect_only, &denied_process_list);
+    naos_system_process_list_close(&denied_process_list);
+    (void)naos_handle_close(inspect_only);
+    if (denied_list_error != EACCES)
+        return fail("SystemStatus inspect must not enumerate processes", denied_list_error);
+
+    if (status.sample_sequence == 0 || status.sample_time_ns == 0 || status.page_size == 0 || status.cpu_count == 0 ||
+        (status.flags & NA_SYSTEM_STATUS_FLAG_HAS_VM_COUNTERS) == 0 ||
+        (status.flags & NA_SYSTEM_STATUS_FLAG_HAS_DMA_PINNED_PAGES) == 0 ||
+        (status.flags & NA_SYSTEM_STATUS_FLAG_HAS_PHYSICAL_PAGE_CATEGORIES) == 0)
+        return fail("validate SystemStatus header and validity flags", EPROTO);
+
+    // Keep several MemoryObjects live together, seal them into shared physical
+    // pages, map and read every page, then release them in an alternating order.
+    // This checks both kernel object storage and page-backed allocator counters.
+    const auto memory_before = status;
+    const uint64_t memory_object_bytes = status.page_size * 2 + 1;
+    constexpr uint64_t memory_probe_pages_per_object = 3;
+    constexpr uint64_t expected_live_shared_pages = memory_probe_count * memory_probe_pages_per_object;
+    const auto total_buddy_frees = [](const na_system_status_t &snapshot) {
+        uint64_t total = 0;
+        for (uint32_t order = 0; order < NA_SYSTEM_BUDDY_ORDER_COUNT; ++order)
+        {
+            if (snapshot.buddy_frees[order] > UINT64_MAX - total)
+                return UINT64_MAX;
+            total += snapshot.buddy_frees[order];
+        }
+        return total;
+    };
+    for (uint32_t index = 0; index < memory_probe_count; ++index)
+    {
+        const auto create_status =
+            _na_memory_create(memory_object_bytes, NA_MEMORY_FLAG_SEALABLE, &memory_probes[index]);
+        if (create_status != NA_STATUS_OK)
+            return fail("allocate buddy lifecycle MemoryObject", static_cast<int>(create_status));
+    }
+    na_system_status_t memory_created{};
+    if (const auto error = read_status(memory_created); error != 0)
+        return fail("snapshot created MemoryObjects", error);
+    if (memory_created.buddy_allocations[0] <= memory_before.buddy_allocations[0] ||
+        memory_created.kernel_heap_pages < memory_before.kernel_heap_pages + memory_probe_count * 2)
+    {
+        smoke_printf("system-metrics: MemoryObject metadata before/created order0=%llu/%llu heap_pages=%llu/%llu\n",
+                     static_cast<unsigned long long>(memory_before.buddy_allocations[0]),
+                     static_cast<unsigned long long>(memory_created.buddy_allocations[0]),
+                     static_cast<unsigned long long>(memory_before.kernel_heap_pages),
+                     static_cast<unsigned long long>(memory_created.kernel_heap_pages));
+        return fail("MemoryObject metadata did not reach page allocator", EPROTO);
+    }
+
+    for (uint32_t index = 0; index < memory_probe_count; ++index)
+    {
+        if (seal_memory_object(memory_probes[index]) != 0)
+            return fail("seal allocator lifecycle MemoryObject", EIO);
+        auto &probe_mapping = memory_probe_mappings[index];
+        probe_mapping.struct_size = sizeof(probe_mapping);
+        probe_mapping.flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_SHARED | NA_MEMORY_MAP_IMMUTABLE;
+        probe_mapping.object = memory_probes[index];
+        probe_mapping.length = memory_object_bytes;
+        if (_na_memory_map(&probe_mapping) != NA_STATUS_OK || probe_mapping.address == 0)
+            return fail("map buddy lifecycle MemoryObject", EIO);
+        memory_probe_mapped[index] = true;
+        const auto *const probe_bytes = reinterpret_cast<const volatile uint8_t *>(
+            static_cast<uintptr_t>(probe_mapping.address + probe_mapping.data_offset));
+        for (uint64_t page = 0; page < memory_probe_pages_per_object; ++page)
+            if (probe_bytes[page * status.page_size] != 0)
+                return fail("sealed MemoryObject page did not preserve zero-fill", EPROTO);
+    }
+    na_system_status_t memory_held{};
+    if (const auto error = read_status(memory_held); error != 0)
+        return fail("snapshot held buddy lifecycle objects", error);
+    if (memory_held.buddy_allocations[0] <= memory_before.buddy_allocations[0] ||
+        (memory_held.flags & NA_SYSTEM_STATUS_FLAG_HAS_PHYSICAL_PAGE_CATEGORIES) == 0 ||
+        memory_held.shared_memory_owned_pages < memory_before.shared_memory_owned_pages + expected_live_shared_pages)
+    {
+        smoke_printf("system-metrics: MemoryObject backing before/held shared_pages=%llu/%llu order0=%llu/%llu "
+                     "flags=%llx\n",
+                     static_cast<unsigned long long>(memory_before.shared_memory_owned_pages),
+                     static_cast<unsigned long long>(memory_held.shared_memory_owned_pages),
+                     static_cast<unsigned long long>(memory_before.buddy_allocations[0]),
+                     static_cast<unsigned long long>(memory_held.buddy_allocations[0]),
+                     static_cast<unsigned long long>(memory_held.flags));
+        return fail("MemoryObject allocation did not reach page allocator", EPROTO);
+    }
+
+    for (uint32_t index = 0; index < memory_probe_count; index += 2)
+    {
+        if (unmap_memory_probe(index) != NA_STATUS_OK)
+            return fail("unmap interleaved MemoryObject", EIO);
+        const auto close_status = _na_handle_close(memory_probes[index]);
+        memory_probes[index] = NA_HANDLE_INVALID;
+        if (close_status != NA_STATUS_OK)
+            return fail("close interleaved MemoryObject", static_cast<int>(close_status));
+    }
+    na_system_status_t memory_fragmented{};
+    if (const auto error = read_status(memory_fragmented); error != 0)
+        return fail("snapshot interleaved buddy frees", error);
+    constexpr uint64_t remaining_shared_pages = memory_probe_count / 2 * memory_probe_pages_per_object;
+    if (total_buddy_frees(memory_fragmented) <= total_buddy_frees(memory_held) ||
+        (memory_fragmented.flags & NA_SYSTEM_STATUS_FLAG_HAS_PHYSICAL_PAGE_CATEGORIES) == 0 ||
+        memory_fragmented.shared_memory_owned_pages <
+            memory_before.shared_memory_owned_pages + remaining_shared_pages ||
+        memory_held.shared_memory_owned_pages < remaining_shared_pages ||
+        memory_fragmented.shared_memory_owned_pages > memory_held.shared_memory_owned_pages - remaining_shared_pages)
+    {
+        smoke_printf("system-metrics: MemoryObject interleaved frees=%llu/%llu shared_pages=%llu/%llu/%llu\n",
+                     static_cast<unsigned long long>(total_buddy_frees(memory_held)),
+                     static_cast<unsigned long long>(total_buddy_frees(memory_fragmented)),
+                     static_cast<unsigned long long>(memory_before.shared_memory_owned_pages),
+                     static_cast<unsigned long long>(memory_held.shared_memory_owned_pages),
+                     static_cast<unsigned long long>(memory_fragmented.shared_memory_owned_pages));
+        return fail("interleaved MemoryObject release did not reach buddy allocator", EPROTO);
+    }
+    for (uint32_t index = 1; index < memory_probe_count; index += 2)
+    {
+        if (unmap_memory_probe(index) != NA_STATUS_OK)
+            return fail("unmap remaining MemoryObject", EIO);
+        const auto close_status = _na_handle_close(memory_probes[index]);
+        memory_probes[index] = NA_HANDLE_INVALID;
+        if (close_status != NA_STATUS_OK)
+            return fail("close remaining MemoryObject", static_cast<int>(close_status));
+    }
+    na_system_status_t memory_released{};
+    if (const auto error = read_status(memory_released); error != 0)
+        return fail("snapshot released buddy lifecycle objects", error);
+    if (total_buddy_frees(memory_released) <= total_buddy_frees(memory_fragmented) ||
+        memory_released.kernel_heap_pages >= memory_created.kernel_heap_pages ||
+        (memory_released.flags & NA_SYSTEM_STATUS_FLAG_HAS_PHYSICAL_PAGE_CATEGORIES) == 0 ||
+        memory_fragmented.shared_memory_owned_pages < remaining_shared_pages ||
+        memory_released.shared_memory_owned_pages >
+            memory_fragmented.shared_memory_owned_pages - remaining_shared_pages)
+    {
+        smoke_printf("system-metrics: MemoryObject backing before/released shared_pages=%llu/%llu "
+                     "fragmented=%llu heap_pages_created/released=%llu/%llu\n",
+                     static_cast<unsigned long long>(memory_before.shared_memory_owned_pages),
+                     static_cast<unsigned long long>(memory_released.shared_memory_owned_pages),
+                     static_cast<unsigned long long>(memory_fragmented.shared_memory_owned_pages),
+                     static_cast<unsigned long long>(memory_created.kernel_heap_pages),
+                     static_cast<unsigned long long>(memory_released.kernel_heap_pages));
+        return fail("MemoryObject release did not return allocator pages", EPROTO);
+    }
+
+    // Repeatedly create and destroy paired channel endpoints. This drives the
+    // kernel object/slab caches through both allocation and free paths without
+    // retaining endpoint capabilities after the probe.
+    na_system_status_t slab_before{};
+    if (const auto error = read_status(slab_before); error != 0)
+        return fail("snapshot slab counters before churn", error);
+    for (uint32_t index = 0; index < channel_probe_count; ++index)
+    {
+        const auto create_status = _na_channel_create(nullptr, &channel_probes[index][0], &channel_probes[index][1]);
+        if (create_status != NA_STATUS_OK)
+            return fail("create channel for slab churn", static_cast<int>(create_status));
+    }
+    for (uint32_t index = 0; index < channel_probe_count; ++index)
+        for (uint32_t endpoint = 0; endpoint < 2; ++endpoint)
+        {
+            const auto close_status = _na_handle_close(channel_probes[index][endpoint]);
+            channel_probes[index][endpoint] = NA_HANDLE_INVALID;
+            if (close_status != NA_STATUS_OK)
+                return fail("close channel for slab churn", static_cast<int>(close_status));
+        }
+    na_system_status_t slab_after{};
+    if (const auto error = read_status(slab_after); error != 0)
+        return fail("snapshot slab counters after churn", error);
+    uint64_t slab_allocations = 0;
+    uint64_t slab_frees = 0;
+    for (uint64_t index = 0; index < slab_after.slab_cache_count; ++index)
+    {
+        const auto &current = slab_after.slab_caches[index];
+        const na_slab_cache_status_t *previous = nullptr;
+        for (uint64_t old_index = 0; old_index < slab_before.slab_cache_count; ++old_index)
+        {
+            const auto &candidate = slab_before.slab_caches[old_index];
+            if (candidate.object_size == current.object_size &&
+                strncmp(candidate.name, current.name, sizeof(current.name)) == 0)
+            {
+                previous = &candidate;
+                break;
+            }
+        }
+        if (previous != nullptr)
+        {
+            if (current.allocations < previous->allocations || current.frees < previous->frees)
+                return fail("slab counters moved backwards", EPROTO);
+            const auto allocation_delta = current.allocations - previous->allocations;
+            const auto free_delta = current.frees - previous->frees;
+            if (previous->active_objects > UINT64_MAX - allocation_delta ||
+                free_delta > previous->active_objects + allocation_delta ||
+                current.active_objects != previous->active_objects + allocation_delta - free_delta)
+                return fail("slab active-object lifecycle disagrees with alloc/free counters", EPROTO);
+            slab_allocations += allocation_delta;
+            slab_frees += free_delta;
+        }
+        else
+        {
+            slab_allocations += current.allocations;
+            slab_frees += current.frees;
+        }
+    }
+    if ((slab_after.flags & NA_SYSTEM_STATUS_FLAG_HAS_SLAB_STATS) == 0 || slab_allocations == 0 || slab_frees == 0)
+        return fail("channel churn did not exercise slab allocation and release", EPROTO);
+    status = slab_after;
+
+    const auto cow_faults_before = status.cow_faults;
+    void *cow_page = mmap(nullptr, status.page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (cow_page == MAP_FAILED)
+        return fail("allocate private COW witness page", errno);
+    auto *cow_bytes = static_cast<volatile std::uint8_t *>(cow_page);
+    cow_bytes[0] = 0x11;
+    const pid_t cow_child = fork();
+    if (cow_child == 0)
+    {
+        cow_bytes[0] = 0x22;
+        _exit(cow_bytes[0] == 0x22 ? 0 : 1);
+    }
+    if (cow_child < 0)
+    {
+        (void)munmap(cow_page, status.page_size);
+        return fail("fork COW witness child", errno);
+    }
+    int cow_child_status = 0;
+    const pid_t cow_waited = waitpid(cow_child, &cow_child_status, 0);
+    const bool cow_child_passed =
+        cow_waited == cow_child && WIFEXITED(cow_child_status) && WEXITSTATUS(cow_child_status) == 0;
+    const bool cow_parent_unchanged = cow_bytes[0] == 0x11;
+    (void)munmap(cow_page, status.page_size);
+    if (!cow_child_passed || !cow_parent_unchanged)
+        return fail("validate COW isolation witness", EPROTO);
+    status.struct_size = sizeof(status);
+    status.version = NA_SYSTEM_STATUS_API_VERSION;
+    if (const auto error = naos_system_status_get(system, &status); error != 0)
+        return fail("refresh SystemStatus after COW witness", error);
+    if (status.cow_faults <= cow_faults_before)
+        return fail("COW witness did not increment the fault counter", EPROTO);
+
+    uint64_t category_pages = 0;
+    if ((status.flags & NA_SYSTEM_STATUS_FLAG_HAS_PHYSICAL_PAGE_CATEGORIES) != 0)
+    {
+        const uint64_t categories[] = {status.kernel_heap_pages,         status.kernel_stack_owned_pages,
+                                       status.page_table_pages,          status.user_anonymous_owned_pages,
+                                       status.shared_memory_owned_pages, status.kernel_other_pages};
+        for (const auto pages : categories)
+        {
+            if (pages > UINT64_MAX - category_pages)
+                return fail("sum physical page categories", EOVERFLOW);
+            category_pages += pages;
+        }
+        if (status.usable_pages < status.free_pages || category_pages != status.usable_pages - status.free_pages)
+            return fail("physical page categories do not match allocated pages", EPROTO);
+    }
+
+    constexpr uint64_t name_buffer_size = 4096;
+    if (status.cpu_count > (UINT64_MAX - name_buffer_size) / sizeof(na_cpu_status_t))
+        return fail("size CPU snapshot buffer", EOVERFLOW);
+    const uint64_t cpu_bytes = status.cpu_count * sizeof(na_cpu_status_t);
+    const uint64_t buffer_size = cpu_bytes + name_buffer_size;
+    if (const auto result = _na_memory_create(buffer_size, 0, &buffer); result != NA_STATUS_OK)
+        return fail("create snapshot MemoryObject", static_cast<int>(result));
+    na_handle_info_t buffer_info{};
+    buffer_info.struct_size = sizeof(buffer_info);
+    if (_na_handle_get_info(buffer, &buffer_info) != NA_STATUS_OK || buffer_info.binding != NA_BINDING_MEMORY_OBJECT ||
+        buffer_info.scope != NA_SCOPE_MEMORY_OBJECT || buffer_info.view_length < buffer_size ||
+        (buffer_info.meta_rights & NA_RIGHT_TRANSFER) == 0 ||
+        (buffer_info.protocol_rights & (NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_WRITE)) !=
+            (NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_WRITE))
+        return fail("validate snapshot MemoryObject capability", EPROTO);
+
+    mapping.struct_size = sizeof(mapping);
+    mapping.flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_SHARED;
+    mapping.length = buffer_size;
+    mapping.object = buffer;
+    if (_na_memory_map(&mapping) != NA_STATUS_OK || mapping.address == 0)
+        return fail("map snapshot MemoryObject", EFAULT);
+    mapped = true;
+    auto *base = reinterpret_cast<uint8_t *>(mapping.address + mapping.data_offset);
+    auto *cpu_records = reinterpret_cast<na_cpu_status_t *>(base);
+    auto *name_buffer = base + cpu_bytes;
+
+    na_system_cpu_list_t cpu_list{};
+    cpu_list.struct_size = sizeof(cpu_list);
+    cpu_list.version = NA_SYSTEM_CPU_LIST_API_VERSION;
+    if (const auto error = naos_system_status_cpus_get(system, buffer, buffer_size, &cpu_list); error != 0)
+        return fail("read per-CPU snapshot", error);
+    if (cpu_list.count != status.cpu_count || cpu_list.required_bytes != cpu_bytes || cpu_list.sample_sequence == 0 ||
+        cpu_list.sample_time_ns == 0)
+        return fail("validate per-CPU snapshot header", EPROTO);
+    for (uint64_t index = 0; index < cpu_list.count; ++index)
+    {
+        const auto &cpu = cpu_records[index];
+        const bool cpu_time_valid = (cpu.validity & NA_CPU_STATUS_VALIDITY_HAS_CPU_TIME) != 0;
+        const bool scheduler_time_valid = (cpu.validity & NA_CPU_STATUS_VALIDITY_HAS_SCHEDULER_TIME) != 0;
+        const uint64_t cpu_time_buckets[] = {cpu.user_time_ns, cpu.kernel_time_ns, cpu.irq_time_ns, cpu.idle_time_ns};
+        uint64_t accounted_time_ns = 0;
+        for (const auto bucket_ns : cpu_time_buckets)
+        {
+            if (bucket_ns > UINT64_MAX - accounted_time_ns)
+                return fail("sum per-CPU time buckets", EOVERFLOW);
+            accounted_time_ns += bucket_ns;
+        }
+        if (cpu.sample_time_ns == 0 ||
+            (scheduler_time_valid && (!cpu_time_valid || cpu.scheduler_time_ns > cpu.kernel_time_ns)) ||
+            (cpu_time_valid && (accounted_time_ns == 0 || accounted_time_ns > cpu.sample_time_ns)) ||
+            (cpu_time_valid && cpu.schedule_count != 0 && !scheduler_time_valid))
+        {
+            smoke_printf(
+                "system-metrics: invalid CPU time cpu=%llu sample_ns=%llu accounted_ns=%llu scheduler_ns=%llu "
+                "kernel_ns=%llu validity=%llx\n",
+                static_cast<unsigned long long>(cpu.cpu_id), static_cast<unsigned long long>(cpu.sample_time_ns),
+                static_cast<unsigned long long>(accounted_time_ns),
+                static_cast<unsigned long long>(cpu.scheduler_time_ns),
+                static_cast<unsigned long long>(cpu.kernel_time_ns), static_cast<unsigned long long>(cpu.validity));
+            return fail("validate per-CPU time counters", EPROTO);
+        }
+    }
+
+    cpu_accounted_before = static_cast<uint64_t *>(calloc(cpu_list.count, sizeof(uint64_t)));
+    if (cpu_accounted_before == nullptr)
+        return fail("allocate CPU accounting baseline", ENOMEM);
+    for (uint64_t index = 0; index < cpu_list.count; ++index)
+    {
+        const auto &cpu = cpu_records[index];
+        cpu_accounted_before[index] = cpu.user_time_ns + cpu.kernel_time_ns + cpu.irq_time_ns + cpu.idle_time_ns;
+    }
+
+    // Keep two CPU-bound workers runnable across several timer intervals and
+    // verify that the per-CPU mutually exclusive time buckets advance under
+    // load, not just that a boot-time snapshot has plausible fields.
+    std::atomic<bool> stop_cpu_load{false};
+    pthread_t cpu_workers[2]{};
+    uint32_t cpu_workers_created = 0;
+    for (; cpu_workers_created < 2; ++cpu_workers_created)
+    {
+        if (pthread_create(&cpu_workers[cpu_workers_created], nullptr, system_metrics_cpu_load_worker,
+                           &stop_cpu_load) != 0)
+        {
+            stop_cpu_load.store(true, std::memory_order_relaxed);
+            for (uint32_t index = 0; index < cpu_workers_created; ++index)
+                (void)pthread_join(cpu_workers[index], nullptr);
+            return fail("start CPU accounting load workers", EAGAIN);
+        }
+    }
+    timespec cpu_load_duration{0, 250000000};
+    while (nanosleep(&cpu_load_duration, &cpu_load_duration) != 0 && errno == EINTR)
+    {
+    }
+    stop_cpu_load.store(true, std::memory_order_relaxed);
+    for (uint32_t index = 0; index < cpu_workers_created; ++index)
+        if (pthread_join(cpu_workers[index], nullptr) != 0)
+            return fail("join CPU accounting load worker", EIO);
+
+    cpu_list = {};
+    cpu_list.struct_size = sizeof(cpu_list);
+    cpu_list.version = NA_SYSTEM_CPU_LIST_API_VERSION;
+    if (const auto error = naos_system_status_cpus_get(system, buffer, buffer_size, &cpu_list); error != 0)
+        return fail("read per-CPU snapshot after load", error);
+    if (cpu_list.count != status.cpu_count || cpu_list.required_bytes != cpu_bytes)
+        return fail("validate per-CPU snapshot after load", EPROTO);
+    uint64_t cpu_accounted_delta_ns = 0;
+    for (uint64_t index = 0; index < cpu_list.count; ++index)
+    {
+        const auto &cpu = cpu_records[index];
+        const uint64_t accounted_ns = cpu.user_time_ns + cpu.kernel_time_ns + cpu.irq_time_ns + cpu.idle_time_ns;
+        if (accounted_ns < cpu_accounted_before[index] || accounted_ns > cpu.sample_time_ns ||
+            cpu.scheduler_time_ns > cpu.kernel_time_ns)
+            return fail("validate per-CPU accounting under load", EPROTO);
+        cpu_accounted_delta_ns += accounted_ns - cpu_accounted_before[index];
+    }
+    if (cpu_accounted_delta_ns == 0)
+        return fail("CPU load did not advance per-CPU time buckets", EPROTO);
+    smoke_printf("system-metrics: cpu-load accounting PASS accounted_delta_ns=%llu\n",
+                 static_cast<unsigned long long>(cpu_accounted_delta_ns));
+
+    na_system_process_list_t process_list{};
+    process_list.struct_size = sizeof(process_list);
+    process_list.version = NA_SYSTEM_PROCESS_LIST_API_VERSION;
+    uint64_t cursor = 0;
+    bool found_self = false;
+    do
+    {
+        process_list.after_pid = cursor;
+        const auto error = naos_system_status_list_processes(system, &process_list);
+        if (error != 0)
+        {
+            naos_system_process_list_close(&process_list);
+            return fail("list processes", error);
+        }
+        for (uint32_t index = 0; index < process_list.count; ++index)
+        {
+            if (process_list.entries[index].pid == static_cast<uint64_t>(getpid()))
+            {
+                process = process_list.entries[index].handle;
+                process_list.entries[index].handle = NA_HANDLE_INVALID;
+                found_self = true;
+                break;
+            }
+        }
+        const auto next = process_list.next_after_pid;
+        naos_system_process_list_close(&process_list);
+        if (found_self || next == 0)
+            break;
+        if (next <= cursor)
+            return fail("advance process list cursor", EPROTO);
+        cursor = next;
+    } while (true);
+    if (!found_self || process == NA_HANDLE_INVALID)
+        return fail("find own Process capability", ESRCH);
+
+    na_handle_info_t process_handle_info{};
+    process_handle_info.struct_size = sizeof(process_handle_info);
+    if (_na_handle_get_info(process, &process_handle_info) != NA_STATUS_OK ||
+        process_handle_info.scope != NA_SCOPE_PROCESS ||
+        process_handle_info.meta_rights != (NA_RIGHT_TRANSFER | NA_RIGHT_INSPECT) ||
+        process_handle_info.protocol_rights != (NA_PROTOCOL_RIGHT_INVOKE | NA_PROCESS_RIGHT_INSPECT))
+        return fail("process list must return inspect-only Process capabilities", EACCES);
+
+    na_process_status_t process_status{};
+    process_status.struct_size = sizeof(process_status);
+    process_status.version = NA_PROCESS_STATUS_API_VERSION;
+    if (const auto error = naos_process_status_get(process, &process_status, buffer, name_buffer, name_buffer_size);
+        error != 0)
+        return fail("get own Process status", error);
+    if (process_status.pid != static_cast<uint64_t>(getpid()) || process_status.live_thread_count == 0 ||
+        (process_status.validity & NA_PROCESS_STATUS_VALIDITY_HAS_INSTANCE_ID) == 0 ||
+        (process_status.validity & NA_PROCESS_STATUS_VALIDITY_HAS_START_TIME) == 0)
+        return fail("validate own Process status", EPROTO);
+
+    auto *thread_list = static_cast<na_process_thread_list_t *>(calloc(1, sizeof(na_process_thread_list_t)));
+    if (thread_list == nullptr)
+        return fail("allocate Thread status list", ENOMEM);
+    thread_list->struct_size = sizeof(*thread_list);
+    thread_list->version = NA_PROCESS_THREAD_LIST_API_VERSION;
+    const auto thread_error = naos_process_thread_list_get(process, buffer, name_buffer, name_buffer_size, thread_list);
+    if (thread_error != 0)
+    {
+        free(thread_list);
+        return fail("get own Thread statuses", thread_error);
+    }
+    bool threads_valid =
+        thread_list->count != 0 && thread_list->sample_sequence != 0 && thread_list->sample_time_ns != 0;
+    const auto main_tid = static_cast<uint64_t>(_s_current_tid());
+    na_thread_status_t main_thread_before{};
+    bool found_main_thread = false;
+    if (!threads_valid)
+        smoke_printf("system-metrics: invalid Thread list count=%u sequence=%llu sample_ns=%llu\n", thread_list->count,
+                     static_cast<unsigned long long>(thread_list->sample_sequence),
+                     static_cast<unsigned long long>(thread_list->sample_time_ns));
+    for (uint32_t index = 0; index < thread_list->count; ++index)
+    {
+        const auto &thread = thread_list->entries[index];
+        const bool wait_reason_valid = (thread.validity & NA_THREAD_STATUS_VALIDITY_HAS_WAIT_REASON) != 0 &&
+                                       thread.wait_reason <= NA_BLOCK_REASON_OTHER;
+        if (!wait_reason_valid)
+            smoke_printf("system-metrics: invalid Thread tid=%llu wait_reason=%llu validity=%llx\n",
+                         static_cast<unsigned long long>(thread.tid),
+                         static_cast<unsigned long long>(thread.wait_reason),
+                         static_cast<unsigned long long>(thread.validity));
+        threads_valid &= wait_reason_valid;
+        if (thread.tid == main_tid)
+        {
+            main_thread_before = thread;
+            found_main_thread = true;
+        }
+    }
+    threads_valid &= found_main_thread;
+    if (!threads_valid)
+    {
+        free(thread_list);
+        return fail("validate own Thread status fields", EPROTO);
+    }
+    auto thread_accounted_state_ns = [](const na_thread_status_t &thread, uint64_t &accounted_ns) {
+        if (thread.user_time_us > UINT64_MAX - thread.system_time_us)
+            return false;
+        const auto cpu_time_us = thread.user_time_us + thread.system_time_us;
+        if (cpu_time_us > UINT64_MAX / 1'000)
+            return false;
+        const auto cpu_time_ns = cpu_time_us * 1'000;
+        if (cpu_time_ns > UINT64_MAX - thread.runnable_time_ns ||
+            cpu_time_ns + thread.runnable_time_ns > UINT64_MAX - thread.blocked_time_ns)
+            return false;
+        accounted_ns = cpu_time_ns + thread.runnable_time_ns + thread.blocked_time_ns;
+        return true;
+    };
+    uint64_t main_thread_before_ns = 0;
+    if (!thread_accounted_state_ns(main_thread_before, main_thread_before_ns))
+    {
+        free(thread_list);
+        return fail("sum initial ThreadStatus state intervals", EOVERFLOW);
+    }
+    const auto thread_state_baseline_ns = thread_list->sample_time_ns;
+
+    na_system_status_t stack_before{};
+    if (const auto error = read_status(stack_before); error != 0)
+        return fail("snapshot allocator before futex thread", error);
+    constexpr uint64_t minimum_kernel_stack_pages = 4;
+    if (stack_before.buddy_max_order < 2 || stack_before.buddy_max_order >= NA_SYSTEM_BUDDY_ORDER_COUNT)
+        return fail("SystemStatus omitted high-order buddy counters", EPROTO);
+
+    const auto process_switches_before_block = process_status.context_switches;
+    if (pthread_create(&blocked_thread, nullptr, system_metrics_futex_wait_worker, &blocked_context) != 0)
+    {
+        free(thread_list);
+        return fail("start futex wait-reason worker", EAGAIN);
+    }
+    blocked_thread_started = true;
+    uint64_t blocked_tid = 0;
+    bool observed_futex_block = false;
+    uint64_t blocked_time_ns = 0;
+    uint64_t blocked_thread_switches = 0;
+    for (uint32_t attempt = 0; attempt < 100 && !observed_futex_block; ++attempt)
+    {
+        blocked_tid = blocked_context.tid.load(std::memory_order_acquire);
+        if (blocked_tid == 0)
+        {
+            usleep(1'000);
+            continue;
+        }
+        *thread_list = {};
+        thread_list->struct_size = sizeof(*thread_list);
+        thread_list->version = NA_PROCESS_THREAD_LIST_API_VERSION;
+        if (const auto error =
+                naos_process_thread_list_get(process, buffer, name_buffer, name_buffer_size, thread_list);
+            error != 0)
+        {
+            free(thread_list);
+            return fail("read Thread status during futex wait", error);
+        }
+        for (uint32_t index = 0; index < thread_list->count; ++index)
+        {
+            const auto &thread = thread_list->entries[index];
+            if (thread.tid != blocked_tid)
+                continue;
+            if ((thread.validity & NA_THREAD_STATUS_VALIDITY_HAS_BLOCKED_TIME) != 0 &&
+                thread.wait_reason == NA_BLOCK_REASON_FUTEX && thread.blocked_time_ns != 0)
+            {
+                observed_futex_block = true;
+                blocked_time_ns = thread.blocked_time_ns;
+                blocked_thread_switches = thread.context_switches;
+            }
+            break;
+        }
+        if (!observed_futex_block)
+            usleep(1'000);
+    }
+    if (!observed_futex_block)
+    {
+        free(thread_list);
+        return fail("ThreadStatus did not report the futex block reason", EPROTO);
+    }
+
+    uint32_t state_intervals_checked = 0;
+    const auto futex_started_at_ns = blocked_context.started_at_ns.load(std::memory_order_acquire);
+    bool main_interval_checked = false;
+    bool futex_lifetime_checked = false;
+    for (uint32_t index = 0; index < thread_list->count; ++index)
+    {
+        const auto &thread = thread_list->entries[index];
+        uint64_t accounted_state_ns = 0;
+        if (!thread_accounted_state_ns(thread, accounted_state_ns))
+        {
+            free(thread_list);
+            return fail("sum ThreadStatus state intervals", EOVERFLOW);
+        }
+        constexpr uint64_t accounting_tolerance_ns = 1'000'000;
+        if (thread.tid == main_tid)
+        {
+            if (thread_list->sample_time_ns < thread_state_baseline_ns || accounted_state_ns < main_thread_before_ns)
+            {
+                free(thread_list);
+                return fail("ThreadStatus main-thread counters moved backwards", EPROTO);
+            }
+            const auto accounted_delta_ns = accounted_state_ns - main_thread_before_ns;
+            const auto sample_interval_ns = thread_list->sample_time_ns - thread_state_baseline_ns;
+            if (accounted_delta_ns > sample_interval_ns &&
+                accounted_delta_ns - sample_interval_ns > accounting_tolerance_ns)
+            {
+                smoke_printf("system-metrics: overlapping ThreadStatus intervals tid=%llu accounted_delta_ns=%llu "
+                             "sample_interval_ns=%llu\n",
+                             static_cast<unsigned long long>(thread.tid),
+                             static_cast<unsigned long long>(accounted_delta_ns),
+                             static_cast<unsigned long long>(sample_interval_ns));
+                free(thread_list);
+                return fail("ThreadStatus CPU/runnable/blocked intervals overlap", EPROTO);
+            }
+            main_interval_checked = true;
+        }
+        else if (thread.tid == blocked_tid)
+        {
+            if (futex_started_at_ns == 0 || thread_list->sample_time_ns < futex_started_at_ns)
+            {
+                free(thread_list);
+                return fail("validate futex ThreadStatus state interval origin", EPROTO);
+            }
+            const auto futex_lifetime_ns = thread_list->sample_time_ns - futex_started_at_ns;
+            if (accounted_state_ns > futex_lifetime_ns &&
+                accounted_state_ns - futex_lifetime_ns > accounting_tolerance_ns)
+            {
+                smoke_printf("system-metrics: overlapping futex ThreadStatus intervals tid=%llu accounted_ns=%llu "
+                             "lifetime_ns=%llu\n",
+                             static_cast<unsigned long long>(thread.tid),
+                             static_cast<unsigned long long>(accounted_state_ns),
+                             static_cast<unsigned long long>(futex_lifetime_ns));
+                free(thread_list);
+                return fail("futex ThreadStatus CPU/runnable/blocked intervals overlap", EPROTO);
+            }
+            futex_lifetime_checked = true;
+        }
+        state_intervals_checked++;
+    }
+    if (state_intervals_checked < 2 || !main_interval_checked || !futex_lifetime_checked)
+    {
+        free(thread_list);
+        return fail("ThreadStatus omitted concurrent running and blocked threads", EPROTO);
+    }
+
+    na_system_status_t stack_held{};
+    if (const auto error = read_status(stack_held); error != 0)
+    {
+        free(thread_list);
+        return fail("snapshot allocator with futex thread", error);
+    }
+    uint64_t observed_high_order = 0;
+    for (uint64_t order = 2; order <= stack_before.buddy_max_order; ++order)
+        if (stack_held.buddy_allocations[order] > stack_before.buddy_allocations[order])
+            observed_high_order = order;
+    if (observed_high_order == 0 ||
+        stack_held.kernel_stack_owned_pages < stack_before.kernel_stack_owned_pages + minimum_kernel_stack_pages)
+    {
+        free(thread_list);
+        return fail("kernel thread stack did not reach the high-order allocator", EPROTO);
+    }
+
+    const auto wake_count = _s_futex(const_cast<int *>(&blocked_context.value), 1, 1, nullptr);
+    if (wake_count != 1 || pthread_join(blocked_thread, nullptr) != 0)
+    {
+        free(thread_list);
+        return fail("wake and join futex wait-reason worker", EIO);
+    }
+    blocked_thread_started = false;
+    if (blocked_context.result != 0)
+    {
+        free(thread_list);
+        return fail("futex wait-reason worker returned an error", blocked_context.result);
+    }
+
+    *thread_list = {};
+    thread_list->struct_size = sizeof(*thread_list);
+    thread_list->version = NA_PROCESS_THREAD_LIST_API_VERSION;
+    if (const auto error = naos_process_thread_list_get(process, buffer, name_buffer, name_buffer_size, thread_list);
+        error != 0)
+    {
+        free(thread_list);
+        return fail("read Thread statuses after futex worker exit", error);
+    }
+    bool exited_thread_still_listed = false;
+    for (uint32_t index = 0; index < thread_list->count; ++index)
+        exited_thread_still_listed |= thread_list->entries[index].tid == blocked_tid;
+    if (exited_thread_still_listed)
+    {
+        free(thread_list);
+        return fail("exited futex worker remained in live Thread list", EPROTO);
+    }
+
+    process_status = {};
+    process_status.struct_size = sizeof(process_status);
+    process_status.version = NA_PROCESS_STATUS_API_VERSION;
+    if (const auto error = naos_process_status_get(process, &process_status, buffer, name_buffer, name_buffer_size);
+        error != 0)
+    {
+        free(thread_list);
+        return fail("refresh Process status after futex worker exit", error);
+    }
+    free(thread_list);
+    if (process_status.live_thread_count != 1 || process_status.context_switches <= process_switches_before_block ||
+        blocked_thread_switches == 0 || blocked_time_ns == 0)
+        return fail("validate exited Thread accounting archive", EPROTO);
+    na_system_status_t stack_released{};
+    if (const auto error = read_status(stack_released); error != 0)
+        return fail("snapshot allocator after futex thread exit", error);
+    if (stack_released.buddy_frees[observed_high_order] <= stack_held.buddy_frees[observed_high_order] ||
+        stack_released.kernel_stack_owned_pages > stack_held.kernel_stack_owned_pages - minimum_kernel_stack_pages)
+        return fail("kernel thread stack did not leave the high-order allocator", EPROTO);
+
+    smoke_printf(
+        "system-metrics: futex blocked lifecycle PASS blocked_ns=%llu thread_switches=%llu state_intervals=%u\n",
+        static_cast<unsigned long long>(blocked_time_ns), static_cast<unsigned long long>(blocked_thread_switches),
+        state_intervals_checked);
+    smoke_printf(
+        "system-metrics: high-order stack allocation lifecycle PASS order=%llu stack_pages_delta=%llu\n",
+        static_cast<unsigned long long>(observed_high_order),
+        static_cast<unsigned long long>(stack_held.kernel_stack_owned_pages - stack_before.kernel_stack_owned_pages));
+
+    if (const auto error = naos_service_resolve(NAOS_SERVICE_SYSTEM_INFO, &system_info); error != 0)
+        return fail("resolve SystemInfo", error);
+    na_handle_info_t system_info_info{};
+    system_info_info.struct_size = sizeof(system_info_info);
+    if (_na_handle_get_info(system_info, &system_info_info) != NA_STATUS_OK ||
+        system_info_info.binding != NA_BINDING_KERNEL_VIEW || system_info_info.scope != NA_SCOPE_SYSTEM_INFO ||
+        (system_info_info.protocol_rights & (NA_SYSTEM_INFO_RIGHT_INSPECT | NA_PROTOCOL_RIGHT_INVOKE)) !=
+            (NA_SYSTEM_INFO_RIGHT_INSPECT | NA_PROTOCOL_RIGHT_INVOKE))
+        return fail("validate SystemInfo capability", EPROTO);
+    wire = static_cast<std::uint8_t *>(calloc(NA_CHANNEL_MAX_MESSAGE_BYTES, 1));
+    if (wire == nullptr)
+        return fail("allocate SystemInfo wire buffer", ENOMEM);
+    constexpr std::uint64_t wire_capacity = NA_CHANNEL_MAX_MESSAGE_BYTES;
+    auto transport = make_native_transport();
+    const naos::system::SystemInfo::SystemInfoClient info_client(transport.async(), system_info);
+    naos::system::SystemInfo::get_request info_request{};
+    naos::system::SystemInfo::get_response info_response{};
+    na_result_frame_t info_result{};
+    auto info_status = info_client.submit_get(info_request, nullptr, 0, &topology_invocation, wire, wire_capacity);
+    if (info_status != NA_STATUS_OK)
+        return fail("submit SystemInfo.get", static_cast<int>(info_status));
+    if (wait_invocation(topology_invocation) != 0)
+        return fail("wait SystemInfo.get", EIO);
+    info_status =
+        info_client.take_get(topology_invocation, info_response, wire, wire_capacity, nullptr, 0, info_result);
+    (void)naos_handle_close(topology_invocation);
+    topology_invocation = NA_HANDLE_INVALID;
+    if (info_status != NA_STATUS_OK || info_result.execution_outcome != NA_EXECUTION_NONE ||
+        info_result.protocol_error != 0)
+        return fail("take SystemInfo.get", info_status == NA_STATUS_OK ? EPROTO : static_cast<int>(info_status));
+    const auto &system_info_value = info_response.value;
+    constexpr std::uint64_t required_system_info_validity =
+        NA_SYSTEM_INFO_VALIDITY_HAS_CPU_TOPOLOGY | NA_SYSTEM_INFO_VALIDITY_HAS_PLATFORM_FIRMWARE |
+        NA_SYSTEM_INFO_VALIDITY_HAS_PLATFORM_PCI_TOPOLOGY | NA_SYSTEM_INFO_VALIDITY_HAS_INTERRUPT_CONTROLLER_STATUS |
+        NA_SYSTEM_INFO_VALIDITY_HAS_IOMMU_STATUS;
+    if (system_info_value.cpu_count != status.cpu_count || system_info_value.processor_count < status.cpu_count ||
+        (system_info_value.validity & required_system_info_validity) != required_system_info_validity)
+        return fail("validate SystemInfo snapshot", EPROTO);
+    if (system_info_value.platform_source != 1 || system_info_value.firmware_generation == 0 ||
+        system_info_value.aml_namespace_generation == 0 || system_info_value.platform_topology_generation == 0 ||
+        system_info_value.pci_fabric_generation == 0)
+        return fail("validate SystemInfo platform lineage", EPROTO);
+    const auto &intel_iommu = system_info_value.iommu_providers[0];
+    const auto &amd_iommu = system_info_value.iommu_providers[1];
+    if (intel_iommu.kind != 1 || amd_iommu.kind != 2 || intel_iommu.state_uncertain > 1 ||
+        amd_iommu.state_uncertain > 1 || intel_iommu.default_deny_ready > 1 || amd_iommu.default_deny_ready > 1 ||
+        intel_iommu.fault_delivery > 2 || amd_iommu.fault_delivery > 2 ||
+        system_info_value.msi_routing_provider_count > 2)
+        return fail("validate SystemInfo IOMMU provider reports", EPROTO);
+
+    naos::system::SystemInfo::read_cpu_topology_request topology_request{};
+    topology_request.size = name_buffer_size;
+    topology_request.buffer.value = 0;
+    na_resource_disposition_t topology_disposition{};
+    topology_disposition.handle = buffer;
+    topology_disposition.operation = NA_RESOURCE_DUPLICATE;
+    topology_disposition.scope = NA_SCOPE_MEMORY_OBJECT;
+    naos::system::SystemInfo::read_cpu_topology_response topology_response{};
+    na_result_frame_t topology_result{};
+    info_status = info_client.submit_read_cpu_topology(topology_request, &topology_disposition, 1, &topology_invocation,
+                                                       wire, wire_capacity);
+    if (info_status != NA_STATUS_OK)
+        return fail("submit SystemInfo.read_cpu_topology", static_cast<int>(info_status));
+    if (wait_invocation(topology_invocation) != 0)
+        return fail("wait SystemInfo.read_cpu_topology", EIO);
+    info_status = info_client.take_read_cpu_topology(topology_invocation, topology_response, wire, wire_capacity,
+                                                     nullptr, 0, topology_result);
+    (void)naos_handle_close(topology_invocation);
+    topology_invocation = NA_HANDLE_INVALID;
+    if (info_status != NA_STATUS_OK || topology_result.execution_outcome != NA_EXECUTION_NONE ||
+        topology_result.protocol_error != 0)
+        return fail("take SystemInfo.read_cpu_topology",
+                    info_status == NA_STATUS_OK ? EPROTO : static_cast<int>(info_status));
+    if (topology_response.count != info_response.value.processor_count || topology_response.count == 0 ||
+        topology_response.required_bytes > name_buffer_size || topology_response.sample_sequence == 0 ||
+        topology_response.sample_time_ns == 0)
+        return fail("validate SystemInfo CPU topology", EPROTO);
+
+    if (endpoint_histogram_permission_smoke() != 0)
+        return fail("endpoint histogram permission and control", EPROTO);
+    if (endpoint_invocation_outcome_metrics_smoke() != 0)
+        return fail("endpoint invocation outcome metrics", EPROTO);
+    if (endpoint_backpressure_resource_rollback_smoke() != 0)
+        return fail("endpoint backpressure and resource rollback", EPROTO);
+    if (endpoint_histogram_overhead_smoke() != 0)
+        return fail("endpoint histogram overhead", EPROTO);
+
+    cleanup();
+    smoke_printf("system-metrics: PASS cpus=%llu threads=%llu processors=%llu allocated_pages=%llu\n",
+                 static_cast<unsigned long long>(cpu_list.count),
+                 static_cast<unsigned long long>(process_status.live_thread_count),
+                 static_cast<unsigned long long>(topology_response.count),
+                 static_cast<unsigned long long>(category_pages));
+    return 0;
 }
 
 #if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
@@ -2602,6 +4371,8 @@ extern "C" int main(int argc, char **argv)
         return vfs_data_plane_smoke();
     if (argc == 2 && strcmp(argv[1], "--service-directory-scope") == 0)
         return service_directory_scope_smoke();
+    if (argc == 2 && strcmp(argv[1], "--system-metrics") == 0)
+        return system_metrics_smoke();
 #if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
     if (argc == 2 && strcmp(argv[1], "--rawchannel-orphan-cycle") == 0)
         return rawchannel_orphan_cycle_smoke();

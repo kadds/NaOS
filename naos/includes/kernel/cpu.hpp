@@ -1,6 +1,7 @@
 #pragma once
 #include "freelibcxx/linked_list.hpp"
 #include "kernel/common.hpp"
+#include "kernel/mm/page.hpp"
 #include "lock.hpp"
 #include "wait.hpp"
 
@@ -53,6 +54,80 @@ struct load_data_t
     u64 recent_load_fac = 0;
 };
 
+struct cpu_metrics_t
+{
+    std::atomic_uint64_t sample_time_ns{0};
+    std::atomic_uint64_t last_account_time_ns{0};
+    std::atomic_uint64_t accounted_time_intervals{0};
+    std::atomic_uint64_t pending_irq_time_ns{0};
+    std::atomic_uint64_t user_time_ns{0};
+    std::atomic_uint64_t kernel_time_ns{0};
+    std::atomic_uint64_t irq_time_ns{0};
+    std::atomic_uint64_t idle_time_ns{0};
+    std::atomic_uint64_t scheduler_time_ns{0};
+    std::atomic_uint64_t context_switches{0};
+    std::atomic_uint64_t preemptions{0};
+    std::atomic_uint64_t migrations_in{0};
+    std::atomic_uint64_t migrations_out{0};
+    std::atomic_uint64_t interrupts{0};
+    std::atomic_uint64_t ipis{0};
+    std::atomic_uint64_t syscalls{0};
+    std::atomic_uint64_t page_faults{0};
+    std::atomic_uint64_t schedule_count{0};
+    std::atomic_uint64_t voluntary_switches{0};
+    std::atomic_uint64_t involuntary_switches{0};
+    std::atomic_uint64_t idle_entries{0};
+    std::atomic_uint64_t idle_exits{0};
+    std::atomic_uint64_t wakeup_local{0};
+    std::atomic_uint64_t wakeup_remote{0};
+    std::atomic_uint64_t reschedule_ipis{0};
+    std::atomic_uint64_t time_slice_expirations{0};
+    std::atomic_uint64_t runqueue_length{0};
+    std::atomic_uint64_t runqueue_wait_time_ns{0};
+    std::atomic_uint64_t load_balance_count{0};
+    std::atomic_uint64_t ipc_calls{0};
+    std::atomic_uint64_t ipc_replies{0};
+    std::atomic_uint64_t ipc_sends{0};
+    std::atomic_uint64_t ipc_receives{0};
+    std::atomic_uint64_t ipc_bytes_copied{0};
+    std::atomic_uint64_t ipc_capabilities_transferred{0};
+    std::atomic_uint64_t ipc_failures{0};
+    std::atomic_uint64_t ipc_timeouts{0};
+    u32 irq_depth = 0;
+    u64 irq_start_ns = 0;
+
+    void begin_irq(u64 now_ns)
+    {
+        if (irq_depth++ == 0)
+            irq_start_ns = now_ns;
+    }
+
+    void end_irq(u64 now_ns)
+    {
+        if (irq_depth == 0)
+            return;
+        if (--irq_depth == 0 && now_ns >= irq_start_ns)
+            pending_irq_time_ns.fetch_add(now_ns - irq_start_ns, std::memory_order_relaxed);
+    }
+};
+
+struct allocator_cpu_metrics_t
+{
+    static constexpr u32 buddy_order_count = 12;
+    static constexpr u32 buddy_failure_order_count = buddy_order_count + 1;
+    static constexpr u32 physical_category_count = static_cast<u32>(memory::physical_page_category::count);
+
+    std::atomic_uint64_t allocation_requests{0};
+    std::atomic_uint64_t allocation_failures{0};
+    std::atomic_uint64_t requested_pages{0};
+    std::atomic_uint64_t allocations_by_order[buddy_order_count]{};
+    std::atomic_uint64_t frees_by_order[buddy_order_count]{};
+    std::atomic_uint64_t failures_by_order[buddy_failure_order_count]{};
+    // Allocations and frees may run on different CPUs. Signed shards keep
+    // each update local while their sum remains the live category count.
+    std::atomic_int64_t physical_category_pages[physical_category_count]{};
+};
+
 /// per cpu data
 class cpu_data_t
 {
@@ -64,6 +139,8 @@ class cpu_data_t
     void *schedule_data[2];
     void *tasklet_queue = nullptr;
     load_data_t load_data;
+    cpu_metrics_t metrics;
+    allocator_cpu_metrics_t allocator_metrics;
     void *timer_queue;
 
     timeclock::event_clock *event_clock = nullptr;
@@ -107,6 +184,10 @@ class cpu_data_t
     void set_tasklet_queue(void *queue) { tasklet_queue = queue; }
 
     load_data_t &edit_load_data() { return load_data; }
+    cpu_metrics_t &edit_metrics() { return metrics; }
+    const cpu_metrics_t &get_metrics() const { return metrics; }
+    allocator_cpu_metrics_t &edit_allocator_metrics() { return allocator_metrics; }
+    const allocator_cpu_metrics_t &get_allocator_metrics() const { return allocator_metrics; }
 
     void *get_timer_queue() { return timer_queue; }
 
@@ -140,4 +221,6 @@ void init();
 u64 count();
 /// get cpu[id] data
 cpu_data_t &get(u32 id);
+/// Get initialized CPU data without dereferencing a CPU that has not started.
+cpu_data_t *get_if_initialized(u32 id);
 } // namespace cpu

@@ -75,6 +75,13 @@ impl block_device::BlockDeviceHandler for TestDevice {
         unreachable!("tests do not call get_info");
     }
 
+    fn get_metrics<'s>(
+        &'s mut self,
+        _request: block_device::get_metrics_request,
+    ) -> Result<MethodReply<'s, block_device::get_metrics_response>, FailInvocation> {
+        unreachable!("tests do not call get_metrics");
+    }
+
     fn read<'s>(
         &'s mut self,
         _request: block_device::read_request,

@@ -4,23 +4,25 @@
 //! servicekit server facade supplies either UDS frames or capability-channel
 //! requests, including the platform-specific MemoryObject data path.
 
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::Instant;
 use std::vec::Vec;
 
-use naos_idl::ResourceSlot;
 use naos_idl::block_device as device_idl;
 use naos_idl::block_device_factory as factory_idl;
 #[cfg(target_os = "linux")]
 use naos_idl::pci_block_device_catalog as catalog_idl;
 use naos_idl::transport::{RpcDispatchResult, RpcMethodReply, RpcOutcome};
+use naos_idl::ResourceSlot;
 use ramdiskd::core::{
-    BLOCK_SIZE, DeviceLease, MAX_IN_FLIGHT, MAX_TRANSFER_BLOCKS, RIGHT_BLOCK_DISCARD,
-    RIGHT_BLOCK_FLUSH, RIGHT_BLOCK_INSPECT, RIGHT_BLOCK_READ, RIGHT_BLOCK_WRITE, RamDisk,
+    DeviceLease, RamDisk, BLOCK_SIZE, MAX_IN_FLIGHT, MAX_TRANSFER_BLOCKS, RIGHT_BLOCK_DISCARD,
+    RIGHT_BLOCK_FLUSH, RIGHT_BLOCK_INSPECT, RIGHT_BLOCK_READ, RIGHT_BLOCK_WRITE,
 };
-use servicekit::Context;
 use servicekit::boot;
 #[cfg(target_os = "linux")]
 use servicekit::boot::BootError;
 use servicekit::server::{EndpointResource, Request, Response, ServeHandler, Server, ServerError};
+use servicekit::Context;
 
 #[cfg(target_os = "linux")]
 const DEFAULT_BYTES: usize = 69_632 * 512;
@@ -31,6 +33,7 @@ const HOST_TEST_PARTITION_START_LBA: u32 = 2048;
 const ERR_EINVAL: i64 = -22;
 const ERR_EIO: i64 = -5;
 const ERR_EACCES: i64 = -13;
+const MAX_READV_RANGES: usize = 16;
 
 #[cfg(target_os = "linux")]
 fn host_test_root_image() -> Vec<u8> {
@@ -49,6 +52,74 @@ fn host_test_root_image() -> Vec<u8> {
 struct DeviceLeaseBinding {
     target_id: u64,
     lease: DeviceLease,
+}
+
+struct BlockMetrics {
+    counters: [AtomicU64; 15],
+}
+
+impl Default for BlockMetrics {
+    fn default() -> Self {
+        Self {
+            counters: core::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl BlockMetrics {
+    const READ: usize = 0;
+    const WRITE: usize = 1;
+    const DISCARD: usize = 2;
+    const FLUSH: usize = 3;
+    const ERROR: usize = 12;
+    const INFLIGHT: usize = 13;
+    const BUSY_TIME_NS: usize = 14;
+
+    fn begin(&self, operation: usize) {
+        self.counters[operation * 3].fetch_add(1, AtomicOrdering::Relaxed);
+        self.counters[Self::INFLIGHT].fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    fn finish(&self, operation: usize, bytes: u64, elapsed_ns: u64, succeeded: bool) {
+        let base = operation * 3;
+        if succeeded && operation != Self::FLUSH {
+            self.counters[base + 1].fetch_add(bytes, AtomicOrdering::Relaxed);
+        }
+        if !succeeded {
+            self.counters[Self::ERROR].fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        let time_index = if operation == Self::FLUSH {
+            base + 1
+        } else {
+            base + 2
+        };
+        self.counters[time_index].fetch_add(elapsed_ns, AtomicOrdering::Relaxed);
+        self.counters[Self::BUSY_TIME_NS].fetch_add(elapsed_ns, AtomicOrdering::Relaxed);
+        self.counters[Self::INFLIGHT].fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+
+    fn snapshot(&self, generation: u64) -> device_idl::BlockDeviceMetrics {
+        let load = |index: usize| self.counters[index].load(AtomicOrdering::Relaxed);
+        let inflight = load(Self::INFLIGHT);
+        device_idl::BlockDeviceMetrics {
+            media_generation: generation,
+            read_ops: load(0),
+            read_bytes: load(1),
+            read_time_ns: load(2),
+            write_ops: load(3),
+            write_bytes: load(4),
+            write_time_ns: load(5),
+            discard_ops: load(6),
+            discard_bytes: load(7),
+            discard_time_ns: load(8),
+            flush_ops: load(9),
+            flush_time_ns: load(10),
+            errors: load(Self::ERROR),
+            inflight_requests: inflight,
+            queue_depth: inflight,
+            busy_time_ns: load(Self::BUSY_TIME_NS),
+        }
+    }
 }
 
 /// Device ordering state: the admission ledger plus the progress signal.
@@ -134,6 +205,7 @@ impl Ordering {
 struct Shared {
     disk: RamDisk,
     devices: Vec<DeviceLeaseBinding>,
+    metrics: std::sync::Arc<BlockMetrics>,
 }
 
 struct Manager {
@@ -142,6 +214,7 @@ struct Manager {
     /// guard in arrival order while the work itself proceeds concurrently.
     shared: std::sync::Arc<tokio::sync::RwLock<Shared>>,
     ordering: std::sync::Arc<Ordering>,
+    metrics: std::sync::Arc<BlockMetrics>,
 }
 
 impl Clone for Manager {
@@ -149,6 +222,7 @@ impl Clone for Manager {
         Self {
             shared: std::sync::Arc::clone(&self.shared),
             ordering: std::sync::Arc::clone(&self.ordering),
+            metrics: std::sync::Arc::clone(&self.metrics),
         }
     }
 }
@@ -201,12 +275,15 @@ async fn await_flush(ordering: &Ordering, sequence: u64) -> Result<(), i64> {
 
 impl Manager {
     fn new(disk: RamDisk) -> Self {
+        let metrics = std::sync::Arc::new(BlockMetrics::default());
         Self {
             shared: std::sync::Arc::new(tokio::sync::RwLock::new(Shared {
                 disk,
                 devices: Vec::new(),
+                metrics: std::sync::Arc::clone(&metrics),
             })),
             ordering: std::sync::Arc::new(Ordering::new()),
+            metrics,
         }
     }
 
@@ -321,11 +398,13 @@ fn serve_readv_request(
     request: &Request,
     value: device_idl::readv_request,
 ) -> Result<(), i64> {
-    const MAX_RANGES: usize = 4;
     const MAX_TRANSFER_BLOCKS: u64 = 128;
     const BLOCK_BYTES: usize = 512;
 
-    if value.flags != 0 || value.ranges.is_empty() || value.ranges.len() > MAX_RANGES {
+    if value.flags != 0
+        || value.ranges.is_empty()
+        || value.ranges.len() > MAX_READV_RANGES
+    {
         return Err(ERR_EINVAL);
     }
     let lease = target_lease(shared, request, RIGHT_BLOCK_READ)?;
@@ -333,7 +412,7 @@ fn serve_readv_request(
         return Err(ERR_EACCES);
     }
 
-    let mut spans = [(0usize, 0usize); MAX_RANGES];
+    let mut spans = [(0usize, 0usize); MAX_READV_RANGES];
     let mut buffer_bytes = 0usize;
     for (index, range) in value.ranges.iter().enumerate() {
         if range.block_count == 0 || range.block_count > MAX_TRANSFER_BLOCKS {
@@ -361,17 +440,23 @@ fn serve_readv_request(
         buffer_bytes = buffer_bytes.max(end);
     }
 
-    request
-        .with_write_memory(value.buffer, 0, buffer_bytes, |destination| {
-            for (range, &(start, end)) in value.ranges.iter().zip(&spans) {
-                let output = destination.get_mut(start..end).ok_or(ERR_EINVAL)?;
-                shared
-                    .disk
-                    .read_blocks(lease, range.lba, range.block_count, 0, output)?;
-            }
-            Ok(())
-        })
-        .map_err(region_failure)??;
+    let access = request.with_write_memory(value.buffer, 0, buffer_bytes, |destination| {
+        for (range, &(start, end)) in value.ranges.iter().zip(&spans) {
+            let output = destination.get_mut(start..end).ok_or(ERR_EINVAL)?;
+            shared
+                .disk
+                .read_blocks(lease, range.lba, range.block_count, 0, output)?;
+        }
+        Ok(())
+    });
+    let result = access.map_err(|error| {
+        log::error!("readv shared-memory access failed: {error:?}");
+        region_failure(error)
+    })?;
+    result.map_err(|error| {
+        log::error!("readv block range failed: errno={error}");
+        error
+    })?;
     Ok(())
 }
 
@@ -539,6 +624,16 @@ impl device_idl::BlockDeviceServiceKitAdmission<&Request> for RamdiskAdmission<'
         )))
     }
 
+    async fn readv(
+        &mut self,
+        _context: &mut &Request,
+        _request: &device_idl::readv_request,
+    ) -> Result<Option<Self::Admission>, RpcOutcome> {
+        Ok(Some(AdmissionPlan::Shared(
+            self.manager.lock_shared().await,
+        )))
+    }
+
     async fn write(
         &mut self,
         context: &mut &Request,
@@ -648,12 +743,38 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for SharedProtocol<'_> {
         }))
     }
 
+    async fn get_metrics<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        _value: device_idl::get_metrics_request,
+    ) -> Result<RpcMethodReply<device_idl::get_metrics_response, Self::Resource>, RpcOutcome> {
+        if !request.bulk.is_empty() {
+            return Err(service_outcome(ERR_EINVAL));
+        }
+        let lease =
+            target_lease(self.shared, request, RIGHT_BLOCK_INSPECT).map_err(service_outcome)?;
+        let generation = self.shared.disk.block_info(lease).media_generation;
+        Ok(RpcMethodReply::new(device_idl::get_metrics_response {
+            value: self.shared.metrics.snapshot(generation),
+        }))
+    }
+
     async fn read<'s>(
         &'s mut self,
         request: &mut &Request,
         value: device_idl::read_request,
     ) -> Result<RpcMethodReply<device_idl::read_response, Self::Resource>, RpcOutcome> {
-        serve_read_request(self.shared, request, value).map_err(service_outcome)?;
+        let bytes = value.block_count.saturating_mul(BLOCK_SIZE);
+        self.shared.metrics.begin(BlockMetrics::READ);
+        let started = Instant::now();
+        let result = serve_read_request(self.shared, request, value);
+        self.shared.metrics.finish(
+            BlockMetrics::READ,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::read_response {}))
     }
 
@@ -662,7 +783,19 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for SharedProtocol<'_> {
         request: &mut &Request,
         value: device_idl::readv_request,
     ) -> Result<RpcMethodReply<device_idl::readv_response, Self::Resource>, RpcOutcome> {
-        serve_readv_request(self.shared, request, value).map_err(service_outcome)?;
+        let bytes = value.ranges.iter().fold(0_u64, |total, range| {
+            total.saturating_add(range.block_count.saturating_mul(BLOCK_SIZE))
+        });
+        self.shared.metrics.begin(BlockMetrics::READ);
+        let started = Instant::now();
+        let result = serve_readv_request(self.shared, request, value);
+        self.shared.metrics.finish(
+            BlockMetrics::READ,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::readv_response {}))
     }
 
@@ -780,12 +913,38 @@ impl device_idl::BlockDeviceServiceKitHandler<ExclusiveContext<'_>> for Exclusiv
         }))
     }
 
+    async fn get_metrics<'s>(
+        &'s mut self,
+        context: &mut ExclusiveContext<'_>,
+        _value: device_idl::get_metrics_request,
+    ) -> Result<RpcMethodReply<device_idl::get_metrics_response, Self::Resource>, RpcOutcome> {
+        if !context.request.bulk.is_empty() {
+            return Err(service_outcome(ERR_EINVAL));
+        }
+        let lease = target_lease(self.shared, context.request, RIGHT_BLOCK_INSPECT)
+            .map_err(service_outcome)?;
+        let generation = self.shared.disk.block_info(lease).media_generation;
+        Ok(RpcMethodReply::new(device_idl::get_metrics_response {
+            value: self.shared.metrics.snapshot(generation),
+        }))
+    }
+
     async fn read<'s>(
         &'s mut self,
         context: &mut ExclusiveContext<'_>,
         value: device_idl::read_request,
     ) -> Result<RpcMethodReply<device_idl::read_response, Self::Resource>, RpcOutcome> {
-        serve_read_request(self.shared, context.request, value).map_err(service_outcome)?;
+        let bytes = value.block_count.saturating_mul(BLOCK_SIZE);
+        self.shared.metrics.begin(BlockMetrics::READ);
+        let started = Instant::now();
+        let result = serve_read_request(self.shared, context.request, value);
+        self.shared.metrics.finish(
+            BlockMetrics::READ,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::read_response {}))
     }
 
@@ -794,7 +953,19 @@ impl device_idl::BlockDeviceServiceKitHandler<ExclusiveContext<'_>> for Exclusiv
         context: &mut ExclusiveContext<'_>,
         value: device_idl::readv_request,
     ) -> Result<RpcMethodReply<device_idl::readv_response, Self::Resource>, RpcOutcome> {
-        serve_readv_request(self.shared, context.request, value).map_err(service_outcome)?;
+        let bytes = value.ranges.iter().fold(0_u64, |total, range| {
+            total.saturating_add(range.block_count.saturating_mul(BLOCK_SIZE))
+        });
+        self.shared.metrics.begin(BlockMetrics::READ);
+        let started = Instant::now();
+        let result = serve_readv_request(self.shared, context.request, value);
+        self.shared.metrics.finish(
+            BlockMetrics::READ,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::readv_response {}))
     }
 
@@ -819,15 +990,41 @@ impl device_idl::BlockDeviceServiceKitHandler<ExclusiveContext<'_>> for Exclusiv
         context: &mut ExclusiveContext<'_>,
         value: device_idl::discard_request,
     ) -> Result<RpcMethodReply<device_idl::discard_response, Self::Resource>, RpcOutcome> {
+        let requested_bytes = value.block_count.saturating_mul(BLOCK_SIZE);
+        self.shared.metrics.begin(BlockMetrics::DISCARD);
+        let started = Instant::now();
         if !context.request.resources.is_empty() || !context.request.bulk.is_empty() {
+            self.shared.metrics.finish(
+                BlockMetrics::DISCARD,
+                requested_bytes,
+                started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                false,
+            );
             return Err(service_outcome(ERR_EINVAL));
         }
-        let lease = target_lease(self.shared, context.request, RIGHT_BLOCK_DISCARD)
-            .map_err(service_outcome)?;
-        self.shared
+        let lease = match target_lease(self.shared, context.request, RIGHT_BLOCK_DISCARD) {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.shared.metrics.finish(
+                    BlockMetrics::DISCARD,
+                    requested_bytes,
+                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    false,
+                );
+                return Err(service_outcome(error));
+            }
+        };
+        let result = self
+            .shared
             .disk
-            .discard(lease, value.lba, value.block_count)
-            .map_err(service_outcome)?;
+            .discard(lease, value.lba, value.block_count);
+        self.shared.metrics.finish(
+            BlockMetrics::DISCARD,
+            requested_bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::discard_response {}))
     }
 }
@@ -1163,6 +1360,8 @@ impl ServeHandler for BlockHandler {
             }
             AdmissionPlan::Write(prepared) => {
                 drop(call);
+                self.manager.metrics.begin(BlockMetrics::WRITE);
+                let started = Instant::now();
                 // The typed admission hook authorised the write and reserved
                 // its place in device order before the request became a task.
                 let manager = self.manager.clone();
@@ -1175,6 +1374,12 @@ impl ServeHandler for BlockHandler {
                         let mut shared = manager.lock_exclusive().await;
                         apply_write(&mut shared, &request, &prepared)
                     };
+                    manager.metrics.finish(
+                        BlockMetrics::WRITE,
+                        prepared.length as u64,
+                        started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        outcome.is_ok(),
+                    );
                     // Record and announce only after the medium lock is released,
                     // so a waiter woken here cannot then block on the lock this
                     // write still holds.
@@ -1190,6 +1395,8 @@ impl ServeHandler for BlockHandler {
             }
             AdmissionPlan::Flush(lease, sequence) => {
                 drop(call);
+                self.manager.metrics.begin(BlockMetrics::FLUSH);
+                let started = Instant::now();
                 // Wait for the writes admitted before this flush, then act on
                 // the medium alone.  The wait holds no medium lock, which is
                 // what lets the write it is waiting for make progress.
@@ -1201,6 +1408,12 @@ impl ServeHandler for BlockHandler {
                     }
                     Err(errno) => Err(errno),
                 };
+                self.manager.metrics.finish(
+                    BlockMetrics::FLUSH,
+                    0,
+                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    outcome.is_ok(),
+                );
                 let response = match outcome {
                     Ok(()) => Response::success(&request, Vec::new()),
                     Err(errno) => fail(&request, errno),

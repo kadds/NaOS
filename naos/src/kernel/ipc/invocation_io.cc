@@ -243,7 +243,7 @@ i64 stream_read_data(dev::pipe::stream_endpoint &stream, byte *data, u64 size, u
         auto &queue = stream.shared().readable_waiters();
         wait.register_queue(&queue);
         const auto result = queue.do_wait_result([&] { return stream.shared().readable(); }, nullptr, nullptr, nullptr,
-                                                 true, [&] { return wait.interrupted(); });
+                                                 true, [&] { return wait.interrupted(); }, task::block_reason::io);
         if (result != task::wait_result::condition_met)
             return EINTR;
     }
@@ -266,8 +266,9 @@ i64 stream_write_data(dev::pipe::stream_endpoint &stream, const byte *data, u64 
 
         auto &queue = stream.shared().writable_waiters();
         wait.register_queue(&queue);
-        const auto result = queue.do_wait_result([&] { return stream.shared().write_ready(size); }, nullptr, nullptr,
-                                                 nullptr, true, [&] { return wait.interrupted(); });
+        const auto result =
+            queue.do_wait_result([&] { return stream.shared().write_ready(size); }, nullptr, nullptr, nullptr, true,
+                                 [&] { return wait.interrupted(); }, task::block_reason::io);
         if (result != task::wait_result::condition_met)
             return EINTR;
     }

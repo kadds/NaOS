@@ -17,6 +17,8 @@ file(GLOB_RECURSE NAOS_MLIBC_SOURCES CONFIGURE_DEPENDS
   ${MLIBC}/subprojects/freestnd-c-hdrs/*
   ${MLIBC}/subprojects/freestnd-cxx-hdrs/*
   ${MLIBC}/subprojects/frigg/*
+  ${NAOS_SYSTEM_IDL_SOURCES}
+  ${NAOS_SYSTEM_IDL_FRAGMENT_SOURCES}
 )
 set(NAOS_MLIBC_STAMP ${CMAKE_CURRENT_BINARY_DIR}/mlibc.stamp)
 add_custom_command(

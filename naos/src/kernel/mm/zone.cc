@@ -2,6 +2,7 @@
 #include "kernel/arch/mm.hpp"
 #include "kernel/clock.hpp"
 #include "kernel/common.hpp"
+#include "kernel/cpu.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
@@ -16,6 +17,78 @@ namespace memory
 {
 
 using detail::buddy_t;
+
+static_assert(cpu::allocator_cpu_metrics_t::buddy_order_count == zones::buddy_order_count);
+static_assert(cpu::allocator_cpu_metrics_t::buddy_failure_order_count == zones::buddy_failure_order_count);
+static_assert(cpu::allocator_cpu_metrics_t::physical_category_count == static_cast<u32>(physical_page_category::count));
+
+void zones::record_allocation_request(u64 requested_pages)
+{
+    if (cpu::current_is_initialized())
+    {
+        auto &metrics = cpu::current().edit_allocator_metrics();
+        metrics.allocation_requests.fetch_add(1, std::memory_order_relaxed);
+        metrics.requested_pages.fetch_add(requested_pages, std::memory_order_relaxed);
+        return;
+    }
+    early_allocation_requests_.fetch_add(1, std::memory_order_relaxed);
+    early_requested_pages_.fetch_add(requested_pages, std::memory_order_relaxed);
+}
+
+void zones::record_allocation_order(int order)
+{
+    if (order < 0 || order > buddy_max_order)
+        return;
+    if (cpu::current_is_initialized())
+    {
+        cpu::current().edit_allocator_metrics().allocations_by_order[order].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    early_allocations_by_order_[order].fetch_add(1, std::memory_order_relaxed);
+}
+
+void zones::record_free(int order)
+{
+    if (order < 0 || order > buddy_max_order)
+        return;
+    if (cpu::current_is_initialized())
+    {
+        cpu::current().edit_allocator_metrics().frees_by_order[order].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    early_frees_by_order_[order].fetch_add(1, std::memory_order_relaxed);
+}
+
+void zones::record_allocation_failure(int order)
+{
+    if (order < 0)
+        order = 0;
+    if (order > buddy_max_order)
+        order = buddy_max_order + 1;
+    if (cpu::current_is_initialized())
+    {
+        auto &metrics = cpu::current().edit_allocator_metrics();
+        metrics.allocation_failures.fetch_add(1, std::memory_order_relaxed);
+        metrics.failures_by_order[order].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    early_allocation_failures_.fetch_add(1, std::memory_order_relaxed);
+    early_allocation_failures_by_order_[order].fetch_add(1, std::memory_order_relaxed);
+}
+
+void zones::record_physical_category_pages(physical_page_category category, i64 delta_pages)
+{
+    const auto index = static_cast<u32>(category);
+    if (index >= static_cast<u32>(physical_page_category::count))
+        return;
+    if (cpu::current_is_initialized())
+    {
+        cpu::current().edit_allocator_metrics().physical_category_pages[index].fetch_add(delta_pages,
+                                                                                         std::memory_order_relaxed);
+        return;
+    }
+    early_physical_category_pages_[index].fetch_add(delta_pages, std::memory_order_relaxed);
+}
 
 #if defined(NAOS_BOOT_MEMORY_PROFILE)
 // Debugger-visible totals after bootstrap reservations have been replayed.
@@ -152,6 +225,11 @@ zone *zones::which(phy_addr_t ptr)
 
 void *zones::allocate(size_t size, size_t align) noexcept
 {
+    return allocate_category(size, align, physical_page_category::kernel_other);
+}
+
+void *zones::allocate_category(size_t size, size_t align, physical_page_category category) noexcept
+{
 #if defined(NAOS_KASAN_SHADOW)
     static constexpr char nmi_message[] = "KASAN: buddy allocation from NMI context is unsupported";
     kasan::reject_nmi_allocator_use(nmi_message, sizeof(nmi_message) - 1);
@@ -162,12 +240,23 @@ void *zones::allocate(size_t size, size_t align) noexcept
     const u64 requested_bytes = size;
     size = align_up(size, memory::page_size);
     u64 pages = size / memory::page_size;
+    record_allocation_request(pages);
+    const int requested_order = pages == 0 ? 0 : 64 - __builtin_clzll(pages - 1);
+    if (requested_order > buddy_max_order)
+    {
+        record_allocation_failure(requested_order);
+        KLOG_PANIC("Kernel OOM allocate pages {}", pages);
+    }
     // select one zone
     for (int i = 0; i < active_zones(); i++)
     {
         phy_addr_t p = zone_array_[i].malloc(pages, requested_bytes);
         if (p != nullptr)
         {
+            auto *allocated_page = zone_array_[i].address_to_page(p);
+            record_allocation_order(allocated_page->get_buddy_order());
+            allocated_page->set_category(category);
+            record_physical_category_pages(category, static_cast<i64>(1ull << allocated_page->get_buddy_order()));
             auto ptr = pa2va(p);
 #ifdef _DEBUG
             memset(ptr, 0xFAFF'FEF0, requested_bytes);
@@ -175,10 +264,16 @@ void *zones::allocate(size_t size, size_t align) noexcept
             return ptr;
         }
     }
+    record_allocation_failure(requested_order);
     KLOG_PANIC("Kernel OOM allocate pages {}", pages);
 }
 
 void *zones::try_allocate(size_t size, size_t align) noexcept
+{
+    return try_allocate_category(size, align, physical_page_category::kernel_other);
+}
+
+void *zones::try_allocate_category(size_t size, size_t align, physical_page_category category) noexcept
 {
     if (size == 0 || align == 0 || (align & (align - 1)) != 0 || size > ~size_t{0} - (memory::page_size - 1))
         return nullptr;
@@ -188,20 +283,35 @@ void *zones::try_allocate(size_t size, size_t align) noexcept
 #endif
     const size_t rounded_size = align_up(size, memory::page_size);
     const u64 pages = rounded_size / memory::page_size;
+    record_allocation_request(pages);
+    const int requested_order = pages == 0 ? 0 : 64 - __builtin_clzll(pages - 1);
+    if (requested_order > buddy_max_order)
+    {
+        record_allocation_failure(requested_order);
+        return nullptr;
+    }
     for (int index = 0; index < active_zones(); ++index)
     {
         const phy_addr_t physical = zone_array_[index].malloc(pages, size);
         if (physical == nullptr)
             continue;
+        auto *allocated_page = zone_array_[index].address_to_page(physical);
+        const int order = allocated_page->get_buddy_order();
         void *const virtual_address = pa2va(physical);
         if ((reinterpret_cast<u64>(physical()) & (align - 1)) != 0 ||
             (reinterpret_cast<u64>(virtual_address) & (align - 1)) != 0)
         {
-            zone_array_[index].free(physical);
+            record_allocation_order(order);
+            if (zone_array_[index].free(physical))
+                record_free(order);
             continue;
         }
+        allocated_page->set_category(category);
+        record_physical_category_pages(category, static_cast<i64>(1ull << order));
+        record_allocation_order(order);
         return virtual_address;
     }
+    record_allocation_failure(requested_order);
     return nullptr;
 }
 
@@ -217,7 +327,92 @@ void zones::deallocate(void *ptr) noexcept
     phy_addr_t p = va2pa(ptr);
     zone *z = which(p);
     kassert(z != nullptr, "Not found this zone at {}", log::hex(p()));
-    z->free(p);
+    const int order = z->address_to_page(p)->get_buddy_order();
+    const auto category = z->address_to_page(p)->get_category();
+    if (z->free(p))
+    {
+        record_free(order);
+        record_physical_category_pages(category, -static_cast<i64>(1ull << order));
+    }
+}
+
+void zones::copy_allocation_counters(u64 &requests, u64 &failures, u64 &requested_pages, u64 *allocations, u64 *frees,
+                                     u64 *failures_by_order) const
+{
+    requests = early_allocation_requests_.load(std::memory_order_relaxed);
+    failures = early_allocation_failures_.load(std::memory_order_relaxed);
+    requested_pages = early_requested_pages_.load(std::memory_order_relaxed);
+    for (int order = 0; order < buddy_order_count; ++order)
+    {
+        allocations[order] = early_allocations_by_order_[order].load(std::memory_order_relaxed);
+        frees[order] = early_frees_by_order_[order].load(std::memory_order_relaxed);
+    }
+    for (int order = 0; order < buddy_failure_order_count; ++order)
+        failures_by_order[order] = early_allocation_failures_by_order_[order].load(std::memory_order_relaxed);
+
+    for (u32 cpu_id = 0; cpu_id < cpu::count(); ++cpu_id)
+    {
+        const auto *const cpu_data = cpu::get_if_initialized(cpu_id);
+        if (cpu_data == nullptr)
+            continue;
+        const auto &metrics = cpu_data->get_allocator_metrics();
+        requests += metrics.allocation_requests.load(std::memory_order_relaxed);
+        failures += metrics.allocation_failures.load(std::memory_order_relaxed);
+        requested_pages += metrics.requested_pages.load(std::memory_order_relaxed);
+        for (u32 order = 0; order < buddy_order_count; ++order)
+        {
+            allocations[order] += metrics.allocations_by_order[order].load(std::memory_order_relaxed);
+            frees[order] += metrics.frees_by_order[order].load(std::memory_order_relaxed);
+        }
+        for (u32 order = 0; order < buddy_failure_order_count; ++order)
+            failures_by_order[order] += metrics.failures_by_order[order].load(std::memory_order_relaxed);
+    }
+}
+
+bool zones::copy_physical_category_pages(u64 *categories) const
+{
+    if (categories == nullptr)
+        return false;
+    bool valid = true;
+    for (u32 category = 0; category < static_cast<u32>(physical_page_category::count); ++category)
+    {
+        i64 total = early_physical_category_pages_[category].load(std::memory_order_relaxed);
+        for (u32 cpu_id = 0; cpu_id < cpu::count(); ++cpu_id)
+        {
+            const auto *const cpu_data = cpu::get_if_initialized(cpu_id);
+            if (cpu_data == nullptr)
+                continue;
+            const i64 delta =
+                cpu_data->get_allocator_metrics().physical_category_pages[category].load(std::memory_order_relaxed);
+            i64 next = 0;
+            if (__builtin_add_overflow(total, delta, &next))
+            {
+                valid = false;
+                break;
+            }
+            total = next;
+        }
+        if (total < 0)
+        {
+            valid = false;
+            categories[category] = 0;
+        }
+        else
+        {
+            categories[category] = static_cast<u64>(total);
+        }
+    }
+    return valid;
+}
+
+u64 zones::free_blocks(int order)
+{
+    if (order < 0 || order > buddy_max_order)
+        return 0;
+    u64 total = 0;
+    for (int index = 0; index < active_zones(); ++index)
+        total += zone_array_[index].free_blocks(order);
+    return total;
 }
 
 void zones::page_add_reference(void *ptr)
@@ -299,7 +494,7 @@ void zone::page_add_reference(phy_addr_t ptr)
     }
 }
 
-void zone::free(phy_addr_t ptr)
+bool zone::free(phy_addr_t ptr)
 {
 #if defined(NAOS_KASAN_SHADOW)
     static constexpr char nmi_message[] = "KASAN: zone free from NMI context is unsupported";
@@ -307,7 +502,7 @@ void zone::free(phy_addr_t ptr)
 #endif
     page *p = address_to_page(ptr);
 #if defined(NAOS_KASAN_SHADOW)
-    bool free = false;
+    bool released = false;
     u64 released_bytes = 0;
     {
         uctx::RawSpinLockUninterruptibleContext ctx(spin);
@@ -316,7 +511,7 @@ void zone::free(phy_addr_t ptr)
             p->remove_ref_count();
             if (p->get_ref_count() == 0)
             {
-                free = true;
+                released = true;
             }
         }
         else
@@ -324,11 +519,11 @@ void zone::free(phy_addr_t ptr)
             KLOG_PANIC("ref count == 0 at {}", log::hex(ptr.get()));
         }
 
-        if (free)
+        if (released)
             released_bytes = buddy_block_size(p);
     }
-    if (!free)
-        return;
+    if (!released)
+        return false;
 
     // A zero reference count prevents resurrection; the block remains marked
     // buddy-used until shadow poisoning finishes, so do not hold the zone lock
@@ -339,31 +534,39 @@ void zone::free(phy_addr_t ptr)
     uctx::RawSpinLockUninterruptibleContext ctx(spin);
     if (p->get_ref_count() != 0)
         KLOG_PANIC("buddy page reference changed during final release address={}", log::hex(ptr.get()));
+    if (p->dma_pin_count() != 0)
+        KLOG_PANIC("freeing DMA-pinned buddy page address={} pins={}", log::hex(ptr.get()), p->dma_pin_count());
     auto impl = reinterpret_cast<buddy_t *>(impl_ptr_);
     if (unlikely(!impl->free(p - page_array)))
         KLOG_PANIC("buddy free failed page_index={}", p - page_array);
 #if defined(NAOS_BOOT_MEMORY_PROFILE)
     boot_profile_used_pages.fetch_sub(released_bytes / page_size, std::memory_order_relaxed);
 #endif
+    return true;
 #else
     uctx::RawSpinLockUninterruptibleContext ctx(spin);
+    bool released = false;
     if (p->get_ref_count() > 0)
     {
         p->remove_ref_count();
         if (p->get_ref_count() == 0)
         {
+            if (p->dma_pin_count() != 0)
+                KLOG_PANIC("freeing DMA-pinned buddy page address={} pins={}", log::hex(ptr.get()), p->dma_pin_count());
             auto impl = reinterpret_cast<buddy_t *>(impl_ptr_);
 #if defined(NAOS_BOOT_MEMORY_PROFILE)
             const u64 released_pages = buddy_block_size(p) / page_size;
 #endif
             [[maybe_unused]] bool ok = impl->free(p - page_array);
             kassert(ok, "fail {}", p - page_array);
+            released = ok;
 #if defined(NAOS_BOOT_MEMORY_PROFILE)
             if (ok)
                 boot_profile_used_pages.fetch_sub(released_pages, std::memory_order_relaxed);
 #endif
         }
     }
+    return released;
 #endif
 }
 
@@ -371,6 +574,14 @@ u64 zone::free_pages() const
 {
     auto impl = reinterpret_cast<const buddy_t *>(impl_ptr_);
     return impl->free_pages();
+}
+
+u64 zone::free_blocks(int order)
+{
+    if (order < 0 || order > detail::max_buddy_order)
+        return 0;
+    uctx::RawSpinLockUninterruptibleContext ctx(spin);
+    return reinterpret_cast<buddy_t *>(impl_ptr_)->free_blocks(order);
 }
 
 page *zone::address_to_page(phy_addr_t ptr) const

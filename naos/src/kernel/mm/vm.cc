@@ -90,6 +90,7 @@ irq::request_result _ctx_interrupt_ page_fault_cow(const irq::interrupt_info *in
         }
         if (info->copy_at(extra_data))
         {
+            memory::record_cow_fault();
             arch::paging::page_table_t::reload();
             arch::paging::page_table_t::flush_pending_tlb();
             return irq::request_result::ok;
@@ -882,6 +883,7 @@ void info_t::initialize_runtime_vma()
 {
     vma_.~vm_allocator();
     new (&vma_) vm_allocator(memory::kernel_mmap_top_address, memory::kernel_mmap_bottom_address);
+    invalidate_status_cache();
 }
 
 info_t::~info_t()
@@ -999,6 +1001,7 @@ bool info_t::init_brk(u64 start)
         return false;
     }
     heap_top_ = heap_vm_->start;
+    invalidate_status_cache();
     return true;
 }
 
@@ -1023,6 +1026,7 @@ bool info_t::set_brk(u64 ptr)
         paging_.unmap(reinterpret_cast<void *>(ptr), (heap_top_ - ptr) / page_size);
     }
     heap_top_ = ptr;
+    invalidate_status_cache();
     return true;
 }
 
@@ -1053,6 +1057,7 @@ bool info_t::set_brk_now(u64 ptr)
         paging_.unmap(reinterpret_cast<void *>(ptr), (heap_top_ - ptr) / page_size);
     }
     heap_top_ = ptr;
+    invalidate_status_cache();
     return true;
 }
 
@@ -1060,21 +1065,29 @@ u64 info_t::get_brk() { return heap_top_; }
 
 bool info_t::expand(page_fault_method method, u64 alignment_page, u64 access_address, vm_t *item)
 {
+    bool expanded = false;
     switch (method)
     {
         case page_fault_method::none:
-            return false;
+            break;
         case page_fault_method::common:
-            return expand_vm(alignment_page, access_address, item);
+            expanded = expand_vm(alignment_page, access_address, item);
+            break;
         case page_fault_method::common_with_bss:
-            return expand_bss(alignment_page, access_address, item);
+            expanded = expand_bss(alignment_page, access_address, item);
+            break;
         case page_fault_method::heap_break:
-            return expand_brk(alignment_page, access_address, item);
+            expanded = expand_brk(alignment_page, access_address, item);
+            break;
         case page_fault_method::memory_object:
-            return expand_memory_object(alignment_page, access_address, item);
+            expanded = expand_memory_object(alignment_page, access_address, item);
+            break;
         default:
-            return false;
+            break;
     }
+    if (expanded)
+        invalidate_status_cache();
+    return expanded;
 }
 
 bool info_t::expand_brk(u64 alignment_page, u64 access_address, vm_t *item)
@@ -1367,6 +1380,7 @@ const vm_t *info_t::map_memory_object(u64 start, khandle backing, naos::data_pla
     if (!install_memory_object_mapping(*this, start, std::move(backing), object, object_offset, data_offset,
                                        data_length, map_length, page_ext_attr, nullptr, &vm, 0, failure))
         return nullptr;
+    invalidate_status_cache();
     return vm;
 }
 
@@ -1374,8 +1388,12 @@ bool info_t::map_memory_object_reserved(u64 start, khandle backing, naos::data_p
                                         u64 object_offset, u64 data_offset, u64 data_length, u64 map_length,
                                         flag_t page_ext_attr, const vm_allocator::span_reservation_t &reservation)
 {
-    return install_memory_object_mapping(*this, start, std::move(backing), object, object_offset, data_offset,
-                                         data_length, map_length, page_ext_attr, &reservation, nullptr);
+    const bool installed =
+        install_memory_object_mapping(*this, start, std::move(backing), object, object_offset, data_offset, data_length,
+                                      map_length, page_ext_attr, &reservation, nullptr);
+    if (installed)
+        invalidate_status_cache();
+    return installed;
 }
 
 bool info_t::map_memory_object_reserved(u64 token, u64 start, khandle backing, naos::data_plane::memory_object *object,
@@ -1384,8 +1402,12 @@ bool info_t::map_memory_object_reserved(u64 token, u64 start, khandle backing, n
 {
     if (token == 0)
         return false;
-    return install_memory_object_mapping(*this, start, std::move(backing), object, object_offset, data_offset,
-                                         data_length, map_length, page_ext_attr, nullptr, nullptr, token, failure);
+    const bool installed =
+        install_memory_object_mapping(*this, start, std::move(backing), object, object_offset, data_offset, data_length,
+                                      map_length, page_ext_attr, nullptr, nullptr, token, failure);
+    if (installed)
+        invalidate_status_cache();
+    return installed;
 }
 
 bool info_t::release_span_persistent(u64 token)
@@ -1439,7 +1461,10 @@ bool info_t::release_span_persistent(u64 token)
     }
 
     if (vma_.finish_persistent_release(token))
+    {
+        invalidate_status_cache();
         return true;
+    }
     vma_.abort_persistent_release(token);
     return false;
 }
@@ -1505,7 +1530,10 @@ bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags)
         protected_range = true;
     }
     if (protected_range)
+    {
         arch::paging::page_table_t::flush_tlb();
+        invalidate_status_cache();
+    }
     return protected_range;
 }
 
@@ -1647,6 +1675,7 @@ bool info_t::unmap(u64 addr, u64 size)
     if ((vm_flags & flags::memory_object) != 0)
         memory::Delete<>(memory::KernelCommonAllocatorV, map_data);
     deferred_unmap_count_.fetch_sub(1, std::memory_order_release);
+    invalidate_status_cache();
     return true;
 }
 
@@ -1700,6 +1729,7 @@ bool info_t::decommit(u64 addr, u64 size)
         vma_list.insert(vm_t(addr, end, original.flags, original.method, original.user_data));
     }
     deferred_unmap_count_.fetch_sub(1, std::memory_order_release);
+    invalidate_status_cache();
     return true;
 }
 
@@ -1744,6 +1774,8 @@ bool info_t::share_to(process_id from_id, process_id to_id, info_t *info)
     restore_shared_memory_mappings();
     info->restore_shared_memory_mappings();
     info->remove_fork_disallowed_mappings();
+    invalidate_status_cache();
+    info->invalidate_status_cache();
     return true;
 }
 
@@ -1780,6 +1812,7 @@ void info_t::revoke_physical_mappings()
         arch::paging::page_table_t::flush_tlb();
         release_physical_mapping(*mapping);
         memory::Delete<>(memory::KernelCommonAllocatorV, mapping);
+        invalidate_status_cache();
     }
 }
 
@@ -1846,7 +1879,10 @@ void info_t::restore_shared_memory_mappings()
         }
     }
     if (remapped)
+    {
         arch::paging::page_table_t::reload();
+        invalidate_status_cache();
+    }
 }
 
 void info_t::restore_fork_disallowed_mappings() {}
@@ -1904,9 +1940,14 @@ bool info_t::copy_at(u64 virt_addr)
 
 status_t info_t::status()
 {
-    status_t result{};
     uctx::RawReadLockUninterruptibleContext vma_guard(vma_.get_lock());
     paging_lock_guard paging_guard(paging_spin_);
+    const auto generation = status_generation_.load(std::memory_order_acquire);
+    uctx::RawSpinLockUninterruptibleContext cache_guard(status_cache_lock_);
+    if (cached_status_generation_ == generation)
+        return cached_status_;
+
+    status_t result{};
 
     for (auto &item : vma_.get_list())
     {
@@ -1946,6 +1987,8 @@ status_t info_t::status()
     if (result.rss_pages > previous_peak)
         peak_rss_pages_.store(result.rss_pages, std::memory_order_relaxed);
     result.peak_rss_pages = result.rss_pages > previous_peak ? result.rss_pages : previous_peak;
+    cached_status_ = result;
+    cached_status_generation_ = generation;
     return result;
 }
 

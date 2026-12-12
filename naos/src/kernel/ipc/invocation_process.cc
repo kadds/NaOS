@@ -1,6 +1,7 @@
 #include "invocation_handlers.hpp"
 #include "invocation_region_support.hpp"
 #include "kernel/arch/klib.hpp"
+#include "kernel/cpu.hpp"
 #include "kernel/errno.hpp"
 #include "kernel/ipc/channel.hpp"
 #include "kernel/ipc/invocation.hpp"
@@ -20,6 +21,7 @@
 #include "naos/generated/system/TerminalJobControl.hpp"
 #include "naos/generated/system_uapi.h"
 #include <limits>
+#include <memory>
 
 KLOG_MODULE(ipc);
 
@@ -35,12 +37,14 @@ using dispatch_detail::kernel_view_metadata;
 using dispatch_detail::request_region_object;
 using dispatch_detail::status_sample_sequence;
 
-void fill_process_status(naos::system::Process::ProcessStatus &encoded, const task::process_t *process)
+void fill_process_status(naos::system::Process::ProcessStatus &encoded, task::process_t *process)
 {
     task::memory_accounting_t accounting;
     task::get_process_memory_accounting(process, accounting);
     encoded.sample_sequence = status_sample_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-    encoded.sample_time_us = timer::get_high_resolution_time();
+    encoded.sample_time_ns = timer::get_high_resolution_time_ns();
+    encoded.sample_time_us = encoded.sample_time_ns / 1000;
+    encoded.clock_domain = timer::high_resolution_time_is_cross_cpu_monotonic() ? 1 : 2 + cpu::current().id();
     encoded.page_size = memory::page_size;
     encoded.pid = process == nullptr ? 0 : process->pid;
     encoded.parent_pid = process == nullptr ? 0 : process->parent_pid;
@@ -61,6 +65,16 @@ void fill_process_status(naos::system::Process::ProcessStatus &encoded, const ta
     encoded.peak_rss_pages = accounting.peak_rss_pages;
     encoded.user_time_us = accounting.user_time_us;
     encoded.system_time_us = accounting.system_time_us;
+    encoded.instance_id = process == nullptr ? 0 : process->pid;
+    encoded.start_time_ns = process == nullptr ? 0 : process->start_time_ns;
+    encoded.capability_count = process == nullptr ? 0 : process->resource.active_native_count();
+    encoded.context_switches = accounting.context_switches;
+    encoded.voluntary_context_switches = accounting.voluntary_context_switches;
+    encoded.involuntary_context_switches = accounting.involuntary_context_switches;
+    encoded.ipc_calls = task::process_ipc_calls(process);
+    encoded.validity = NA_PROCESS_STATUS_VALIDITY_HAS_SAMPLE_TIME | NA_PROCESS_STATUS_VALIDITY_HAS_INSTANCE_ID |
+                       NA_PROCESS_STATUS_VALIDITY_HAS_START_TIME | NA_PROCESS_STATUS_VALIDITY_HAS_CAPABILITY_COUNT |
+                       NA_PROCESS_STATUS_VALIDITY_HAS_CONTEXT_SWITCHES | NA_PROCESS_STATUS_VALIDITY_HAS_IPC_CALLS;
 }
 
 void fill_thread_status(naos::system::Process::ThreadStatus &encoded, const task::thread_snapshot_entry &thread)
@@ -73,6 +87,21 @@ void fill_thread_status(naos::system::Process::ThreadStatus &encoded, const task
     encoded.dynamic_priority = thread.dynamic_priority;
     encoded.user_time_us = thread.user_time_us;
     encoded.system_time_us = thread.system_time_us;
+    encoded.cpu_affinity_mask = thread.cpu_affinity_mask;
+    encoded.runnable_time_ns = thread.runnable_time_ns;
+    encoded.blocked_time_ns = thread.blocked_time_ns;
+    encoded.context_switches = thread.context_switches;
+    encoded.voluntary_context_switches = thread.voluntary_context_switches;
+    encoded.involuntary_context_switches = thread.involuntary_context_switches;
+    encoded.wait_reason = thread.wait_reason;
+    encoded.validity = thread.validity;
+    encoded.page_faults = thread.page_faults;
+    encoded.syscalls = thread.syscalls;
+    encoded.ipc_calls = thread.ipc_calls;
+    encoded.wakeups = thread.wakeups;
+    encoded.preemptions = thread.preemptions;
+    encoded.migrations_in = thread.migrations_in;
+    encoded.migrations_out = thread.migrations_out;
     encoded.name_offset = 0;
     encoded.name_bytes = 0;
 }
@@ -121,8 +150,6 @@ struct process_kernel_handler
         response.peak_rss_pages = statistics.peak_rss_pages;
         response.page_size = memory::page_size;
         response.user_stack_pages = statistics.user_stack_pages;
-        response.file_inputs = statistics.file_inputs;
-        response.file_outputs = statistics.file_outputs;
         response.signals_delivered = statistics.signals_delivered;
         response.voluntary_context_switches = statistics.voluntary_context_switches;
         response.involuntary_context_switches = statistics.involuntary_context_switches;
@@ -202,6 +229,41 @@ struct process_kernel_handler
             });
     }
 
+    kernel_dispatch::method_result
+    wait_children_with_process_io(const naos::system::Process::wait_children_with_process_io_request &request,
+                                  naos::system::Process::wait_children_with_process_io_response &response,
+                                  const capability::transfer_record_list &,
+                                  capability::transfer_record_list &response_resources)
+    {
+        if (target != caller)
+            return kernel_dispatch::method_result::error(EACCES);
+        khandle waited_process;
+        auto result = wait_common(response, static_cast<flag_t>(request.flags), caller->child_wait_queue,
+                                  [this, &request, &waited_process](flag_t flags, i64 &status, process_id &waited_pid,
+                                                                    task::statistics_t &statistics) {
+                                      auto *output = std::addressof(waited_process);
+                                      return task::wait_process_children(caller, request.pid, flags, status, waited_pid,
+                                                                         statistics, output);
+                                  });
+        if (result.kind != kernel_dispatch::method_result_kind::reply)
+            return result;
+        if (!waited_process)
+        {
+            auto caller_capability = handle_t<task::process_object>::make(caller);
+            if (!caller_capability)
+                return kernel_dispatch::method_result::error(ENOMEM);
+            waited_process = caller_capability.as<kobject>();
+        }
+
+        response.waited_process.value = 0;
+        auto metadata = kernel_view_metadata(NA_SCOPE_PROCESS, naos::system::Process::protocol_uuid,
+                                             NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_INSPECT,
+                                             NA_PROTOCOL_RIGHT_INVOKE | NA_PROCESS_RIGHT_INSPECT);
+        response_resources.push_back(capability::transfer_record(
+            NA_HANDLE_INVALID, true, capability::transferred_resource(std::move(waited_process), metadata)));
+        return result;
+    }
+
     kernel_dispatch::method_result get_info(const naos::system::Process::get_info_request &,
                                             naos::system::Process::get_info_response &response,
                                             const capability::transfer_record_list &,
@@ -213,6 +275,7 @@ struct process_kernel_handler
         response.return_value = target->ret_val;
         response.instance_id = target->pid;
         response.start_state = static_cast<u8>(target->start_state.load(std::memory_order_acquire));
+        response.reaped = target->reaped();
         return kernel_dispatch::method_result::success();
     }
 
@@ -292,11 +355,16 @@ struct process_kernel_handler
 
         freelibcxx::vector<task::thread_snapshot_entry> entries(memory::KernelCommonAllocatorV);
         thread_id next_tid = 0;
-        const auto snapshot_status = task::open_thread_snapshot(target, request.after_tid, 64, entries, next_tid);
+        const auto snapshot_status = task::open_thread_snapshot(target, request.after_tid, 32, entries, next_tid);
         if (snapshot_status != 0)
             return kernel_dispatch::method_result::error(snapshot_status);
 
         response.next_after_tid = next_tid;
+        response.sample_sequence = status_sample_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        response.sample_time_ns = entries.empty() ? timer::get_high_resolution_time_ns() : entries[0].sample_time_ns;
+        response.clock_domain =
+            entries.empty() ? (timer::high_resolution_time_is_cross_cpu_monotonic() ? 1 : 2 + cpu::current().id())
+                            : entries[0].clock_domain;
         u64 required_name_bytes = 0;
         for (const auto &entry : entries)
         {

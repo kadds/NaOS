@@ -149,19 +149,26 @@ dma_operation_result dma_domain::map_page(process_id caller, handle_t<naos::data
         }
         return map_error_status(commit);
     }
+    memory::record_dma_mapping(physical_address);
 
     if (!configuration_.iommu_attached)
         return NA_STATUS_OK;
     if (operations_.map_page == nullptr)
     {
         handle_t<naos::data_plane::memory_object> released;
-        (void)mappings_.rollback_failed_map(iova, released);
+        if (mappings_.rollback_failed_map(iova, released) != dma_mapping_error::none)
+        {
+            (void)mappings_.mark_uncertain(iova);
+            state_uncertain_.store(true, std::memory_order_release);
+            return NA_STATUS_IO_ERROR;
+        }
         if (!revoke_dma_window(physical_address))
         {
             state_uncertain_.store(true, std::memory_order_release);
             quarantine_backing(std::move(released));
             return NA_STATUS_IO_ERROR;
         }
+        memory::release_dma_mapping(physical_address);
         return NA_STATUS_NOT_SUPPORTED;
     }
 
@@ -191,6 +198,7 @@ dma_operation_result dma_domain::map_page(process_id caller, handle_t<naos::data
         quarantine_backing(std::move(released));
         return NA_STATUS_IO_ERROR;
     }
+    memory::release_dma_mapping(physical_address);
     return status;
 }
 
@@ -243,6 +251,7 @@ dma_operation_result dma_domain::unmap_page(process_id caller, u64 iova)
         quarantine_backing(std::move(released));
         return NA_STATUS_IO_ERROR;
     }
+    memory::release_dma_mapping(physical_address);
     return NA_STATUS_OK;
 }
 
@@ -467,6 +476,7 @@ void dma_domain::teardown_noexcept()
             closed_ = true;
             return;
         }
+        memory::release_dma_mapping(physical_address);
     }
 
     if (destroy_backend_locked().status != NA_STATUS_OK)

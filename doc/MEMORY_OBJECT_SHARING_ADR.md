@@ -157,7 +157,7 @@ VMA 的 COW 标记。只读映射不参与（它们不会触发写 fault）。�
 ```bash
 cmake --build build-debug -j
 ctest --test-dir build-debug -R "kernel_mobj_exec_test|naos_ipc_core" --output-on-failure
-ctest --test-dir build-debug -R "boot_smoke_archive|boot_smoke_userland_services" --output-on-failure
+ctest --test-dir build-debug -R "boot_smoke_userland_services" --output-on-failure
 ```
 
 共享语义（opt-in，`NAOS_MOBJ_SHARE_TEST=ON`）：
@@ -173,11 +173,11 @@ ctest --test-dir build-debug -R boot_smoke_mobj_share --output-on-failure
 二进制的职责**，所以 smoke 只返回状态，由 opt-in 脚本结束这次启动。这样验证不再
 依赖启动器的挂钟上限（实测 ~90s 降到 ~38s）。
 
-`/bin/poweroff` 是 `nanobox` 的一个 applet，通过 `ServiceDirectory` 调用
+`/bin/poweroff` 是独立的 NaOS 命令，通过 `ServiceDirectory` 调用
 `PlatformPowerControl` 服务。`platformd` 执行策略检查后，再通过受限的
 `AcpiFixedHardware` capability 请求内核提交 ACPI S5 转换。内核不再暴露直接关机 syscall。
-`util/ln.sh` 建立 `poweroff` 符号链接，`util/make_root_image.py` 的
-`BOOT_APPLET_ALIASES` 把符号链接实体化为普通文件（FAT 无符号链接）。
+`util/make_root_image.py` 的 `BOOT_APPLET_ALIASES` 会把 FAT 上的 BusyBox applet
+链接实体化为普通文件；NaOS 命令本身作为独立可执行文件安装。
 
 只读映射的**页表 fault 见证**（`--mobj-protect`）会故意触发一次用户态
 SIGSEGV，内核会把它记成 fault 行，因此不能挂在 boot 断言下；单独执行并读取

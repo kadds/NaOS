@@ -42,6 +42,8 @@ struct io_entry
 };
 
 void io_init();
+bool io_is_initialized();
+u32 io_apic_count();
 
 bool io_enable(u8 index);
 bool io_disable(u8 index);

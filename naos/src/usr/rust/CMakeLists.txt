@@ -71,10 +71,6 @@ if(NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE)
     list(APPEND NAOS_PCIED_CARGO_FEATURE_ARGS --features pcied/pci-virtio-block-fault-smoke)
 endif()
 set(NAOS_PLATFORMD_CARGO_FEATURE_ARGS)
-set(NAOS_SERVICEKIT_CARGO_FEATURE_ARGS)
-if(NAOS_TEST_KERNEL_LOG_MIRROR)
-    list(APPEND NAOS_SERVICEKIT_CARGO_FEATURE_ARGS --features servicekit/kernel-log-test-mirror)
-endif()
 if(NAOS_TEST_ACPI_GLOBAL_LOCK_WAKE)
     list(APPEND NAOS_PLATFORMD_CARGO_FEATURE_ARGS --features platformd/acpi-global-lock-wake-smoke)
 endif()
@@ -282,7 +278,6 @@ add_custom_command(
             --package pcied
             ${NAOS_PLATFORMD_CARGO_FEATURE_ARGS}
             ${NAOS_PCIED_CARGO_FEATURE_ARGS}
-            ${NAOS_SERVICEKIT_CARGO_FEATURE_ARGS}
             --target ${NAOS_RUST_TARGET_JSON}
             --target-dir ${NAOS_RUST_TARGET_DIR}
             -Z build-std=std,panic_abort,proc_macro
@@ -330,7 +325,6 @@ add_custom_command(
             --package ld-naos
             --config profile.release.strip=false
             --config profile.release.debug=2
-            ${NAOS_SERVICEKIT_CARGO_FEATURE_ARGS}
             --target ${NAOS_LD_NAOS_TARGET_JSON}
             --target-dir ${NAOS_LD_NAOS_TARGET_DIR}
             -Z build-std=std,panic_abort,proc_macro

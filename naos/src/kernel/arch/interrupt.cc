@@ -7,6 +7,7 @@
 #include "kernel/arch/io.hpp"
 #include "kernel/arch/klib.hpp"
 #include "kernel/arch/local_apic.hpp"
+#include "kernel/cpu.hpp"
 #include "kernel/irq.hpp"
 #include "kernel/irq/soft_irq_drain.hpp"
 #include "kernel/log.hpp"
@@ -135,16 +136,16 @@ ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void do_irq(c
             cpu::current().exit_soft_irq();
         }
     }
+    if (::cpu::current_is_initialized())
+        ::cpu::current().edit_metrics().end_irq(timer::get_high_resolution_time_ns());
     ::task::enable_preempt();
 }
 
 ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void __do_irq(const regs_t *regs)
 {
-#if defined(NAOS_TEST_IRQ_LATENCY)
-    const auto entered_ns = timer::get_high_resolution_time_ns();
-    if (regs->vector == irq::hard_vector::local_apic_timer)
-        timer::record_lapic_irq(entered_ns);
-#endif
+    const bool metrics_active = ::cpu::current_is_initialized();
+    if (metrics_active)
+        ::cpu::current().edit_metrics().begin_irq(timer::get_high_resolution_time_ns());
     irq::irq_context_guard irq_depth_guard;
     kassert(!idt::is_enable(), "Should never enable interrupt");
 
@@ -158,9 +159,6 @@ ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void __do_irq
         do_irq(regs);
     }
     kassert(!idt::is_enable(), "Should never enable interrupt");
-#if defined(NAOS_TEST_IRQ_LATENCY)
-    timer::record_irq_duration(regs->vector, entered_ns);
-#endif
 }
 
 } // namespace arch::interrupt

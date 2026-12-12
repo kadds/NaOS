@@ -219,6 +219,15 @@ impl Topology {
         self.mounts.get(&mount_id)
     }
 
+    /// Stable-id ordered snapshot of every currently active filesystem mount.
+    pub fn active_mount_ids(&self) -> Vec<u64> {
+        self.mounts
+            .iter()
+            .filter(|(_, record)| record.state == MountState::Active)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     pub fn root(&self) -> &MountRecord {
         self.mounts
             .get(&ROOT_MOUNT_ID)

@@ -66,7 +66,7 @@ meson setup build --cross-file cross_file.txt -Ddefault_library=static
 cd build && ninja
 
 cd /path/to/repo
-# build kernel and userland binaries (BusyBox + legacy nanobox)
+# build kernel and userland binaries (BusyBox + NaOS status tools)
 mkdir build-debug
 cd build-debug
 # CMAKE_BUILD_TYPE: Debug\Release
@@ -103,7 +103,7 @@ meson setup build --cross-file cross_file.txt -Ddefault_library=static
 cd build && ninja 
 
 cd /path/to/repo
-# build kernel and userland binaries (BusyBox + legacy nanobox)
+# build kernel and userland binaries (BusyBox + NaOS status tools)
 mkdir build-release
 cd build-release
 
@@ -195,7 +195,7 @@ NaOS
 │       └── usr
 │           ├── init # the userland init program 
 │           ├── busybox # BusyBox 1.37.0 source and independent build input
-│           └── bin # legacy nanobox program
+│           └── bin # NaOS-specific status and power commands
 ├── run
 │   ├── fakeroot # the files in fake root path will be overwritten to the real root path
 │   └── cfg # emulator configuration files

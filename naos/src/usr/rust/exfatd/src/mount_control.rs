@@ -13,7 +13,8 @@ use crate::core::{
 };
 use crate::errno::{Errno, FsError};
 use crate::worker::{FatWorker, NodeKind};
-use alloc::{rc::Rc, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeMap, rc::Rc, string::String, vec, vec::Vec};
+use core::cell::{Cell, RefCell};
 use naos_idl::directory::{self, DirectoryHandler};
 use naos_idl::file::{self, FileHandler};
 use naos_idl::mount_control as control;
@@ -30,6 +31,150 @@ pub use control::{PROTOCOL_RIGHTS, PROTOCOL_SCOPE, PROTOCOL_UUID};
 const MAX_WIRE_BYTES: usize = 65_536;
 const LOOKUP_NOFOLLOW: u64 = 1;
 const OPEN_CHROOT: u64 = 1 << 63;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ProcessIoBytes {
+    read_bytes: u64,
+    write_bytes: u64,
+}
+
+#[derive(Default)]
+struct ProcessIoTable {
+    by_pid: BTreeMap<u64, ProcessIoBytes>,
+    staged_by_pid: BTreeMap<u64, ProcessIoBytes>,
+}
+
+impl ProcessIoTable {
+    fn record_read(&mut self, pid: u64, bytes: u64) {
+        if pid == 0 || bytes == 0 {
+            return;
+        }
+        let entry = self.by_pid.entry(pid).or_default();
+        entry.read_bytes = entry.read_bytes.saturating_add(bytes);
+    }
+
+    fn record_write(&mut self, pid: u64, bytes: u64) {
+        if pid == 0 || bytes == 0 {
+            return;
+        }
+        let entry = self.by_pid.entry(pid).or_default();
+        entry.write_bytes = entry.write_bytes.saturating_add(bytes);
+    }
+
+    fn get(&self, pid: u64) -> ProcessIoBytes {
+        let mut value = self.by_pid.get(&pid).copied().unwrap_or_default();
+        if let Some(staged) = self.staged_by_pid.get(&pid) {
+            value.read_bytes = value.read_bytes.saturating_add(staged.read_bytes);
+            value.write_bytes = value.write_bytes.saturating_add(staged.write_bytes);
+        }
+        value
+    }
+
+    fn take(&mut self, pid: u64) -> ProcessIoBytes {
+        let newly_recorded = self.by_pid.remove(&pid).unwrap_or_default();
+        let staged = self.staged_by_pid.entry(pid).or_default();
+        staged.read_bytes = staged.read_bytes.saturating_add(newly_recorded.read_bytes);
+        staged.write_bytes = staged
+            .write_bytes
+            .saturating_add(newly_recorded.write_bytes);
+        *staged
+    }
+
+    fn finish(&mut self, pid: u64) {
+        self.staged_by_pid.remove(&pid);
+    }
+}
+
+const MOUNT_METRICS_VALID_OPERATIONS: u64 = 1 << 0;
+const MOUNT_METRICS_VALID_BYTES: u64 = 1 << 1;
+const MOUNT_METRICS_VALID_CACHE: u64 = 1 << 2;
+const MOUNT_METRICS_VALID_BLOCK_READ: u64 = 1 << 3;
+const MOUNT_METRICS_VALID_BLOCK_WRITE: u64 = 1 << 4;
+const MOUNT_METRICS_VALID_BLOCK_FLUSH: u64 = 1 << 5;
+const MOUNT_METRICS_VALID_ERRORS: u64 = 1 << 6;
+const MOUNT_METRICS_VALID_SAMPLE_TIME: u64 = 1 << 7;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FsOperationMetrics {
+    open_ops: u64,
+    read_ops: u64,
+    read_bytes: u64,
+    write_ops: u64,
+    write_bytes: u64,
+    stat_ops: u64,
+    getdents_ops: u64,
+    errors: u64,
+}
+
+#[derive(Clone, Copy)]
+enum FsOperation {
+    Open,
+    Read,
+    Write,
+    Stat,
+    Getdents,
+}
+
+struct FsOperationGuard {
+    metrics: Rc<Cell<FsOperationMetrics>>,
+    operation: FsOperation,
+    succeeded: bool,
+    process_io: Option<(Rc<RefCell<ProcessIoTable>>, u64)>,
+}
+
+impl FsOperationGuard {
+    fn new(metrics: Rc<Cell<FsOperationMetrics>>, operation: FsOperation) -> Self {
+        let mut counts = metrics.get();
+        match operation {
+            FsOperation::Open => counts.open_ops = counts.open_ops.saturating_add(1),
+            FsOperation::Read => counts.read_ops = counts.read_ops.saturating_add(1),
+            FsOperation::Write => counts.write_ops = counts.write_ops.saturating_add(1),
+            FsOperation::Stat => counts.stat_ops = counts.stat_ops.saturating_add(1),
+            FsOperation::Getdents => counts.getdents_ops = counts.getdents_ops.saturating_add(1),
+        }
+        metrics.set(counts);
+        Self {
+            metrics,
+            operation,
+            succeeded: false,
+            process_io: None,
+        }
+    }
+
+    fn with_process_io(mut self, table: Rc<RefCell<ProcessIoTable>>, pid: u64) -> Self {
+        self.process_io = Some((table, pid));
+        self
+    }
+
+    fn complete(mut self, bytes: u64) {
+        self.succeeded = true;
+        let mut counts = self.metrics.get();
+        match self.operation {
+            FsOperation::Read => counts.read_bytes = counts.read_bytes.saturating_add(bytes),
+            FsOperation::Write => counts.write_bytes = counts.write_bytes.saturating_add(bytes),
+            FsOperation::Open | FsOperation::Stat | FsOperation::Getdents => {}
+        }
+        self.metrics.set(counts);
+        if let Some((table, pid)) = &self.process_io {
+            let mut table = table.borrow_mut();
+            match self.operation {
+                FsOperation::Read => table.record_read(*pid, bytes),
+                FsOperation::Write => table.record_write(*pid, bytes),
+                FsOperation::Open | FsOperation::Stat | FsOperation::Getdents => {}
+            }
+        }
+    }
+}
+
+impl Drop for FsOperationGuard {
+    fn drop(&mut self) {
+        if !self.succeeded {
+            let mut counts = self.metrics.get();
+            counts.errors = counts.errors.saturating_add(1);
+            self.metrics.set(counts);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NodeKey {
@@ -226,6 +371,9 @@ pub struct MountControlServer<D: BlockClient + Clone> {
     next_generation: u64,
     shutdown_pending: bool,
     stopped: bool,
+    metrics: Rc<Cell<FsOperationMetrics>>,
+    process_io: Rc<RefCell<ProcessIoTable>>,
+    metrics_sequence: u64,
 }
 
 impl<D: BlockClient + Clone> MountControlServer<D> {
@@ -247,6 +395,9 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
             next_generation: 1,
             shutdown_pending: false,
             stopped: false,
+            metrics: Rc::new(Cell::new(FsOperationMetrics::default())),
+            process_io: Rc::new(RefCell::new(ProcessIoTable::default())),
+            metrics_sequence: 0,
         }
     }
     pub fn install_worker(&mut self, worker: FatWorker<D>) {
@@ -330,6 +481,9 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
                         state,
                         next_generation: &mut self.next_generation,
                         region,
+                        metrics: Rc::clone(&self.metrics),
+                        caller_pid: incoming.caller_pid,
+                        process_io: Rc::clone(&self.process_io),
                     };
                     let _ = file::dispatch(&mut h, incoming, &mut self.reply_wire);
                     i += 1;
@@ -377,6 +531,7 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
                         mutation_namespace: self.mutation_namespace.clone(),
                         backend_generation: self.backend_generation,
                         region,
+                        metrics: Rc::clone(&self.metrics),
                     };
                     if let Err(error) = directory::dispatch(&mut h, incoming, &mut self.reply_wire)
                     {
@@ -552,6 +707,7 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
                                 mutation_namespace: self.mutation_namespace.clone(),
                                 backend_generation: self.backend_generation,
                                 region,
+                                metrics: Rc::clone(&self.metrics),
                             };
                             if let Err(error) =
                                 directory::dispatch(&mut handler, request, &mut self.reply_wire)
@@ -684,6 +840,137 @@ impl<D: BlockClient + Clone> control::MountControlHandler for MountControlServer
         Ok(MethodReply::new(control::sync_response {}))
     }
 
+    fn get_metrics<'s>(
+        &'s mut self,
+        _request: control::get_metrics_request,
+    ) -> Result<MethodReply<'s, control::get_metrics_response>, FailInvocation> {
+        let worker = self
+            .service
+            .as_ref()
+            .ok_or_else(|| fail(FsError::new(Errno::EIo)))?;
+        let operations = self.metrics.get();
+        let backend = worker.read_cache_stats();
+        self.metrics_sequence = self.metrics_sequence.saturating_add(1);
+        let sample_time_ns = servicekit::monotonic_ticks().saturating_mul(1_000);
+        let clock_domain = if sample_time_ns == 0 { 0 } else { 1 };
+        Ok(MethodReply::new(control::get_metrics_response {
+            value: control::MountMetrics {
+                backend_generation: self.backend_generation,
+                validity: MOUNT_METRICS_VALID_OPERATIONS
+                    | MOUNT_METRICS_VALID_BYTES
+                    | MOUNT_METRICS_VALID_CACHE
+                    | MOUNT_METRICS_VALID_BLOCK_READ
+                    | MOUNT_METRICS_VALID_BLOCK_WRITE
+                    | MOUNT_METRICS_VALID_BLOCK_FLUSH
+                    | MOUNT_METRICS_VALID_ERRORS
+                    | if clock_domain == 0 {
+                        0
+                    } else {
+                        MOUNT_METRICS_VALID_SAMPLE_TIME
+                    },
+                open_ops: operations.open_ops,
+                read_ops: operations.read_ops,
+                read_bytes: operations.read_bytes,
+                write_ops: operations.write_ops,
+                write_bytes: operations.write_bytes,
+                stat_ops: operations.stat_ops,
+                getdents_ops: operations.getdents_ops,
+                cache_hits: backend.hits,
+                cache_misses: backend.misses,
+                backend_read_ops: backend.block_read_ops,
+                backend_read_bytes: backend.block_read_bytes,
+                backend_read_time_ns: backend.block_read_time_ns,
+                backend_write_ops: backend.block_write_ops,
+                backend_write_bytes: backend.block_write_bytes,
+                backend_write_time_ns: backend.block_write_time_ns,
+                backend_flush_ops: backend.block_flush_ops,
+                backend_flush_time_ns: backend.block_flush_time_ns,
+                errors: operations.errors,
+                backend_errors: backend.backend_errors,
+                sample_sequence: self.metrics_sequence,
+                sample_time_ns,
+                clock_domain,
+            },
+        }))
+    }
+
+    fn get_process_io<'s>(
+        &'s mut self,
+        request: control::get_process_io_request,
+    ) -> Result<MethodReply<'s, control::get_process_io_response>, FailInvocation> {
+        let value = self.process_io.borrow().get(request.pid);
+        Ok(MethodReply::new(control::get_process_io_response {
+            value: control::ProcessIoMetrics {
+                backend_generation: self.backend_generation,
+                read_bytes: value.read_bytes,
+                write_bytes: value.write_bytes,
+            },
+        }))
+    }
+
+    fn take_process_io<'s>(
+        &'s mut self,
+        request: control::take_process_io_request,
+    ) -> Result<MethodReply<'s, control::take_process_io_response>, FailInvocation> {
+        let value = self.process_io.borrow_mut().take(request.pid);
+        Ok(MethodReply::new(control::take_process_io_response {
+            value: control::ProcessIoMetrics {
+                backend_generation: self.backend_generation,
+                read_bytes: value.read_bytes,
+                write_bytes: value.write_bytes,
+            },
+        }))
+    }
+
+    fn finish_process_io<'s>(
+        &'s mut self,
+        request: control::finish_process_io_request,
+    ) -> Result<MethodReply<'s, control::finish_process_io_response>, FailInvocation> {
+        self.process_io.borrow_mut().finish(request.pid);
+        Ok(MethodReply::new(control::finish_process_io_response {}))
+    }
+
+    fn list_process_io<'s>(
+        &'s mut self,
+        request: control::list_process_io_request,
+    ) -> Result<MethodReply<'s, control::list_process_io_response>, FailInvocation> {
+        let table = self.process_io.borrow();
+        let mut pids = Vec::with_capacity(table.by_pid.len() + table.staged_by_pid.len());
+        pids.extend(table.by_pid.keys().copied());
+        pids.extend(table.staged_by_pid.keys().copied());
+        pids.sort_unstable();
+        pids.dedup();
+
+        let mut entries = [control::ProcessIoEntry::default(); 64];
+        let mut count = 0;
+        for pid in pids
+            .into_iter()
+            .filter(|pid| *pid != 0 && *pid > request.after_pid)
+            .take(entries.len())
+        {
+            let value = table.get(pid);
+            entries[count] = control::ProcessIoEntry {
+                pid,
+                read_bytes: value.read_bytes,
+                write_bytes: value.write_bytes,
+            };
+            count += 1;
+        }
+        let next_after_pid = if count == entries.len() {
+            entries[count - 1].pid
+        } else {
+            0
+        };
+        Ok(MethodReply::new(control::list_process_io_response {
+            value: control::ProcessIoPage {
+                backend_generation: self.backend_generation,
+                next_after_pid,
+                count: count as u64,
+                entries,
+            },
+        }))
+    }
+
     fn prepare_unmount<'s>(
         &'s mut self,
         _request: control::prepare_unmount_request,
@@ -746,6 +1033,7 @@ struct DirectoryContext<'a, D: BlockClient + Clone> {
     /// Slot-0 region handle of the request being dispatched, already checked
     /// by the generated binding/scope/rights/disposition validation.
     region: Option<sys::Handle>,
+    metrics: Rc<Cell<FsOperationMetrics>>,
 }
 
 fn rewrite_binding_path(path: &mut String, old: &str, new: &str) {
@@ -968,6 +1256,7 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
                 resources,
             ));
         }
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Open);
         let p = self.join_path(r.path).map_err(|error| {
             log::error!(
                 "directory open path join failed base={} errno={:?}",
@@ -976,32 +1265,7 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
             );
             error
         })?;
-        let measure_startup_lookup =
-            p.starts_with("/bin/sys/") || p == "/bin/sh" || p == "/etc/init.sh";
-        let lookup_started = std::time::Instant::now();
-        let lookup_stats_before = self.service.read_cache_stats();
         let lookup_result = self.service.lookup(&p);
-        if measure_startup_lookup {
-            let lookup_stats_after = self.service.read_cache_stats();
-            log::info!(
-                "startup phase=exfat_directory_lookup path={} elapsed_us={} cache_hits={} cache_misses={} block_read_us={} block_read_bytes={} outcome={}",
-                p,
-                lookup_started.elapsed().as_micros(),
-                lookup_stats_after
-                    .hits
-                    .saturating_sub(lookup_stats_before.hits),
-                lookup_stats_after
-                    .misses
-                    .saturating_sub(lookup_stats_before.misses),
-                lookup_stats_after
-                    .block_read_us
-                    .saturating_sub(lookup_stats_before.block_read_us),
-                lookup_stats_after
-                    .block_read_bytes
-                    .saturating_sub(lookup_stats_before.block_read_bytes),
-                if lookup_result.is_ok() { "ok" } else { "error" }
-            );
-        }
         let n = match lookup_result {
             Ok(n) => n,
             Err(e) if e.errno == Errno::ENoent && r.flags & OPEN_CREATE != 0 => {
@@ -1049,10 +1313,9 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
                 return Err(fail(FsError::new(Errno::EIsDir)));
             }
             let (slot, t) = self.open_dir(absolute(&p), self.state.confined || chroot)?;
-            Ok(MethodReply::with_resources(
-                directory::open_response { object: slot },
-                t,
-            ))
+            let reply = MethodReply::with_resources(directory::open_response { object: slot }, t);
+            operation.complete(0);
+            Ok(reply)
         } else {
             if r.flags & OPEN_DIRECTORY != 0 {
                 return Err(fail(FsError::new(Errno::ENotDir)));
@@ -1061,10 +1324,9 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
                 self.service.truncate(&p).map_err(fail)?;
             }
             let (slot, t) = self.open_file(absolute(&p), r.mode)?;
-            Ok(MethodReply::with_resources(
-                directory::open_response { object: slot },
-                t,
-            ))
+            let reply = MethodReply::with_resources(directory::open_response { object: slot }, t);
+            operation.complete(0);
+            Ok(reply)
         }
     }
     fn list<'s>(
@@ -1072,6 +1334,7 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
         r: directory::list_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, directory::list_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Getdents);
         // `requested_bytes == 0` means "fill the maximum page"; the granted
         // window still bounds the write.  A zero-byte window is a legal empty
         // page and must not install a zero-length mapping.
@@ -1082,55 +1345,37 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
         };
         let window = usize::try_from(window).map_err(|_| fail(FsError::new(Errno::EInval)))?;
         if window == 0 {
-            return Ok(MethodReply::new(directory::list_response {
+            let reply = MethodReply::new(directory::list_response {
                 next: r.offset,
                 count: 0,
                 bytes: 0,
-            }));
+            });
+            operation.complete(0);
+            return Ok(reply);
         }
         let handle = region_handle(self.region)?;
-        let measure_list = matches!(
-            self.state.path.as_str(),
-            "/" | "/bin" | "/bin/sys" | "/etc"
-        );
-        let cache_before = measure_list.then(|| self.service.read_cache_stats());
-        let list_started = std::time::Instant::now();
         let list_result = servicekit::memory::with_region_write(handle, 0, window, |out| {
             self.service
                 .list(&self.state.path, r.offset, r.requested_bytes, out)
         });
-        let list_elapsed_us = list_started.elapsed().as_micros();
-        if let Some(before) = cache_before {
-            if list_elapsed_us >= 10_000 {
-                let after = self.service.read_cache_stats();
-                log::info!(
-                    "filesystem phase=directory_list path={} elapsed_us={} cache_hits={} cache_misses={} block_read_us={} block_read_bytes={}",
-                    self.state.path,
-                    list_elapsed_us,
-                    after.hits.saturating_sub(before.hits),
-                    after.misses.saturating_sub(before.misses),
-                    after.block_read_us.saturating_sub(before.block_read_us),
-                    after.block_read_bytes.saturating_sub(before.block_read_bytes)
-                );
-            }
-        }
         let (next, count, bytes) = list_result
             .map_err(|_| fail(FsError::new(Errno::EInval)))?
             .map_err(fail)?;
-        Ok(MethodReply::new(directory::list_response {
-            next,
-            count,
-            bytes,
-        }))
+        let reply = MethodReply::new(directory::list_response { next, count, bytes });
+        operation.complete(bytes);
+        Ok(reply)
     }
     fn stat<'s>(
         &'s mut self,
         _: directory::stat_request,
     ) -> Result<MethodReply<'s, directory::stat_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Stat);
         let n = self.service.lookup(&self.state.path).map_err(fail)?;
-        Ok(MethodReply::new(directory::stat_response {
+        let reply = MethodReply::new(directory::stat_response {
             value: stat_value(n, self.service.device_id()),
-        }))
+        });
+        operation.complete(0);
+        Ok(reply)
     }
     fn create<'s>(
         &'s mut self,
@@ -1321,6 +1566,9 @@ struct FileContext<'a, D: BlockClient + Clone> {
     /// Slot-0 region handle of the request being dispatched, already checked
     /// by the generated binding/scope/rights/disposition validation.
     region: Option<sys::Handle>,
+    metrics: Rc<Cell<FsOperationMetrics>>,
+    caller_pid: u64,
+    process_io: Rc<RefCell<ProcessIoTable>>,
 }
 impl<D: BlockClient + Clone> FileContext<'_, D> {
     fn description(&self) -> Result<crate::core::OpenDescription, FailInvocation> {
@@ -1362,12 +1610,16 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         r: file::pread_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::pread_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Read)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.readable()?;
         let bytes = transfer_bytes(r.size)?;
         // A zero-byte transfer is a legal empty read and must not install a
         // zero-length mapping.
         if bytes == 0 {
-            return Ok(MethodReply::new(file::pread_response { count: 0 }));
+            let reply = MethodReply::new(file::pread_response { count: 0 });
+            operation.complete(0);
+            return Ok(reply);
         }
         let handle = region_handle(self.region)?;
         let offset = r.offset;
@@ -1375,22 +1627,28 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             self.read_at(offset, out)
         })
         .map_err(|_| fail(FsError::new(Errno::EInval)))??;
-        Ok(MethodReply::new(file::pread_response {
+        let reply = MethodReply::new(file::pread_response {
             count: count as u64,
-        }))
+        });
+        operation.complete(count as u64);
+        Ok(reply)
     }
     fn pwrite<'s>(
         &'s mut self,
         r: file::pwrite_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::pwrite_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Write)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.writable()?;
         let bytes = transfer_bytes(r.size)?;
         if r.offset < 0 {
             return Err(fail(FsError::new(Errno::EInval)));
         }
         if bytes == 0 {
-            return Ok(MethodReply::new(file::pwrite_response { count: 0 }));
+            let reply = MethodReply::new(file::pwrite_response { count: 0 });
+            operation.complete(0);
+            return Ok(reply);
         }
         let handle = region_handle(self.region)?;
         let description = self.description()?;
@@ -1400,9 +1658,11 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         })
         .map_err(|_| fail(FsError::new(Errno::EInval)))?
         .map_err(fail)?;
-        Ok(MethodReply::new(file::pwrite_response {
+        let reply = MethodReply::new(file::pwrite_response {
             count: count as u64,
-        }))
+        });
+        operation.complete(count as u64);
+        Ok(reply)
     }
     fn seek<'s>(
         &'s mut self,
@@ -1432,11 +1692,14 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         &'s mut self,
         _: file::stat_request,
     ) -> Result<MethodReply<'s, file::stat_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Stat);
         let description = self.description()?;
         let n = self.service.lookup(&description.path).map_err(fail)?;
-        Ok(MethodReply::new(file::stat_response {
+        let reply = MethodReply::new(file::stat_response {
             value: file_stat(n, self.service.device_id()),
-        }))
+        });
+        operation.complete(0);
+        Ok(reply)
     }
     fn sync<'s>(
         &'s mut self,
@@ -1492,10 +1755,14 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         r: file::read_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::read_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Read)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.readable()?;
         let bytes = transfer_bytes(r.size)?;
         if bytes == 0 {
-            return Ok(MethodReply::new(file::read_response { count: 0 }));
+            let reply = MethodReply::new(file::read_response { count: 0 });
+            operation.complete(0);
+            return Ok(reply);
         }
         let handle = region_handle(self.region)?;
         let offset = self.description()?.offset;
@@ -1509,19 +1776,25 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         {
             return Err(fail(FsError::new(Errno::EBadf)));
         }
-        Ok(MethodReply::new(file::read_response {
+        let reply = MethodReply::new(file::read_response {
             count: count as u64,
-        }))
+        });
+        operation.complete(count as u64);
+        Ok(reply)
     }
     fn write<'s>(
         &'s mut self,
         r: file::write_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::write_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Write)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.writable()?;
         let bytes = transfer_bytes(r.size)?;
         if bytes == 0 {
-            return Ok(MethodReply::new(file::write_response { count: 0 }));
+            let reply = MethodReply::new(file::write_response { count: 0 });
+            operation.complete(0);
+            return Ok(reply);
         }
         let handle = region_handle(self.region)?;
         let description = self.description()?;
@@ -1541,15 +1814,19 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         {
             return Err(fail(FsError::new(Errno::EBadf)));
         }
-        Ok(MethodReply::new(file::write_response {
+        let reply = MethodReply::new(file::write_response {
             count: count as u64,
-        }))
+        });
+        operation.complete(count as u64);
+        Ok(reply)
     }
     fn preadv<'s>(
         &'s mut self,
         r: file::preadv_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::preadv_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Read)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.readable()?;
         let bytes = transfer_bytes(r.size)?;
         let segment_count = iov_segment_count(&r.layout, r.size)?;
@@ -1557,7 +1834,9 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             return Err(fail(FsError::new(Errno::EInval)));
         }
         if bytes == 0 {
-            return Ok(MethodReply::new(file::preadv_response { count: 0 }));
+            let reply = MethodReply::new(file::preadv_response { count: 0 });
+            operation.complete(0);
+            return Ok(reply);
         }
         let handle = region_handle(self.region)?;
         let path = self.description()?.path;
@@ -1585,15 +1864,19 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             Ok(copied)
         })
         .map_err(|_| fail(FsError::new(Errno::EInval)))??;
-        Ok(MethodReply::new(file::preadv_response {
+        let reply = MethodReply::new(file::preadv_response {
             count: count as u64,
-        }))
+        });
+        operation.complete(count as u64);
+        Ok(reply)
     }
     fn pwritev<'s>(
         &'s mut self,
         r: file::pwritev_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::pwritev_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Write)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.writable()?;
         let bytes = transfer_bytes(r.size)?;
         let segment_count = iov_segment_count(&r.layout, r.size)?;
@@ -1601,7 +1884,9 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             return Err(fail(FsError::new(Errno::EInval)));
         }
         if bytes == 0 {
-            return Ok(MethodReply::new(file::pwritev_response { count: 0 }));
+            let reply = MethodReply::new(file::pwritev_response { count: 0 });
+            operation.complete(0);
+            return Ok(reply);
         }
         let handle = region_handle(self.region)?;
         let path = self.description()?.path;
@@ -1629,20 +1914,26 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             Ok(copied)
         })
         .map_err(|_| fail(FsError::new(Errno::EInval)))??;
-        Ok(MethodReply::new(file::pwritev_response {
+        let reply = MethodReply::new(file::pwritev_response {
             count: count as u64,
-        }))
+        });
+        operation.complete(count as u64);
+        Ok(reply)
     }
     fn readv<'s>(
         &'s mut self,
         r: file::readv_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::readv_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Read)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.readable()?;
         let bytes = transfer_bytes(r.size)?;
         let segment_count = iov_segment_count(&r.layout, r.size)?;
         if bytes == 0 {
-            return Ok(MethodReply::new(file::readv_response { count: 0 }));
+            let reply = MethodReply::new(file::readv_response { count: 0 });
+            operation.complete(0);
+            return Ok(reply);
         }
         let handle = region_handle(self.region)?;
         let description = self.description()?;
@@ -1681,20 +1972,26 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         if !self.service.set_offset(self.state.description, new_offset) {
             return Err(fail(FsError::new(Errno::EBadf)));
         }
-        Ok(MethodReply::new(file::readv_response {
+        let reply = MethodReply::new(file::readv_response {
             count: count as u64,
-        }))
+        });
+        operation.complete(count as u64);
+        Ok(reply)
     }
     fn writev<'s>(
         &'s mut self,
         r: file::writev_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::writev_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Write)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.writable()?;
         let bytes = transfer_bytes(r.size)?;
         let segment_count = iov_segment_count(&r.layout, r.size)?;
         if bytes == 0 {
-            return Ok(MethodReply::new(file::writev_response { count: 0 }));
+            let reply = MethodReply::new(file::writev_response { count: 0 });
+            operation.complete(0);
+            return Ok(reply);
         }
         let handle = region_handle(self.region)?;
         let description = self.description()?;
@@ -1735,26 +2032,24 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         if !self.service.set_offset(self.state.description, new_offset) {
             return Err(fail(FsError::new(Errno::EBadf)));
         }
-        Ok(MethodReply::new(file::writev_response {
+        let reply = MethodReply::new(file::writev_response {
             count: count as u64,
-        }))
+        });
+        operation.complete(count as u64);
+        Ok(reply)
     }
     fn materialize<'s>(
         &'s mut self,
         _: file::materialize_request,
     ) -> Result<MethodReply<'s, file::materialize_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Read)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.readable()?;
         let description = self.description()?;
         // Open once for this snapshot and get the size from the same file
         // view, avoiding a separate path lookup before the open.
-        let file_open_started = std::time::Instant::now();
-        #[cfg(target_os = "naos")]
-        let read_cache_before = self.service.read_cache_stats();
         let mut file = self.service.open_file(&description.path).map_err(fail)?;
         let size = file.size().map_err(fail)?;
-        let file_open_elapsed_us = file_open_started.elapsed().as_micros();
-        #[cfg(target_os = "naos")]
-        let read_cache_after = self.service.read_cache_stats();
         if size == 0 {
             return Err(fail(FsError::new(Errno::EInval)));
         }
@@ -1767,16 +2062,12 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             // Fill the final MemoryObject directly.  The old path held a
             // complete file snapshot, then a second MemoryObject copy, and
             // then a read-back verification buffer during every exec.
-            let allocation_started = std::time::Instant::now();
             let object = servicekit::memory::MemoryObject::new_sealable(length)
                 .map_err(|_| fail(FsError::new(Errno::EIo)))?;
             let mut mapping = servicekit::memory::map_write(object.as_handle(), length)
                 .map_err(|_| fail(FsError::new(Errno::EIo)))?;
-            let allocation_elapsed_us = allocation_started.elapsed().as_micros();
 
-            let read_started = std::time::Instant::now();
             let mut offset = 0usize;
-            let mut read_chunks = 0usize;
             while offset < length {
                 let end = core::cmp::min(offset.saturating_add(64 * 1024), length);
                 let count = file
@@ -1786,34 +2077,11 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
                     return Err(fail(FsError::new(Errno::EIo)));
                 }
                 offset = end;
-                read_chunks += 1;
             }
-            let read_elapsed_us = read_started.elapsed().as_micros();
             drop(mapping);
-            let seal_started = std::time::Instant::now();
             let object = object
                 .into_immutable_blocking()
                 .map_err(|_| fail(FsError::new(Errno::EIo)))?;
-            log::info!(
-                "startup phase=file_materialize path={} size={} memory_object_alloc_map_us={} file_open_us={} file_open_cache_hits={} file_open_cache_misses={} file_open_block_read_us={} file_open_block_read_bytes={} read_us={} read_chunks={} seal_us={}",
-                description.path,
-                length,
-                allocation_elapsed_us,
-                file_open_elapsed_us,
-                read_cache_after.hits.saturating_sub(read_cache_before.hits),
-                read_cache_after
-                    .misses
-                    .saturating_sub(read_cache_before.misses),
-                read_cache_after
-                    .block_read_us
-                    .saturating_sub(read_cache_before.block_read_us),
-                read_cache_after
-                    .block_read_bytes
-                    .saturating_sub(read_cache_before.block_read_bytes),
-                read_elapsed_us,
-                read_chunks,
-                seal_started.elapsed().as_micros()
-            );
             object
         };
         #[cfg(not(target_os = "naos"))]
@@ -1832,14 +2100,16 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             .map_err(|_| fail(FsError::new(Errno::EIo)))?;
         let generation = *self.next_generation;
         *self.next_generation = self.next_generation.wrapping_add(1);
-        Ok(MethodReply::with_resources(
+        let reply = MethodReply::with_resources(
             file::materialize_response {
                 object: slot,
                 length: size,
                 generation,
             },
             resources,
-        ))
+        );
+        operation.complete(size);
+        Ok(reply)
     }
 }
 

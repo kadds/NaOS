@@ -44,6 +44,8 @@ naos_syscall _na_handle_restrict, 26
 naos_syscall _na_handle_get_info, 27
 naos_syscall _na_protocol_descriptor_create, 28
 naos_syscall _na_protocol_endpoint_create, 29
+naos_syscall _na_protocol_endpoint_metrics_get, 50
+naos_syscall _na_protocol_endpoint_metrics_control, 51
 naos_syscall _na_invoke_submit, 30
 naos_syscall _na_invoke_oneway, 31
 naos_syscall _na_invocation_cancel, 32

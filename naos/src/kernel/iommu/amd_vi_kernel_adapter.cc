@@ -647,6 +647,7 @@ provider_initialization_report kernel_initialize(const firmware_inventory &inven
     controller_error failure = controller_error::none;
     const bool initialized = kernel_backend.initialize(inventory, operations, preconditions, failure);
     report.status = initialized ? NA_STATUS_OK : to_status(failure);
+    report.default_deny_ready = kernel_backend.default_deny_ready();
     report.selected_units = kernel_backend.unit_count();
     report.active_units = kernel_backend.active_unit_count();
     report.invalidation_ready_units = report.active_units;

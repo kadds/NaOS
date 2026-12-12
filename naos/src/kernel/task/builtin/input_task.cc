@@ -169,7 +169,8 @@ void listen_keyboard()
         }
         if (!request.status.io_is_completion)
         {
-            keyboard_wait_queue.do_wait([] { return request.status.io_is_completion.load(); });
+            keyboard_wait_queue.do_wait([] { return request.status.io_is_completion.load(); }, nullptr, nullptr,
+                                        nullptr, false, task::block_reason::io);
         }
         print_keyboard(request.result, request.status, &request);
     };
@@ -209,7 +210,8 @@ void listen_mouse()
 
         if (!mreq.status.io_is_completion)
         {
-            mouse_wait_queue.do_wait([] { return mreq.status.io_is_completion.load(); });
+            mouse_wait_queue.do_wait([] { return mreq.status.io_is_completion.load(); }, nullptr, nullptr, nullptr,
+                                     false, task::block_reason::io);
         }
         print_mouse(mreq.result, mreq.status, &mreq);
     };

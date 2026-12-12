@@ -340,8 +340,6 @@ impl log::Log for Logger {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            #[cfg(feature = "kernel-log-test-mirror")]
-            kernel_log_bytes(format!("{}: {}\n", record.level(), record.args()).as_bytes());
             self.write_line(record.level(), *record.args());
         }
     }
@@ -419,15 +417,6 @@ impl Logger {
 
     /// Emit raw bytes through the process's bootstrap stdout stream.
     fn log_bytes(&self, bytes: &[u8]) {
-        #[cfg(feature = "kernel-log-test-mirror")]
-        {
-            let tag = self.tag().as_bytes();
-            let native_bytes = bytes
-                .strip_prefix(tag)
-                .and_then(|rest| rest.strip_prefix(b": "))
-                .unwrap_or(bytes);
-            kernel_log_bytes(native_bytes);
-        }
         self.emit(&NativeStreamOps, bytes);
     }
 
@@ -471,9 +460,8 @@ pub fn init(tag: &'static str, stdout_handle: sys::Handle) {
     GLOBAL_LOGGER.install();
 }
 
-/// Write a smoke-test record through stdout without applying the optional
-/// whole-process kernel-log mirror. Smoke diagnostics choose their own native
-/// `_s_log` write so the two test channels each receive exactly one copy.
+/// Write a smoke-test record through stdout. Smoke diagnostics choose their
+/// own native `_s_log` write so the two test channels each receive one copy.
 pub fn log_stdout(level: log::Level, message: core::fmt::Arguments<'_>) {
     if level <= log::Level::Info {
         GLOBAL_LOGGER.write_line(level, message);
@@ -492,21 +480,6 @@ pub fn log_bytes(bytes: &[u8]) {
 pub fn fatal(context: &str) -> ! {
     GLOBAL_LOGGER.fatal(context)
 }
-
-#[cfg(all(feature = "kernel-log-test-mirror", not(test)))]
-fn kernel_log_bytes(message: &[u8]) {
-    const MAX_PAYLOAD: usize = 4095;
-    for chunk in message.chunks(MAX_PAYLOAD) {
-        let mut buffer = [0_u8; MAX_PAYLOAD + 1];
-        buffer[..chunk.len()].copy_from_slice(chunk);
-        buffer[chunk.len()] = 0;
-        // SAFETY: the buffer is NUL-terminated and stays live for the syscall.
-        unsafe { sys::_s_log(buffer.as_ptr()) };
-    }
-}
-
-#[cfg(any(not(feature = "kernel-log-test-mirror"), test))]
-fn kernel_log_bytes(_message: &[u8]) {}
 
 #[cfg(test)]
 mod tests {

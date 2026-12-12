@@ -259,8 +259,13 @@ ExportC _ctx_interrupt_ void entry_page_fault(regs_t *regs)
     u64 cr2;
     __asm__ __volatile__("movq %%cr2, %0	\n\t" : "=r"(cr2) : :);
 
-    (void)regs;
-    (void)cr2;
+    if (regs != nullptr && is_user_space_pointer(reinterpret_cast<void *>(cr2)))
+    {
+        if (auto *thread = ::task::current(); thread != nullptr)
+            thread->page_faults.fetch_add(1, std::memory_order_relaxed);
+        if (::cpu::current_is_initialized())
+            ::cpu::current().edit_metrics().page_faults.fetch_add(1, std::memory_order_relaxed);
+    }
     // Page-fault details are emitted only by the VM handler when a mapping
     // cannot be resolved; normal demand paging must stay quiet here.
 }

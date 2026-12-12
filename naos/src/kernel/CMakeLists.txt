@@ -89,10 +89,6 @@ if(NAOS_BOOT_MEMORY_PROFILE)
     set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/mm/zone.cc
         APPEND PROPERTY COMPILE_DEFINITIONS NAOS_BOOT_MEMORY_PROFILE=1)
 endif()
-if(NAOS_TEST_IRQ_LATENCY)
-    set_property(SOURCE arch/interrupt.cc task/builtin/idle_task.cc log.cc terminal.cc timer.cc
-        APPEND PROPERTY COMPILE_DEFINITIONS NAOS_TEST_IRQ_LATENCY=1)
-endif()
 target_include_directories(kernel PRIVATE
     ${PROJECT_SOURCE_DIR}/naos/includes
     ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR}
@@ -150,7 +146,7 @@ if(NAOS_KASAN_SHADOW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 set_target_properties(kernel PROPERTIES LINK_FLAGS "${KERNEL_CXX_X64} ${FREE_CXX_FLAGS} ${NAOS_KASAN_KERNEL_LINK_FLAGS} ${KERNEL_CXX_FLAGS} ${LINKER_X64} \
-  ${KERNEL_LINK_TAG} ${FREE_LINKER_FLAGS} -Bsymbolic")
+  ${KERNEL_LINK_TAG} ${FREE_LINKER_FLAGS} -Bsymbolic -Wl,--build-id=sha1")
 
 Set(Target ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernel)
 

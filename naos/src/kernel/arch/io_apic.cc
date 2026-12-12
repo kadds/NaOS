@@ -379,6 +379,7 @@ class io_map_t
 };
 
 freelibcxx::vector<io_map_t> *io_map_vec;
+bool io_init_complete = false;
 u32 pit_gsi = 0;
 u32 sci_gsi_number = 9;
 u8 sci_interrupt_vector = 0;
@@ -451,8 +452,8 @@ void io_init()
     {
         for (auto &override_irq : ACPI::get_override_irq_list())
         {
-            KLOG_INFO("IRQ override from {} to {} bus {} flags {}", override_irq.irq_source, override_irq.gsi,
-                      override_irq.bus, override_irq.flags);
+            KLOG_DEBUG("IRQ override from {} to {} bus {} flags {}", override_irq.irq_source, override_irq.gsi,
+                       override_irq.bus, override_irq.flags);
             io_entry *entry = nullptr;
             if (override_irq.irq_source == 0)
             {
@@ -498,7 +499,12 @@ void io_init()
     // owner would create an interrupt storm and would violate the ownership
     // split; a later typed handoff must explicitly enable and rearm it.
     KLOG_INFO("ACPI SCI GSI {} remains masked until a platformd event owner is installed", sci_gsi_number);
+    io_init_complete = true;
 }
+
+bool io_is_initialized() { return io_init_complete; }
+
+u32 io_apic_count() { return io_init_complete && io_map_vec != nullptr ? static_cast<u32>(io_map_vec->size()) : 0; }
 
 u32 hpet_gsi = 2;
 

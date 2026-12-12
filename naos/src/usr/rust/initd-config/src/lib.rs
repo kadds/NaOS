@@ -514,6 +514,11 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::system_status::PROTOCOL_REVISION,
                 naos_idl::system_status::PROTOCOL_FEATURES,
             ),
+            "SystemInfo" => (
+                naos_idl::system_info::PROTOCOL_UUID,
+                naos_idl::system_info::PROTOCOL_REVISION,
+                naos_idl::system_info::PROTOCOL_FEATURES,
+            ),
             "TerminalDriverFactory" => (
                 naos_idl::terminal_driver_factory::PROTOCOL_UUID,
                 naos_idl::terminal_driver_factory::PROTOCOL_REVISION,
@@ -581,10 +586,14 @@ impl ProtocolCatalog for SystemProtocolCatalog {
     fn has_right(&self, protocol: &str, right: &str) -> bool {
         right == "invoke"
             || match protocol {
-                "SystemStatus" => right == "system_status_inspect",
+                "SystemStatus" => matches!(
+                    right,
+                    "system_status_inspect" | "system_status_process_list"
+                ),
+                "SystemInfo" => matches!(right, "system_info_inspect" | "system_info_publish"),
                 "Framebuffer" => right == "display_writer",
                 "TerminalManager" => right == "terminal_console_master",
-                "Vfs" => right == "vfs_mount",
+                "Vfs" => matches!(right, "vfs_mount" | "vfs_inspect"),
                 "PciBlockDeviceCatalog" => {
                     right == "pci_block_catalog_list" || right == "pci_block_catalog_open"
                 }

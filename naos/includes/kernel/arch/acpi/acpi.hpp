@@ -23,6 +23,9 @@ namespace arch::ACPI
 void init();
 
 bool has_init();
+/// Return the entropy-backed opaque identifier for this boot when the
+/// immutable firmware snapshot was initialized successfully.
+bool get_boot_id(u64 &boot_id);
 
 void enable();
 
@@ -55,6 +58,7 @@ bool interrupt_remapping_ready();
 bool enable_interrupt_remapping();
 bool interrupt_remapping_enabled();
 bool interrupt_remapping_activation_uncertain();
+bool get_iommu_provider_report(iommu::provider_kind provider, iommu::provider_initialization_report &report);
 
 struct lapic_info
 {
@@ -64,6 +68,9 @@ struct lapic_info
 };
 
 freelibcxx::vector<lapic_info> get_local_apic_list();
+/// Copy a bounded range of validated MADT processor records without allocating.
+/// `total_count` reports the whole table and `copied_count` reports this page.
+bool copy_local_apic_list(lapic_info *records, u32 capacity, u32 start_index, u32 &copied_count, u32 &total_count);
 
 struct override_irq
 {
@@ -100,6 +107,8 @@ struct numa_info
 };
 
 freelibcxx::hash_map<u32, numa_info> get_numa_info();
+/// Find the SRAT proximity domain for one firmware APIC ID without allocating.
+bool get_numa_domain(u32 apic_id, u32 &domain);
 
 handle_t<firmware::root> firmware_root();
 handle_t<acpi::fixed_hardware> fixed_hardware();

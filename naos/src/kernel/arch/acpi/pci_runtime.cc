@@ -123,6 +123,7 @@ struct flush_pending_tlb_after_config_unlock
 bool pci_dma_quiescence_verified = false;
 u64 pci_dma_config_virtual_base = 0;
 iommu::provider_initialization_report provider_initialization_reports[3]{};
+bool provider_reports_initialized = false;
 const pci::platform_operations pci_platform_operations{
     get_pci_discovery_fabric, read_pci_config,           create_pci_dma_domain,
     prepare_pci_msi_route,    set_pci_msi_route_enabled, shutdown_pci_msi_route,
@@ -1992,6 +1993,11 @@ bool interrupt_remapping_enabled() { return pci_runtime::interrupt_remapping_ena
 
 bool interrupt_remapping_activation_uncertain() { return pci_runtime::interrupt_remapping_activation_uncertain(); }
 
+bool get_iommu_provider_report(iommu::provider_kind provider, iommu::provider_initialization_report &report)
+{
+    return pci_runtime::get_provider_report(provider, report);
+}
+
 namespace pci_runtime
 {
 void reset() noexcept
@@ -2004,6 +2010,7 @@ void reset() noexcept
     }
     pci_inventory = {};
     pci_dma_quiescence_verified = false;
+    provider_reports_initialized = false;
     for (auto &report : provider_initialization_reports)
         report = {};
     for (auto &state : provider_fault_irq_states)
@@ -2054,11 +2061,21 @@ bool initialize_providers(acpi_boot::snapshot &snapshot, bool pci_dma_quiesced, 
     pci_dma_quiescence_verified = pci_dma_quiesced;
     initialize_iommu_providers_impl(snapshot, pci_dma_quiesced, &resource_root, validate_device_range,
                                     validate_register_range);
+    provider_reports_initialized = true;
     if (!pci::install_platform_operations(pci_platform_operations))
     {
         KLOG_WARN("ACPI: unable to install PCI platform operations");
         return false;
     }
+    return true;
+}
+
+bool get_provider_report(iommu::provider_kind provider, iommu::provider_initialization_report &report)
+{
+    const auto provider_index = static_cast<u32>(provider);
+    if (!provider_reports_initialized || provider_index == 0 || provider_index >= 3)
+        return false;
+    report = provider_initialization_reports[provider_index];
     return true;
 }
 

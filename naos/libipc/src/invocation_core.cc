@@ -273,6 +273,7 @@ bool invocation::cancel() noexcept
 {
     bool queued = false;
     bool wake = false;
+    bool published = false;
     {
         lock_guard guard(lock_);
         if (phase_ == invocation_phase::ready || phase_ == invocation_phase::consumed)
@@ -280,21 +281,13 @@ bool invocation::cancel() noexcept
         cancellation_requested_ = true;
         queued = phase_ == invocation_phase::queued;
         wake = phase_ == invocation_phase::receiving || phase_ == invocation_phase::dispatched;
-    }
-
-    bool removed = false;
-    if (queued && callbacks_.remove_queued != nullptr)
-        removed = callbacks_.remove_queued(callbacks_.context);
-    (void)removed;
-
-    bool published = false;
-    {
-        lock_guard guard(lock_);
-        if (phase_ == invocation_phase::queued)
+        if (queued)
             published = publish_locked(NA_EXECUTION_NOT_DELIVERED, NA_OUTCOME_REASON_CANCEL_REQUESTED, nullptr, 0,
                                        nullptr, 0, 0);
-        wake = wake || phase_ == invocation_phase::receiving || phase_ == invocation_phase::dispatched;
     }
+
+    if (queued && callbacks_.remove_queued != nullptr)
+        (void)callbacks_.remove_queued(callbacks_.context);
     if (published || wake)
         notify_state(wake);
     return true;
@@ -307,18 +300,12 @@ bool invocation::expire_if_due() noexcept
 
     bool queued = false;
     bool wake = false;
+    bool published = false;
     {
         lock_guard guard(lock_);
         queued = phase_ == invocation_phase::queued;
         wake = phase_ == invocation_phase::receiving || phase_ == invocation_phase::dispatched;
-    }
-    if (queued && callbacks_.remove_queued != nullptr)
-        callbacks_.remove_queued(callbacks_.context);
-
-    bool published = false;
-    {
-        lock_guard guard(lock_);
-        if (phase_ == invocation_phase::queued)
+        if (queued)
             published = publish_locked(NA_EXECUTION_NOT_DELIVERED, NA_OUTCOME_REASON_OPERATION_DEADLINE, nullptr, 0,
                                        nullptr, 0, 0);
         else if (phase_ == invocation_phase::receiving || phase_ == invocation_phase::dispatched)
@@ -328,6 +315,8 @@ bool invocation::expire_if_due() noexcept
                                        nullptr, 0, 0);
         }
     }
+    if (queued && callbacks_.remove_queued != nullptr)
+        (void)callbacks_.remove_queued(callbacks_.context);
     if (published)
         notify_state(wake);
     return published;
@@ -352,14 +341,14 @@ void invocation::close_client() noexcept
         notify_state(wake);
 }
 
-void invocation::abandon_responder() noexcept
+bool invocation::abandon_responder() noexcept
 {
     bool published = false;
     bool wake = false;
     {
         lock_guard guard(lock_);
         if (!responder_alive_)
-            return;
+            return false;
         responder_alive_ = false;
         wake = phase_ == invocation_phase::receiving || phase_ == invocation_phase::dispatched;
         if (phase_ == invocation_phase::queued)
@@ -371,6 +360,7 @@ void invocation::abandon_responder() noexcept
     }
     if (published || wake)
         notify_state(wake);
+    return published;
 }
 
 bool invocation::consume_responder() noexcept

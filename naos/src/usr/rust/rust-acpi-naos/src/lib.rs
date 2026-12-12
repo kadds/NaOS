@@ -4205,7 +4205,11 @@ mod interpreter {
             let Object::Package(entries) = &*object else {
                 return Err(LoadError::InvalidSleepState);
             };
-            if entries.len() != 2 {
+            // QEMU (and some firmware) expose the two SLP_TYP values followed
+            // by two reserved package entries. The first two values are the
+            // fields defined for this transition; accept both the minimal
+            // two-entry form and the common four-entry form.
+            if entries.len() != 2 && entries.len() != 4 {
                 return Err(LoadError::InvalidSleepState);
             }
 
@@ -5946,10 +5950,21 @@ mod tests {
         }
     }
 
-    fn dsdt_with_s5(s5: Option<(u8, u8)>, extra_aml: &[u8]) -> Vec<u8> {
+    fn dsdt_with_s5_entries(
+        s5: Option<(u8, u8)>,
+        extra_aml: &[u8],
+        reserved_entries: usize,
+    ) -> Vec<u8> {
         let mut aml = extra_aml.to_vec();
         if let Some((sleep_type_a, sleep_type_b)) = s5 {
-            let package_contents = [2, 0x0a, sleep_type_a, 0x0a, sleep_type_b];
+            let mut package_contents = vec![
+                2 + reserved_entries as u8,
+                0x0a,
+                sleep_type_a,
+                0x0a,
+                sleep_type_b,
+            ];
+            package_contents.resize(package_contents.len() + reserved_entries, 0x00);
             aml.extend_from_slice(&[0x08]); // NameOp
             aml.extend_from_slice(b"_S5_");
             aml.push(0x12); // PackageOp
@@ -5964,6 +5979,10 @@ mod tests {
         table[8] = 2;
         table.extend_from_slice(&aml);
         table
+    }
+
+    fn dsdt_with_s5(s5: Option<(u8, u8)>, extra_aml: &[u8]) -> Vec<u8> {
+        dsdt_with_s5_entries(s5, extra_aml, 0)
     }
 
     fn dsdt_with_region_methods() -> Vec<u8> {
@@ -7656,7 +7675,7 @@ mod tests {
     #[test]
     fn s5_sleep_types_are_read_from_the_namespace_as_bounded_integers() {
         let executor = load_executor(
-            &dsdt_with_s5(Some((5, 6)), &[]),
+            &dsdt_with_s5_entries(Some((5, 6)), &[], 2),
             &[],
             CompatibilityProfile::default(),
             ExecutionBudget::offline_default(),
@@ -7671,6 +7690,44 @@ mod tests {
                 type_b: 6,
             })
         );
+    }
+
+    #[test]
+    fn s5_sleep_types_accept_minimal_two_entry_package() {
+        let executor = load_executor(
+            &dsdt_with_s5(Some((5, 6)), &[]),
+            &[],
+            CompatibilityProfile::default(),
+            ExecutionBudget::offline_default(),
+            FirmwareIdentity::new("01000000000000000200000000000000", 126),
+        )
+        .unwrap();
+
+        assert_eq!(
+            executor.get_s5_sleep_types(),
+            Ok(SleepTypes {
+                type_a: 5,
+                type_b: 6,
+            })
+        );
+    }
+
+    #[test]
+    fn s5_sleep_types_reject_unsupported_package_lengths() {
+        for reserved_entries in [1, 3] {
+            let executor = load_executor(
+                &dsdt_with_s5_entries(Some((5, 6)), &[], reserved_entries),
+                &[],
+                CompatibilityProfile::default(),
+                ExecutionBudget::offline_default(),
+                FirmwareIdentity::new("01000000000000000200000000000000", 127),
+            )
+            .unwrap();
+            assert_eq!(
+                executor.get_s5_sleep_types(),
+                Err(LoadError::InvalidSleepState)
+            );
+        }
     }
 
     #[test]

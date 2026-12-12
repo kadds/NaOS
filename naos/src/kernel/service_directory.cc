@@ -27,17 +27,19 @@ constexpr u8 uri_index_empty = 0;
 constexpr u8 uri_index_occupied = 1;
 constexpr u8 uri_index_tombstone = 2;
 
-bool connect_allowed(const char *uri, u64 uri_size, process_id listener_owner, const task::process_t *caller)
+bool connect_allowed(const char *uri, u64 uri_size, process_id listener_owner, const task::process_t *caller,
+                     bool typed_grant)
 {
     constexpr char vfs_admin[] = "naos://service/fs/vfs/admin";
     constexpr u64 vfs_admin_size = sizeof(vfs_admin) - 1;
     if (uri_size != vfs_admin_size || memcmp(uri, vfs_admin, vfs_admin_size) != 0)
         return true;
 
-    // The admin listener is a private control plane. A typed directory grant
-    // controls which child may connect; this ancestry check prevents a
-    // transferred locator from widening the authority to unrelated processes.
-    return caller != nullptr && listener_owner != 0 && caller->parent_pid == listener_owner;
+    // A typed directory grant is the authority to connect to the private
+    // control plane. Its protocol rights constrain the client endpoint, and
+    // each admin method checks the caller's object ownership again. Untyped
+    // root-directory lookups retain the direct-child restriction.
+    return typed_grant || (caller != nullptr && listener_owner != 0 && caller->parent_pid == listener_owner);
 }
 } // namespace
 
@@ -1396,7 +1398,7 @@ i64 directory::connect_service_inner(const char *uri, u64 uri_size, const na_uui
         notify_publication_change(uri, uri_size);
         return expected_publication_id == 0 ? ENOENT : ESTALE;
     }
-    if (!connect_allowed(uri, uri_size, listener_owner, caller))
+    if (!connect_allowed(uri, uri_size, listener_owner, caller, limit != nullptr))
         return EACCES;
 
     auto send = listener_endpoint.as<naos::ipc::raw_channel_endpoint>();

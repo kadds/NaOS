@@ -6,6 +6,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <stdlib.h>
+
+[[gnu::weak]] void *__dso_handle;
+
+#ifdef __GNUC__
+extern char __executable_start[];
+[[gnu::weak]] void *__ehdr_start = __executable_start;
+#endif
 
 namespace
 {
@@ -94,6 +103,51 @@ char thread_state(uint64_t state)
     }
 }
 
+const char *thread_wait_reason(const na_thread_status_t &thread)
+{
+    if ((thread.validity & NA_THREAD_STATUS_VALIDITY_HAS_WAIT_REASON) == 0)
+        return "?";
+    switch (thread.wait_reason)
+    {
+        case NA_BLOCK_REASON_NONE:
+            return "-";
+        case NA_BLOCK_REASON_IPC_SEND:
+            return "ipc-send";
+        case NA_BLOCK_REASON_IPC_RECEIVE:
+            return "ipc-recv";
+        case NA_BLOCK_REASON_IPC_REPLY:
+            return "ipc-reply";
+        case NA_BLOCK_REASON_WAIT_SET:
+            return "wait-set";
+        case NA_BLOCK_REASON_NOTIFICATION:
+            return "notify";
+        case NA_BLOCK_REASON_MUTEX:
+            return "mutex";
+        case NA_BLOCK_REASON_FUTEX:
+            return "futex";
+        case NA_BLOCK_REASON_SLEEP:
+            return "sleep";
+        case NA_BLOCK_REASON_PAGE_FAULT:
+            return "page-fault";
+        case NA_BLOCK_REASON_IO:
+            return "io";
+        case NA_BLOCK_REASON_OTHER:
+            return "other";
+        default:
+            return "?";
+    }
+}
+
+const char *thread_metric(uint64_t value, const na_thread_status_t &thread, uint64_t validity_bit, bool nanoseconds,
+                          char (&buffer)[24])
+{
+    if ((thread.validity & validity_bit) == 0)
+        return "?";
+    const uint64_t shown = nanoseconds ? value / 1'000'000 : value;
+    std::snprintf(buffer, sizeof(buffer), "%llu", static_cast<unsigned long long>(shown));
+    return buffer;
+}
+
 int fail(const char *operation, int error)
 {
     std::fprintf(stderr, "ps: %s failed (error %d)\n", operation, error);
@@ -147,13 +201,25 @@ int print_threads(na_handle_t process, const na_process_status_t &status, const 
             const char *name = threads.entries[i].name_bytes != 0 && threads.entries[i].name != nullptr
                                    ? threads.entries[i].name
                                    : command;
-            std::printf("%5llu %5llu %5llu %8llu %8llu %4llu %4c %s\n", static_cast<unsigned long long>(status.pid),
+            char runnable_ms[24];
+            char blocked_ms[24];
+            std::printf("%5llu %5llu %5llu %8llu %8llu %4llu %4c %3llu %4u %5d %10llu %10llu %10s %10s %8s %s\n",
+                        static_cast<unsigned long long>(status.pid),
                         static_cast<unsigned long long>(threads.entries[i].tid),
                         static_cast<unsigned long long>(status.parent_pid),
                         static_cast<unsigned long long>(pages_to_kib(status.virtual_pages, status.page_size)),
                         static_cast<unsigned long long>(pages_to_kib(status.rss_pages, status.page_size)),
                         static_cast<unsigned long long>(status.thread_count), thread_state(threads.entries[i].state),
-                        name);
+                        static_cast<unsigned long long>(threads.entries[i].cpu_id),
+                        static_cast<unsigned>(threads.entries[i].static_priority),
+                        static_cast<int>(threads.entries[i].dynamic_priority),
+                        static_cast<unsigned long long>(threads.entries[i].user_time_us),
+                        static_cast<unsigned long long>(threads.entries[i].system_time_us),
+                        thread_metric(threads.entries[i].runnable_time_ns, threads.entries[i],
+                                      NA_THREAD_STATUS_VALIDITY_HAS_RUNNABLE_TIME, true, runnable_ms),
+                        thread_metric(threads.entries[i].blocked_time_ns, threads.entries[i],
+                                      NA_THREAD_STATUS_VALIDITY_HAS_BLOCKED_TIME, true, blocked_ms),
+                        thread_wait_reason(threads.entries[i]), name);
         }
 
         const uint64_t next_tid = threads.next_after_tid;
@@ -166,7 +232,7 @@ int print_threads(na_handle_t process, const na_process_status_t &status, const 
 }
 } // namespace
 
-int ps_command(int argc, char **argv)
+int main(int argc, char **argv)
 {
     bool show_threads = false;
     for (int i = 1; i < argc; ++i)
@@ -178,10 +244,16 @@ int ps_command(int argc, char **argv)
     if (error != 0)
         return fail("open system status", error);
 
-    na_system_status_t system = {
-        .struct_size = sizeof(system),
-        .version = NA_SYSTEM_STATUS_API_VERSION,
-    };
+    std::unique_ptr<na_system_status_t, decltype(&free)> system_storage(
+        static_cast<na_system_status_t *>(calloc(1, sizeof(na_system_status_t))), &free);
+    if (!system_storage)
+    {
+        (void)naos_handle_close(system_status);
+        return fail("allocate system status", ENOMEM);
+    }
+    auto &system = *system_storage;
+    system.struct_size = sizeof(system);
+    system.version = NA_SYSTEM_STATUS_API_VERSION;
     error = naos_system_status_get(system_status, &system);
     if (error != 0 || system.page_size == 0)
     {
@@ -190,7 +262,9 @@ int ps_command(int argc, char **argv)
     }
 
     if (show_threads)
-        std::printf("%5s %5s %5s %8s %8s %4s %4s %s\n", "PID", "TID", "PPID", "VSZ", "RSS", "THR", "STAT", "COMMAND");
+        std::printf("%5s %5s %5s %8s %8s %4s %4s %3s %4s %5s %10s %10s %10s %10s %8s %s\n", "PID", "TID", "PPID", "VSZ",
+                    "RSS", "THR", "ST", "CPU", "PRI", "DYN", "USER(us)", "SYS(us)", "RUNQ(ms)", "BLOCK(ms)", "WAIT",
+                    "COMMAND");
     else
         std::printf("%5s %5s %8s %8s %4s %s\n", "PID", "PPID", "VSZ", "RSS", "THR", "COMMAND");
 

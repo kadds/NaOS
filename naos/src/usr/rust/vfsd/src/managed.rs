@@ -9,16 +9,19 @@ use core::time::Duration;
 use crate::hook_elf::kernel_accepts_hook_elf;
 use initd_config::{Manifest, PhaseValue, ProtocolCatalog, SystemProtocolCatalog};
 use naos_idl::{
-    boot_launch_control, directory, managed_service_launcher, service_directory, terminal_manager,
-    terminal_slave, CallError, FailInvocation, MethodReply, OwnedHandle, ProtocolClientEndpoint,
-    ProtocolServerEndpoint, ResourceTransferBuilder,
+    CallError, FailInvocation, MethodReply, OwnedHandle, ProtocolClientEndpoint,
+    ProtocolServerEndpoint, ResourceTransferBuilder, boot_launch_control, directory,
+    managed_service_launcher, service_directory, terminal_manager, terminal_slave,
 };
-use servicekit::{managed_boot, managed_boot_call, sys, Context};
+use servicekit::{Context, managed_boot, managed_boot_call, sys};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 const DISPLAY_RIGHT_WRITER: u64 = 1 << 3;
 const SYSTEM_STATUS_RIGHT_INSPECT: u64 = 1 << 27;
+const SYSTEM_STATUS_RIGHT_PROCESS_LIST: u64 = 1 << 42;
+const SYSTEM_INFO_RIGHT_INSPECT: u64 = 1 << 40;
+const SYSTEM_INFO_RIGHT_PUBLISH: u64 = 1 << 41;
 
 #[derive(Clone)]
 pub struct BootPlan {
@@ -428,9 +431,14 @@ pub async fn start_early(
             }
             result = prepare_early_role(context, &launch, &directory, plan, service, deadline) => result,
         };
-        let (pid, instance_id, process) = prepare_result?;
+        let (pid, instance_id, process) = match prepare_result {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                log::error!("early role preparation failed role={role_name} error={error:?}");
+                return Err(error);
+            }
+        };
         let endpoint = managed_boot::endpoint(managed_boot::duplicate(process.get())?);
-        let commit_started = Instant::now();
         let commit_result = tokio::select! {
             biased;
             exit = monitors.join_next(), if !monitors.is_empty() => {
@@ -439,13 +447,6 @@ pub async fn start_early(
             }
             result = managed_boot::start(&endpoint, deadline) => result,
         };
-        log::info!(
-            "startup phase=multiboot2_role_commit role={} pid={} elapsed_us={} outcome={}",
-            role_name,
-            pid,
-            commit_started.elapsed().as_micros(),
-            if commit_result.is_ok() { "ok" } else { "error" }
-        );
         if let Err(error) = commit_result {
             return Err(error);
         }
@@ -542,59 +543,25 @@ pub async fn commit_init_profiles(
 
     // Charge all required service and shell images before considering the
     // optional hook, so the hook can never consume their sealed-image budget.
-    let required_image_materialization_started = Instant::now();
     for policy in &policies {
         let path = policy.3;
         if images.contains_key(path) {
             continue;
         }
-        let image_started = Instant::now();
-        let image_result = materialize_path_from_root(filesystem_root, path, deadline).await;
-        match &image_result {
-            Ok((_, size)) => log::info!(
-                "startup phase=required_image_materialize path={} size={} elapsed_us={} outcome=ok",
-                path,
-                size,
-                image_started.elapsed().as_micros()
-            ),
-            Err(_) => log::info!(
-                "startup phase=required_image_materialize path={} elapsed_us={} outcome=error",
-                path,
-                image_started.elapsed().as_micros()
-            ),
-        }
-        let (image, size) = image_result?;
+        let (image, size) = materialize_path_from_root(filesystem_root, path, deadline).await?;
         sealed_bytes = sealed_bytes
             .checked_add(size)
             .filter(|total| *total <= plan.manifest.sealed_image_budget)
             .ok_or(CallError::Status(sys::STATUS_RESOURCE_EXHAUSTED))?;
         images.insert(path, image);
     }
-    log::info!(
-        "startup phase=required_images_materialize total_elapsed_us={} unique_images={}",
-        required_image_materialization_started.elapsed().as_micros(),
-        images.len()
-    );
-
     if let Some(session) = plan.manifest.manifest.session.as_ref() {
-        let optional_hook_started = Instant::now();
         let mut optional_interpreter = None;
         let interpreter_size = if images.contains_key(HOOK_IMAGE) {
             Some(0)
         } else {
-            let interpreter_image_started = Instant::now();
             let interpreter_result =
                 materialize_path_from_root(filesystem_root, HOOK_IMAGE, deadline).await;
-            log::info!(
-                "startup phase=optional_hook_interpreter_materialize path={} elapsed_us={} outcome={}",
-                HOOK_IMAGE,
-                interpreter_image_started.elapsed().as_micros(),
-                if interpreter_result.is_ok() {
-                    "ok"
-                } else {
-                    "error"
-                }
-            );
             match interpreter_result {
                 Ok((image, size)) if size <= 64 * 1024 * 1024 => {
                     match servicekit::memory::map_read_at(&image, 0, size as usize) {
@@ -642,18 +609,8 @@ pub async fn commit_init_profiles(
                     "optional /etc/init.sh hook skipped: interpreter exceeds remaining sealed image budget"
                 );
             } else {
-                let hook_script_started = Instant::now();
                 let hook_script_result =
                     materialize_path_from_root(filesystem_root, "/etc/init.sh", deadline).await;
-                log::info!(
-                    "startup phase=optional_hook_script_materialize path=/etc/init.sh elapsed_us={} outcome={}",
-                    hook_script_started.elapsed().as_micros(),
-                    if hook_script_result.is_ok() {
-                        "ok"
-                    } else {
-                        "error"
-                    }
-                );
                 match hook_script_result {
                     Ok((script_object, script_size)) if script_size <= 64 * 1024 => {
                         match servicekit::memory::map_read_at(
@@ -703,7 +660,6 @@ pub async fn commit_init_profiles(
                 }
             }
         }
-        let hook_prepared = hook_argv.is_some();
         if let Some(argv) = hook_argv {
             policies.push((
                 0x7fff_ff02,
@@ -720,11 +676,6 @@ pub async fn commit_init_profiles(
                 &[][..],
             ));
         }
-        log::info!(
-            "startup phase=optional_hook_prepare elapsed_us={} prepared={}",
-            optional_hook_started.elapsed().as_micros(),
-            hook_prepared
-        );
     }
     let mut profile_count = policies.len() as u32;
     let generation = u32::from_le_bytes(plan.config_hash[..4].try_into().unwrap()).max(1);
@@ -743,23 +694,13 @@ pub async fn commit_init_profiles(
         optional,
     ) in policies
     {
-        let profile_started = Instant::now();
         let mut stage_accepted = false;
         let result: Result<(), CallError> = async {
             let elf = match images.entry(path) {
                 alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 alloc::collections::btree_map::Entry::Vacant(entry) => {
-                    let image_started = Instant::now();
                     let (image, size) =
                         materialize_path_from_root(filesystem_root, path, deadline).await?;
-                    log::info!(
-                        "startup phase=profile_image_materialize name={} kind={} path={} size={} elapsed_us={}",
-                        name,
-                        profile_kind,
-                        path,
-                        size,
-                        image_started.elapsed().as_micros()
-                    );
                     sealed_bytes = sealed_bytes
                         .checked_add(size)
                         .filter(|total| *total <= plan.manifest.sealed_image_budget)
@@ -848,13 +789,6 @@ pub async fn commit_init_profiles(
             Ok(())
         }
         .await;
-        log::info!(
-            "startup phase=profile_staging name={} kind={} elapsed_us={} outcome={}",
-            name,
-            profile_kind,
-            profile_started.elapsed().as_micros(),
-            if result.is_ok() { "ok" } else { "error" }
-        );
         if let Err(error) = result {
             let rejected_by_kernel = matches!(
                 error,
@@ -880,7 +814,6 @@ pub async fn commit_init_profiles(
         initd,
         profile_count,
     };
-    let commit_started = Instant::now();
     let commit_result = managed_boot::invoke(
         deadline,
         |budget| {
@@ -895,11 +828,6 @@ pub async fn commit_init_profiles(
         },
     )
     .await;
-    log::info!(
-        "startup phase=commit_profiles_invoke elapsed_us={} outcome={}",
-        commit_started.elapsed().as_micros(),
-        if commit_result.is_ok() { "ok" } else { "error" }
-    );
     commit_result?;
     Ok(())
 }
@@ -909,23 +837,8 @@ pub async fn materialize_path(
     path: &str,
     deadline: Instant,
 ) -> Result<(OwnedHandle, u64), CallError> {
-    let log_initd_startup = path == "/bin/sys/initd";
-    let directory_endpoint_started = Instant::now();
     let service_directory = service_directory_endpoint(context)?;
-    if log_initd_startup {
-        log::info!(
-            "startup phase=initd_service_directory_endpoint elapsed_us={}",
-            directory_endpoint_started.elapsed().as_micros()
-        );
-    }
-    let vfs_connect_started = Instant::now();
     let filesystem_root = connect_vfs_root(&service_directory, deadline).await?;
-    if log_initd_startup {
-        log::info!(
-            "startup phase=initd_vfs_connect elapsed_us={}",
-            vfs_connect_started.elapsed().as_micros()
-        );
-    }
     materialize_path_from_root(&filesystem_root, path, deadline).await
 }
 
@@ -962,8 +875,7 @@ pub async fn materialize_path_from_root(
         flags: 0,
         path: path.as_bytes(),
     };
-    let vfs_open_started = Instant::now();
-    let open_result = managed_boot_call!(
+    let (reply, mut resources) = managed_boot_call!(
         directory::submit_open,
         directory::take_open,
         filesystem_root,
@@ -971,28 +883,12 @@ pub async fn materialize_path_from_root(
         deadline,
         directory::OPEN_REQUEST_HEADER_BYTES + path.len(),
         directory::OPEN_RESPONSE_HEADER_BYTES
-    );
-    let open_elapsed_us = vfs_open_started.elapsed().as_micros();
-    log::info!(
-        "startup phase=vfs_path_open path={} elapsed_us={} outcome={}",
-        path,
-        open_elapsed_us,
-        if open_result.is_ok() { "ok" } else { "error" }
-    );
-    let (reply, mut resources) = open_result?;
+    )?;
     let file = resources
         .take(reply.object)
         .ok_or(CallError::InvalidHandle)?;
     let file = managed_boot::endpoint(file);
-    let materialize_started = Instant::now();
-    let result = managed_boot::materialize(&file, deadline).await;
-    log::info!(
-        "startup phase=file_materialize_rpc path={} elapsed_us={} outcome={}",
-        path,
-        materialize_started.elapsed().as_micros(),
-        if result.is_ok() { "ok" } else { "error" }
-    );
-    result
+    managed_boot::materialize(&file, deadline).await
 }
 
 fn staged_dependencies(
@@ -1217,11 +1113,15 @@ fn grant_right(protocol: &str, right: &str) -> Option<u64> {
         (_, "invoke") => sys::PROTOCOL_RIGHT_INVOKE,
         ("Framebuffer", "display_writer") => DISPLAY_RIGHT_WRITER,
         ("SystemStatus", "system_status_inspect") => SYSTEM_STATUS_RIGHT_INSPECT,
+        ("SystemStatus", "system_status_process_list") => SYSTEM_STATUS_RIGHT_PROCESS_LIST,
+        ("SystemInfo", "system_info_inspect") => SYSTEM_INFO_RIGHT_INSPECT,
+        ("SystemInfo", "system_info_publish") => SYSTEM_INFO_RIGHT_PUBLISH,
         ("TerminalManager", "terminal_console_master") => sys::TERMINAL_RIGHT_CONSOLE_MASTER,
         ("MemoryObject", "memory_object_read") => sys::MEMORY_RIGHT_READ,
         ("MemoryObject", "memory_object_map") => sys::MEMORY_RIGHT_MAP,
         ("MemoryObject", "memory_object_info") => sys::MEMORY_RIGHT_INFO,
         ("Vfs", "vfs_mount") => sys::VFS_RIGHT_MOUNT,
+        ("Vfs", "vfs_inspect") => sys::VFS_RIGHT_INSPECT,
         ("PciBlockDeviceCatalog", "pci_block_catalog_list") => sys::PCI_BLOCK_CATALOG_RIGHT_LIST,
         ("PciBlockDeviceCatalog", "pci_block_catalog_open") => sys::PCI_BLOCK_CATALOG_RIGHT_OPEN,
         _ => return None,

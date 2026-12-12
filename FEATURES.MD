@@ -105,7 +105,6 @@ Features / TODO
         - [ ] Window manager
     - [x] Kernel logger
     - [ ] Basic commands
-      - [x] BusyBox 1.37.0 (static sh/ls/cat and basic applet links)
-      - [ ] nanobox (legacy command binary, retained for compatibility)
-      - [ ] nano shell
+      - [x] BusyBox 1.37.0 ash shell and configured utility applets
+      - [x] NaOS-specific `free`, `ps`, `poweroff`, and `reboot` tools
 

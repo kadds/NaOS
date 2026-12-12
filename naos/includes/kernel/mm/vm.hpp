@@ -256,7 +256,12 @@ class info_t
 
     bool expand(page_fault_method method, u64 alignment_page, u64 access_address, vm_t *item);
     status_t status();
-    void record_page_fault() { page_faults_.fetch_add(1, std::memory_order_relaxed); }
+    void record_page_fault()
+    {
+        page_faults_.fetch_add(1, std::memory_order_relaxed);
+        invalidate_status_cache();
+    }
+    void invalidate_status_cache() { status_generation_.fetch_add(1, std::memory_order_release); }
 
   private:
     bool expand_brk(u64 alignment_page, u64 access_address, vm_t *item);
@@ -273,9 +278,13 @@ class info_t
     const vm_t *heap_vm_;
     u64 heap_top_;
     lock::spinlock_t paging_spin_;
+    lock::spinlock_t status_cache_lock_;
     std::atomic_uint32_t deferred_unmap_count_{0};
     std::atomic_uint64_t page_faults_{0};
     std::atomic_uint64_t peak_rss_pages_{0};
+    std::atomic_uint64_t status_generation_{1};
+    u64 cached_status_generation_ = 0;
+    status_t cached_status_{};
 };
 
 /// map struct

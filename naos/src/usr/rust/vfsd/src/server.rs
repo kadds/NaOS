@@ -24,10 +24,12 @@
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::mem::ManuallyDrop;
 
 use naos_idl::directory::{self, DirectoryHandler};
 use naos_idl::file::{self, FileHandler};
+use naos_idl::mount_control as mc_wire;
 use naos_idl::{
     CallError, DispatchOutcome, FailInvocation, Invocation, MethodReply, OwnedHandle,
     ProtocolClientEndpoint, ProtocolServerEndpoint, ReceivedResources, ResourceSlot,
@@ -38,12 +40,181 @@ use naos_sys as sys;
 use crate::backend::{FileKind, Metadata, NodeId, RamFs};
 use crate::errno::Errno;
 use crate::mount_admin::{
-    MountControlCtx, NamespaceCtx, VfsCtl, binding_references_mount, ns_state_references_mount,
-    run_mount_control, run_mount_ticket, run_mutation_ticket, run_namespace_binding, run_vfs_admin,
+    binding_references_mount, ns_state_references_mount, run_mount_control, run_mount_ticket,
+    run_mutation_ticket, run_namespace_binding, run_vfs_admin, MountControlCtx, NamespaceCtx,
+    VfsCtl,
 };
 
 /// Pseudo st_dev reported for the single RAM instance (VFS ADR §6.2).
 const PSEUDO_DEVICE: u64 = 1;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProcessIoBytes {
+    pub(crate) read_bytes: u64,
+    pub(crate) write_bytes: u64,
+}
+
+#[derive(Default)]
+pub struct ProcessIoTable {
+    by_pid: BTreeMap<u64, ProcessIoBytes>,
+    staged_by_pid: BTreeMap<u64, ProcessIoBytes>,
+}
+
+/// Owner-maintained metrics for the embedded root RAM filesystem. Mounted
+/// external workers retain ownership of their own metrics snapshots.
+#[derive(Default)]
+pub(crate) struct RootMountMetrics {
+    sample_sequence: Cell<u64>,
+    open_ops: Cell<u64>,
+    read_ops: Cell<u64>,
+    read_bytes: Cell<u64>,
+    write_ops: Cell<u64>,
+    write_bytes: Cell<u64>,
+    stat_ops: Cell<u64>,
+    getdents_ops: Cell<u64>,
+    errors: Cell<u64>,
+}
+
+impl RootMountMetrics {
+    fn increment(counter: &Cell<u64>) {
+        counter.set(counter.get().saturating_add(1));
+    }
+
+    fn add(counter: &Cell<u64>, value: u64) {
+        counter.set(counter.get().saturating_add(value));
+    }
+
+    pub(crate) fn record_open(&self) {
+        Self::increment(&self.open_ops);
+    }
+
+    pub(crate) fn record_read_request(&self) {
+        Self::increment(&self.read_ops);
+    }
+
+    pub(crate) fn record_read_bytes(&self, bytes: usize) {
+        Self::add(&self.read_bytes, bytes as u64);
+    }
+
+    pub(crate) fn record_write_request(&self) {
+        Self::increment(&self.write_ops);
+    }
+
+    pub(crate) fn record_write_bytes(&self, bytes: usize) {
+        Self::add(&self.write_bytes, bytes as u64);
+    }
+
+    pub(crate) fn record_stat(&self) {
+        Self::increment(&self.stat_ops);
+    }
+
+    pub(crate) fn record_getdents(&self) {
+        Self::increment(&self.getdents_ops);
+    }
+
+    pub(crate) fn record_error(&self) {
+        Self::increment(&self.errors);
+    }
+
+    pub(crate) fn snapshot(&self, backend_generation: u64) -> mc_wire::MountMetrics {
+        let sample_sequence = self.sample_sequence.get().saturating_add(1);
+        self.sample_sequence.set(sample_sequence);
+        let sample_time_ns = servicekit::monotonic_ticks().saturating_mul(1_000);
+        mc_wire::MountMetrics {
+            backend_generation,
+            // The embedded RAM backend has no block backend or cache accounting.
+            validity: 1 | 2 | 64 | if sample_time_ns != 0 { 128 } else { 0 },
+            open_ops: self.open_ops.get(),
+            read_ops: self.read_ops.get(),
+            read_bytes: self.read_bytes.get(),
+            write_ops: self.write_ops.get(),
+            write_bytes: self.write_bytes.get(),
+            stat_ops: self.stat_ops.get(),
+            getdents_ops: self.getdents_ops.get(),
+            cache_hits: 0,
+            cache_misses: 0,
+            backend_read_ops: 0,
+            backend_read_bytes: 0,
+            backend_read_time_ns: 0,
+            backend_write_ops: 0,
+            backend_write_bytes: 0,
+            backend_write_time_ns: 0,
+            backend_flush_ops: 0,
+            backend_flush_time_ns: 0,
+            errors: self.errors.get(),
+            backend_errors: 0,
+            sample_sequence,
+            sample_time_ns,
+            clock_domain: if sample_time_ns == 0 { 0 } else { 1 },
+        }
+    }
+}
+
+impl ProcessIoTable {
+    fn record_read(&mut self, pid: u64, bytes: u64) {
+        if pid == 0 || bytes == 0 {
+            return;
+        }
+        let entry = self.by_pid.entry(pid).or_default();
+        entry.read_bytes = entry.read_bytes.saturating_add(bytes);
+    }
+
+    fn record_write(&mut self, pid: u64, bytes: u64) {
+        if pid == 0 || bytes == 0 {
+            return;
+        }
+        let entry = self.by_pid.entry(pid).or_default();
+        entry.write_bytes = entry.write_bytes.saturating_add(bytes);
+    }
+
+    pub(crate) fn get(&self, pid: u64) -> ProcessIoBytes {
+        let mut value = self.by_pid.get(&pid).copied().unwrap_or_default();
+        if let Some(staged) = self.staged_by_pid.get(&pid) {
+            value.read_bytes = value.read_bytes.saturating_add(staged.read_bytes);
+            value.write_bytes = value.write_bytes.saturating_add(staged.write_bytes);
+        }
+        value
+    }
+
+    pub(crate) fn take(&mut self, pid: u64) -> ProcessIoBytes {
+        let newly_recorded = self.by_pid.remove(&pid).unwrap_or_default();
+        let staged = self.staged_by_pid.entry(pid).or_default();
+        staged.read_bytes = staged.read_bytes.saturating_add(newly_recorded.read_bytes);
+        staged.write_bytes = staged
+            .write_bytes
+            .saturating_add(newly_recorded.write_bytes);
+        *staged
+    }
+
+    pub(crate) fn archive(&mut self, pid: u64, value: ProcessIoBytes) {
+        if pid == 0 {
+            return;
+        }
+        let entry = self
+            .staged_by_pid
+            .entry(pid)
+            .or_insert_with(|| self.by_pid.remove(&pid).unwrap_or_default());
+        entry.read_bytes = entry.read_bytes.saturating_add(value.read_bytes);
+        entry.write_bytes = entry.write_bytes.saturating_add(value.write_bytes);
+    }
+
+    pub(crate) fn entries_after(&self, after_pid: u64, limit: usize) -> Vec<(u64, ProcessIoBytes)> {
+        let mut pids = Vec::with_capacity(self.by_pid.len() + self.staged_by_pid.len());
+        pids.extend(self.by_pid.keys().copied());
+        pids.extend(self.staged_by_pid.keys().copied());
+        pids.sort_unstable();
+        pids.dedup();
+        pids.into_iter()
+            .filter(|pid| *pid != 0 && *pid > after_pid)
+            .take(limit)
+            .map(|pid| (pid, self.get(pid)))
+            .collect()
+    }
+
+    pub(crate) fn finish(&mut self, pid: u64) {
+        self.staged_by_pid.remove(&pid);
+    }
+}
 
 // Wire flag vocabulary shared with the Phase-3 kernel adapter / mlibc.
 mod walk_flags {
@@ -250,6 +421,10 @@ pub struct VfsServer {
     /// to the filesystem worker; vfsd retains this control authority for
     /// lifecycle RPCs after the worker commits.
     mount_controls: BTreeMap<u64, OwnedHandle>,
+    /// I/O bytes for File endpoints owned by vfsd's embedded RAM backend.
+    process_io: ProcessIoTable,
+    /// Metrics for operations handled by the embedded root RAM backend.
+    root_metrics: RootMountMetrics,
     /// Production vfsd uses independently spawned workers; host tests keep
     /// the embedded RAM backend enabled to exercise namespace semantics.
     external_workers: bool,
@@ -274,6 +449,8 @@ impl VfsServer {
             root_anchors: BTreeMap::new(),
             parent_anchors: BTreeMap::new(),
             mount_controls: BTreeMap::new(),
+            process_io: ProcessIoTable::default(),
+            root_metrics: RootMountMetrics::default(),
             external_workers: false,
             readiness: servicekit::ReadinessSet::new(),
         }
@@ -409,6 +586,8 @@ impl VfsServer {
                 binding_clients,
                 root_anchors,
                 mount_controls,
+                process_io,
+                root_metrics,
                 external_workers,
                 readiness: _,
                 parent_anchors: _,
@@ -471,6 +650,12 @@ impl VfsServer {
                         mount,
                         root,
                         current,
+                        root_metrics: if mount == crate::mount::ROOT_MOUNT_ID {
+                            Some(root_metrics)
+                        } else {
+                            None
+                        },
+                        error_metrics_enabled: Cell::new(true),
                         region,
                         scratch: Vec::new(),
                     };
@@ -490,6 +675,13 @@ impl VfsServer {
                         mode,
                         region,
                         next_generation,
+                        caller_pid: incoming.caller_pid,
+                        process_io,
+                        root_metrics: if mount == crate::mount::ROOT_MOUNT_ID {
+                            Some(root_metrics)
+                        } else {
+                            None
+                        },
                     };
                     file::dispatch(&mut handler, incoming, reply_wire)
                 }
@@ -504,6 +696,8 @@ impl VfsServer {
                         binding_clients,
                         root_anchors,
                         mount_controls,
+                        process_io,
+                        root_metrics: Some(root_metrics),
                         external_workers: *external_workers,
                         pending,
                         reply_wire,
@@ -547,6 +741,7 @@ impl VfsServer {
                         pending,
                         entries,
                         binding_clients,
+                        process_io,
                         ticket,
                         mint_directory: crate::mount_admin::real_directory_pair,
                     },
@@ -1053,6 +1248,8 @@ pub(crate) fn dispatch_directory_for_test(
         mount: scope.0,
         root: scope.1,
         current: scope.2,
+        root_metrics: None,
+        error_metrics_enabled: Cell::new(true),
         region: None,
         scratch: Vec::new(),
     };
@@ -1154,6 +1351,8 @@ struct DirectoryContext<'a> {
     mount: u64,
     root: NodeId,
     current: NodeId,
+    root_metrics: Option<&'a RootMountMetrics>,
+    error_metrics_enabled: Cell<bool>,
     region: Option<sys::Handle>,
     scratch: Vec<u8>,
 }
@@ -1206,24 +1405,14 @@ fn worker_clone_directory(anchor: &OwnedHandle) -> Result<OwnedHandle, FailInvoc
         .ok_or_else(|| fail(Errno::EIo))
 }
 
-#[derive(Default)]
-struct WorkerOpenTiming {
-    submit_us: u128,
-    wait_us: u128,
-    log_us: u128,
-    take_us: u128,
-}
-
 fn worker_open_directory(
     endpoint: &ProtocolClientEndpoint,
     path: &[u8],
     mode: u64,
     flags: u64,
-    timing: &mut WorkerOpenTiming,
 ) -> Result<OwnedHandle, FailInvocation> {
     let request = directory::open_request { mode, flags, path };
     let mut request_wire = [0_u8; 8192];
-    let submit_started = std::time::Instant::now();
     let mut invocation = directory::submit_open(
         endpoint,
         &request,
@@ -1232,31 +1421,10 @@ fn worker_open_directory(
         0,
     )
     .map_err(worker_call_failure)?;
-    timing.submit_us = submit_started.elapsed().as_micros();
-    let startup_path = matches!(
-        path.strip_prefix(b"/").unwrap_or(path),
-        b"bin/sys/initd" | b"bin/sys/ttyd" | b"bin/sys/consoled" | b"bin/sh" | b"etc/init.sh"
-    );
-    let wait_started = std::time::Instant::now();
-    let wait_result = wait_worker_call(&invocation);
-    timing.wait_us = wait_started.elapsed().as_micros();
-    if startup_path {
-        let log_started = std::time::Instant::now();
-        log::info!(
-            "startup phase=vfs_worker_open_wait path={} submit_us={} elapsed_us={} outcome={}",
-            core::str::from_utf8(path).unwrap_or("<non-utf8>"),
-            timing.submit_us,
-            timing.wait_us,
-            if wait_result.is_ok() { "ok" } else { "error" }
-        );
-        timing.log_us = log_started.elapsed().as_micros();
-    }
-    wait_result?;
-    let take_started = std::time::Instant::now();
+    wait_worker_call(&invocation)?;
     let mut response_wire = [0_u8; 8192];
-    let result = directory::take_open(&mut invocation, &mut response_wire);
-    timing.take_us = take_started.elapsed().as_micros();
-    let (response, mut resources) = result.map_err(worker_call_failure)?;
+    let (response, mut resources) =
+        directory::take_open(&mut invocation, &mut response_wire).map_err(worker_call_failure)?;
     resources
         .take(response.object)
         .ok_or_else(|| fail(Errno::EIo))
@@ -1489,13 +1657,7 @@ impl<'a> DirectoryContext<'a> {
         if relative.is_empty() {
             worker_stat_directory(&endpoint)?;
         } else {
-            let _directory = worker_open_directory(
-                &endpoint,
-                &relative,
-                0,
-                walk_flags::DIRECTORY,
-                &mut WorkerOpenTiming::default(),
-            )?;
+            let _directory = worker_open_directory(&endpoint, &relative, 0, walk_flags::DIRECTORY)?;
         }
         Ok(())
     }
@@ -1510,6 +1672,10 @@ impl<'a> DirectoryContext<'a> {
         }
         let path = strip_nul(path);
         if let Some(root_mount) = self.mounted_system_root() {
+            // Requests resolved through an external mount are accounted by
+            // that filesystem owner, including failures while resolving its
+            // mount-relative path.
+            self.error_metrics_enabled.set(false);
             if path.is_empty() {
                 return Err(fail(Errno::ENoent));
             }
@@ -1584,7 +1750,6 @@ impl<'a> DirectoryContext<'a> {
         relative: &[u8],
         flags: u64,
         mode: u64,
-        timing: &mut WorkerOpenTiming,
     ) -> Result<MethodReply<'a, directory::open_response>, FailInvocation> {
         let Some(anchor) = self.root_anchors.get(&mount) else {
             return Err(fail(Errno::ENodev));
@@ -1599,7 +1764,7 @@ impl<'a> DirectoryContext<'a> {
             ));
         }
         let endpoint = worker_endpoint(anchor);
-        let object = worker_open_directory(&endpoint, relative, mode, flags, timing)?;
+        let object = worker_open_directory(&endpoint, relative, mode, flags)?;
         let mut resources = ResourceTransferBuilder::new();
         let slot = resources.push_move(object).map_err(|_| fail(Errno::EIo))?;
         Ok(MethodReply::with_resources(
@@ -1683,6 +1848,14 @@ impl<'a> DirectoryContext<'a> {
 }
 
 impl DirectoryHandler for DirectoryContext<'_> {
+    fn on_handler_failure(&mut self) {
+        if self.error_metrics_enabled.get() {
+            if let Some(metrics) = self.root_metrics {
+                metrics.record_error();
+            }
+        }
+    }
+
     fn open<'s>(
         &'s mut self,
         request: directory::open_request<'_>,
@@ -1690,29 +1863,11 @@ impl DirectoryHandler for DirectoryContext<'_> {
         let path = strip_nul(request.path);
         let flags = request.flags;
         let mode = request.mode;
-        let route_started = std::time::Instant::now();
         if let Some((mount, relative)) = self.external_mount_path(path)? {
-            let route_elapsed_us = route_started.elapsed().as_micros();
-            let forward_started = std::time::Instant::now();
-            let mut timing = WorkerOpenTiming::default();
-            let open_result = self.open_external(mount, &relative, flags, mode, &mut timing);
-            let forward_elapsed_us = forward_started.elapsed().as_micros();
-            let elapsed_us = route_elapsed_us + forward_elapsed_us;
-            if elapsed_us >= 10_000 {
-                log::info!(
-                    "filesystem phase=vfs_external_open path={} route_us={} forward_us={} elapsed_us={} worker_submit_us={} worker_wait_us={} worker_log_us={} worker_take_us={} outcome={}",
-                    core::str::from_utf8(path).unwrap_or("<non-utf8>"),
-                    route_elapsed_us,
-                    forward_elapsed_us,
-                    elapsed_us,
-                    timing.submit_us,
-                    timing.wait_us,
-                    timing.log_us,
-                    timing.take_us,
-                    if open_result.is_ok() { "ok" } else { "error" }
-                );
-            }
-            return open_result;
+            return self.open_external(mount, &relative, flags, mode);
+        }
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_open();
         }
         let follow_final = flags & walk_flags::NOFOLLOW_FINAL == 0;
 
@@ -1744,6 +1899,9 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::list_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, directory::list_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_getdents();
+        }
         // Record budget mirrors the kernel adapter: requested_bytes == 0
         // means "fill the maximum payload".
         let budget = if request.requested_bytes == 0 {
@@ -1813,6 +1971,9 @@ impl DirectoryHandler for DirectoryContext<'_> {
         &'s mut self,
         _request: directory::stat_request,
     ) -> Result<MethodReply<'s, directory::stat_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_stat();
+        }
         let meta = self.fs.metadata_of(self.current).map_err(fail)?;
         Ok(MethodReply::new(directory::stat_response {
             value: directory_stat(meta),
@@ -2070,6 +2231,9 @@ impl DirectoryHandler for DirectoryContext<'_> {
             };
             return Ok(MethodReply::new(directory::stat_node_response { value }));
         }
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_stat();
+        }
         let follow_final = request.flags & LOOKUP_NOFOLLOW == 0;
         // Dangling symlinks report themselves under NOFOLLOW because the
         // final component resolves without following it.
@@ -2096,6 +2260,9 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::rename_at_request<'_>,
         request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, directory::rename_at_response>, FailInvocation> {
+        if self.mounted_system_root().is_some() {
+            self.error_metrics_enabled.set(false);
+        }
         run_pair_method(
             self.fs,
             self.topology,
@@ -2117,6 +2284,9 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::link_at_request<'_>,
         request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, directory::link_at_response>, FailInvocation> {
+        if self.mounted_system_root().is_some() {
+            self.error_metrics_enabled.set(false);
+        }
         run_pair_method(
             self.fs,
             self.topology,
@@ -2144,9 +2314,26 @@ struct FileContext<'a> {
     mode: u64,
     region: Option<sys::Handle>,
     next_generation: &'a mut u64,
+    caller_pid: u64,
+    process_io: &'a mut ProcessIoTable,
+    root_metrics: Option<&'a RootMountMetrics>,
 }
 
 impl FileContext<'_> {
+    fn record_read(&mut self, bytes: usize) {
+        self.process_io.record_read(self.caller_pid, bytes as u64);
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_read_bytes(bytes);
+        }
+    }
+
+    fn record_write(&mut self, bytes: usize) {
+        self.process_io.record_write(self.caller_pid, bytes as u64);
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_write_bytes(bytes);
+        }
+    }
+
     fn require_readable(&self) -> Result<(), FailInvocation> {
         if self.mode & open_mode::READ != 0 {
             Ok(())
@@ -2165,11 +2352,20 @@ impl FileContext<'_> {
 }
 
 impl FileHandler for FileContext<'_> {
+    fn on_handler_failure(&mut self) {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_error();
+        }
+    }
+
     fn pread<'s>(
         &'s mut self,
         request: file::pread_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::pread_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_read_request();
+        }
         self.require_readable()?;
         let bytes = bulk_transfer_bytes(request.size)?;
         if bytes == 0 {
@@ -2207,6 +2403,7 @@ impl FileHandler for FileContext<'_> {
                 return Err(fail(Errno::EInval));
             }
         };
+        self.record_read(count);
         Ok(MethodReply::new(file::pread_response {
             count: count as u64,
         }))
@@ -2217,6 +2414,9 @@ impl FileHandler for FileContext<'_> {
         request: file::pwrite_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::pwrite_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_write_request();
+        }
         self.require_writable()?;
         let bytes = bulk_transfer_bytes(request.size)?;
         if bytes == 0 {
@@ -2228,6 +2428,7 @@ impl FileHandler for FileContext<'_> {
         })
         .map_err(|_| fail(Errno::EInval))?
         .map_err(fail)?;
+        self.record_write(count);
         Ok(MethodReply::new(file::pwrite_response {
             count: count as u64,
         }))
@@ -2255,6 +2456,9 @@ impl FileHandler for FileContext<'_> {
         &'s mut self,
         _request: file::stat_request,
     ) -> Result<MethodReply<'s, file::stat_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_stat();
+        }
         let meta = self.fs.fstat(self.fd).map_err(fail)?;
         Ok(MethodReply::new(file::stat_response {
             value: file_stat(meta),
@@ -2315,6 +2519,9 @@ impl FileHandler for FileContext<'_> {
         request: file::read_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::read_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_read_request();
+        }
         self.require_readable()?;
         let bytes = bulk_transfer_bytes(request.size)?;
         if bytes == 0 {
@@ -2326,6 +2533,7 @@ impl FileHandler for FileContext<'_> {
         })
         .map_err(|_| fail(Errno::EInval))?
         .map_err(fail)?;
+        self.record_read(count);
         Ok(MethodReply::new(file::read_response {
             count: count as u64,
         }))
@@ -2336,6 +2544,9 @@ impl FileHandler for FileContext<'_> {
         request: file::write_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::write_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_write_request();
+        }
         self.require_writable()?;
         let bytes = bulk_transfer_bytes(request.size)?;
         if bytes == 0 {
@@ -2357,6 +2568,7 @@ impl FileHandler for FileContext<'_> {
         })
         .map_err(|_| fail(Errno::EInval))?
         .map_err(fail)?;
+        self.record_write(count);
         Ok(MethodReply::new(file::write_response {
             count: count as u64,
         }))
@@ -2367,6 +2579,9 @@ impl FileHandler for FileContext<'_> {
         request: file::preadv_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::preadv_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_read_request();
+        }
         self.require_readable()?;
         let bytes = bulk_transfer_bytes(request.size)?;
         if bytes == 0 {
@@ -2398,6 +2613,7 @@ impl FileHandler for FileContext<'_> {
         })
         .map_err(|_| fail(Errno::EInval))?
         .map_err(fail)?;
+        self.record_read(count);
         Ok(MethodReply::new(file::preadv_response {
             count: count as u64,
         }))
@@ -2408,6 +2624,9 @@ impl FileHandler for FileContext<'_> {
         request: file::pwritev_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::pwritev_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_write_request();
+        }
         self.require_writable()?;
         let bytes = bulk_transfer_bytes(request.size)?;
         if bytes == 0 {
@@ -2433,6 +2652,7 @@ impl FileHandler for FileContext<'_> {
         })
         .map_err(|_| fail(Errno::EInval))?
         .map_err(fail)?;
+        self.record_write(count);
         Ok(MethodReply::new(file::pwritev_response {
             count: count as u64,
         }))
@@ -2443,6 +2663,9 @@ impl FileHandler for FileContext<'_> {
         request: file::readv_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::readv_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_read_request();
+        }
         self.require_readable()?;
         let bytes = bulk_transfer_bytes(request.size)?;
         if bytes == 0 {
@@ -2470,6 +2693,7 @@ impl FileHandler for FileContext<'_> {
         })
         .map_err(|_| fail(Errno::EInval))?
         .map_err(fail)?;
+        self.record_read(count);
         Ok(MethodReply::new(file::readv_response {
             count: count as u64,
         }))
@@ -2480,6 +2704,9 @@ impl FileHandler for FileContext<'_> {
         request: file::writev_request,
         _request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, file::writev_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_write_request();
+        }
         self.require_writable()?;
         let bytes = bulk_transfer_bytes(request.size)?;
         if bytes == 0 {
@@ -2503,6 +2730,7 @@ impl FileHandler for FileContext<'_> {
         })
         .map_err(|_| fail(Errno::EInval))?
         .map_err(fail)?;
+        self.record_write(count);
         Ok(MethodReply::new(file::writev_response {
             count: count as u64,
         }))
@@ -2550,6 +2778,74 @@ mod tests {
     use naos_idl::{Invocation, ProtocolClientEndpoint, ResourceTransferBuilder};
 
     const CAP: u64 = 1 << 20;
+
+    #[test]
+    fn root_mount_metrics_report_owner_counts_and_backend_generation() {
+        let metrics = RootMountMetrics::default();
+        metrics.record_open();
+        metrics.record_read_request();
+        metrics.record_read_bytes(17);
+        metrics.record_write_request();
+        metrics.record_write_bytes(23);
+        metrics.record_stat();
+        metrics.record_getdents();
+        metrics.record_error();
+
+        let first = metrics.snapshot(7);
+        assert_eq!(first.backend_generation, 7);
+        assert_eq!(first.sample_sequence, 1);
+        assert_eq!(first.open_ops, 1);
+        assert_eq!(first.read_ops, 1);
+        assert_eq!(first.read_bytes, 17);
+        assert_eq!(first.write_ops, 1);
+        assert_eq!(first.write_bytes, 23);
+        assert_eq!(first.stat_ops, 1);
+        assert_eq!(first.getdents_ops, 1);
+        assert_eq!(first.errors, 1);
+
+        // Root RAM has no cache or block backend. Those values must remain
+        // zero while the owner counters and generation are reported.
+        assert_eq!(first.cache_hits, 0);
+        assert_eq!(first.cache_misses, 0);
+        assert_eq!(first.backend_read_ops, 0);
+        assert_eq!(first.backend_read_bytes, 0);
+        assert_eq!(first.backend_write_ops, 0);
+        assert_eq!(first.backend_write_bytes, 0);
+        assert_eq!(first.backend_flush_ops, 0);
+
+        let second = metrics.snapshot(8);
+        assert_eq!(second.backend_generation, 8);
+        assert_eq!(second.sample_sequence, 2);
+        assert_eq!(second.read_bytes, 17);
+        assert_eq!(second.write_bytes, 23);
+    }
+
+    #[test]
+    fn process_io_staging_preserves_counters_until_finish() {
+        let pid = 41;
+        let mut table = ProcessIoTable::default();
+        table.record_read(pid, 12);
+        table.record_write(pid, 20);
+
+        let first_attempt = table.take(pid);
+        assert_eq!(first_attempt.read_bytes, 12);
+        assert_eq!(first_attempt.write_bytes, 20);
+
+        table.record_read(pid, 3);
+        table.record_write(pid, 5);
+        let retry = table.take(pid);
+        assert_eq!(retry.read_bytes, 15);
+        assert_eq!(retry.write_bytes, 25);
+
+        let visible = table.get(pid);
+        assert_eq!(visible.read_bytes, 15);
+        assert_eq!(visible.write_bytes, 25);
+
+        table.finish(pid);
+        let retired = table.get(pid);
+        assert_eq!(retired.read_bytes, 0);
+        assert_eq!(retired.write_bytes, 0);
+    }
 
     fn seeded_fs() -> RamFs {
         let mut fs = RamFs::new(CAP);
@@ -2656,6 +2952,8 @@ mod tests {
             mount: crate::mount::ROOT_MOUNT_ID,
             root,
             current,
+            root_metrics: None,
+            error_metrics_enabled: Cell::new(true),
             region: None,
             scratch: Vec::new(),
         };
@@ -2686,6 +2984,8 @@ mod tests {
             mount: crate::mount::ROOT_MOUNT_ID,
             root,
             current: root,
+            root_metrics: None,
+            error_metrics_enabled: Cell::new(true),
             region: None,
             scratch: Vec::new(),
         };
@@ -2748,43 +3048,39 @@ mod tests {
             mount: crate::mount::ROOT_MOUNT_ID,
             root,
             current: root,
+            root_metrics: None,
+            error_metrics_enabled: Cell::new(true),
             region: None,
             scratch: Vec::new(),
         };
-        assert!(
-            DirectoryHandler::symlink(
-                &mut context,
-                directory::symlink_request {
-                    first_size: 6,
-                    second_size: 2,
-                    first: b"target",
-                    second: b"/x",
-                },
-            )
-            .is_err()
-        );
-        assert!(
-            DirectoryHandler::link(
-                &mut context,
-                directory::link_request {
-                    first_size: 6,
-                    second_size: 7,
-                    first: b"/hello",
-                    second: b"/linked",
-                },
-            )
-            .is_err()
-        );
-        assert!(
-            DirectoryHandler::readlink(
-                &mut context,
-                directory::readlink_request {
-                    size: 2,
-                    path: b"/x"
-                },
-            )
-            .is_err()
-        );
+        assert!(DirectoryHandler::symlink(
+            &mut context,
+            directory::symlink_request {
+                first_size: 6,
+                second_size: 2,
+                first: b"target",
+                second: b"/x",
+            },
+        )
+        .is_err());
+        assert!(DirectoryHandler::link(
+            &mut context,
+            directory::link_request {
+                first_size: 6,
+                second_size: 7,
+                first: b"/hello",
+                second: b"/linked",
+            },
+        )
+        .is_err());
+        assert!(DirectoryHandler::readlink(
+            &mut context,
+            directory::readlink_request {
+                size: 2,
+                path: b"/x"
+            },
+        )
+        .is_err());
         drop(context);
         assert_eq!(
             fs.lookup_scoped(root, root, b"/x", false),

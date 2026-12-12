@@ -2,6 +2,7 @@
 #include "kernel/ipc/epoll.hpp"
 
 #include "kernel/arch/klib.hpp"
+#include "kernel/cpu.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
@@ -477,12 +478,21 @@ na_status_t channel_state::enqueue(u8 sender, channel_message *message, capabili
     freelibcxx::vector<naos_ipc_resource_t> core_resources(memory::KernelCommonAllocatorV);
     if (!make_core_resource_batch(records, core_resources))
         return NA_STATUS_RESOURCE_EXHAUSTED;
+    const u64 bytes_copied = message->byte_count();
     conditional_mutex_guard graph_guard(orphan_graph_lock, records.size() != 0);
     const auto result = static_cast<na_status_t>(naos_ipc_channel_enqueue(
         channel_, sender, message->core_message(), core_resources.data(), core_resources.size(), 0));
     if (result == NA_STATUS_OK)
     {
         resources.commit_native_batch(records);
+        metric_sends_.fetch_add(1, std::memory_order_relaxed);
+        metric_bytes_copied_.fetch_add(bytes_copied, std::memory_order_relaxed);
+        if (cpu::current_is_initialized())
+        {
+            auto &metrics = cpu::current().edit_metrics();
+            metrics.ipc_sends.fetch_add(1, std::memory_order_relaxed);
+            metrics.ipc_bytes_copied.fetch_add(bytes_copied, std::memory_order_relaxed);
+        }
         if (records.size() != 0)
             mark_orphan_collection_pending();
     }
@@ -504,13 +514,28 @@ na_status_t channel_state::enqueue_kernel(u8 sender, channel_message *message,
     freelibcxx::vector<naos_ipc_resource_t> core_resources(memory::KernelCommonAllocatorV);
     if (!make_core_resource_batch(records, core_resources))
         return NA_STATUS_RESOURCE_EXHAUSTED;
+    const u64 bytes_copied = message->byte_count();
+    const u64 transferred_capabilities = records.size();
     conditional_mutex_guard graph_guard(orphan_graph_lock, records.size() != 0);
     const auto result = static_cast<na_status_t>(naos_ipc_channel_enqueue(
         channel_, sender, message->core_message(), core_resources.data(), core_resources.size(), max_queue_messages));
     if (result != NA_STATUS_OK)
         restore_core_resource_batch(records, core_resources);
-    else if (records.size() != 0)
-        mark_orphan_collection_pending();
+    else
+    {
+        metric_sends_.fetch_add(1, std::memory_order_relaxed);
+        metric_bytes_copied_.fetch_add(bytes_copied, std::memory_order_relaxed);
+        metric_capabilities_transferred_.fetch_add(transferred_capabilities, std::memory_order_relaxed);
+        if (cpu::current_is_initialized())
+        {
+            auto &metrics = cpu::current().edit_metrics();
+            metrics.ipc_sends.fetch_add(1, std::memory_order_relaxed);
+            metrics.ipc_bytes_copied.fetch_add(bytes_copied, std::memory_order_relaxed);
+            metrics.ipc_capabilities_transferred.fetch_add(transferred_capabilities, std::memory_order_relaxed);
+        }
+        if (records.size() != 0)
+            mark_orphan_collection_pending();
+    }
     return result;
 }
 
@@ -522,7 +547,9 @@ na_status_t channel_state::claim_receive(u8 side, channel_message *&message)
     naos_ipc_message_t *core_message = nullptr;
     const auto status = static_cast<na_status_t>(naos_ipc_channel_claim_receive(channel_, side, &core_message));
     if (status == NA_STATUS_OK)
+    {
         message = static_cast<channel_message *>(naos_ipc_message_user_context(core_message));
+    }
     return status;
 }
 
@@ -540,6 +567,25 @@ bool channel_state::commit_receive(u8 side, channel_message *message)
     return naos_ipc_channel_commit_receive(channel_, side, message->core_message()) != 0;
 }
 
+void channel_state::note_bytes_copied(u64 byte_count)
+{
+    metric_bytes_copied_.fetch_add(byte_count, std::memory_order_relaxed);
+    if (cpu::current_is_initialized())
+        cpu::current().edit_metrics().ipc_bytes_copied.fetch_add(byte_count, std::memory_order_relaxed);
+}
+
+void channel_state::record_receive(u64 transferred_capabilities)
+{
+    metric_receives_.fetch_add(1, std::memory_order_relaxed);
+    metric_capabilities_transferred_.fetch_add(transferred_capabilities, std::memory_order_relaxed);
+    if (cpu::current_is_initialized())
+    {
+        auto &metrics = cpu::current().edit_metrics();
+        metrics.ipc_receives.fetch_add(1, std::memory_order_relaxed);
+        metrics.ipc_capabilities_transferred.fetch_add(transferred_capabilities, std::memory_order_relaxed);
+    }
+}
+
 bool channel_state::discard(u8 side, channel_message *&message)
 {
     message = nullptr;
@@ -550,6 +596,23 @@ bool channel_state::discard(u8 side, channel_message *&message)
         return false;
     message = static_cast<channel_message *>(naos_ipc_message_user_context(core_message));
     return message != nullptr;
+}
+
+void channel_state::snapshot_metrics(na_ipc_endpoint_metrics_t &result, u8 side, u64 endpoint_id, u64 scope) const
+{
+    result = {};
+    result.struct_size = sizeof(result);
+    result.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    result.endpoint_id = endpoint_id;
+    result.sample_time_ns = timer::get_high_resolution_time_ns();
+    result.protocol_scope = scope;
+    result.endpoint_role = side;
+    result.sends = metric_sends_.load(std::memory_order_relaxed);
+    result.receives = metric_receives_.load(std::memory_order_relaxed);
+    result.bytes_copied = metric_bytes_copied_.load(std::memory_order_relaxed);
+    result.capabilities_transferred = metric_capabilities_transferred_.load(std::memory_order_relaxed);
+    result.validity = NA_IPC_ENDPOINT_METRICS_VALID_COUNTERS | NA_IPC_ENDPOINT_METRICS_VALID_BYTES_COPIED |
+                      NA_IPC_ENDPOINT_METRICS_VALID_CAPABILITIES_TRANSFERRED;
 }
 
 void channel_state::endpoint_object_created(raw_channel_endpoint *endpoint)
@@ -823,7 +886,8 @@ void channel_state::wait_for_collection_reap()
     };
     while (!gate_open())
     {
-        const auto result = collection_gate_wait_queue_.do_wait_result(gate_open);
+        const auto result = collection_gate_wait_queue_.do_wait_result(gate_open, nullptr, nullptr, nullptr, false,
+                                                                       nullptr, task::block_reason::mutex);
         if (result == task::wait_result::process_exit)
             task::thread_yield();
     }
@@ -1401,6 +1465,8 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
         return finish(status);
     }
     status = copy_to_user(values.bytes, message->bytes(), message->byte_count());
+    if (status == NA_STATUS_OK)
+        channel->state()->note_bytes_copied(message->byte_count());
     if (status == NA_STATUS_OK && message->resource_count() != 0)
         status = copy_to_user(values.resources, reserved.data(), message->resource_count() * sizeof(na_handle_t));
     if (status != NA_STATUS_OK)
@@ -1457,6 +1523,7 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
         cancel();
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
+    channel->state()->record_receive(message->resource_count());
     memory::Delete<>(memory::KernelCommonAllocatorV, message);
     return finish(NA_STATUS_OK);
 }
@@ -1501,7 +1568,10 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
         return finish(status);
     }
     if (message->byte_count() != 0)
+    {
         memcpy(bytes, message->bytes(), message->byte_count());
+        channel->state()->note_bytes_copied(message->byte_count());
+    }
 
     conditional_mutex_guard graph_guard(orphan_graph_lock, message->resource_count() != 0);
     for (u64 i = 0; i < message->resource_count(); i++)
@@ -1546,6 +1616,7 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
         cancel();
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
+    channel->state()->record_receive(message->resource_count());
     memory::Delete<>(memory::KernelCommonAllocatorV, message);
     return finish(NA_STATUS_OK);
 }
@@ -1626,7 +1697,8 @@ na_status_t wait_for_condition(task::wait_queue_t &queue, freelibcxx::function_r
             disarm_deadline();
             return NA_STATUS_WAIT_TIMED_OUT;
         }
-        const auto result = queue.do_wait_result(ready_or_expired);
+        const auto result = queue.do_wait_result(ready_or_expired, nullptr, nullptr, nullptr, false, nullptr,
+                                                 task::block_reason::wait_set);
         if (result == task::wait_result::process_exit)
         {
             disarm_deadline();
@@ -2006,7 +2078,8 @@ void orphan_collection_worker(task::thread_start_info_t *)
 {
     for (;;)
     {
-        orphan_collection_wait_queue.do_wait([] { return orphan_collection_pending.load(std::memory_order_acquire); });
+        orphan_collection_wait_queue.do_wait([] { return orphan_collection_pending.load(std::memory_order_acquire); },
+                                             nullptr, nullptr, nullptr, false, task::block_reason::notification);
         orphan_collection_wakeup_queued.store(false, std::memory_order_release);
         collect_orphaned_channels_now();
         // Allocation failure or concurrent lifecycle changes may leave work

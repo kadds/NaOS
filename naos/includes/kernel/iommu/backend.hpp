@@ -110,11 +110,13 @@ struct provider_initialization_report
 {
     na_status_t status = NA_STATUS_NOT_SUPPORTED;
     bool state_uncertain = false;
+    bool default_deny_ready = false;
     fault_delivery_mode fault_delivery = fault_delivery_mode::none;
     u32 selected_units = 0;
     u32 active_units = 0;
     u32 invalidation_ready_units = 0;
     u32 interrupt_remapping_units = 0;
+    u64 firmware_generation = 0;
 };
 
 struct provider_bootstrap_report
@@ -424,6 +426,17 @@ class provider_router
                 return true;
         }
         return false;
+    }
+
+    u32 pci_msi_route_provider_count() const
+    {
+        u32 count = 0;
+        for (u32 index = 0; index < count_; ++index)
+        {
+            if (providers_[index].install_pci_msi != nullptr)
+                count++;
+        }
+        return count;
     }
 
   private:

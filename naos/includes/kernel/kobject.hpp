@@ -74,6 +74,7 @@ class kobject
         framebuffer,
         epoll,
         system_status,
+        system_info,
         firmware_root,
         pci_discovery_fabric,
         acpi_fixed_hardware,

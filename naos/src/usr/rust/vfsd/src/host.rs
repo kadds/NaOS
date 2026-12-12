@@ -9,9 +9,9 @@
 use std::collections::BTreeMap;
 
 use naos_idl::transport::{RpcMethodReply, RpcOutcome};
-use naos_idl::{directory, file, ResourceSlot};
+use naos_idl::{ResourceSlot, directory, file};
 use servicekit::server::{EndpointResource, Request, ServeHandler, Server};
-use servicekit::{sys, Context};
+use servicekit::{Context, sys};
 
 use vfsd::backend::{FileKind, NodeId, RamFs};
 use vfsd::errno::Errno;

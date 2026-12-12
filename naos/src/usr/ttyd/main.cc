@@ -35,9 +35,6 @@ void log_to_stdout(const char *message)
 {
     std::printf("%s", message);
     std::fflush(stdout);
-#if defined(NAOS_TEST_KERNEL_LOG_MIRROR)
-    _s_log(message);
-#endif
 }
 
 struct service_state;

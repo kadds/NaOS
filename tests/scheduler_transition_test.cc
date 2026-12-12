@@ -17,6 +17,7 @@ u32 host_cpu_index = 0;
 bool host_interrupts_enabled = true;
 std::string panic_message;
 u64 clock_us = 0;
+u64 clock_ns = 0;
 memory::KernelCommonAllocator host_allocator;
 } // namespace
 
@@ -51,6 +52,8 @@ void cpu_data_t::set_task(task::thread_t *thread) { current_task.store(thread); 
 namespace timer
 {
 timeclock::microsecond_t get_high_resolution_time() { return ++clock_us; }
+timeclock::nanosecond_t get_high_resolution_time_ns() noexcept { return clock_ns += 1000; }
+bool high_resolution_time_is_cross_cpu_monotonic() noexcept { return true; }
 } // namespace timer
 
 namespace log
@@ -133,6 +136,7 @@ void switch_thread(thread_t *, thread_t *next)
     REQUIRE_FALSE(arch::idt::is_enable());
     cpu::current().set_task(next);
 }
+void transition_thread_state(thread_t *thread, thread_state state) { thread->state = state; }
 } // namespace task
 
 namespace

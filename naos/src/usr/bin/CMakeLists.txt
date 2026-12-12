@@ -1,40 +1,36 @@
-file(GLOB_RECURSE  DIR_SRCS *.cc *.cpp *.CC *.CPP)
-
-SET(DIR_ALL ${DIR_SRCS})
-list(FILTER DIR_ALL EXCLUDE REGEX "/reboot_main\\.cc$")
-
-set_source_files_properties(${DIR_SRCS} PROPERTIES COMPILE_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS}")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rfsroot/bin)
 
-add_executable(nanobox ${OBJS} ${DIR_ALL})
-add_dependencies(nanobox naos_system_idl)
-target_include_directories(nanobox PRIVATE ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/naos/include)
+# Older build trees may still have these applet names as symlinks to nanobox.
+# Remove them before the standalone executable targets link to the same paths.
+file(REMOVE
+    ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/free
+    ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ps
+    ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/poweroff)
 
 set(EXTEND_LDS "")
-
 if(CMAKE_COMPILER_IS_GNUCXX)
-  set(EXTEND_LDS "-Wl,-T ${CMAKE_CURRENT_SOURCE_DIR}/../link.ld")
+    set(EXTEND_LDS "-Wl,-T ${CMAKE_CURRENT_SOURCE_DIR}/../link.ld")
 endif()
 
-set_target_properties(nanobox PROPERTIES LINK_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS} ${LINKER_X64} ${FREE_LINKER_FLAGS} ${EXTEND_LDS}")
+function(add_naos_command target)
+    add_executable(${target} ${ARGN})
+    add_dependencies(${target} naos_system_idl)
+    target_include_directories(${target} PRIVATE ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/naos/include)
+    set_source_files_properties(${ARGN} PROPERTIES COMPILE_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS}")
+    set_target_properties(${target} PROPERTIES
+        LINK_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS} ${LINKER_X64} ${FREE_LINKER_FLAGS} ${EXTEND_LDS}")
+    target_link_libraries(${target} freelibcxx mlibc crt1)
 
-target_link_libraries(nanobox freelibcxx mlibc crt1)
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${UTIL_STRIP} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${target}
+                ${DEBUG_OUTPUT_DIRECTORY}/rfsroot/bin/${target}
+        VERBATIM)
+endfunction()
 
-add_executable(reboot reboot_main.cc power_transition_command.cc)
-add_dependencies(reboot naos_system_idl)
-target_include_directories(reboot PRIVATE ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/naos/include)
-set_target_properties(reboot PROPERTIES LINK_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS} ${LINKER_X64} ${FREE_LINKER_FLAGS} ${EXTEND_LDS}")
-target_link_libraries(reboot freelibcxx mlibc crt1)
-
-Set(RebootTarget ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/reboot)
-Set(RebootDebugTarget ${DEBUG_OUTPUT_DIRECTORY}/rfsroot/bin/reboot)
-add_custom_command(TARGET reboot POST_BUILD
-    COMMAND ${UTIL_STRIP} ${RebootTarget} ${RebootDebugTarget})
-
-Set(Target ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/nanobox)
-Set(To ${DEBUG_OUTPUT_DIRECTORY}/rfsroot/bin/nanobox)
-
-add_custom_command(TARGET nanobox
-    POST_BUILD
-    COMMAND ${UTIL_STRIP} ${Target} ${To} 
-)
+# These commands use NaOS-owned kernel/service protocols that BusyBox cannot
+# implement through procfs or sysinfo. Keep them as single-purpose binaries;
+# ordinary command-line utilities come from the configured BusyBox applets.
+add_naos_command(free free.cc)
+add_naos_command(ps ps.cc)
+add_naos_command(poweroff poweroff.cc power_transition_command.cc)
+add_naos_command(reboot reboot_main.cc power_transition_command.cc)

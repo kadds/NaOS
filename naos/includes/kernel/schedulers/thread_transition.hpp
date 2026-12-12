@@ -37,7 +37,7 @@ template <typename Queues> bool update_state(thread_t *thread, thread_state requ
         {
             if (!queues.remove_ready(thread) && !exiting)
                 return false;
-            thread->state = thread_state::stop;
+            transition_thread_state(thread, thread_state::stop);
             if (!exiting)
                 queues.add_blocked(thread);
         }
@@ -53,7 +53,7 @@ template <typename Queues> bool update_state(thread_t *thread, thread_state requ
         else if (thread->state == thread_state::ready)
         {
             queues.remove_ready(thread);
-            thread->state = thread_state::stop;
+            transition_thread_state(thread, thread_state::stop);
         }
         return true;
     }
@@ -68,7 +68,7 @@ template <typename Queues> bool update_state(thread_t *thread, thread_state requ
         return true;
     if (thread == cpu::current().get_idle_task())
     {
-        thread->state = thread_state::ready;
+        transition_thread_state(thread, thread_state::ready);
         return true;
     }
 
@@ -77,7 +77,7 @@ template <typename Queues> bool update_state(thread_t *thread, thread_state requ
     else if (thread->state == thread_state::stop)
     {
         queues.remove_blocked(thread);
-        thread->state = thread_state::ready;
+        transition_thread_state(thread, thread_state::ready);
         thread->attributes &= ~thread_attributes::block_to_stop;
         queues.add_ready(thread);
     }
@@ -88,25 +88,25 @@ template <typename Queues> void prepare_switch_out(thread_t *thread, Queues &que
 {
     if (thread == cpu::current().get_idle_task())
     {
-        thread->state = thread_state::ready;
+        transition_thread_state(thread, thread_state::ready);
         return;
     }
     if (thread->exit_lifecycle.started())
     {
         queues.remove_ready(thread);
         queues.remove_blocked(thread);
-        thread->state = thread_state::stop;
+        transition_thread_state(thread, thread_state::stop);
         return;
     }
     if (thread->attributes & thread_attributes::block_to_stop)
     {
         queues.remove_ready(thread);
-        thread->state = thread_state::stop;
+        transition_thread_state(thread, thread_state::stop);
         queues.add_blocked(thread);
     }
     else if (thread->state == thread_state::running)
     {
-        thread->state = thread_state::ready;
+        transition_thread_state(thread, thread_state::ready);
         queues.add_ready(thread);
     }
 }

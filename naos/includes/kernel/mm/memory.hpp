@@ -25,14 +25,55 @@ void activate_kasan();
 void paging();
 struct allocator_status_t
 {
+    static constexpr u32 buddy_order_count = 12;
+    static constexpr u32 buddy_failure_order_count = buddy_order_count + 1;
+    static constexpr u32 physical_page_category_count = static_cast<u32>(physical_page_category::count);
     u64 physical_pages = 0;
     u64 usable_pages = 0;
     u64 reserved_pages = 0;
     u64 free_pages = 0;
     u64 available_pages = 0;
+    u64 allocation_requests = 0;
+    u64 allocation_failures = 0;
+    u64 requested_pages = 0;
+    bool physical_categories_valid = false;
+    u64 buddy_free_blocks[buddy_order_count]{};
+    u64 buddy_allocations[buddy_order_count]{};
+    u64 buddy_frees[buddy_order_count]{};
+    u64 allocation_failures_by_order[buddy_failure_order_count]{};
+    u64 physical_category_pages[physical_page_category_count]{};
+};
+
+struct slab_cache_status_t
+{
+    char name[32]{};
+    u64 object_size = 0;
+    u64 active_objects = 0;
+    u64 total_objects = 0;
+    u64 empty_slabs = 0;
+    u64 allocations = 0;
+    u64 frees = 0;
+    u64 allocation_failures = 0;
+    u64 per_cpu_cache_objects = 0;
+    u64 validity = 0;
+};
+
+struct vm_metrics_t
+{
+    u64 cow_faults = 0;
+    u64 tlb_shootdowns = 0;
+    u64 tlb_shootdown_cpus = 0;
+    u64 dma_mapped_pages = 0;
+    u64 dma_unique_pinned_pages = 0;
 };
 
 allocator_status_t allocator_status();
+u32 visit_slab_cache_status(void (*callback)(const slab_cache_status_t &, void *), void *context, u32 capacity);
+void record_cow_fault();
+void record_tlb_shootdown(u64 remote_cpus);
+void record_dma_mapping(u64 physical_address);
+void release_dma_mapping(u64 physical_address);
+vm_metrics_t vm_metrics();
 u64 get_max_available_memory();
 u64 get_max_maped_memory();
 
@@ -121,7 +162,7 @@ void kfree(void *addr);
 void *vmalloc(u64 size, u64 align);
 void vfree(void *addr);
 
-void *malloc_page();
+void *malloc_page(physical_page_category category = physical_page_category::kernel_other);
 void free_page(void *addr);
 
 void listen_page_fault();

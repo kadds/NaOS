@@ -18,7 +18,8 @@ struct mutex_t
     {
         while (lock_m.test_and_set(std::memory_order_acquire))
         {
-            wait_queue.do_wait([this] { return !lock_m.test(std::memory_order_acquire); });
+            wait_queue.do_wait([this] { return !lock_m.test(std::memory_order_acquire); }, nullptr, nullptr, nullptr,
+                               false, task::block_reason::mutex);
         };
     }
 

@@ -11,14 +11,14 @@ NaOS is a freestanding 64-bit x86-64 operating system. GRUB loads the kernel usi
   exposed to userland targets.
 - `naos/includes/kernel/` contains kernel-private headers, generally matching the subsystem layout under `src/kernel`; only the
   kernel target receives this include root.
-- `naos/src/usr/` contains userland programs: `initd` supervises system services and the user session, `busybox/` is the pinned BusyBox source, and `bin/nanobox` remains as a legacy command binary.
+- `naos/src/usr/` contains userland programs: `initd` supervises system services and the user session, `busybox/` is the pinned BusyBox source, and the native `free`, `ps`, `poweroff`, and `reboot` tools use NaOS-specific protocols.
 - `naos/freelibcxx/` provides freestanding C++ containers and utilities used by the kernel.
 - `naos/libc/mlibc/` provides the C library and startup objects used by userland programs.
 - `run/` holds emulator configuration and the fake root filesystem; `util/` contains image, disk, symbol, and emulator helpers.
 
 ## Build and Image Flow
 
-The build first cross-compiles static mlibc for the `naos` target, then CMake builds the kernel and userland. An independent out-of-tree Make invocation builds pinned BusyBox 1.37.0 with `CONFIG_STATIC=y`, NaOS mlibc, and NaOS `crt1.o`. The stripped BusyBox binary is installed as `/bin/busybox`; the rootfs linker step creates `/bin/sh`, `/bin/ls`, `/bin/cat`, and other configured applet links. CMake copies `run/fakeroot` into `<build-dir>/bin/rfsroot` and stages system services under `/bin/sys`, the VirtIO root driver under `/bin/drive`, and ordinary commands under `/bin`. It does not build a production `root.img`; the kernel is emitted as `<build-dir>/bin/system/kernel` and does not load `ksybs` at runtime.
+The build first cross-compiles static mlibc for the `naos` target, then CMake builds the kernel and userland. An independent out-of-tree Make invocation builds pinned BusyBox 1.37.0 with `CONFIG_STATIC=y`, NaOS mlibc, and NaOS `crt1.o`. The stripped BusyBox binary is installed as `/bin/busybox`; the rootfs linker step creates `/bin/sh` and configured utility applet links such as `/bin/date`, `/bin/head`, `/bin/tail`, `/bin/time`, and `/bin/wc`. CMake copies `run/fakeroot` into `<build-dir>/bin/rfsroot` and stages system services under `/bin/sys`, the VirtIO root driver under `/bin/drive`, and ordinary commands under `/bin`. It does not build a production `root.img`; the kernel is emitted as `<build-dir>/bin/system/kernel` and does not load `ksybs` at runtime.
 
 For an ISO boot, `python3 util/run.py --build-dir build-debug q --iso -n` stages GRUB, the kernel and the early-service modules into `build-debug/iso` and writes `build-debug/image/naos.iso` with `grub-mkrescue`. The ISO attaches the same build-local FAT32 VirtIO disk used for BIOS disk boots. The disk holds initd, ordinary commands and the rest of the system tree. Disk boots load the early files from the FAT32 partition through the BIOS GRUB loader installed by `fstool`. Existing images keep their filesystem. The launcher uses KVM when `/dev/kvm` is available and TCG otherwise. Headless runs use `-n` and write serial output to `build-debug/kernel_out.log`.
 

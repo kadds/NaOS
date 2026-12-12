@@ -3,10 +3,12 @@
 #include "kernel/kobject.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/data_plane.hpp"
+#include "kernel/mm/dma_metrics.hpp"
 #include "kernel/mm/new.hpp"
 #include <atomic>
 #include <cstdlib>
 #include <limits>
+#include <utility>
 
 namespace pci_dma_test_support
 {
@@ -44,6 +46,7 @@ bool should_fail_allocation()
 
 namespace memory
 {
+dma_mapping_metrics test_metrics_for_dma_domain;
 KernelCommonAllocator::KernelCommonAllocator() = default;
 KernelCommonAllocator allocator;
 KernelCommonAllocator *KernelCommonAllocatorV = &allocator;
@@ -61,7 +64,22 @@ void *KernelCommonAllocator::allocate(u64 size, u64 alignment) noexcept
 }
 
 void KernelCommonAllocator::deallocate(void *allocation) noexcept { ::free(allocation); }
+void record_dma_mapping(u64) { test_metrics_for_dma_domain.record_mapping(true); }
+void release_dma_mapping(u64)
+{
+    if (!test_metrics_for_dma_domain.release_mapping(true))
+        std::abort();
+}
 } // namespace memory
+
+namespace pci_dma_test_support
+{
+std::pair<u64, u64> dma_metric_snapshot()
+{
+    return {memory::test_metrics_for_dma_domain.mapped_pages(),
+            memory::test_metrics_for_dma_domain.unique_pinned_pages()};
+}
+} // namespace pci_dma_test_support
 
 namespace log
 {

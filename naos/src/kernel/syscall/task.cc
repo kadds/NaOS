@@ -219,7 +219,7 @@ int futex(int *ptr, int op, int val, const timeclock::time *timeout, int val2)
                 return timed_out.load(std::memory_order_acquire) ||
                        wake_sequence.load(std::memory_order_acquire) != 0 || current != val;
             },
-            process, ptr, &wake_sequence, true);
+            process, ptr, &wake_sequence, true, nullptr, task::block_reason::futex);
         const auto disarm_deadline = [&] {
             if (deadline_watcher == timer::invalid_watcher_id)
                 return;

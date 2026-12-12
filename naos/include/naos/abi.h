@@ -160,6 +160,7 @@ enum
     NA_RIGHT_TRANSFER = ((na_meta_rights_t)1 << 1),
     NA_RIGHT_WAIT = ((na_meta_rights_t)1 << 2),
     NA_RIGHT_INSPECT = ((na_meta_rights_t)1 << 3),
+    NA_RIGHT_METRICS_CONTROL = ((na_meta_rights_t)1 << 4),
 };
 
 typedef uint64_t na_signal_t;
@@ -889,7 +890,9 @@ enum
     NA_SYSCALL_MEMORY_RESERVE = 47,
     NA_SYSCALL_MEMORY_RELEASE_RESERVATION = 48,
     NA_SYSCALL_IMAGE_ENTER = 49,
-    NA_SYSCALL_COUNT = 50,
+    NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET = 50,
+    NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL = 51,
+    NA_SYSCALL_COUNT = 52,
 };
 
 #ifdef __cplusplus

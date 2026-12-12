@@ -18,6 +18,7 @@ void fail_allocation_at(size_t attempt);
 void reset_allocation_failures();
 size_t allocation_attempts();
 size_t allocation_failures();
+std::pair<u64, u64> dma_metric_snapshot();
 } // namespace pci_dma_test_support
 
 namespace
@@ -384,17 +385,22 @@ TEST_CASE("DMA page mappings reserve physical ownership until confirmed unmap", 
     REQUIRE(domain);
     REQUIRE(backing);
     const u64 physical_address = 0x9000'0000;
+    const auto dma_metrics_before = pci_dma_test_support::dma_metric_snapshot();
 
     const auto mapped = domain->map_page(test_owner_pid, std::move(backing), 0x8000, 0,
                                          naos::data_plane::dma_direction::device_reads_and_writes);
     CHECK(mapped.status == NA_STATUS_OK);
     CHECK(backend.map_calls == 1);
     CHECK(backend.last_physical_address == physical_address);
+    const auto dma_metrics_mapped = pci_dma_test_support::dma_metric_snapshot();
+    CHECK(dma_metrics_mapped.first == dma_metrics_before.first + 1);
+    CHECK(dma_metrics_mapped.second == dma_metrics_before.second + 1);
 
     physical_resource::lease collision{};
     CHECK_FALSE(reserve_dma_page(resources, physical_address, backend.target.firmware_generation, collision));
 
     CHECK(domain->unmap_page(test_owner_pid, 0x8000).status == NA_STATUS_OK);
+    CHECK(pci_dma_test_support::dma_metric_snapshot() == dma_metrics_before);
     REQUIRE(reserve_dma_page(resources, physical_address, backend.target.firmware_generation, collision));
     CHECK(resources.ledger.revoke_kernel(collision.id));
     CHECK(domain->close(test_owner_pid).status == NA_STATUS_OK);

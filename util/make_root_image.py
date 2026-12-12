@@ -11,11 +11,10 @@ from pathlib import Path
 
 
 SECTOR_SIZE = 512
-# mkfs.fat's -C count is in 1024-byte blocks. The staged root currently uses
-# about 26 MiB after the FAT image materializes boot aliases plus the separate
-# reboot client as regular files. Retain 34 MiB so FAT16 has enough clusters at
-# the required 8 KiB cluster size while leaving room for metadata and growth.
-ROOT_BLOCKS = 34 * 1024
+# mkfs.fat's -C count is in 1024-byte blocks. BusyBox applet names are separate
+# regular files on FAT, so retain room for the configured command set as well
+# as the NaOS-specific status and power commands.
+ROOT_BLOCKS = 40 * 1024
 # fatfs reads one filesystem cluster per block-client call. Eight KiB
 # clusters keep executable materialization on the direct MemoryObject data
 # path while avoiding one RPC for every 512-byte sector.  The fixed image is
@@ -28,14 +27,19 @@ SECTORS_PER_CLUSTER = 16
 # fits in the fixed prepared medium.
 BOOT_APPLET_ALIASES = {
     "cat",
+    "date",
     "echo",
     "free",
+    "head",
     "ls",
     "ps",
     "poweroff",
     "pwd",
     "sh",
+    "tail",
     "time",
+    "vi",
+    "wc",
 }
 
 

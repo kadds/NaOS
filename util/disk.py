@@ -221,7 +221,7 @@ def read_file(image_file: str | Path, guest_path: str) -> bytes:
     return process.stdout
 
 
-def create(image_file: str | Path, size: str = "64M") -> None:
+def create(image_file: str | Path, size: str = "96M") -> None:
     """Create a raw image with a DOS partition table and a single p1 slot."""
     image = image_path(image_file)
     if image.exists():
@@ -406,7 +406,7 @@ def parse_arguments() -> argparse.Namespace:
 
     create_parser = subparsers.add_parser("create", help="create disk.img and a DOS p1 partition")
     add_image_option(create_parser)
-    create_parser.add_argument("--size", default="64M", help="raw image size for a new disk (default: 64M)")
+    create_parser.add_argument("--size", default="96M", help="raw image size for a new disk (default: 96M)")
 
     commands = (
         ("mkfat", "format p1 as FAT32"),

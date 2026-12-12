@@ -10,6 +10,7 @@
 #include "kernel/time.hpp"
 #include "kernel/wait.hpp"
 #include "naos/ipc_core.h"
+#include "naos/ipc_metrics.h"
 #include <atomic>
 
 namespace naos::ipc
@@ -93,7 +94,10 @@ class channel_state
     na_status_t claim_receive(u8 side, channel_message *&message);
     bool cancel_receive(u8 side, channel_message *message);
     bool commit_receive(u8 side, channel_message *message);
+    void note_bytes_copied(u64 byte_count);
+    void record_receive(u64 transferred_capabilities);
     bool discard(u8 side, channel_message *&message);
+    void snapshot_metrics(na_ipc_endpoint_metrics_t &result, u8 side, u64 endpoint_id, u64 scope) const;
 
     void endpoint_object_created(raw_channel_endpoint *endpoint);
     void endpoint_object_destroyed(raw_channel_endpoint *endpoint);
@@ -204,6 +208,10 @@ class channel_state
     channel_state *registry_prev_ = nullptr;
     channel_state *registry_next_ = nullptr;
     bool registry_linked_ = false;
+    std::atomic_uint64_t metric_sends_{0};
+    std::atomic_uint64_t metric_receives_{0};
+    std::atomic_uint64_t metric_bytes_copied_{0};
+    std::atomic_uint64_t metric_capabilities_transferred_{0};
     bool collection_reaping_ = false;
     bool collection_retry_on_idle_ = false;
     // Collector scratch is protected by registry_collection_lock and

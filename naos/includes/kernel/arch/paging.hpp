@@ -3,6 +3,7 @@
 #include "freelibcxx/tuple.hpp"
 #include "kernel/common.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/page.hpp"
 #include <cstddef>
 #include <type_traits>
 
@@ -340,7 +341,8 @@ class page_table_t
 
     /// Physical address of the top-level page table (diagnostics).
 
-    void map(void *virt_start, size_t pages, u64 flags, u64 actions);
+    void map(void *virt_start, size_t pages, u64 flags, u64 actions,
+             memory::physical_page_category category = memory::physical_page_category::kernel_other);
     void map_to(void *virt_start, size_t pages, phy_addr_t phy_start, u64 flags, u64 actions);
 
     void big_page_map_to(void *virt_start, size_t pages, phy_addr_t phy_start, u64 flags, u64 actions);

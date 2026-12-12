@@ -80,12 +80,12 @@ void pager_worker(task::thread_start_info_t *)
 {
     for (;;)
     {
-        pager_queue->wait.do_wait([] { return pager_queue->pending.load(std::memory_order_acquire) != 0; });
+        pager_queue->wait.do_wait([] { return pager_queue->pending.load(std::memory_order_acquire) != 0; }, nullptr,
+                                  nullptr, nullptr, false, task::block_reason::page_fault);
         auto *job = pager_queue->pop();
         if (job == nullptr)
             continue;
-        job->object->service_fault_pages(job->first_page, job->page_count,
-                                         job->process ? job->process->process() : nullptr);
+        job->object->service_fault_pages(job->first_page, job->page_count);
         memory::Delete<>(memory::KernelCommonAllocatorV, job);
     }
 }
@@ -463,7 +463,7 @@ na_status_t memory_object::publish_shared_pages()
         return NA_STATUS_RESOURCE_EXHAUSTED;
     for (u64 index = 0; index < count; index++)
     {
-        auto *page = reinterpret_cast<byte *>(memory::malloc_page());
+        auto *page = reinterpret_cast<byte *>(memory::malloc_page(memory::physical_page_category::shared_memory));
         if (page == nullptr)
         {
             free_pages(allocated);
@@ -569,8 +569,7 @@ bool memory_object::pager_backed() const
     return pager_backed_locked();
 }
 
-bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count,
-                                        task::process_t *accounting_process) const
+bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count) const
 {
     auto *self = const_cast<memory_object *>(this);
     khandle pager;
@@ -622,7 +621,7 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
     }
     for (u64 index = 0; index < requested_page_count; index++)
     {
-        pages[index] = reinterpret_cast<byte *>(memory::malloc_page());
+        pages[index] = reinterpret_cast<byte *>(memory::malloc_page(memory::physical_page_category::shared_memory));
         if (pages[index] == nullptr)
         {
             free_pages(pages);
@@ -715,7 +714,8 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
                 else
                 {
                     const auto wait_result = invocation->wait_queue().do_wait_result(
-                        [&invocation] { return (invocation->signals() & NA_SIGNAL_COMPLETED) != 0; });
+                        [&invocation] { return (invocation->signals() & NA_SIGNAL_COMPLETED) != 0; }, nullptr, nullptr,
+                        nullptr, false, nullptr, task::block_reason::ipc_reply);
                     if (wait_result == task::wait_result::process_exit)
                     {
                         KLOG_WARN("pager exited during pread object={} offset={} bytes={}", self->object_id(),
@@ -772,8 +772,6 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
         const u64 tail = length % memory::page_size;
         if (tail != 0)
             memset(pages[requested_page_count - 1] + tail, 0, memory::page_size - tail);
-        if (accounting_process != nullptr)
-            accounting_process->file_inputs.fetch_add((length + 511) / 512, std::memory_order_relaxed);
     }
     {
         uctx::RawSpinLockUninterruptibleContext context(self->lock_);
@@ -898,12 +896,11 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
                         return self->page_states_[page_index] == page_ready ||
                                self->page_states_[page_index] == page_failed;
                     },
-                    self, wait_key);
+                    self, wait_key, nullptr, false, task::block_reason::page_fault);
                 continue;
             }
-            return self->service_fault_pages(request_first_page, request_page_count, task::current_process())
-                       ? page_fault_result::ready
-                       : page_fault_result::failed;
+            return self->service_fault_pages(request_first_page, request_page_count) ? page_fault_result::ready
+                                                                                     : page_fault_result::failed;
         }
 
         if (loading)
@@ -914,7 +911,7 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
                     return self->page_states_[page_index] == page_ready ||
                            self->page_states_[page_index] == page_failed;
                 },
-                self, wait_key);
+                self, wait_key, task::block_reason::page_fault);
             if (blocked)
                 return page_fault_result::blocked;
             {
@@ -966,7 +963,7 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
                 uctx::RawSpinLockUninterruptibleContext context(self->lock_);
                 return self->page_states_[page_index] == page_ready || self->page_states_[page_index] == page_failed;
             },
-            self, wait_key);
+            self, wait_key, task::block_reason::page_fault);
         // The job owns the transition out of page_loading regardless of
         // whether the faulting thread was able to park on this page.
         pager_queue->enqueue(job);

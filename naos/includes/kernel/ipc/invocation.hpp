@@ -4,12 +4,14 @@
 #include "kernel/capability.hpp"
 #include "kernel/ipc/bounded_queue.hpp"
 #include "kernel/ipc/core_lock.hpp"
+#include "kernel/ipc/latency_histogram.hpp"
 #include "kernel/lock.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/resource.hpp"
 #include "kernel/wait.hpp"
 #include "naos/abi.h"
 #include "naos/ipc_core.h"
+#include "naos/ipc_metrics.h"
 #include <atomic>
 
 namespace naos::ipc
@@ -96,6 +98,11 @@ class invocation_state
     bool finish_dispatch();
     void mark_dispatched();
     void set_queue_owner(const handle_t<protocol_state> &owner);
+    void mark_protocol_admitted();
+    void set_metrics_sample_start(u64 sample_time_ns)
+    {
+        metrics_started_at_ns_.store(sample_time_ns, std::memory_order_relaxed);
+    }
     void bind_self_control(handle_control *control);
     handle_t<invocation_state> retain_self();
     using deferred_cancel_callback = void (*)(void *context, u64 token);
@@ -132,6 +139,7 @@ class invocation_state
     void responder_object_destroyed(responder_object *object);
     void wake_core_execution();
     bool remove_queued_from_core();
+    void record_result_delivery(u64 bytes, u64 capabilities);
 
     bool complete_reply(freelibcxx::vector<byte> &&bytes, capability::transfer_record_list &&resources,
                         i64 protocol_error = 0, task::resource_table_t *source_resources = nullptr);
@@ -148,10 +156,21 @@ class invocation_state
     na_status_t commit_result();
 
   private:
+    void record_final_metrics(bool reply, bool timed_out, u64 bytes, u64 capabilities);
     mutable lock::spinlock_t lock_;
     task::wait_queue_t wait_queue_;
     task::wait_queue_t *execution_wait_queue_ = nullptr;
     handle_t<protocol_state> queue_owner_;
+    handle_t<protocol_state> metrics_owner_;
+    std::atomic_uint64_t metrics_started_at_ns_{0};
+    std::atomic_bool final_metrics_recorded_{false};
+    bool protocol_admission_pending_ = false;
+    bool protocol_admitted_ = false;
+    bool pending_final_metrics_ = false;
+    bool pending_final_reply_ = false;
+    bool pending_final_timed_out_ = false;
+    u64 pending_final_bytes_ = 0;
+    u64 pending_final_capabilities_ = 0;
     handle_control *self_control_ = nullptr;
     void *deferred_cancel_context_ = nullptr;
     u64 deferred_cancel_token_ = 0;
@@ -229,6 +248,9 @@ struct invocation_request
     u64 method_id = 0;
     u64 operation_deadline = 0;
     process_id caller_pid = 0;
+    u32 caller_cpu = ~u32{0};
+    u64 metrics_enqueued_at_ns = 0;
+    u64 metrics_claimed_at_ns = 0;
     task::resource_table_t *source_resources = nullptr;
     // Queue accounting must survive delivery moving resources out of this
     // request into the receiver's table.
@@ -239,11 +261,12 @@ struct invocation_request
     invocation_request *discard_next = nullptr;
 
     invocation_request(freelibcxx::Allocator *allocator, handle_t<invocation_state> state, u64 method_id,
-                       u64 operation_deadline, process_id caller_pid)
+                       u64 operation_deadline, process_id caller_pid, u32 caller_cpu)
         : state(std::move(state))
         , method_id(method_id)
         , operation_deadline(operation_deadline)
         , caller_pid(caller_pid)
+        , caller_cpu(caller_cpu)
         , bytes(allocator)
         , resources(allocator)
     {
@@ -279,6 +302,15 @@ class protocol_state
     void end_operation();
     void close_server_queue();
     void protocol_violation();
+    void record_reply(u64 bytes);
+    void note_bytes_copied(u64 byte_count);
+    void record_capability_transfer(u64 transferred_capabilities);
+    void record_receive(u32 caller_cpu, u64 transferred_capabilities);
+    void record_failure(bool timed_out);
+    void set_histograms_enabled(bool enabled) { metrics_histograms_enabled_.store(enabled, std::memory_order_release); }
+    bool histograms_enabled() const { return metrics_histograms_enabled_.load(std::memory_order_relaxed); }
+    void record_histogram(na_ipc_endpoint_histogram_kind_t kind, u64 duration_ns);
+    void snapshot_metrics(na_ipc_endpoint_metrics_t &result) const;
     bool valid() const { return valid_; }
 
   private:
@@ -311,6 +343,19 @@ class protocol_state
     bool valid_;
     bool server_closed_;
     protocol_endpoint *endpoints_[2] = {};
+    std::atomic_uint64_t metric_calls_{0};
+    std::atomic_uint64_t metric_replies_{0};
+    std::atomic_uint64_t metric_sends_{0};
+    std::atomic_uint64_t metric_receives_{0};
+    std::atomic_uint64_t metric_local_calls_{0};
+    std::atomic_uint64_t metric_remote_calls_{0};
+    std::atomic_uint64_t metric_bytes_copied_{0};
+    std::atomic_uint64_t metric_capabilities_transferred_{0};
+    std::atomic_uint64_t metric_blocked_calls_{0};
+    std::atomic_uint64_t metric_failed_calls_{0};
+    std::atomic_uint64_t metric_timed_out_calls_{0};
+    std::atomic_bool metrics_histograms_enabled_{false};
+    latency_histogram histograms_[NA_IPC_ENDPOINT_METRICS_HISTOGRAM_KIND_COUNT]{};
 };
 
 na_status_t create_protocol_descriptor(task::resource_table_t &resources, const na_protocol_descriptor_t *input,

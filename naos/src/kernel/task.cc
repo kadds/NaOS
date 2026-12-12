@@ -26,6 +26,7 @@
 #include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/slab.hpp"
+#include "kernel/system_info.hpp"
 #include "kernel/system_status.hpp"
 
 #include "freelibcxx/hash_map.hpp"
@@ -45,6 +46,7 @@
 #include "naos/generated/system/Framebuffer.hpp"
 #include "naos/generated/system/InputEventSource.hpp"
 #include "naos/generated/system/PciDiscoveryFabric.hpp"
+#include "naos/generated/system/SystemInfo.hpp"
 #include "naos/generated/system/SystemStatus.hpp"
 #include "naos/generated/system/TerminalDriverFactory.hpp"
 #include "naos/generated/system_uapi.h"
@@ -89,6 +91,8 @@ using process_id_generator_t = util::seq_generator;
 process_id_generator_t *process_id_generator;
 
 using thread_id_generator_t = util::seq_generator;
+// Process.list_threads uses after_tid == 0 to request the first page.
+constexpr thread_id first_thread_id = 1;
 
 memory::SlabObjectAllocator *thread_t_allocator;
 memory::SlabObjectAllocator *process_t_allocator;
@@ -165,10 +169,34 @@ session_map_t *global_session_map;
 process_group_map_t *global_process_group_map;
 // process_list_t *global_process_list;
 lock::spinlock_t process_list_lock;
+std::atomic_uint64_t dynamic_kernel_stack_pages{0};
 
-inline void *new_kernel_stack() { return memory::KernelBuddyAllocatorV->allocate(memory::kernel_stack_size, 0); }
+inline void *new_kernel_stack()
+{
+    void *stack = memory::KernelBuddyAllocatorV->allocate_category(memory::kernel_stack_size, 0,
+                                                                   memory::physical_page_category::kernel_stack);
+    if (stack != nullptr)
+        dynamic_kernel_stack_pages.fetch_add(memory::kernel_stack_page_count, std::memory_order_relaxed);
+    return stack;
+}
 
-inline void delete_kernel_stack(void *p) { memory::KernelBuddyAllocatorV->deallocate(p); }
+inline void delete_kernel_stack(void *p)
+{
+    if (p == nullptr)
+        return;
+    const auto previous =
+        dynamic_kernel_stack_pages.fetch_sub(memory::kernel_stack_page_count, std::memory_order_relaxed);
+    if (previous < memory::kernel_stack_page_count)
+        KLOG_PANIC("dynamic kernel stack page counter underflow");
+    memory::KernelBuddyAllocatorV->deallocate(p);
+}
+
+u64 kernel_stack_page_count()
+{
+    const u64 per_cpu_stack_pages = memory::kernel_stack_page_count + memory::exception_stack_page_count +
+                                    memory::interrupt_stack_page_count + memory::exception_nmi_stack_page_count;
+    return dynamic_kernel_stack_pages.load(std::memory_order_relaxed) + cpu::count() * per_cpu_stack_pages;
+}
 
 namespace
 {
@@ -444,7 +472,7 @@ inline process_t *new_kernel_process(const char *name)
     process->process_group_id = id;
     process->thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
     process->mm_info = memory::kernel_vm_info;
-    process->thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, 0, 1);
+    process->thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, first_thread_id, 1);
     global_process_map->insert(id, process);
     register_process_job_control_unlocked(process);
     return process;
@@ -464,7 +492,7 @@ inline process_t *new_process()
     process->process_group_id = id;
     process->thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
     process->mm_info = memory::New<mm_info_t>(mm_info_t_allocator);
-    process->thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, 0, 1);
+    process->thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, first_thread_id, 1);
     global_process_map->insert(id, process);
     register_process_job_control_unlocked(process);
 
@@ -499,7 +527,7 @@ inline process_t *copy_process(process_t *p)
         process->signal_pack.inherit_mask_from(p->signal_pack);
         process->foreground_process_group = 0;
         thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
-        thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, 0, 1);
+        thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, first_thread_id, 1);
         info = memory::New<mm_info_t>(mm_info_t_allocator);
         process->thread_list = thread_list;
         process->thread_id_gen = thread_id_gen;
@@ -614,6 +642,8 @@ inline thread_t *new_thread(process_t *p)
 
     thread_t *thd = memory::New<thread_t>(thread_t_allocator);
     thd->process = p;
+    thd->cpuid = cpu::current().id();
+    thd->state_since_ns.store(timer::get_high_resolution_time_ns(), std::memory_order_relaxed);
     memcpy(thd->name, p->name, sizeof(thd->name));
     ((thread_list_t *)p->thread_list)->push_back(thd);
     thd->register_info = arch::task::new_register(p->attributes & process_attributes::userspace);
@@ -675,6 +705,7 @@ void delete_thread_claimed(thread_t *thd)
         process->statistics.soft_intr_time += thd->statistics.soft_intr_time;
         process->statistics.voluntary_context_switches += thd->statistics.voluntary_context_switches;
         process->statistics.involuntary_context_switches += thd->statistics.involuntary_context_switches;
+        process->ipc_calls += thd->ipc_calls.load(std::memory_order_relaxed);
 
         auto &threads = *(thread_list_t *)process->thread_list;
         auto node = threads.find(thd);
@@ -729,6 +760,7 @@ process_t::process_t()
     , thread_list(nullptr)
     , schedule_data(nullptr)
 {
+    start_time_ns = timer::get_high_resolution_time_ns();
 }
 
 na_status_t read_process_command_line(process_t *process, naos::data_plane::memory_object &buffer, u64 size,
@@ -846,6 +878,9 @@ thread_t::thread_t()
     , epoll_wait_events(memory::KernelCommonAllocatorV)
     , do_wait_queue_now(nullptr)
 {
+    state_since_ns.store(timer::get_high_resolution_time_ns(), std::memory_order_relaxed);
+    if (cpu::current_is_initialized())
+        cpuid = cpu::current().id();
 }
 
 std::atomic_bool is_init = false, init_ok = false;
@@ -900,7 +935,7 @@ void init()
     }
 
     thread_t *thd = new_thread(process);
-    thd->state = thread_state::running;
+    transition_thread_state(thd, thread_state::running);
     thd->static_priority = 125;
     thd->dynamic_priority = 0;
     thd->cpumask = current_cpu_mask();
@@ -1004,7 +1039,8 @@ void init()
         system_status_meta.revision = naos::system::SystemStatus::revision;
         system_status_meta.features = naos::system::SystemStatus::features;
         system_status_meta.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
-        system_status_meta.protocol_rights = NA_SYSTEM_STATUS_RIGHT_INSPECT | NA_PROTOCOL_RIGHT_INVOKE;
+        system_status_meta.protocol_rights =
+            NA_SYSTEM_STATUS_RIGHT_INSPECT | NA_SYSTEM_STATUS_RIGHT_PROCESS_LIST | NA_PROTOCOL_RIGHT_INVOKE;
         if (service::register_kernel_service(service::system_status_uri, sizeof(service::system_status_uri) - 1,
                                              handle_t<kobject>(system_status_handle.get_control()),
                                              system_status_meta) != 0)
@@ -1012,6 +1048,25 @@ void init()
         const auto system_status_capability =
             init_process->resource.install_native(std::move(system_status_handle), system_status_meta);
         kassert(system_status_capability != NA_HANDLE_INVALID, "unable to install system status capability");
+
+        auto system_info_handle = handle_t<system_info_service::object>::make();
+        kassert(system_info_handle, "unable to create system info service");
+        capability::metadata system_info_meta;
+        system_info_meta.binding = NA_BINDING_KERNEL_VIEW;
+        system_info_meta.protocol_uuid = naos::system::SystemInfo::protocol_uuid;
+        system_info_meta.scope = NA_SCOPE_SYSTEM_INFO;
+        system_info_meta.revision = naos::system::SystemInfo::revision;
+        system_info_meta.features = naos::system::SystemInfo::features;
+        system_info_meta.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+        system_info_meta.protocol_rights =
+            NA_SYSTEM_INFO_RIGHT_INSPECT | NA_SYSTEM_INFO_RIGHT_PUBLISH | NA_PROTOCOL_RIGHT_INVOKE;
+        if (service::register_kernel_service(service::system_info_uri, sizeof(service::system_info_uri) - 1,
+                                             handle_t<kobject>(system_info_handle.get_control()),
+                                             system_info_meta) != 0)
+            KLOG_PANIC("unable to publish system info service");
+        const auto system_info_capability =
+            init_process->resource.install_native(std::move(system_info_handle), system_info_meta);
+        kassert(system_info_capability != NA_HANDLE_INVALID, "unable to install system info capability");
 
         // FirmwareRoot is published through the kernel service directory. It
         // is intentionally not installed into init's bootstrap table; a
@@ -1120,7 +1175,7 @@ thread_t *create_thread(process_t *process, thread_start_func start_func, void *
     thread_t *thd = new_thread(process);
     if (thd == nullptr)
         return nullptr;
-    thd->state = thread_state::ready;
+    transition_thread_state(thd, thread_state::ready);
 
     auto &vma = ((mm_info_t *)process->mm_info)->vma();
 
@@ -1132,9 +1187,11 @@ thread_t *create_thread(process_t *process, thread_start_func start_func, void *
                                  memory::vm::flags::user_mode | memory::vm::flags::user_stack,
                              memory::vm::page_fault_method::common, 0);
 
+        static_cast<mm_info_t *>(process->mm_info)->invalidate_status_cache();
+
         if (stack_vm == nullptr)
         {
-            thd->state = thread_state::destroy;
+            transition_thread_state(thd, thread_state::destroy);
             if (!thd->exit_lifecycle.discard_unstarted())
                 KLOG_PANIC("invalid unpublished thread discard");
             retain_process_internal(process);
@@ -1162,7 +1219,7 @@ thread_t *create_thread(process_t *process, thread_start_func start_func, void *
                                  reinterpret_cast<u64>(thd->user_stack_top) -
                                      reinterpret_cast<u64>(thd->user_stack_bottom));
         }
-        thd->state = thread_state::destroy;
+        transition_thread_state(thd, thread_state::destroy);
         if (!thd->exit_lifecycle.discard_unstarted())
             KLOG_PANIC("invalid unpublished thread discard");
         retain_process_internal(process);
@@ -1598,7 +1655,7 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     }
     process->main_thread = thd;
     thd->attributes |= thread_attributes::main;
-    thd->state = thread_state::ready;
+    transition_thread_state(thd, thread_state::ready);
 
     freelibcxx::vector<byte> command_line(memory::KernelCommonAllocatorV);
     if (!build_process_command_line(*process_args, command_line))
@@ -1735,7 +1792,7 @@ void abort_unstarted_process(process_t *process)
     process->resource.clear();
     if (process->main_thread != nullptr)
     {
-        process->main_thread->state = thread_state::destroy;
+        transition_thread_state(process->main_thread, thread_state::destroy);
         if (!process->main_thread->exit_lifecycle.discard_unstarted())
             KLOG_PANIC("invalid unstarted process discard");
         delete_thread(process->main_thread);
@@ -1799,7 +1856,7 @@ process_t *create_kernel_process(const char *name, thread_start_func start_func,
         return nullptr;
     process->main_thread = thd;
     thd->attributes |= thread_attributes::main;
-    thd->state = thread_state::ready;
+    transition_thread_state(thd, thread_state::ready);
 
     arch::task::create_thread(thd, (void *)start_func, reinterpret_cast<u64>(arg), 0, 0, 0);
 
@@ -1858,7 +1915,7 @@ int fork()
         return -1;
     process->main_thread = thd;
     thd->attributes |= thread_attributes::main;
-    thd->state = thread_state::ready;
+    transition_thread_state(thd, thread_state::ready);
     thd->cpumask.mask = cpumask_none;
 
     thd->user_stack_top = current_thread->user_stack_top;
@@ -2022,6 +2079,7 @@ bool do_sleep(timeclock::microsecond_t duration)
         if (watcher == timer::invalid_watcher_id)
             return false;
         thd->sleep_watcher = watcher;
+        thd->wait_reason.store(block_reason::sleep, std::memory_order_relaxed);
         thd->attributes |= thread_attributes::voluntary_context_switch;
         scheduler::update_state(thd, thread_state::stop);
     }
@@ -2303,6 +2361,17 @@ process_t *reserve_child(process_t *parent, i64 requested_pid, bool exited_only,
     return nullptr;
 }
 
+bool make_waited_process_capability(process_t *process, khandle *output)
+{
+    if (output == nullptr)
+        return true;
+    auto capability = handle_t<process_object>::make(process);
+    if (!capability)
+        return false;
+    *output = capability.as<kobject>();
+    return true;
+}
+
 bool report_stopped_child(process_t *process, i64 &ret, process_id &waited_pid)
 {
     if (process == nullptr || (process->attributes.load() & process_attributes::job_control_stopped) == 0 ||
@@ -2351,8 +2420,6 @@ u64 reap_waited_child(process_t *process, i64 &ret, process_id &waited_pid, stat
         statistics.text_pages = vm_status.text_pages;
         statistics.resident_pages = vm_status.rss_pages;
     }
-    statistics.file_inputs = process->file_inputs.load(std::memory_order_relaxed);
-    statistics.file_outputs = process->file_outputs.load(std::memory_order_relaxed);
     statistics.signals_delivered = process->signals_delivered.load(std::memory_order_relaxed);
     release_managed_slot(process, true);
     if (--process->wait_counter == 0)
@@ -2370,7 +2437,8 @@ wait_result wait_for_process_state(wait_queue_t &queue, freelibcxx::function_ref
 {
     if (register_wait_queue)
         register_wait_queue(&queue);
-    const auto result = queue.do_wait_result(condition, nullptr, nullptr, nullptr, false, interrupted);
+    const auto result =
+        queue.do_wait_result(condition, nullptr, nullptr, nullptr, false, interrupted, block_reason::notification);
     if (register_wait_queue)
         register_wait_queue(nullptr);
     if (result == wait_result::process_exit)
@@ -2483,14 +2551,15 @@ i64 open_process_handle(process_t *caller, i64 requested_pid, khandle &object)
 }
 
 i64 wait_process_children(process_t *parent, i64 requested_pid, flag_t flags, i64 &ret, process_id &waited_pid,
-                          statistics_t &statistics)
+                          statistics_t &statistics, khandle *waited_process)
 {
-    return wait_process_children(parent, requested_pid, flags, ret, waited_pid, statistics, nullptr, nullptr);
+    return wait_process_children(parent, requested_pid, flags, ret, waited_pid, statistics, nullptr, nullptr,
+                                 waited_process);
 }
 
 i64 wait_process_children(process_t *parent, i64 requested_pid, flag_t flags, i64 &ret, process_id &waited_pid,
                           statistics_t &statistics, freelibcxx::function_ref<bool()> interrupt,
-                          freelibcxx::function_ref<void(wait_queue_t *)> register_wait_queue)
+                          freelibcxx::function_ref<void(wait_queue_t *)> register_wait_queue, khandle *waited_process)
 {
     statistics = {};
     if (parent == nullptr || global_process_map == nullptr)
@@ -2511,16 +2580,32 @@ i64 wait_process_children(process_t *parent, i64 requested_pid, flag_t flags, i6
         {
             auto target = reserve_child(parent, requested_pid, true);
             if (target != nullptr)
+            {
+                if (!make_waited_process_capability(target, waited_process))
+                {
+                    target->wait_claimed.store(false);
+                    target->wait_counter.fetch_sub(1, std::memory_order_acq_rel);
+                    return ENOMEM;
+                }
                 return reap_waited_child(target, ret, waited_pid, statistics);
+            }
             continue;
         }
         if (selection.stopped_process != nullptr)
         {
             auto target = reserve_child(parent, requested_pid, false, true);
-            if (target != nullptr && report_stopped_child(target, ret, waited_pid))
-                return 0;
             if (target != nullptr)
             {
+                if (!make_waited_process_capability(target, waited_process))
+                {
+                    target->wait_claimed.store(false);
+                    target->wait_counter.fetch_sub(1, std::memory_order_acq_rel);
+                    return ENOMEM;
+                }
+                if (report_stopped_child(target, ret, waited_pid))
+                    return 0;
+                if (waited_process != nullptr)
+                    waited_process->reset();
                 target->wait_claimed.store(false);
                 --target->wait_counter;
             }
@@ -2565,9 +2650,25 @@ i64 wait_process_children(process_t *parent, i64 requested_pid, flag_t flags, i6
                 return EINTR;
             }
             if (target->attributes.load() & process_attributes::no_thread)
+            {
+                if (!make_waited_process_capability(target, waited_process))
+                {
+                    target->wait_claimed.store(false);
+                    target->wait_counter.fetch_sub(1, std::memory_order_acq_rel);
+                    return ENOMEM;
+                }
                 return reap_waited_child(target, ret, waited_pid, statistics);
+            }
+            if (!make_waited_process_capability(target, waited_process))
+            {
+                target->wait_claimed.store(false);
+                target->wait_counter.fetch_sub(1, std::memory_order_acq_rel);
+                return ENOMEM;
+            }
             if (report_stopped_child(target, ret, waited_pid))
                 return 0;
+            if (waited_process != nullptr)
+                waited_process->reset();
             target->wait_claimed.store(false);
             --target->wait_counter;
         }
@@ -2614,7 +2715,7 @@ void exit_thread(thread_t *thd, i64 ret)
             }
             dt->thd->user_stack_top = (void *)dt->ret;
             dt->thd->scheduler->remove(dt->thd);
-            dt->thd->state = thread_state::destroy;
+            transition_thread_state(dt->thd, thread_state::destroy);
             const bool process_exiting =
                 (process->attributes.load(std::memory_order_acquire) & process_attributes::exiting) != 0;
             const bool detached = (dt->thd->attributes & thread_attributes::detached) != 0;
@@ -2705,7 +2806,9 @@ u64 join_thread(thread_t *thd, i64 &ret)
     }
 
     uctx::UninterruptibleContext icu;
-    const auto wait_result = thd->wait_queue.do_wait_result([thd] { return thd->state == thread_state::destroy; });
+    const auto wait_result =
+        thd->wait_queue.do_wait_result([thd] { return thd->state == thread_state::destroy; }, nullptr, nullptr, nullptr,
+                                       false, nullptr, block_reason::notification);
     if (wait_result == task::wait_result::process_exit)
     {
         release_thread_join_wait(thd);
@@ -3343,22 +3446,14 @@ i64 open_thread_snapshot(process_t *process, thread_id after_tid, u64 limit,
     if (entries.capacity() < limit)
         return ENOMEM;
 
-    u64 cursor = after_tid;
-    uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
-    auto &list = *(thread_list_t *)process->thread_list;
-    while (entries.size() < limit)
-    {
-        thread_t *selected = nullptr;
-        for (auto *candidate : list)
-        {
-            if (candidate != nullptr && candidate->tid > cursor &&
-                (selected == nullptr || candidate->tid < selected->tid))
-                selected = candidate;
-        }
-        if (selected == nullptr)
-            break;
-
+    const auto sample_time_ns = timer::get_high_resolution_time_ns();
+    const auto clock_domain = timer::high_resolution_time_is_cross_cpu_monotonic()
+                                  ? 1
+                                  : 2 + (cpu::current_is_initialized() ? cpu::current().id() : 0);
+    auto make_snapshot = [&](thread_t *selected) {
         thread_snapshot_entry snapshot;
+        snapshot.sample_time_ns = sample_time_ns;
+        snapshot.clock_domain = clock_domain;
         snapshot.tid = selected->tid;
         snapshot.state = selected->state;
         snapshot.attributes = selected->status_attributes();
@@ -3367,23 +3462,126 @@ i64 open_thread_snapshot(process_t *process, thread_id after_tid, u64 limit,
         snapshot.dynamic_priority = selected->dynamic_priority;
         snapshot.user_time_us = selected->statistics.user_time;
         snapshot.system_time_us = selected->statistics.sys_time;
+        snapshot.cpu_affinity_mask = selected->cpumask.mask;
+        snapshot.runnable_time_ns = selected->runnable_time_ns.load(std::memory_order_relaxed);
+        snapshot.blocked_time_ns = selected->blocked_time_ns.load(std::memory_order_relaxed);
+        const auto state_since_ns = selected->state_since_ns.load(std::memory_order_relaxed);
+        const bool sample_clock_matches_thread =
+            timer::high_resolution_time_is_cross_cpu_monotonic() ||
+            (cpu::current_is_initialized() && cpu::current().id() == selected->cpuid);
+        if (sample_clock_matches_thread && sample_time_ns >= state_since_ns)
+        {
+            if (selected->state == thread_state::ready)
+                snapshot.runnable_time_ns += sample_time_ns - state_since_ns;
+            else if (selected->state == thread_state::stop)
+                snapshot.blocked_time_ns += sample_time_ns - state_since_ns;
+        }
+        snapshot.context_switches = selected->context_switches.load(std::memory_order_relaxed);
+        snapshot.voluntary_context_switches = selected->voluntary_switches.load(std::memory_order_relaxed);
+        snapshot.involuntary_context_switches = selected->involuntary_switches.load(std::memory_order_relaxed);
+        snapshot.wait_reason = static_cast<u64>(selected->wait_reason.load(std::memory_order_relaxed));
+        snapshot.validity = NA_THREAD_STATUS_VALIDITY_HAS_CPU_AFFINITY |
+                            NA_THREAD_STATUS_VALIDITY_HAS_CONTEXT_SWITCHES | NA_THREAD_STATUS_VALIDITY_HAS_WAIT_REASON |
+                            NA_THREAD_STATUS_VALIDITY_HAS_WAKEUPS | NA_THREAD_STATUS_VALIDITY_HAS_PREEMPTIONS |
+                            NA_THREAD_STATUS_VALIDITY_HAS_MIGRATIONS;
+        snapshot.wakeups = selected->wakeups.load(std::memory_order_relaxed);
+        snapshot.page_faults = selected->page_faults.load(std::memory_order_relaxed);
+        snapshot.syscalls = selected->syscalls.load(std::memory_order_relaxed);
+        snapshot.ipc_calls = selected->ipc_calls.load(std::memory_order_relaxed);
+        snapshot.preemptions = selected->preemptions.load(std::memory_order_relaxed);
+        snapshot.migrations_in = selected->migrations_in.load(std::memory_order_relaxed);
+        snapshot.migrations_out = selected->migrations_out.load(std::memory_order_relaxed);
+        snapshot.validity |= NA_THREAD_STATUS_VALIDITY_HAS_PAGE_FAULTS | NA_THREAD_STATUS_VALIDITY_HAS_SYSCALLS |
+                             NA_THREAD_STATUS_VALIDITY_HAS_IPC_CALLS;
+        if (selected->state_metrics_valid.load(std::memory_order_relaxed) && sample_clock_matches_thread)
+            snapshot.validity |=
+                NA_THREAD_STATUS_VALIDITY_HAS_RUNNABLE_TIME | NA_THREAD_STATUS_VALIDITY_HAS_BLOCKED_TIME;
         memcpy(snapshot.name, selected->name, sizeof(snapshot.name));
-        entries.push_back(snapshot);
-        cursor = selected->tid;
-    }
+        return snapshot;
+    };
 
-    if (entries.size() == limit)
+    u64 eligible_count = 0;
+    thread_id last_selected_tid = 0;
     {
+        uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
+        auto &list = *(thread_list_t *)process->thread_list;
+        auto sift_down = [&entries](u64 root, u64 count) {
+            while (root < count / 2)
+            {
+                const u64 left = root * 2 + 1;
+                const u64 right = left + 1;
+                u64 largest = root;
+                if (entries[left].tid > entries[largest].tid)
+                    largest = left;
+                if (right < count && entries[right].tid > entries[largest].tid)
+                    largest = right;
+                if (largest == root)
+                    break;
+                std::swap(entries[root], entries[largest]);
+                root = largest;
+            }
+        };
+
         for (auto *candidate : list)
         {
-            if (candidate != nullptr && candidate->tid > cursor)
+            if (candidate == nullptr || candidate->tid <= after_tid)
+                continue;
+            eligible_count++;
+            auto snapshot = make_snapshot(candidate);
+            if (entries.size() < limit)
             {
-                next_tid = cursor;
-                break;
+                u64 child = entries.size();
+                entries.push_back(snapshot);
+                while (child > 0)
+                {
+                    const u64 parent = (child - 1) / 2;
+                    if (entries[parent].tid >= entries[child].tid)
+                        break;
+                    std::swap(entries[parent], entries[child]);
+                    child = parent;
+                }
+            }
+            else if (snapshot.tid < entries[0].tid)
+            {
+                entries[0] = snapshot;
+                sift_down(0, entries.size());
             }
         }
+        if (eligible_count > entries.size() && !entries.empty())
+            last_selected_tid = entries[0].tid;
     }
+
+    for (u64 index = 1; index < entries.size(); ++index)
+    {
+        const auto value = entries[index];
+        u64 position = index;
+        while (position > 0 && entries[position - 1].tid > value.tid)
+        {
+            entries[position] = entries[position - 1];
+            --position;
+        }
+        entries[position] = value;
+    }
+
+    next_tid = last_selected_tid;
     return 0;
+}
+
+u64 process_ipc_calls(process_t *process)
+{
+    if (process == nullptr || process->thread_list == nullptr)
+        return 0;
+
+    uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
+    u64 calls = process->ipc_calls;
+    for (auto *thread : *(thread_list_t *)process->thread_list)
+    {
+        if (thread == nullptr)
+            continue;
+        const auto thread_calls = thread->ipc_calls.load(std::memory_order_relaxed);
+        calls = calls > ~u64{0} - thread_calls ? ~u64{0} : calls + thread_calls;
+    }
+    return calls;
 }
 
 void get_process_memory_accounting(const process_t *process, memory_accounting_t &accounting)
@@ -3410,9 +3608,6 @@ void get_process_memory_accounting(const process_t *process, memory_accounting_t
         accounting.peak_rss_pages = vm_status.peak_rss_pages;
     }
 
-    accounting.user_time_us = process->statistics.user_time;
-    accounting.system_time_us = process->statistics.sys_time;
-
     // A destroyed or last-thread-exited process may already have released its
     // thread list; a retained process capability can still observe it.
     const auto attributes = process->attributes.load(std::memory_order_acquire);
@@ -3421,40 +3616,96 @@ void get_process_memory_accounting(const process_t *process, memory_accounting_t
     {
         auto *mutable_process = const_cast<process_t *>(process);
         uctx::RawSpinLockUninterruptibleContext guard(mutable_process->thread_list_lock);
+        accounting.user_time_us = process->statistics.user_time;
+        accounting.system_time_us = process->statistics.sys_time;
+        accounting.voluntary_context_switches = process->statistics.voluntary_context_switches;
+        accounting.involuntary_context_switches = process->statistics.involuntary_context_switches;
         const auto &threads = *(thread_list_t *)process->thread_list;
         for (auto *thread : threads)
         {
             accounting.thread_count++;
+            if (thread->kernel_stack_top != nullptr)
+                accounting.kernel_stack_pages += memory::kernel_stack_page_count;
             if (thread->state != thread_state::destroy)
-            {
                 accounting.live_thread_count++;
-                accounting.user_time_us += thread->statistics.user_time;
-                accounting.system_time_us += thread->statistics.sys_time;
-            }
+            // A thread in DESTROY remains in the list until its reaper owns
+            // the exit transition. The reaper merges its totals and removes
+            // it under this same lock, so include it here until that atomic
+            // handoff to avoid a snapshot gap for exited-but-unjoined threads.
+            accounting.user_time_us += thread->statistics.user_time;
+            accounting.system_time_us += thread->statistics.sys_time;
+            accounting.voluntary_context_switches += thread->voluntary_switches.load(std::memory_order_relaxed);
+            accounting.involuntary_context_switches += thread->involuntary_switches.load(std::memory_order_relaxed);
         }
     }
-    accounting.kernel_stack_pages = accounting.thread_count * (memory::kernel_stack_size / memory::page_size);
+    else
+    {
+        accounting.user_time_us = process->statistics.user_time;
+        accounting.system_time_us = process->statistics.sys_time;
+        accounting.voluntary_context_switches = process->statistics.voluntary_context_switches;
+        accounting.involuntary_context_switches = process->statistics.involuntary_context_switches;
+    }
+    accounting.context_switches = accounting.voluntary_context_switches + accounting.involuntary_context_switches;
 }
 
-void get_system_memory_accounting(memory_accounting_t &accounting)
+bool get_system_memory_accounting(memory_accounting_t &accounting)
 {
     accounting = {};
+    accounting.kernel_stack_pages = kernel_stack_page_count();
     if (global_process_map == nullptr)
-        return;
+        return true;
 
-    uctx::RawSpinLockUninterruptibleContext guard(process_list_lock);
-    for (auto item : *global_process_map)
+    freelibcxx::vector<process_t *> processes(memory::KernelCommonAllocatorV);
+    for (;;)
     {
-        if (item.value == nullptr)
-            continue;
+        size_t process_capacity = 0;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(process_list_lock);
+            if (global_process_map == nullptr)
+                return true;
+            process_capacity = global_process_map->size();
+        }
+        if (!processes.ensure(process_capacity))
+            return false;
+        processes.clear();
 
+        bool retry = false;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(process_list_lock);
+            if (global_process_map == nullptr)
+                return true;
+            if (global_process_map->size() > processes.capacity())
+            {
+                retry = true;
+            }
+            else
+            {
+                for (auto item : *global_process_map)
+                {
+                    if (item.value == nullptr)
+                        continue;
+                    retain_process_internal(item.value);
+                    processes.push_back(item.value);
+                }
+            }
+        }
+        if (!retry)
+            break;
+    }
+
+    for (auto *process : processes)
+    {
         memory_accounting_t process_accounting;
-        get_process_memory_accounting(item.value, process_accounting);
+        get_process_memory_accounting(process, process_accounting);
         accounting.process_count += process_accounting.process_count;
         accounting.thread_count += process_accounting.thread_count;
         accounting.live_thread_count += process_accounting.live_thread_count;
-        if ((item.value->attributes.load() & process_attributes::userspace) == 0)
+        accounting.kernel_stack_pages += process_accounting.kernel_stack_pages;
+        if ((process->attributes.load(std::memory_order_acquire) & process_attributes::userspace) == 0)
+        {
+            release_process_internal(process);
             continue;
+        }
         accounting.vma_count += process_accounting.vma_count;
         accounting.virtual_pages += process_accounting.virtual_pages;
         accounting.mapped_pages += process_accounting.mapped_pages;
@@ -3464,13 +3715,18 @@ void get_system_memory_accounting(memory_accounting_t &accounting)
         accounting.committed_pages += process_accounting.committed_pages;
         accounting.anonymous_pages += process_accounting.anonymous_pages;
         accounting.file_cache_pages += process_accounting.file_cache_pages;
-        accounting.kernel_stack_pages += process_accounting.kernel_stack_pages;
         accounting.user_stack_pages += process_accounting.user_stack_pages;
         accounting.page_faults += process_accounting.page_faults;
         accounting.peak_rss_pages += process_accounting.peak_rss_pages;
         accounting.user_time_us += process_accounting.user_time_us;
         accounting.system_time_us += process_accounting.system_time_us;
+        accounting.context_switches += process_accounting.context_switches;
+        accounting.voluntary_context_switches += process_accounting.voluntary_context_switches;
+        accounting.involuntary_context_switches += process_accounting.involuntary_context_switches;
+        release_process_internal(process);
     }
+    accounting.kernel_stack_pages = kernel_stack_page_count();
+    return true;
 }
 
 namespace
@@ -3540,12 +3796,36 @@ void switch_thread(thread_t *old, thread_t *new_task)
 {
     kassert(!arch::idt::is_enable(), "expect failed");
 
-    if (old != nullptr && old != new_task && old->process != nullptr)
+    if (old != nullptr && old != new_task)
     {
+        auto &metrics = cpu::current().edit_metrics();
+        metrics.context_switches.fetch_add(1, std::memory_order_relaxed);
+        old->context_switches.fetch_add(1, std::memory_order_relaxed);
+        auto *idle = cpu::current().get_idle_task();
+        if (old == idle && new_task != idle)
+            metrics.idle_exits.fetch_add(1, std::memory_order_relaxed);
+        else if (old != idle && new_task == idle)
+            metrics.idle_entries.fetch_add(1, std::memory_order_relaxed);
+
         if (old->attributes & thread_attributes::voluntary_context_switch)
-            old->statistics.voluntary_context_switches++;
+        {
+            metrics.voluntary_switches.fetch_add(1, std::memory_order_relaxed);
+            old->voluntary_switches.fetch_add(1, std::memory_order_relaxed);
+            if (old->process != nullptr)
+                old->statistics.voluntary_context_switches++;
+        }
         else
-            old->statistics.involuntary_context_switches++;
+        {
+            metrics.involuntary_switches.fetch_add(1, std::memory_order_relaxed);
+            old->involuntary_switches.fetch_add(1, std::memory_order_relaxed);
+            if (old != idle)
+            {
+                metrics.preemptions.fetch_add(1, std::memory_order_relaxed);
+                old->preemptions.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (old->process != nullptr)
+                old->statistics.involuntary_context_switches++;
+        }
         old->attributes &= ~thread_attributes::voluntary_context_switch;
     }
 
@@ -3570,6 +3850,73 @@ void switch_thread(thread_t *old, thread_t *new_task)
 #if defined(NAOS_KASAN_SHADOW)
     memory::kasan::set_thread_switch_stack_top(nullptr);
 #endif
+}
+
+void transition_thread_state(thread_t *thread, thread_state state)
+{
+    if (thread == nullptr)
+        return;
+    const auto previous = thread->state;
+    if (previous == state)
+        return;
+
+    const auto now = timer::get_high_resolution_time_ns();
+    const bool local_clock = timer::high_resolution_time_is_cross_cpu_monotonic() ||
+                             (cpu::current_is_initialized() && cpu::current().id() == thread->cpuid);
+    if (previous == thread_state::ready && thread->cpuid < cpu::count())
+        cpu::get(thread->cpuid).edit_metrics().runqueue_length.fetch_sub(1, std::memory_order_relaxed);
+    if (local_clock)
+    {
+        const auto since = thread->state_since_ns.load(std::memory_order_relaxed);
+        if (now >= since)
+        {
+            const auto elapsed = now - since;
+            if (previous == thread_state::ready)
+            {
+                thread->runnable_time_ns.fetch_add(elapsed, std::memory_order_relaxed);
+                if (state == thread_state::running && thread->cpuid < cpu::count())
+                    cpu::get(thread->cpuid)
+                        .edit_metrics()
+                        .runqueue_wait_time_ns.fetch_add(elapsed, std::memory_order_relaxed);
+            }
+            else if (previous == thread_state::stop)
+                thread->blocked_time_ns.fetch_add(elapsed, std::memory_order_relaxed);
+        }
+        else
+            thread->state_metrics_valid.store(false, std::memory_order_relaxed);
+        thread->state_since_ns.store(now, std::memory_order_relaxed);
+    }
+    else
+        thread->state_metrics_valid.store(false, std::memory_order_relaxed);
+
+    thread->state = state;
+    if (state == thread_state::ready)
+    {
+        if (thread->cpuid < cpu::count())
+            cpu::get(thread->cpuid).edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
+        if (previous == thread_state::stop)
+        {
+            thread->wakeups.fetch_add(1, std::memory_order_relaxed);
+            auto source_cpu = thread->wake_source_cpu.exchange(~u32{0}, std::memory_order_relaxed);
+            if (source_cpu == ~u32{0})
+                source_cpu = thread->cpuid;
+            if (cpu::current_is_initialized())
+            {
+                auto &metrics = cpu::current().edit_metrics();
+                if (source_cpu == cpu::current().id())
+                    metrics.wakeup_local.fetch_add(1, std::memory_order_relaxed);
+                else
+                    metrics.wakeup_remote.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        else
+            thread->wake_source_cpu.store(~u32{0}, std::memory_order_relaxed);
+        thread->wait_reason.store(block_reason::none, std::memory_order_relaxed);
+    }
+    else if (state == thread_state::stop && thread->wait_reason.load(std::memory_order_relaxed) == block_reason::none)
+        thread->wait_reason.store(block_reason::other, std::memory_order_relaxed);
+    else if (state != thread_state::stop)
+        thread->wait_reason.store(block_reason::none, std::memory_order_relaxed);
 }
 
 u64 direct_io_lease_generation(const thread_t *thread)
@@ -3680,6 +4027,14 @@ void thread_yield()
 }
 
 ExportC void kernel_return() { yield_preempt(); }
+
+ExportC void naos_record_syscall()
+{
+    if (auto *thread = current(); thread != nullptr)
+        thread->syscalls.fetch_add(1, std::memory_order_relaxed);
+    if (cpu::current_is_initialized())
+        cpu::current().edit_metrics().syscalls.fetch_add(1, std::memory_order_relaxed);
+}
 
 ExportC void userland_return()
 {

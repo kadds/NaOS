@@ -98,10 +98,9 @@ void naos_ipc_invocation_close_client(naos_ipc_invocation_t *invocation)
         invocation->invocation->close_client();
 }
 
-void naos_ipc_invocation_abandon_responder(naos_ipc_invocation_t *invocation)
+int naos_ipc_invocation_abandon_responder(naos_ipc_invocation_t *invocation)
 {
-    if (naos_ipc_invocation_valid(invocation))
-        invocation->invocation->abandon_responder();
+    return naos_ipc_invocation_valid(invocation) && invocation->invocation->abandon_responder();
 }
 
 int naos_ipc_invocation_consume_responder(naos_ipc_invocation_t *invocation)

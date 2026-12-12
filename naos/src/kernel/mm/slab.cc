@@ -311,7 +311,14 @@ slab_cache_pool *global_kmalloc_slab_domain, *global_dma_slab_domain, *global_ob
     *global_acpi_slab_domain;
 slab *slab_group::new_memory_node()
 {
-    slab *s = (slab *)memory::KernelBuddyAllocatorV->allocate(page_pre_slab * memory::page_size, 8);
+    void *allocation = memory::KernelBuddyAllocatorV->try_allocate_category(
+        page_pre_slab * memory::page_size, 8, memory::physical_page_category::kernel_heap);
+    if (allocation == nullptr)
+    {
+        allocation_failure_count++;
+        KLOG_PANIC("slab backing allocation failed cache={} pages={}", name.cdata(), page_pre_slab);
+    }
+    slab *s = static_cast<slab *>(allocation);
     new (s) slab(node_pre_slab, 0);
 
     s->data_ptr = (char *)s + sizeof(slab);
@@ -453,6 +460,7 @@ void *slab_group::alloc()
 
     slab->rest--;
     all_obj_used++;
+    allocation_count++;
 
     if (slab->rest == 0)
     {
@@ -599,6 +607,31 @@ void slab_group::free_impl(void *ptr, page *owner_page)
             free_head = s;
         }
     }
+    free_count++;
+}
+
+void slab_group::snapshot(slab_cache_status_t &result)
+{
+    uctx::RawReadLockUninterruptibleContext ctx(slab_lock);
+    result = {};
+    result.object_size = size;
+    result.active_objects = all_obj_used;
+    result.total_objects = all_obj_count;
+    result.allocations = allocation_count;
+    result.frees = free_count;
+    result.allocation_failures = allocation_failure_count;
+    // slab_group currently allocates directly from shared slab lists and has
+    // no per-CPU object magazines, so their occupancy is measured as zero.
+    result.per_cpu_cache_objects = 0;
+    const auto name_bytes = name.size() < sizeof(result.name) - 1 ? name.size() : sizeof(result.name) - 1;
+    memcpy(result.name, name.cdata(), name_bytes);
+    for (auto *node = free_head; node != nullptr; node = node->next)
+        if (node->rest == node_pre_slab)
+            result.empty_slabs++;
+    for (auto *node = used_head; node != nullptr; node = node->next)
+        if (node->rest == node_pre_slab)
+            result.empty_slabs++;
+    result.validity = 1ull | 2ull | 4ull | 8ull;
 }
 
 #if defined(NAOS_KASAN_SHADOW)
@@ -694,6 +727,24 @@ slab_group *slab_cache_pool::find_slab_group(const freelibcxx::string &name)
 {
     uctx::RawReadLockUninterruptibleContext ctx(group_lock);
     return map.get(name).value_or(nullptr);
+}
+
+u32 slab_cache_pool::visit_status(void (*callback)(const slab_cache_status_t &, void *), void *context, u32 capacity)
+{
+    if (callback == nullptr || capacity == 0)
+        return 0;
+    uctx::RawReadLockUninterruptibleContext ctx(group_lock);
+    u32 copied = 0;
+    for (auto it = map.begin(); it != map.end() && copied < capacity; ++it)
+    {
+        if (it->value == nullptr)
+            continue;
+        slab_cache_status_t snapshot{};
+        it->value->snapshot(snapshot);
+        callback(snapshot, context);
+        copied++;
+    }
+    return copied;
 }
 
 slab_group *slab_cache_pool::create_new_slab_group(u64 size, freelibcxx::string name, u64 align, u64 flags)

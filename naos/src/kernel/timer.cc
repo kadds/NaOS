@@ -250,36 +250,6 @@ struct cpu_timer_t
     watcher_lifetime *deadline_min = nullptr;
     watcher_lifetime *identity_root = nullptr;
     u64 deadline_generation = 0;
-#if defined(NAOS_TEST_IRQ_LATENCY)
-    struct
-    {
-        bool reported = false;
-        u64 start_ns = 0;
-        u64 armed_deadline_ns = 0;
-        u64 pending_deadline_ns = 0;
-        u64 latest_irq_ns = 0;
-        u64 max_irq_gap_ns = 0;
-        u64 sample_count = 0;
-        u64 max_deadline_to_irq_ns = 0;
-        u64 max_irq_to_soft_ns = 0;
-        u64 worst_deadline_ns = 0;
-        u64 worst_deadline_to_soft_ns = 0;
-        u64 worst_deadline_to_irq_ns = 0;
-        u64 worst_irq_to_soft_ns = 0;
-        u64 longest_irq_started_ns = 0;
-        u64 longest_irq_ns = 0;
-        u64 longest_irq_vector = 0;
-        u64 longest_callback_start_ns = 0;
-        u64 longest_callback_ns = 0;
-        u64 longest_terminal_flush_start_ns = 0;
-        u64 longest_terminal_flush_ns = 0;
-        u64 longest_terminal_rendered_cells = 0;
-        u64 longest_terminal_ram_render_ns = 0;
-        u64 longest_terminal_framebuffer_commit_ns = 0;
-        u64 console_flush_requests = 0;
-        u64 console_flush_worker_runs = 0;
-    } latency;
-#endif
 };
 
 enum class clock_kind : u8
@@ -386,9 +356,6 @@ void rearm_current_cpu_locked(cpu_timer_t &queue) noexcept
     if (earliest == nullptr)
     {
         source->cancel(queue.deadline_generation);
-#if defined(NAOS_TEST_IRQ_LATENCY)
-        queue.latency.armed_deadline_ns = 0;
-#endif
         return;
     }
 
@@ -401,10 +368,6 @@ void rearm_current_cpu_locked(cpu_timer_t &queue) noexcept
                                               queue.deadline_generation};
     if (source->arm(request) != timeclock::arm_result::armed)
         increment_saturated(source_arm_failures);
-#if defined(NAOS_TEST_IRQ_LATENCY)
-    else if (!queue.latency.reported)
-        queue.latency.armed_deadline_ns = deadline_ns;
-#endif
 }
 
 watcher_id insert_watcher_on_current_cpu(timeclock::nanosecond_t time_ns, bool relative, timer_handler handler,
@@ -470,30 +433,6 @@ void on_tick(u64 vector) noexcept
         increment_saturated(stale_interrupts);
         return;
     }
-#if defined(NAOS_TEST_IRQ_LATENCY)
-    auto &latency = queue->latency;
-    if (!latency.reported && latency.pending_deadline_ns != 0)
-    {
-        const auto now_ns = clock->now_ns();
-        const auto deadline = latency.pending_deadline_ns;
-        latency.pending_deadline_ns = 0;
-        const auto deadline_to_irq = latency.latest_irq_ns > deadline ? latency.latest_irq_ns - deadline : 0;
-        const auto irq_to_soft = now_ns - latency.latest_irq_ns;
-        const auto deadline_to_soft = now_ns > deadline ? now_ns - deadline : 0;
-        ++latency.sample_count;
-        if (deadline_to_irq > latency.max_deadline_to_irq_ns)
-            latency.max_deadline_to_irq_ns = deadline_to_irq;
-        if (irq_to_soft > latency.max_irq_to_soft_ns)
-            latency.max_irq_to_soft_ns = irq_to_soft;
-        if (deadline_to_soft > latency.worst_deadline_to_soft_ns)
-        {
-            latency.worst_deadline_ns = deadline;
-            latency.worst_deadline_to_soft_ns = deadline_to_soft;
-            latency.worst_deadline_to_irq_ns = deadline_to_irq;
-            latency.worst_irq_to_soft_ns = irq_to_soft;
-        }
-    }
-#endif
     if (selected_clock_kind == clock_kind::pvclock &&
         static_cast<arch::kvm_pvclock::clock *>(clock)->take_retry_warning())
         KLOG_WARN("KVM pvclock seqlock remained unstable; using cached conversion parameters");
@@ -526,21 +465,7 @@ void on_tick(u64 vector) noexcept
             }
         // The callback runs outside the CPU queue lock. Its identity
         // remains published so cancel() can retain and wait for it.
-#if defined(NAOS_TEST_IRQ_LATENCY)
-            const auto callback_started_ns = latency.reported ? 0 : clock->now_ns();
-#endif
             lifetime->handler(lifetime->expires_ns / timeclock::nanoseconds_per_microsecond);
-#if defined(NAOS_TEST_IRQ_LATENCY)
-            if (callback_started_ns != 0)
-            {
-                const auto elapsed_ns = clock->now_ns() - callback_started_ns;
-                if (elapsed_ns > latency.longest_callback_ns)
-                {
-                    latency.longest_callback_start_ns = callback_started_ns;
-                    latency.longest_callback_ns = elapsed_ns;
-                }
-            }
-#endif
             {
                 uctx::RawSpinLockUninterruptibleContext guard(queue->lock);
                 active_callbacks[cpu_id].store(nullptr, std::memory_order_release);
@@ -654,104 +579,6 @@ timeclock::event_clock *select_ap_clock() noexcept
     return nullptr;
 }
 } // namespace
-
-#if defined(NAOS_TEST_IRQ_LATENCY)
-void record_lapic_irq(timeclock::nanosecond_t now_ns) noexcept
-{
-    auto *queue = current_timer_queue();
-    if (queue == nullptr || now_ns == 0 || queue->latency.reported)
-        return;
-    auto &latency = queue->latency;
-    if (latency.start_ns == 0)
-        latency.start_ns = now_ns;
-    if (latency.latest_irq_ns != 0 && now_ns - latency.latest_irq_ns > latency.max_irq_gap_ns)
-        latency.max_irq_gap_ns = now_ns - latency.latest_irq_ns;
-    latency.latest_irq_ns = now_ns;
-    latency.pending_deadline_ns = latency.armed_deadline_ns;
-    latency.armed_deadline_ns = 0;
-}
-
-void record_irq_duration(u64 vector, timeclock::nanosecond_t entered_ns) noexcept
-{
-    auto *queue = current_timer_queue();
-    if (queue == nullptr || entered_ns == 0 || queue->latency.reported || queue->latency.start_ns == 0)
-        return;
-    auto &latency = queue->latency;
-    const auto elapsed_ns = get_high_resolution_time_ns() - entered_ns;
-    if (elapsed_ns > latency.longest_irq_ns)
-    {
-        latency.longest_irq_started_ns = entered_ns;
-        latency.longest_irq_ns = elapsed_ns;
-        latency.longest_irq_vector = vector;
-    }
-}
-
-void record_terminal_flush(timeclock::nanosecond_t entered_ns, u64 rendered_cells, u64 ram_render_ns,
-                           u64 framebuffer_commit_ns) noexcept
-{
-    auto *queue = current_timer_queue();
-    if (queue == nullptr || entered_ns == 0 || queue->latency.reported)
-        return;
-    auto &latency = queue->latency;
-    const auto elapsed_ns = get_high_resolution_time_ns() - entered_ns;
-    if (elapsed_ns > latency.longest_terminal_flush_ns)
-    {
-        latency.longest_terminal_flush_start_ns = entered_ns;
-        latency.longest_terminal_flush_ns = elapsed_ns;
-        latency.longest_terminal_rendered_cells = rendered_cells;
-        latency.longest_terminal_ram_render_ns = ram_render_ns;
-        latency.longest_terminal_framebuffer_commit_ns = framebuffer_commit_ns;
-    }
-}
-
-void record_console_flush_request() noexcept
-{
-    auto *queue = current_timer_queue();
-    if (queue != nullptr && !queue->latency.reported)
-        ++queue->latency.console_flush_requests;
-}
-
-void record_console_flush_worker_run() noexcept
-{
-    auto *queue = current_timer_queue();
-    if (queue != nullptr && !queue->latency.reported)
-        ++queue->latency.console_flush_worker_runs;
-}
-
-void report_irq_latency()
-{
-    constexpr u64 window_ns = 5 * timeclock::nanoseconds_per_second;
-    constexpr auto us = timeclock::nanoseconds_per_microsecond;
-    auto *queue = current_timer_queue();
-    if (queue == nullptr || queue->latency.reported)
-        return;
-
-    decltype(queue->latency) sample;
-    {
-        uctx::UninterruptibleContext guard;
-        if (queue->latency.start_ns == 0 || get_high_resolution_time_ns() - queue->latency.start_ns < window_ns)
-            return;
-        queue->latency.reported = true;
-        sample = queue->latency;
-    }
-    KLOG_INFO("irq latency cpu={} samples={} max_irq_gap_us={} max_deadline_to_irq_us={} max_irq_to_soft_us={} "
-              "worst_deadline_us={} worst_deadline_to_irq_us={} worst_irq_to_soft_us={} "
-              "longest_irq_start_us={} longest_irq_us={} longest_irq_vector={}",
-              cpu::current().id(), sample.sample_count, sample.max_irq_gap_ns / us, sample.max_deadline_to_irq_ns / us,
-              sample.max_irq_to_soft_ns / us, sample.worst_deadline_ns / us, sample.worst_deadline_to_irq_ns / us,
-              sample.worst_irq_to_soft_ns / us, sample.longest_irq_started_ns / us, sample.longest_irq_ns / us,
-              sample.longest_irq_vector);
-    KLOG_INFO(
-        "timer work cpu={} longest_callback_start_us={} longest_callback_us={} longest_terminal_flush_start_us={} "
-        "longest_terminal_flush_us={} terminal_cells={} terminal_ram_render_us={} terminal_fb_commit_us={} "
-        "console_flush_requests={} console_flush_worker_runs={}",
-        cpu::current().id(), sample.longest_callback_start_ns / us, sample.longest_callback_ns / us,
-        sample.longest_terminal_flush_start_ns / us, sample.longest_terminal_flush_ns / us,
-        sample.longest_terminal_rendered_cells, sample.longest_terminal_ram_render_ns / us,
-        sample.longest_terminal_framebuffer_commit_ns / us, sample.console_flush_requests,
-        sample.console_flush_worker_runs);
-}
-#endif
 
 void init()
 {

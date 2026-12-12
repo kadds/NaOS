@@ -43,6 +43,13 @@ SECTIONS
         *(.ltext*)
     }
 
+    .note.gnu.build-id : AT(ADDR(.note.gnu.build-id) - kernel_image_base)
+    {
+        __kernel_build_id_start = .;
+        KEEP(*(.note.gnu.build-id))
+        __kernel_build_id_end = .;
+    }
+
     . = ALIGN(8);
     .data : AT(ADDR(.data) - kernel_image_base)
     {

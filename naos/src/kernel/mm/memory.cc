@@ -9,6 +9,7 @@
 #include "kernel/kernel.hpp"
 #include "kernel/lock.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/dma_metrics.hpp"
 #include "kernel/mm/io_mapping_allocator.hpp"
 #include "kernel/mm/kasan.hpp"
 #include "kernel/mm/msg_queue.hpp"
@@ -67,7 +68,116 @@ allocator_status_t allocator_status()
     result.usable_pages = managed_pages > result.reserved_pages ? managed_pages - result.reserved_pages : 0;
     result.free_pages = global_zones->free_pages();
     result.available_pages = result.free_pages;
+    if (KernelBuddyAllocatorV != nullptr)
+    {
+        KernelBuddyAllocatorV->copy_allocation_counters(result.allocation_requests, result.allocation_failures,
+                                                        result.requested_pages, result.buddy_allocations,
+                                                        result.buddy_frees, result.allocation_failures_by_order);
+        for (u32 order = 0; order < allocator_status_t::buddy_order_count; ++order)
+            result.buddy_free_blocks[order] = KernelBuddyAllocatorV->free_blocks(order);
+        const bool category_shards_valid =
+            KernelBuddyAllocatorV->copy_physical_category_pages(result.physical_category_pages);
+
+        u64 category_pages = 0;
+        bool category_total_overflowed = false;
+        for (const auto pages : result.physical_category_pages)
+        {
+            if (category_pages > ~u64{0} - pages)
+            {
+                category_total_overflowed = true;
+                break;
+            }
+            category_pages += pages;
+        }
+        const u64 allocated_pages =
+            result.usable_pages > result.free_pages ? result.usable_pages - result.free_pages : 0;
+        result.physical_categories_valid = category_shards_valid && !category_total_overflowed &&
+                                           result.free_pages <= result.usable_pages &&
+                                           category_pages == allocated_pages;
+    }
     return result;
+}
+
+u32 visit_slab_cache_status(void (*callback)(const slab_cache_status_t &, void *), void *context, u32 capacity)
+{
+    if (callback == nullptr || capacity == 0)
+        return 0;
+    u32 copied = 0;
+    for (u32 index = 0; index < kmalloc_fixed_slab_count && copied < capacity; ++index)
+        if (kmalloc_fixed_slab_size[index].group != nullptr)
+        {
+            slab_cache_status_t snapshot{};
+            kmalloc_fixed_slab_size[index].group->snapshot(snapshot);
+            callback(snapshot, context);
+            copied++;
+        }
+
+    slab_cache_pool *const pools[] = {global_kmalloc_slab_domain, global_dma_slab_domain, global_object_slab_domain,
+                                      global_acpi_slab_domain};
+    for (auto *pool : pools)
+    {
+        if (pool == nullptr || copied == capacity)
+            continue;
+        copied += pool->visit_status(callback, context, capacity - copied);
+    }
+    return copied;
+}
+
+namespace
+{
+constinit std::atomic_uint64_t cow_fault_count{0};
+constinit std::atomic_uint64_t tlb_shootdown_count{0};
+constinit std::atomic_uint64_t tlb_shootdown_cpu_count{0};
+constinit memory::dma_mapping_metrics dma_metrics;
+} // namespace
+
+void record_cow_fault() { cow_fault_count.fetch_add(1, std::memory_order_relaxed); }
+
+void record_tlb_shootdown(u64 remote_cpus)
+{
+    tlb_shootdown_count.fetch_add(1, std::memory_order_relaxed);
+    tlb_shootdown_cpu_count.fetch_add(remote_cpus, std::memory_order_relaxed);
+}
+
+void record_dma_mapping(u64 physical_address)
+{
+    if ((physical_address & (page_size - 1)) != 0 || KernelBuddyAllocatorV == nullptr)
+        KLOG_PANIC("DMA pin refers to an invalid physical page address={}", log::hex(physical_address));
+
+    auto *metadata = KernelBuddyAllocatorV->get_page(pa2va<void *>(phy_addr_t::from(physical_address)));
+    if (metadata == nullptr)
+        KLOG_PANIC("DMA pin page is outside managed memory address={}", log::hex(physical_address));
+    if (metadata->get_ref_count() == 0 || !metadata->has_flags(page::buddy_used))
+        KLOG_PANIC("DMA pin page is not allocated address={}", log::hex(physical_address));
+    bool first_pin = false;
+    if (!metadata->pin_dma(first_pin))
+        KLOG_PANIC("DMA pin reference count overflow address={}", log::hex(physical_address));
+
+    dma_metrics.record_mapping(first_pin);
+}
+
+void release_dma_mapping(u64 physical_address)
+{
+    if ((physical_address & (page_size - 1)) != 0 || KernelBuddyAllocatorV == nullptr)
+        KLOG_PANIC("DMA unpin refers to an invalid physical page address={}", log::hex(physical_address));
+
+    auto *metadata = KernelBuddyAllocatorV->get_page(pa2va<void *>(phy_addr_t::from(physical_address)));
+    if (metadata == nullptr)
+        KLOG_PANIC("DMA unpin page is outside managed memory address={}", log::hex(physical_address));
+    if (metadata->get_ref_count() == 0 || !metadata->has_flags(page::buddy_used))
+        KLOG_PANIC("DMA unpin page is not allocated address={}", log::hex(physical_address));
+    bool last_pin = false;
+    if (!metadata->unpin_dma(last_pin))
+        KLOG_PANIC("DMA pin reference count underflow address={}", log::hex(physical_address));
+    if (!dma_metrics.release_mapping(last_pin))
+        KLOG_PANIC("DMA mapping metrics counter underflow");
+}
+
+vm_metrics_t vm_metrics()
+{
+    return {cow_fault_count.load(std::memory_order_relaxed), tlb_shootdown_count.load(std::memory_order_relaxed),
+            tlb_shootdown_cpu_count.load(std::memory_order_relaxed), dma_metrics.mapped_pages(),
+            dma_metrics.unique_pinned_pages()};
 }
 
 void *kmalloc(u64 size, u64 align)
@@ -183,7 +293,7 @@ void *vmalloc(u64 size, u64 align)
 #endif
 
         kernel_vm_info->paging().map(reinterpret_cast<void *>(vm_start), (vm->end - vm_start) / page_size,
-                                     arch::paging::flags::writable, 0);
+                                     arch::paging::flags::writable, 0, physical_page_category::kernel_heap);
         task::sync_current_kernel_space();
         arch::paging::page_table_t::reload();
     }
@@ -245,13 +355,13 @@ void vfree(void *addr)
     }
 }
 
-void *malloc_page()
+void *malloc_page(physical_page_category category)
 {
 #if defined(NAOS_KASAN_SHADOW)
     static constexpr char nmi_message[] = "KASAN: page allocation from NMI context is unsupported";
     kasan::reject_nmi_allocator_use(nmi_message, sizeof(nmi_message) - 1);
 #endif
-    return KernelBuddyAllocatorV->allocate(memory::page_size, 0);
+    return KernelBuddyAllocatorV->allocate_category(memory::page_size, 0, category);
 }
 
 void free_page(void *addr)

@@ -1,21 +1,48 @@
 use super::*;
 use std::time::Instant;
 
+async fn publish_system_info_platform(
+    context: &Context,
+    firmware_version: &str,
+    firmware_kind: u32,
+    acpi_revision: u32,
+    generation: &platform_pci_topology::PlatformGeneration,
+    pci_root_count: usize,
+) -> Result<(), String> {
+    let resource = servicekit::resolve_resource(context.service_directory_handle(), SYSTEM_INFO_URI)
+        .map_err(|error| format!("SystemInfo resolve: {error:?}"))?;
+    let endpoint = unsafe { ProtocolClientEndpoint::from_raw(resource.into_raw()) };
+    let request = system_info::publish_platform_request {
+        firmware_version,
+        firmware_kind,
+        acpi_revision,
+        aml_namespace_generation: generation.aml_namespace_generation,
+        platform_topology_generation: generation.platform_topology_generation,
+        pci_fabric_generation: generation.pci_fabric_generation,
+        platform_health: generation.health,
+        pci_root_count: u32::try_from(pci_root_count)
+            .map_err(|_| "PCI root count does not fit SystemInfo".to_string())?,
+    };
+    let mut request_wire = vec![0_u8; system_info::PUBLISH_PLATFORM_REQUEST_HEADER_BYTES + firmware_version.len()];
+    let mut invocation = system_info::submit_publish_platform(
+        &endpoint,
+        &request,
+        ResourceTransferBuilder::new(),
+        &mut request_wire,
+        0,
+    )
+    .map_err(|error| format!("SystemInfo publish_platform submit: {error:?}"))?;
+    if !completion_ready(invocation.get()).await {
+        return Err("SystemInfo publish_platform did not complete".into());
+    }
+    let mut response_wire = [0_u8; 32];
+    system_info::take_publish_platform(&mut invocation, &mut response_wire)
+        .map_err(|error| format!("SystemInfo publish_platform rejected: {error:?}"))?;
+    Ok(())
+}
+
 pub(super) async fn run(context: Context) -> i64 {
     let startup_started = Instant::now();
-    let mut phase_started = startup_started;
-    macro_rules! log_startup_phase {
-        ($phase:literal) => {{
-            let now = Instant::now();
-            log::info!(
-                "startup phase={} elapsed_us={} total_us={}",
-                $phase,
-                now.duration_since(phase_started).as_micros(),
-                now.duration_since(startup_started).as_micros()
-            );
-            phase_started = now;
-        }};
-    }
 
     let resource =
         match servicekit::resolve_resource(context.service_directory_handle(), FIRMWARE_ROOT_URI) {
@@ -25,7 +52,6 @@ pub(super) async fn run(context: Context) -> i64 {
                 return 1;
             }
         };
-    log_startup_phase!("firmware_root_resolve");
     let endpoint = unsafe { ProtocolClientEndpoint::from_raw(resource.into_raw()) };
     let request = firmware_root::describe_request {};
     let mut request_wire = [0_u8; firmware_root::DESCRIBE_REQUEST_HEADER_BYTES];
@@ -46,7 +72,6 @@ pub(super) async fn run(context: Context) -> i64 {
         log::error!("FirmwareRoot describe did not complete");
         return 1;
     }
-    log_startup_phase!("firmware_root_describe");
     // The unbounded IDL string contains the 32-byte kernel identity token in
     // addition to kind, revision, and PCI-fabric metadata.
     let mut response_wire = [0_u8; 64];
@@ -82,7 +107,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     .await;
                 }
             };
-            log_startup_phase!("firmware_root_list_objects");
             let relations = match list_relations(&endpoint).await {
                 Ok(relations) => relations,
                 Err(error) => {
@@ -96,7 +120,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     .await;
                 }
             };
-            log_startup_phase!("firmware_root_list_relations");
             if let Err(error) = catalog::validate_graph(&objects, &relations) {
                 log::error!("firmware relation graph rejected: {error:?}");
                 return serve_firmware_unavailable(
@@ -234,7 +257,6 @@ pub(super) async fn run(context: Context) -> i64 {
                 };
                 aml_tables.push((object.signature, bytes));
             }
-            log_startup_phase!("firmware_aml_tables_snapshot");
             let mut dsdt = None;
             let mut ssdts = Vec::new();
             if ssdts
@@ -308,7 +330,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     .await;
                 }
             };
-            log_startup_phase!("aml_executor_spawn");
             macro_rules! publish_unavailable {
                 ($reason : expr) => {{
                     return stop_executor_and_serve_unavailable(
@@ -343,7 +364,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     None
                 }
             };
-            log_startup_phase!("aml_s5_probe");
             let mut region_activation_failed = false;
             let mut discovery_failed = false;
             let aml_namespace_generation = match executor.summary() {
@@ -433,7 +453,7 @@ pub(super) async fn run(context: Context) -> i64 {
                 }
             };
             match backend.install_pci_config_paths(provisional_paths, &pci_root_scopes) {
-                Ok(count) => log::info!("provisional root PCI_Config selectors installed={count}"),
+                Ok(count) => log::debug!("provisional root PCI_Config selectors installed={count}"),
                 Err(error) => {
                     discovery_failed = true;
                     log::warn!("provisional PCI_Config selector table degraded: {error}");
@@ -455,7 +475,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     ));
                 }
             }
-            log_startup_phase!("aml_initial_resource_preflight");
             if let Err(error) = executor.activate_native_regions() {
                 if error.contains("CleanupFailed") {
                     log::error!(
@@ -476,7 +495,6 @@ pub(super) async fn run(context: Context) -> i64 {
                 discovery_failed = true;
                 log::warn!("ACPI native OperationRegion _REG activation degraded: {error:?}");
             }
-            log_startup_phase!("aml_region_activation");
             let snapshot_policy = rust_acpi_naos::DeviceSnapshotPolicy {
                 hardware: hardware_side_effect_profile,
                 ..rust_acpi_naos::DeviceSnapshotPolicy::offline_default()
@@ -501,7 +519,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     }
                 }
             });
-            log_startup_phase!("acpi_device_snapshot");
             let pci_discovery = if region_activation_failed || devices.is_empty() {
                 rust_acpi_naos::PciRootDiscovery {
                     roots: Vec::new(),
@@ -537,7 +554,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     }
                 }
             };
-            log_startup_phase!("acpi_pci_root_discovery");
             let mut pci_root_descriptors = pci_discovery.roots;
             let filtered_roots = platform_topology::retain_functional_pci_roots(
                 &mut pci_root_descriptors,
@@ -570,7 +586,7 @@ pub(super) async fn run(context: Context) -> i64 {
             }
             match executor.pci_config_region_paths(Arc::clone(&pci_roots)) {
                 Ok(paths) => match backend.install_pci_config_paths(paths, &pci_root_scopes) {
-                    Ok(count) => log::info!("PCI_Config function selectors installed={count}"),
+                    Ok(count) => log::debug!("PCI_Config function selectors installed={count}"),
                     Err(error) => {
                         discovery_failed = true;
                         log::warn!("PCI_Config selector table degraded: {error}");
@@ -603,7 +619,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     Vec::new()
                 }
             };
-            log_startup_phase!("pci_config_selector_and_device_path_discovery");
             if devices.len() > 256 {
                 log::error!("ACPI device snapshot exceeded the platform topology bound");
                 publish_unavailable!("ACPI device snapshot exceeded the platform topology bound");
@@ -655,7 +670,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     publish_unavailable!("ACPI PCI device _ADR path violated identity or bounds");
                 }
             }
-            log::info!(
+            log::debug!(
                 "ACPI PCI root discovery candidates={} hid_matches={} osc_candidates={} adr_zero_candidates={} crs_address_spaces={} bus_range_matches={} roots={}",
                 pci_discovery.device_candidates,
                 pci_discovery.hid_matches,
@@ -666,7 +681,7 @@ pub(super) async fn run(context: Context) -> i64 {
                 pci_roots.len()
             );
             for root in pci_roots.iter() {
-                log::info!(
+                log::debug!(
                     "ACPI PCI root discovered id={:016x} segment={} bus={}..{} aml_namespace_generation={:016x}",
                     root.root_id,
                     root.segment,
@@ -733,7 +748,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     0,
                 ) {
                     Ok(negotiation) => {
-                        log::info!(
+                        log::debug!(
                             "ACPI PCI _OSC negotiated root_id={:016x} requested_support={:08x} requested_control={:08x} granted={:08x} denied={:08x} masked={:08x} query_errors={:08x} commit_errors={:08x} aml_namespace_generation={:016x}",
                             root.root_id,
                             negotiation.requested_support,
@@ -761,7 +776,7 @@ pub(super) async fn run(context: Context) -> i64 {
                                             &identity.firmware_version,
                                         ) {
                                             Ok(()) => {
-                                                log::info!(
+                                                log::debug!(
                                                     "ACPI PCI _OSC evidence validated; no native control authority root_id={:016x}",
                                                     root.root_id
                                                 )
@@ -806,7 +821,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     }
                 }
             }
-            log_startup_phase!("acpi_pci_metadata_and_osc_negotiation");
 
             let mut health = compute_platform_health(PlatformHealthInputs {
                 pic_degraded: namespace.pic_degraded,
@@ -1017,6 +1031,7 @@ pub(super) async fn run(context: Context) -> i64 {
                     }
                 })
                 .collect();
+            let system_info_generation = topology_generation.value.clone();
             let topology_state = Arc::new(tokio::sync::RwLock::new(TopologyState {
                 generation: topology_generation,
                 roots: topology_roots,
@@ -1045,7 +1060,6 @@ pub(super) async fn run(context: Context) -> i64 {
                     publish_unavailable!(format!("PlatformPciTopology publish failed: {error:?}"));
                 }
             };
-            log_startup_phase!("platform_pci_topology_publish");
             let topology_state_for_service = topology_state.clone();
             tokio::spawn(async move {
                 let mut handler = TopologyHandler {
@@ -1073,17 +1087,27 @@ pub(super) async fn run(context: Context) -> i64 {
                     }
                 }
             });
-            log::info!(
+            log::debug!(
                 "PlatformPciTopology published generation={:016x} roots={} health={}",
                 platform_topology_generation,
                 pci_roots.len(),
                 if degraded { "degraded" } else { "healthy" }
             );
-            let now = Instant::now();
+            if let Err(error) = publish_system_info_platform(
+                &context,
+                &identity.firmware_version,
+                response.kind,
+                response.revision,
+                &system_info_generation,
+                pci_roots.len(),
+            )
+            .await
+            {
+                log::warn!("SystemInfo platform facts unavailable: {error}");
+            }
             log::info!(
-                "startup phase=platform_topology_ready elapsed_us={} total_us={}",
-                now.duration_since(phase_started).as_micros(),
-                now.duration_since(startup_started).as_micros()
+                "startup phase=platform_topology_ready elapsed_us={}",
+                Instant::now().duration_since(startup_started).as_micros()
             );
 
             let sci_blocked_health = crate::topology_health::HEALTH_AML_DEADLINE_EXCEEDED

@@ -29,16 +29,6 @@ bool high_resolution_time_is_cross_cpu_monotonic() noexcept;
 
 diagnostics_snapshot diagnostics() noexcept;
 
-#if defined(NAOS_TEST_IRQ_LATENCY)
-void record_lapic_irq(timeclock::nanosecond_t now_ns) noexcept;
-void record_irq_duration(u64 vector, timeclock::nanosecond_t entered_ns) noexcept;
-void record_terminal_flush(timeclock::nanosecond_t entered_ns, u64 rendered_cells, u64 ram_render_ns,
-                           u64 framebuffer_commit_ns) noexcept;
-void record_console_flush_request() noexcept;
-void record_console_flush_worker_run() noexcept;
-void report_irq_latency();
-#endif
-
 void busywait(timeclock::microsecond_t duration);
 
 [[nodiscard]] watcher_id schedule_after(timeclock::microsecond_t duration, timer_handler handler);

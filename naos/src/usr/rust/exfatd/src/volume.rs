@@ -48,6 +48,14 @@ pub struct ReadCacheStats {
     pub misses: u64,
     pub block_read_us: u64,
     pub block_read_bytes: u64,
+    pub block_read_ops: u64,
+    pub block_read_time_ns: u64,
+    pub block_write_ops: u64,
+    pub block_write_bytes: u64,
+    pub block_write_time_ns: u64,
+    pub block_flush_ops: u64,
+    pub block_flush_time_ns: u64,
+    pub backend_errors: u64,
 }
 
 /// Keep the transport request within the block protocol's advertised limit
@@ -61,6 +69,90 @@ const READ_AHEAD_PROMOTE_AFTER_MISSES: u64 = 16;
 // plus the 1 MiB readv staging buffer below.
 const READ_AHEAD_CACHE_WINDOWS: usize = 256;
 const READ_AHEAD_BATCH_RANGES: usize = 8;
+
+fn record_backend_read(
+    stats: &Cell<ReadCacheStats>,
+    started: std::time::Instant,
+    bytes: u64,
+    success: bool,
+) {
+    let elapsed_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    let mut snapshot = stats.get();
+    snapshot.block_read_ops = snapshot.block_read_ops.saturating_add(1);
+    snapshot.block_read_time_ns = snapshot.block_read_time_ns.saturating_add(elapsed_ns);
+    snapshot.block_read_us = snapshot.block_read_us.saturating_add(elapsed_ns / 1_000);
+    if success {
+        snapshot.block_read_bytes = snapshot.block_read_bytes.saturating_add(bytes);
+    } else {
+        snapshot.backend_errors = snapshot.backend_errors.saturating_add(1);
+    }
+    stats.set(snapshot);
+}
+
+fn block_read<D: BlockClient>(
+    client: &D,
+    stats: &Cell<ReadCacheStats>,
+    offset: u64,
+    buffer: &mut [u8],
+) -> Result<(), BlockError> {
+    let started = std::time::Instant::now();
+    let result = client.read(offset, buffer);
+    record_backend_read(stats, started, buffer.len() as u64, result.is_ok());
+    result
+}
+
+fn block_read_many<D: BlockClient>(
+    client: &D,
+    stats: &Cell<ReadCacheStats>,
+    ranges: &[BlockReadRange],
+    buffer: &mut [u8],
+) -> Result<(), BlockError> {
+    let started = std::time::Instant::now();
+    let result = client.read_many(ranges, buffer);
+    record_backend_read(stats, started, buffer.len() as u64, result.is_ok());
+    result
+}
+
+fn block_write<D: BlockClient>(
+    client: &D,
+    stats: &Cell<ReadCacheStats>,
+    offset: u64,
+    buffer: &[u8],
+) -> Result<(), BlockError> {
+    let started = std::time::Instant::now();
+    let result = client.write(offset, buffer);
+    let elapsed_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    let mut snapshot = stats.get();
+    snapshot.block_write_ops = snapshot.block_write_ops.saturating_add(1);
+    snapshot.block_write_time_ns = snapshot.block_write_time_ns.saturating_add(elapsed_ns);
+    if result.is_ok() {
+        snapshot.block_write_bytes = snapshot
+            .block_write_bytes
+            .saturating_add(buffer.len() as u64);
+    } else {
+        snapshot.backend_errors = snapshot.backend_errors.saturating_add(1);
+    }
+    stats.set(snapshot);
+    result
+}
+
+fn block_flush<D: BlockClient>(
+    client: &D,
+    stats: &Cell<ReadCacheStats>,
+    fua: bool,
+) -> Result<(), BlockError> {
+    let started = std::time::Instant::now();
+    let result = client.flush(fua);
+    let elapsed_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    let mut snapshot = stats.get();
+    snapshot.block_flush_ops = snapshot.block_flush_ops.saturating_add(1);
+    snapshot.block_flush_time_ns = snapshot.block_flush_time_ns.saturating_add(elapsed_ns);
+    if result.is_err() {
+        snapshot.backend_errors = snapshot.backend_errors.saturating_add(1);
+    }
+    stats.set(snapshot);
+    result
+}
 
 impl<D: BlockClient> VolumeAdapter<D> {
     pub fn new(client: D) -> Result<Self, BlockError> {
@@ -131,7 +223,7 @@ impl<D: BlockClient> VolumeAdapter<D> {
             return Ok(());
         };
         let pending = core::mem::take(&mut self.pending);
-        if let Err(error) = self.client.write(offset, &pending) {
+        if let Err(error) = block_write(&self.client, &self.read_cache_stats, offset, &pending) {
             self.pending_offset = Some(offset);
             self.pending = pending;
             return Err(error);
@@ -240,12 +332,12 @@ impl<D: BlockClient> VolumeAdapter<D> {
                 .ok_or(BlockError::Io);
         }
 
-        let read_started = std::time::Instant::now();
-        self.client.read_many(
+        block_read_many(
+            &self.client,
+            &self.read_cache_stats,
             &ranges[..range_count],
             &mut self.read_cache_batch[..batch_bytes],
         )?;
-        let elapsed_us = read_started.elapsed().as_micros() as u64;
         for index in 0..range_count {
             let range = ranges[index];
             let batch_end = range
@@ -266,8 +358,6 @@ impl<D: BlockClient> VolumeAdapter<D> {
         }
         let mut stats = self.read_cache_stats.get();
         stats.misses = stats.misses.saturating_add(range_count as u64);
-        stats.block_read_us = stats.block_read_us.saturating_add(elapsed_us);
-        stats.block_read_bytes = stats.block_read_bytes.saturating_add(batch_bytes as u64);
         self.read_cache_stats.set(stats);
         self.read_cache_slot(offset, self.scratch.len())
             .ok_or(BlockError::Io)
@@ -278,7 +368,12 @@ impl<D: BlockClient> VolumeAdapter<D> {
             return Ok(());
         }
         let offset = self.cached_sectors[slot].expect("dirty sector has an offset");
-        self.client.write(offset, &self.cached_buffers[slot])?;
+        block_write(
+            &self.client,
+            &self.read_cache_stats,
+            offset,
+            &self.cached_buffers[slot],
+        )?;
         self.cached_dirty[slot] = false;
         self.invalidate_read_cache();
         Ok(())
@@ -308,7 +403,12 @@ impl<D: BlockClient> VolumeAdapter<D> {
             .or_else(|| self.cached_dirty.iter().position(|dirty| !dirty))
             .unwrap_or(0);
         self.flush_cached_slot(slot)?;
-        self.client.read(offset, &mut self.cached_buffers[slot])?;
+        block_read(
+            &self.client,
+            &self.read_cache_stats,
+            offset,
+            &mut self.cached_buffers[slot],
+        )?;
         self.cached_sectors[slot] = Some(offset);
         self.cached_dirty[slot] = false;
         Ok(slot)
@@ -316,7 +416,7 @@ impl<D: BlockClient> VolumeAdapter<D> {
 
     fn queue_full_sectors(&mut self, offset: u64, data: &[u8]) -> Result<(), BlockError> {
         if !self.write_back {
-            return self.client.write(offset, data);
+            return block_write(&self.client, &self.read_cache_stats, offset, data);
         }
         self.flush_cached_sectors()?;
         if self.pending_offset.is_none() {
@@ -357,7 +457,12 @@ impl<D: BlockClient> VolumeAdapter<D> {
                     .min(self.max_transfer_bytes);
                 if full_bytes >= self.max_transfer_bytes {
                     self.invalidate_read_cache();
-                    self.client.read(offset, &mut buf[..full_bytes])?;
+                    block_read(
+                        &self.client,
+                        &self.read_cache_stats,
+                        offset,
+                        &mut buf[..full_bytes],
+                    )?;
                     offset += full_bytes as u64;
                     buf = &mut buf[full_bytes..];
                     continue;
@@ -416,13 +521,28 @@ impl<D: BlockClient> VolumeAdapter<D> {
             let sector_base = offset - in_sector as u64;
             if take == ss {
                 // Full sector: no read needed.
-                self.client.write(sector_base, &buf[..take])?;
+                block_write(
+                    &self.client,
+                    &self.read_cache_stats,
+                    sector_base,
+                    &buf[..take],
+                )?;
             } else if !self.write_back {
                 // Keep the ordinary adapter write-through.  The formatter
                 // opts into write-back explicitly below.
-                self.client.read(sector_base, &mut self.scratch)?;
+                block_read(
+                    &self.client,
+                    &self.read_cache_stats,
+                    sector_base,
+                    &mut self.scratch,
+                )?;
                 self.scratch[in_sector..in_sector + take].copy_from_slice(&buf[..take]);
-                self.client.write(sector_base, &self.scratch)?;
+                block_write(
+                    &self.client,
+                    &self.read_cache_stats,
+                    sector_base,
+                    &self.scratch,
+                )?;
             } else {
                 self.flush_pending()?;
                 let slot = self.load_sector(sector_base)?;
@@ -439,14 +559,14 @@ impl<D: BlockClient> VolumeAdapter<D> {
     /// Plain persistence barrier (filesystem metadata sync).
     pub fn flush_plain(&mut self) -> Result<(), BlockError> {
         self.flush_all()?;
-        self.client.flush(false)
+        block_flush(&self.client, &self.read_cache_stats, false)
     }
 
     /// FUA persistence barrier: POSIX fsync/fdatasync mapping. Must not
     /// return before written data survives restart.
     pub fn sync_fua(&mut self) -> Result<(), BlockError> {
         self.flush_all()?;
-        self.client.flush(true)
+        block_flush(&self.client, &self.read_cache_stats, true)
     }
 }
 

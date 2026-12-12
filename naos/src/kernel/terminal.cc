@@ -697,7 +697,8 @@ bool try_acquire_framebuffer_user_writer()
         return false;
     if (framebuffer_kernel_rendering.load(std::memory_order_acquire))
     {
-        framebuffer_render_wait.do_wait([] { return !framebuffer_kernel_rendering.load(std::memory_order_acquire); });
+        framebuffer_render_wait.do_wait([] { return !framebuffer_kernel_rendering.load(std::memory_order_acquire); },
+                                        nullptr, nullptr, nullptr, false, task::block_reason::mutex);
     }
     if (!framebuffer_user_enabled_state.load(std::memory_order_acquire))
     {

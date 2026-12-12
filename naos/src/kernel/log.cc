@@ -992,14 +992,12 @@ void worker_entry(task::thread_start_info_t *info)
         if (!failed && sink == sink_id::console &&
             worker.console_flush_pending.exchange(false, std::memory_order_acq_rel))
         {
-#if defined(NAOS_TEST_IRQ_LATENCY)
-            timer::record_console_flush_worker_run();
-#endif
             term::flush_pending();
             progressed = true;
         }
         if (!progressed && worker.wait != nullptr)
-            worker.wait->do_wait([&worker, sink] { return has_pending(sink, worker); });
+            worker.wait->do_wait([&worker, sink] { return has_pending(sink, worker); }, nullptr, nullptr, nullptr,
+                                 false, task::block_reason::notification);
     }
 }
 
@@ -1115,9 +1113,6 @@ void flush_sinks()
 void request_console_flush()
 {
     auto &worker = workers[static_cast<u8>(sink_id::console)];
-#if defined(NAOS_TEST_IRQ_LATENCY)
-    timer::record_console_flush_request();
-#endif
     worker.console_flush_pending.store(true, std::memory_order_release);
     if (worker.wait != nullptr)
         worker.wait->do_wake_up();

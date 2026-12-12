@@ -41,6 +41,66 @@ char brand_name[64];
 u32 max_basic_number;
 u32 max_extend_number;
 bool intel_cpu = false;
+cpuid_result boot_cpuid_leaf_1{};
+cpuid_result boot_cpuid_leaf_7{};
+cpuid_result boot_cpuid_leaf_ext_1{};
+constexpr u32 boot_cpu_cache_capacity = 8;
+boot_cpu_cache_info boot_cpu_caches[boot_cpu_cache_capacity]{};
+u32 boot_cpu_caches_count = 0;
+bool boot_cpu_caches_truncated = false;
+constexpr u32 local_cpu_capacity = 32;
+local_cpu_system_info local_cpu_infos[local_cpu_capacity]{};
+
+bool multiply_cache_size(u64 lhs, u64 rhs, u64 &result)
+{
+    if (lhs != 0 && rhs > ~u64(0) / lhs)
+        return false;
+    result = lhs * rhs;
+    return true;
+}
+
+void capture_boot_cpu_caches()
+{
+    boot_cpu_caches_count = 0;
+    boot_cpu_caches_truncated = false;
+    const u32 leaf = intel_cpu ? (max_basic_number >= 4 ? 4 : 0) : (max_extend_number >= 0x8000001d ? 0x8000001d : 0);
+    if (leaf == 0)
+        return;
+
+    for (u32 subleaf = 0; subleaf < 32; ++subleaf)
+    {
+        const auto value = read_cpuid(leaf, subleaf);
+        const u32 kind = value.eax & 0x1f;
+        if (kind == 0)
+            break;
+        if (kind > 3)
+            continue;
+
+        const u64 line_bytes = (value.ebx & 0xfff) + 1;
+        const u64 partitions = ((value.ebx >> 12) & 0x3ff) + 1;
+        const u64 ways = ((value.ebx >> 22) & 0x3ff) + 1;
+        const u64 sets = static_cast<u64>(value.ecx) + 1;
+        u64 size = 0;
+        if (!multiply_cache_size(line_bytes, partitions, size) || !multiply_cache_size(size, ways, size) ||
+            !multiply_cache_size(size, sets, size))
+            continue;
+
+        if (boot_cpu_caches_count == boot_cpu_cache_capacity)
+        {
+            boot_cpu_caches_truncated = true;
+            continue;
+        }
+        boot_cpu_caches[boot_cpu_caches_count++] = {
+            .level = (value.eax >> 5) & 0x7,
+            .kind = kind,
+            .line_bytes = line_bytes,
+            .total_bytes = size,
+            .ways = ways,
+            .sets = sets,
+            .shared_logical_processors = ((value.eax >> 14) & 0xfff) + 1,
+        };
+    }
+}
 
 bool vendor_matches(const char *expected)
 {
@@ -54,12 +114,209 @@ bool vendor_matches(const char *expected)
 
 void trace_debug_info();
 u64 max_basic_cpuid() { return max_basic_number; }
+u64 max_extended_cpuid() { return max_extend_number; }
 
 cpuid_result read_cpuid(u32 leaf, u32 subleaf) noexcept
 {
     cpuid_result result;
     cpu_id(leaf, subleaf, result.eax, result.ebx, result.ecx, result.edx);
     return result;
+}
+
+cpuid_result read_boot_cpuid(u32 leaf) noexcept
+{
+    switch (leaf)
+    {
+        case 1:
+            return boot_cpuid_leaf_1;
+        case 7:
+            return boot_cpuid_leaf_7;
+        case 0x80000001:
+            return boot_cpuid_leaf_ext_1;
+        default:
+            return {};
+    }
+}
+
+u32 boot_cpu_cache_count() noexcept { return boot_cpu_caches_count; }
+bool boot_cpu_cache_truncated() noexcept { return boot_cpu_caches_truncated; }
+
+bool read_boot_cpu_cache(u32 index, boot_cpu_cache_info &result) noexcept
+{
+    if (index >= boot_cpu_caches_count)
+        return false;
+    result = boot_cpu_caches[index];
+    return true;
+}
+
+namespace
+{
+bool vendor_is_intel(const char vendor[12])
+{
+    constexpr char intel_vendor[] = "GenuineIntel";
+    return memcmp(vendor, intel_vendor, sizeof(intel_vendor) - 1) == 0;
+}
+
+void capture_local_cpu_caches(local_cpu_system_info &info, bool intel)
+{
+    const u32 leaf =
+        intel ? (info.max_basic_leaf >= 4 ? 4 : 0) : (info.max_extended_leaf >= 0x8000001d ? 0x8000001d : 0);
+    if (leaf == 0)
+        return;
+
+    for (u32 subleaf = 0; subleaf < 32; ++subleaf)
+    {
+        const auto value = read_cpuid(leaf, subleaf);
+        const u32 kind = value.eax & 0x1f;
+        if (kind == 0)
+            break;
+        if (kind > 3)
+            continue;
+
+        const u64 line_bytes = (value.ebx & 0xfff) + 1;
+        const u64 partitions = ((value.ebx >> 12) & 0x3ff) + 1;
+        const u64 ways = ((value.ebx >> 22) & 0x3ff) + 1;
+        const u64 sets = static_cast<u64>(value.ecx) + 1;
+        u64 size = 0;
+        if (!multiply_cache_size(line_bytes, partitions, size) || !multiply_cache_size(size, ways, size) ||
+            !multiply_cache_size(size, sets, size))
+            continue;
+
+        if (info.cache_count == local_cpu_cache_capacity)
+        {
+            info.cache_truncated = true;
+            continue;
+        }
+        info.caches[info.cache_count++] = {
+            .level = (value.eax >> 5) & 0x7,
+            .kind = kind,
+            .line_bytes = line_bytes,
+            .total_bytes = size,
+            .ways = ways,
+            .sets = sets,
+            .shared_logical_processors = ((value.eax >> 14) & 0xfff) + 1,
+        };
+    }
+}
+
+bool capture_x86_topology(local_cpu_system_info &info)
+{
+    const u32 leaves[] = {0x1f, 0x0b};
+    for (const u32 leaf : leaves)
+    {
+        if (info.max_basic_leaf < leaf)
+            continue;
+        u32 smt_shift = 0;
+        u32 core_shift = 0;
+        u32 topology_apic_id = info.apic_id;
+        bool has_core_level = false;
+        for (u32 subleaf = 0; subleaf < 8; ++subleaf)
+        {
+            const auto value = read_cpuid(leaf, subleaf);
+            const u32 level_type = (value.ecx >> 8) & 0xff;
+            const u32 logical_count = value.ebx & 0xffff;
+            if (level_type == 0 || logical_count == 0)
+                break;
+            const u32 shift = value.eax & 0x1f;
+            topology_apic_id = value.edx;
+            if (level_type == 1)
+                smt_shift = shift;
+            else if (level_type == 2)
+            {
+                core_shift = shift;
+                has_core_level = true;
+            }
+            else if (shift > core_shift)
+                core_shift = shift;
+        }
+        if (!has_core_level || core_shift < smt_shift)
+            continue;
+
+        const u32 thread_mask = smt_shift == 0 ? 0 : (1u << smt_shift) - 1;
+        const u32 core_width = core_shift - smt_shift;
+        const u32 core_mask = core_width == 0 ? 0 : (core_width >= 32 ? ~u32(0) : (1u << core_width) - 1);
+        info.thread_id = topology_apic_id & thread_mask;
+        info.core_id = (topology_apic_id >> smt_shift) & core_mask;
+        info.package_id = topology_apic_id >> core_shift;
+        return true;
+    }
+
+    if (info.max_extended_leaf < 0x8000001e)
+        return false;
+    const auto topology = read_cpuid(0x8000001e);
+    const auto core_counts = read_cpuid(0x80000008);
+    const u32 threads_per_core = ((topology.ebx >> 8) & 0xff) + 1;
+    const u32 cores_per_package = (core_counts.ecx & 0xff) + 1;
+    if (threads_per_core == 0 || cores_per_package == 0)
+        return false;
+    const u32 topology_apic_id = topology.eax;
+    const u64 logical_per_package = static_cast<u64>(threads_per_core) * cores_per_package;
+    if (logical_per_package == 0 || logical_per_package > ~u32(0))
+        return false;
+    info.thread_id = topology_apic_id % threads_per_core;
+    info.core_id = topology.ebx & 0xff;
+    info.package_id = topology_apic_id / static_cast<u32>(logical_per_package);
+    return true;
+}
+} // namespace
+
+void capture_current_cpu_system_info(u32 logical_cpu_id, u32 local_apic_id) noexcept
+{
+    if (logical_cpu_id >= local_cpu_capacity)
+        return;
+    auto &info = local_cpu_infos[logical_cpu_id];
+    info = {};
+    info.logical_cpu_id = logical_cpu_id;
+    info.apic_id = local_apic_id;
+
+    const auto basic = read_cpuid(0);
+    const auto extended = read_cpuid(0x80000000);
+    info.max_basic_leaf = basic.eax;
+    info.max_extended_leaf = extended.eax;
+    const u32 vendor_words[] = {basic.ebx, basic.edx, basic.ecx};
+    memcpy(info.vendor, vendor_words, sizeof(info.vendor));
+    const bool intel = vendor_is_intel(info.vendor);
+
+    if (info.max_basic_leaf >= 1)
+    {
+        const auto leaf1 = read_cpuid(1);
+        const u32 base_family = (leaf1.eax >> 8) & 0x0f;
+        const u32 extended_family = (leaf1.eax >> 20) & 0xff;
+        const u32 base_model = (leaf1.eax >> 4) & 0x0f;
+        const u32 extended_model = (leaf1.eax >> 16) & 0x0f;
+        info.family = base_family == 0x0f ? base_family + extended_family : base_family;
+        info.model = (base_family == 0x06 || base_family == 0x0f) ? (extended_model << 4) | base_model : base_model;
+        info.stepping = leaf1.eax & 0x0f;
+        info.cpuid_1_ecx = leaf1.ecx;
+        info.cpuid_1_edx = leaf1.edx;
+    }
+    if (info.max_basic_leaf >= 7)
+        info.cpuid_7_ebx = read_cpuid(7).ebx;
+    if (info.max_extended_leaf >= 0x80000001)
+    {
+        const auto extended1 = read_cpuid(0x80000001);
+        info.cpuid_ext_1_ecx = extended1.ecx;
+        info.cpuid_ext_1_edx = extended1.edx;
+    }
+    if (info.max_extended_leaf >= 0x80000004)
+    {
+        for (u32 leaf = 0; leaf < 3; ++leaf)
+        {
+            const auto value = read_cpuid(0x80000002 + leaf);
+            const u32 words[] = {value.eax, value.ebx, value.ecx, value.edx};
+            memcpy(info.brand + leaf * sizeof(words), words, sizeof(words));
+        }
+    }
+    capture_local_cpu_caches(info, intel);
+    info.topology_valid = capture_x86_topology(info);
+    info.valid = true;
+}
+
+const local_cpu_system_info *local_cpu_system_info_for(u32 logical_cpu_id) noexcept
+{
+    if (logical_cpu_id >= local_cpu_capacity || !local_cpu_infos[logical_cpu_id].valid)
+        return nullptr;
+    return &local_cpu_infos[logical_cpu_id];
 }
 
 void load_brand_name()
@@ -95,6 +352,13 @@ NAOS_KASAN_NOSAN void init()
 
     cpu_id(0x80000000, 0, a, b, c, d);
     max_extend_number = a;
+    boot_cpuid_leaf_1 = read_cpuid(1);
+    if (max_basic_number >= 7)
+        boot_cpuid_leaf_7 = read_cpuid(7);
+    if (max_extend_number >= 0x80000001)
+        boot_cpuid_leaf_ext_1 = read_cpuid(0x80000001);
+    intel_cpu = vendor_matches(CPUID_VENDOR_INTEL);
+    capture_boot_cpu_caches();
     trace_debug_info();
     feature required_feature[] = {
         feature::system_call_ret,
@@ -109,7 +373,6 @@ NAOS_KASAN_NOSAN void init()
             KLOG_PANIC("Unsupported feature {}", (int)feat);
         }
     }
-    intel_cpu = vendor_matches(CPUID_VENDOR_INTEL);
 }
 
 void trace_debug_info()
@@ -399,6 +662,7 @@ freelibcxx::tuple<int, int> get_apic_bits()
 }
 
 const char *get_cpu_manufacturer() { return family_name; }
+const char *get_cpu_brand_name() { return brand_name; }
 
 void load_cpu_mesh(cpu_mesh &mesh)
 {

@@ -10,6 +10,22 @@ struct process_t;
 struct thread_t;
 struct wait_queue_t;
 
+enum class block_reason : unsigned char
+{
+    none = 0,
+    ipc_send = 1,
+    ipc_receive = 2,
+    ipc_reply = 3,
+    wait_set = 4,
+    notification = 5,
+    mutex = 6,
+    futex = 7,
+    sleep = 8,
+    page_fault = 9,
+    io = 10,
+    other = 11,
+};
+
 /// A nonblocking notification registered against a wait queue. The owner
 /// retains the context before subscribing; the queue releases that reference
 /// after either notification or successful removal.
@@ -88,19 +104,20 @@ struct wait_queue_t
     wait_result do_wait_result(freelibcxx::function_ref<bool()> condition, const void *key_domain = nullptr,
                                const void *key_address = nullptr, std::atomic_uint64_t *wake_sequence = nullptr,
                                bool register_before_check = false,
-                               freelibcxx::function_ref<bool()> interrupted = nullptr);
+                               freelibcxx::function_ref<bool()> interrupted = nullptr,
+                               block_reason reason = block_reason::other);
 
     /// Convenience entry for callers without wait-specific cleanup. A process
     /// exit request terminates the thread after the queue state is detached.
     bool do_wait(freelibcxx::function_ref<bool()> condition, const void *key_domain = nullptr,
                  const void *key_address = nullptr, std::atomic_uint64_t *wake_sequence = nullptr,
-                 bool register_before_check = false);
+                 bool register_before_check = false, block_reason reason = block_reason::other);
 
     /// Register the current thread without evaluating a predicate or
     /// scheduling from the caller. Used by interrupt-context page faults;
     /// keyed page waiters are woken by the matching wait-queue operation.
     bool block_current(freelibcxx::function_ref<bool()> condition = nullptr, const void *key_domain = nullptr,
-                       const void *key_address = nullptr);
+                       const void *key_address = nullptr, block_reason reason = block_reason::other);
 
     ///
     /// \brief try wake up task at queue

@@ -50,7 +50,9 @@ template <typename T>
 T *new_page_table()
 {
     static_assert(sizeof(T) == 0x1000, "type _T must be a page table");
-    auto p = memory::New<T, freelibcxx::Allocator *, 0x1000>(memory::KernelBuddyAllocatorV);
+    void *storage = memory::KernelBuddyAllocatorV->allocate_category(sizeof(T), 0x1000,
+                                                                     memory::physical_page_category::page_tables);
+    auto *p = new (storage) T();
     memory::global_zones->get_page(p)->set_page_table_counter(0);
     return p;
 }
@@ -60,7 +62,8 @@ template <typename T>
 T *try_new_page_table()
 {
     static_assert(sizeof(T) == 0x1000, "type _T must be a page table");
-    void *storage = memory::KernelBuddyAllocatorV->try_allocate(sizeof(T), memory::page_size);
+    void *storage = memory::KernelBuddyAllocatorV->try_allocate_category(sizeof(T), memory::page_size,
+                                                                         memory::physical_page_category::page_tables);
     if (storage == nullptr)
         return nullptr;
     auto *table = new (storage) T();
@@ -533,7 +536,7 @@ bool page_table_t::set_linear_cache_flags(phy_addr_t physical_base, size_t pages
     return true;
 }
 
-void page_table_t::map(void *virt_start, size_t pages, u64 flags, u64 actions)
+void page_table_t::map(void *virt_start, size_t pages, u64 flags, u64 actions, memory::physical_page_category category)
 {
     // virtual address doesn't align of 4kb
     auto p = reinterpret_cast<uintptr_t>(virt_start);
@@ -542,6 +545,8 @@ void page_table_t::map(void *virt_start, size_t pages, u64 flags, u64 actions)
         error_map();
     }
     flags |= flags::present;
+    if ((flags & flags::user_mode) != 0)
+        category = memory::physical_page_category::user_anonymous;
 
     auto index = from_virt_addr(p);
     auto [pml4e_index, pdpe_index, pde_index, pte_index] = index.unpack();
@@ -571,7 +576,7 @@ void page_table_t::map(void *virt_start, size_t pages, u64 flags, u64 actions)
             {
                 // if (page->get_ref_count() != 1)
                 // {
-                target_addr = memory::KernelBuddyAllocatorV->allocate(memory::page_size, 0);
+                target_addr = memory::KernelBuddyAllocatorV->allocate_category(memory::page_size, 0, category);
                 memcpy(target_addr, old_addr, frame_size::size_4kb);
                 memory::KernelBuddyAllocatorV->deallocate(old_addr);
                 // }
@@ -588,7 +593,7 @@ void page_table_t::map(void *virt_start, size_t pages, u64 flags, u64 actions)
                 error_map();
             }
 
-            target_addr = memory::KernelBuddyAllocatorV->allocate(memory::page_size, 0);
+            target_addr = memory::KernelBuddyAllocatorV->allocate_category(memory::page_size, 0, category);
             page_table2page((*base_)[pml4e_index][pdpe_index][pde_index].next())->add_page_table_counter();
         }
 

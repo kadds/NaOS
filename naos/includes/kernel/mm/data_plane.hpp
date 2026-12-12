@@ -141,7 +141,7 @@ class memory_object final : public kobject
     /// Service a page request previously marked as loading. The request may
     /// cover a small aligned prefetch window. This is called by the pager
     /// worker, outside interrupt context.
-    bool service_fault_pages(u64 first_page, u64 page_count, task::process_t *accounting_process = nullptr) const;
+    bool service_fault_pages(u64 first_page, u64 page_count) const;
 
   private:
     /// Logical size of the owned storage, without the page-cache rounding.

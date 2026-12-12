@@ -8,6 +8,16 @@
 KLOG_MODULE(sched);
 namespace task::scheduler
 {
+namespace
+{
+void record_scheduler_time(u64 start_ns)
+{
+    const auto end_ns = timer::get_high_resolution_time_ns();
+    if (end_ns >= start_ns)
+        cpu::current().edit_metrics().scheduler_time_ns.fetch_add(end_ns - start_ns, std::memory_order_relaxed);
+}
+} // namespace
+
 struct thread_data_rr_t
 {
     i64 rest_span;
@@ -119,6 +129,15 @@ void round_robin_scheduler::on_migrate(thread_t *thread)
 
     auto rr = memory::New<thread_data_rr_t>(memory::KernelCommonAllocatorV);
     rr->rest_span = calc_span(thread);
+    if (thread->cpuid != cpu::current().id())
+    {
+        if (!timer::high_resolution_time_is_cross_cpu_monotonic())
+            thread->state_metrics_valid.store(false, std::memory_order_relaxed);
+        cpu::current().edit_metrics().migrations_in.fetch_add(1, std::memory_order_relaxed);
+        if (thread->state == thread_state::ready)
+            cpu::current().edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
+        thread->migrations_in.fetch_add(1, std::memory_order_relaxed);
+    }
     thread->cpuid = cpu::current().id();
     thread->schedule_data = rr;
 
@@ -136,6 +155,8 @@ bool round_robin_scheduler::schedule()
     auto cur = current();
     bool has_task = false;
     auto &cpu = cpu::current();
+    cpu.edit_metrics().schedule_count.fetch_add(1, std::memory_order_relaxed);
+    u64 scheduler_start_ns = timer::get_high_resolution_time_ns();
     auto l = reinterpret_cast<cpu_task_rr_t *>(cpu::current().get_schedule_data(static_cast<int>(clazz)));
     while (cur->attributes & thread_attributes::need_schedule)
     {
@@ -167,10 +188,12 @@ bool round_robin_scheduler::schedule()
             }
             auto *next = l->runable_list.pop_front();
             cur->attributes &= ~thread_attributes::need_schedule;
-            next->state = thread_state::running;
+            task::transition_thread_state(next, thread_state::running);
             cpu.edit_load_data().last_sched_time = timer::get_high_resolution_time();
             cpu.edit_load_data().schedule_times++;
+            record_scheduler_time(scheduler_start_ns);
             task::switch_thread(cur, next);
+            scheduler_start_ns = timer::get_high_resolution_time_ns();
             continue;
         }
         if (cur->scheduler == this)
@@ -181,14 +204,22 @@ bool round_robin_scheduler::schedule()
                 rr->rest_span = calc_span(cur);
             }
             if (cur->attributes & thread_attributes::block_to_stop)
+            {
+                record_scheduler_time(scheduler_start_ns);
                 return false;
+            }
             cur->attributes &= ~thread_attributes::need_schedule;
+            record_scheduler_time(scheduler_start_ns);
             return true;
         }
         else
+        {
+            record_scheduler_time(scheduler_start_ns);
             return false;
+        }
     }
 
+    record_scheduler_time(scheduler_start_ns);
     return has_task;
 }
 
@@ -203,6 +234,7 @@ void round_robin_scheduler::schedule_tick()
 
     if (--rr->rest_span <= 0)
     {
+        cpu.edit_metrics().time_slice_expirations.fetch_add(1, std::memory_order_relaxed);
         cur->attributes |= thread_attributes::need_schedule;
     }
 }

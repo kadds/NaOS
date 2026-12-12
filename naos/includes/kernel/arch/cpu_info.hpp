@@ -87,9 +87,58 @@ struct cpuid_result
     u32 edx = 0;
 };
 
+struct boot_cpu_cache_info
+{
+    u64 level = 0;
+    u64 kind = 0;
+    u64 line_bytes = 0;
+    u64 total_bytes = 0;
+    u64 ways = 0;
+    u64 sets = 0;
+    u64 shared_logical_processors = 0;
+};
+
+constexpr u32 local_cpu_cache_capacity = 8;
+
+struct local_cpu_system_info
+{
+    bool valid = false;
+    bool topology_valid = false;
+    bool cache_truncated = false;
+    u32 apic_id = 0;
+    u32 logical_cpu_id = 0;
+    u32 family = 0;
+    u32 model = 0;
+    u32 stepping = 0;
+    u32 max_basic_leaf = 0;
+    u32 max_extended_leaf = 0;
+    u32 cpuid_1_ecx = 0;
+    u32 cpuid_1_edx = 0;
+    u32 cpuid_7_ebx = 0;
+    u32 cpuid_ext_1_ecx = 0;
+    u32 cpuid_ext_1_edx = 0;
+    u32 package_id = ~u32(0);
+    u32 core_id = ~u32(0);
+    u32 thread_id = ~u32(0);
+    char vendor[12]{};
+    char brand[48]{};
+    boot_cpu_cache_info caches[local_cpu_cache_capacity]{};
+    u32 cache_count = 0;
+};
+
 /// Read a CPUID leaf through the architecture wrapper.  Keeping this small
 /// value type public makes feature probes injectable in host-side tests.
 cpuid_result read_cpuid(u32 leaf, u32 subleaf = 0) noexcept;
+/// Return the CPUID identity leaves captured on the boot processor. Other
+/// leaves return zero because they are not part of the stable snapshot.
+cpuid_result read_boot_cpuid(u32 leaf) noexcept;
+u32 boot_cpu_cache_count() noexcept;
+bool boot_cpu_cache_truncated() noexcept;
+bool read_boot_cpu_cache(u32 index, boot_cpu_cache_info &result) noexcept;
+/// Capture CPUID, topology, and cache geometry on the current CPU after its
+/// local APIC has been initialized.
+void capture_current_cpu_system_info(u32 logical_cpu_id, u32 local_apic_id) noexcept;
+const local_cpu_system_info *local_cpu_system_info_for(u32 logical_cpu_id) noexcept;
 
 tsc_cpuid15_info get_tsc_cpuid15_info();
 
@@ -180,7 +229,9 @@ struct cpu_mesh
 void load_cpu_mesh(cpu_mesh &mesh);
 
 u64 max_basic_cpuid();
+u64 max_extended_cpuid();
 
 const char *get_cpu_manufacturer();
+const char *get_cpu_brand_name();
 
 } // namespace arch::cpu_info

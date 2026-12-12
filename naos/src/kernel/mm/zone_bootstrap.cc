@@ -105,6 +105,7 @@ phy_addr_t zone::bootstrap_malloc(u64 pages, u64 align)
                 page_array[allocated].add_flags(page::buddy_unavailable);
                 page_array[allocated].add_ref_count();
             }
+            reserved_page_count += pages;
             bootstrap_next_page = index + pages;
             return start + static_cast<ptrdiff_t>(index * memory::page_size);
         }
@@ -127,6 +128,9 @@ void zone::bootstrap_free(phy_addr_t address)
         return;
 
     allocated_page->remove_flags(page::buddy_unavailable);
+    if (reserved_page_count == 0)
+        KLOG_PANIC("bootstrap reserved page counter underflow address={}", log::hex(address.get()));
+    --reserved_page_count;
     const u64 index = static_cast<u64>(allocated_page - page_array);
     if (index < bootstrap_next_page)
         bootstrap_next_page = index;

@@ -647,25 +647,7 @@ impl<'context, 'state> directory::DirectoryServiceKitHandler<FatServiceContext<'
     ) -> Result<RpcMethodReply<directory::open_response, Self::Resource>, RpcOutcome> {
         validate_directory_bulk(context)?;
         let name = path(value.path).map_err(errno_failure)?;
-        let measure_startup_lookup =
-            name.starts_with("/bin/sys/") || name == "/bin/sh" || name == "/etc/init.sh";
-        let lookup_started = std::time::Instant::now();
-        let stats_before = self.state.service.read_cache_stats();
         let lookup_result = self.state.service.lookup(&name);
-        if measure_startup_lookup {
-            let stats_after = self.state.service.read_cache_stats();
-            log::info!(
-                "startup phase=exfat_directory_lookup path={} elapsed_us={} cache_hits={} cache_misses={} block_read_us={} outcome={}",
-                name,
-                lookup_started.elapsed().as_micros(),
-                stats_after.hits.saturating_sub(stats_before.hits),
-                stats_after.misses.saturating_sub(stats_before.misses),
-                stats_after
-                    .block_read_us
-                    .saturating_sub(stats_before.block_read_us),
-                if lookup_result.is_ok() { "ok" } else { "error" }
-            );
-        }
         lookup_result.map_err(filesystem_failure)?;
         let endpoint = context
             .server

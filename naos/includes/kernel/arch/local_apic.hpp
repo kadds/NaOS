@@ -37,6 +37,8 @@ void local_post_IPI_mask(u64 intr, u64 mask0);
 bool local_vector_pending_or_in_service(u8 vector);
 
 u64 local_ID();
+bool local_apic_enabled();
+bool local_x2apic_enabled();
 
 class event_source final : public ::timeclock::event_source
 {

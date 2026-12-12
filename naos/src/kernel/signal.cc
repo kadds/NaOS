@@ -86,19 +86,21 @@ void signal_pack_t::wait(signal_info_t *info)
 {
     while (1)
     {
-        wait_queue.do_wait([this]() -> bool {
-            signal_pack_t *that = this;
-            auto &ev = that->get_events();
-            auto &mask = that->get_mask();
-            for (auto &e : ev)
-            {
-                if (!mask.is_block(e.number))
+        wait_queue.do_wait(
+            [this]() -> bool {
+                signal_pack_t *that = this;
+                auto &ev = that->get_events();
+                auto &mask = that->get_mask();
+                for (auto &e : ev)
                 {
-                    return true;
+                    if (!mask.is_block(e.number))
+                    {
+                        return true;
+                    }
                 }
-            }
-            return false;
-        });
+                return false;
+            },
+            nullptr, nullptr, nullptr, false, task::block_reason::notification);
 
         auto &mask = this->get_mask();
         auto &ev = this->get_events();

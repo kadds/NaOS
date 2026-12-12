@@ -15,7 +15,7 @@ use servicekit::boot;
 mod host;
 
 #[cfg(target_os = "naos")]
-use naos_idl::{vfs, CallError, OwnedHandle, ProtocolClientEndpoint};
+use naos_idl::{CallError, OwnedHandle, ProtocolClientEndpoint, vfs};
 #[cfg(target_os = "naos")]
 use servicekit::publish_listener;
 #[cfg(target_os = "naos")]
@@ -156,7 +156,6 @@ pub async fn run(context: Context) -> i64 {
     log::info!("ready service={}", servicekit::uri::FS_VFS);
     let initd_startup_started = tokio::time::Instant::now();
 
-    let directory_endpoint_started = tokio::time::Instant::now();
     let service_directory = match managed::service_directory_endpoint(&context) {
         Ok(endpoint) => endpoint,
         Err(error) => {
@@ -164,11 +163,6 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
-        "startup phase=initd_service_directory_endpoint elapsed_us={}",
-        directory_endpoint_started.elapsed().as_micros()
-    );
-    let vfs_connect_started = tokio::time::Instant::now();
     let filesystem_root = match managed::connect_vfs_root(&service_directory, boot_deadline).await {
         Ok(endpoint) => endpoint,
         Err(error) => {
@@ -176,15 +170,10 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
-        "startup phase=initd_vfs_connect elapsed_us={}",
-        vfs_connect_started.elapsed().as_micros()
-    );
 
     // Materialize the supervisor from the committed root through the same
     // File API used for managed system images. The vfs server must continue
     // servicing requests while this self-client is waiting for File RPCs.
-    let initd_materialize_started = tokio::time::Instant::now();
     let vfs_listeners = [(data_listener.get(), false), (admin_listener.get(), true)];
     let init = {
         let init_materialize =
@@ -232,12 +221,6 @@ pub async fn run(context: Context) -> i64 {
         };
         init
     };
-    log::info!(
-        "startup phase=initd_image_materialize elapsed_us={}",
-        initd_materialize_started.elapsed().as_micros()
-    );
-
-    let launcher_listener_started = tokio::time::Instant::now();
     let launcher_listener = match publish_listener(
         context.service_directory_handle(),
         servicekit::uri::MANAGED_SERVICE_LAUNCHER,
@@ -249,12 +232,6 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
-        "startup phase=managed_launcher_publish elapsed_us={}",
-        launcher_listener_started.elapsed().as_micros()
-    );
-
-    let directory_bindings_started = tokio::time::Instant::now();
     let root = vfs_server.backend().root();
     let root_handle = match vfs_server.new_directory_binding(root, root) {
         Ok(handle) => handle,
@@ -284,11 +261,6 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
-        "startup phase=initd_directory_bindings elapsed_us={}",
-        directory_bindings_started.elapsed().as_micros()
-    );
-    let service_directory_started = tokio::time::Instant::now();
     let service_directory = match managed::derive_initd_view(&context, &plan, boot_deadline).await {
         Ok(directory) => directory,
         Err(error) => {
@@ -296,11 +268,6 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
-        "startup phase=initd_service_directory elapsed_us={}",
-        service_directory_started.elapsed().as_micros()
-    );
-    let prepare_init_started = tokio::time::Instant::now();
     let (init_pid, init_process) =
         match boot::prepare_init(&context, init, root_handle, cwd_handle, service_directory) {
             Ok(process) => process,
@@ -309,11 +276,6 @@ pub async fn run(context: Context) -> i64 {
                 return 1;
             }
         };
-    log::info!(
-        "startup phase=initd_prepare_process elapsed_us={}",
-        prepare_init_started.elapsed().as_micros()
-    );
-    let launch_control_started = tokio::time::Instant::now();
     let launch_control = match managed::open_launch_control(&context, boot_deadline).await {
         Ok(endpoint) => endpoint,
         Err(error) => {
@@ -321,11 +283,6 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
-        "startup phase=launch_control_open elapsed_us={}",
-        launch_control_started.elapsed().as_micros()
-    );
-    let profile_setup_started = tokio::time::Instant::now();
     {
         let profiles = managed::commit_init_profiles(
             &launch_control,
@@ -369,11 +326,6 @@ pub async fn run(context: Context) -> i64 {
         }
     }
     drop(filesystem_root);
-    log::info!(
-        "startup phase=initd_profiles_prepare_and_commit elapsed_us={}",
-        profile_setup_started.elapsed().as_micros()
-    );
-    let process_endpoint_started = tokio::time::Instant::now();
     let init_endpoint = match servicekit::managed_boot::duplicate(init_process.get()) {
         Ok(handle) => servicekit::managed_boot::endpoint(handle),
         Err(error) => {
@@ -381,11 +333,6 @@ pub async fn run(context: Context) -> i64 {
             return 1;
         }
     };
-    log::info!(
-        "startup phase=initd_process_endpoint elapsed_us={}",
-        process_endpoint_started.elapsed().as_micros()
-    );
-    let process_identity_started = tokio::time::Instant::now();
     let init_identity =
         match servicekit::managed_boot::process_identity(&init_endpoint, boot_deadline).await {
             Ok(identity) => identity,
@@ -394,11 +341,6 @@ pub async fn run(context: Context) -> i64 {
                 return 1;
             }
         };
-    log::info!(
-        "startup phase=initd_process_identity elapsed_us={}",
-        process_identity_started.elapsed().as_micros()
-    );
-    let initd_start_started = tokio::time::Instant::now();
     tokio::select! {
         biased;
         exit = early_startup.monitors.join_next() => {
@@ -413,10 +355,6 @@ pub async fn run(context: Context) -> i64 {
             }
         },
     }
-    log::info!(
-        "startup phase=initd_process_start elapsed_us={}",
-        initd_start_started.elapsed().as_micros()
-    );
     log::info!(
         "startup phase=vfs_ready_to_initd_started elapsed_us={}",
         initd_startup_started.elapsed().as_micros()

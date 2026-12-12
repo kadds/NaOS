@@ -774,14 +774,9 @@ async fn run_supervisor(context: Context) -> Result<(), String> {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         log::info!("configset bytes={} sha256={hash}", bytes.len());
-        let begin = Instant::now();
         let manifest = Manifest::parse(bytes)
             .and_then(|manifest| manifest.validate(&SystemProtocolCatalog))
             .map_err(|error| format!("configset error: {error:?}"))?;
-        log::info!(
-            "configset parsed elapsed_us={}",
-            begin.elapsed().as_micros()
-        );
         manifest
     };
     let plan = Plan::from_manifest(config)?;

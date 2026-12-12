@@ -155,6 +155,7 @@ _sys_call:
 
 
     callq save_sse_context
+    callq naos_record_syscall
 
 	movq 0x88(%rsp), %rax
     movq 0x60(%rsp), %rdi

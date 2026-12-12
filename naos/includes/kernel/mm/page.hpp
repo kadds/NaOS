@@ -1,9 +1,21 @@
 #pragma once
 #include "kernel/common.hpp"
+#include <atomic>
 
 namespace memory
 {
 class slab_group;
+
+enum class physical_page_category : u8
+{
+    kernel_heap,
+    kernel_stack,
+    page_tables,
+    user_anonymous,
+    shared_memory,
+    kernel_other,
+    count,
+};
 
 class page
 {
@@ -23,6 +35,8 @@ class page
         , ref_count_(0)
         , ref_slab(nullptr)
         , buddy_order(0)
+        , category_(physical_page_category::kernel_other)
+        , dma_pin_count_(0)
         , mapping_(nullptr)
     {
     }
@@ -53,7 +67,38 @@ class page
 
     void set_buddy_order(int order) { buddy_order = order; }
     int get_buddy_order() const { return buddy_order; }
+    void set_category(physical_page_category category) { category_ = category; }
+    physical_page_category get_category() const { return category_; }
     u32 get_flags() const { return flags_; }
+    u32 dma_pin_count() const { return dma_pin_count_.load(std::memory_order_relaxed); }
+
+    bool pin_dma(bool &first)
+    {
+        u32 pins = dma_pin_count_.load(std::memory_order_relaxed);
+        while (pins != ~u32{0})
+        {
+            if (dma_pin_count_.compare_exchange_weak(pins, pins + 1, std::memory_order_relaxed))
+            {
+                first = pins == 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool unpin_dma(bool &last)
+    {
+        u32 pins = dma_pin_count_.load(std::memory_order_relaxed);
+        while (pins != 0)
+        {
+            if (dma_pin_count_.compare_exchange_weak(pins, pins - 1, std::memory_order_relaxed))
+            {
+                last = pins == 1;
+                return true;
+            }
+        }
+        return false;
+    }
 
     void add_page_table_counter() { page_table_next_entries_++; }
     void sub_page_table_counter() { page_table_next_entries_--; }
@@ -75,6 +120,8 @@ class page
     };
 
     u8 buddy_order;
+    physical_page_category category_;
+    std::atomic_uint32_t dma_pin_count_;
     void *mapping_;
 };
 

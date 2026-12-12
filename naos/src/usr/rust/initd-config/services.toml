@@ -8,6 +8,7 @@ externals = [
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", kind = "listener", phase = "early" },
   { uri = "naos://service/fs/vfs", protocol = "Directory", kind = "listener", phase = "system" },
   { uri = "naos://service/system/status", protocol = "SystemStatus", kind = "resource", phase = "early" },
+  { uri = "naos://service/system/info", protocol = "SystemInfo", kind = "resource", phase = "early" },
   { uri = "naos://service/terminal/driver", protocol = "TerminalDriverFactory", kind = "resource", phase = "early" },
   { uri = "naos://service/input", protocol = "InputEventSource", kind = "resource", phase = "early" },
   { uri = "naos://service/framebuffer", protocol = "Framebuffer", kind = "resource", phase = "early" },
@@ -37,6 +38,7 @@ observe = [
   { uri = "naos://kernel/firmware/root", protocol = "FirmwareRoot" },
   { uri = "naos://kernel/hw/acpi-fixed", protocol = "AcpiFixedHardware" },
   { uri = "naos://kernel/hw/acpi-resource-authority", protocol = "AcpiResourceAuthority" },
+  { uri = "naos://service/system/info", protocol = "SystemInfo" },
   { uri = "naos://system/platform/pci-topology", protocol = "PlatformPciTopology" },
   { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric" },
   { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog" },
@@ -77,10 +79,12 @@ stop_grace_ms = 2000
 connect = [
   { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke"] },
   { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
+  { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_inspect"] },
   { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl", rights = ["invoke"] },
 ]
 resolve = [
-  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect"] },
+  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list"] },
+  { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
 ]
 
 [session.hook_namespace]
@@ -96,6 +100,7 @@ requires = [
   "naos://kernel/firmware/root",
   "naos://kernel/hw/acpi-fixed",
   "naos://kernel/hw/acpi-resource-authority",
+  "naos://service/system/info",
 ]
 provides = [
   { uri = "naos://system/platform/pci-topology", protocol = "PlatformPciTopology" },
@@ -108,6 +113,7 @@ resolve = [
   { uri = "naos://kernel/firmware/root", protocol = "FirmwareRoot", rights = ["invoke"] },
   { uri = "naos://kernel/hw/acpi-fixed", protocol = "AcpiFixedHardware", rights = ["invoke"] },
   { uri = "naos://kernel/hw/acpi-resource-authority", protocol = "AcpiResourceAuthority", rights = ["invoke"] },
+  { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_publish"] },
 ]
 
 [[services]]

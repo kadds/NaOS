@@ -59,6 +59,8 @@ OPTIONAL_ROOTFS_FILES = (
     "/bin/naos-smoke-suite",
     "/bin/rust-smoke-suite",
     "/bin/virtio-block-smoke",
+    "/bin/nanobox",
+    "/bin/nsh",
     "/etc/init.sh",
 )
 # Exact paths owned by the former initramfs/root-image boot layout. Reconcile

@@ -7,12 +7,14 @@
 #include "kernel/ipc/channel.hpp"
 
 #include "kernel/arch/klib.hpp"
+#include "kernel/cpu.hpp"
 #include "kernel/errno.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/task.hpp"
+#include "kernel/timer.hpp"
 #include "kernel/ucontext.hpp"
 #include "kernel/usercopy.hpp"
 #include "naos/generated/system/Process.hpp"
@@ -297,6 +299,23 @@ template <typename T> bool valid_user_output(T *output)
     return output != nullptr && is_user_space_range(output, sizeof(T));
 }
 
+void record_ipc_submission(task::thread_t *thread, u64 bytes, bool request_reply)
+{
+    // Per-CPU sends/receives count raw channel commits/claims. Protocol
+    // invocations contribute call and copied-byte counters instead.
+    if (request_reply && thread != nullptr)
+    {
+        thread->ipc_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (cpu::current_is_initialized())
+    {
+        auto &metrics = cpu::current().edit_metrics();
+        metrics.ipc_bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
+        if (request_reply)
+            metrics.ipc_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 na_status_t validate_submit_frame(const na_submit_frame_t &frame, bool oneway)
 {
     if (!valid_frame_size(frame.struct_size, sizeof(frame)) ||
@@ -448,7 +467,8 @@ void kernel_dispatch_worker(task::thread_start_info_t *arg)
     auto &dispatcher = *reinterpret_cast<kernel_dispatch_queue *>(arg);
     for (;;)
     {
-        dispatcher.wait.do_wait([&] { return dispatcher.pending.load(std::memory_order_acquire) != 0; });
+        dispatcher.wait.do_wait([&] { return dispatcher.pending.load(std::memory_order_acquire) != 0; }, nullptr,
+                                nullptr, nullptr, false, task::block_reason::ipc_receive);
         auto *request = dispatcher.pop();
         if (request == nullptr)
             continue;
@@ -728,14 +748,16 @@ handle_t<invocation_state> submit_kernel_invocation(const khandle &target, u64 m
     }
     state->set_queue_owner(endpoint->state_ref());
 
-    auto *request = memory::New<invocation_request>(memory::KernelCommonAllocatorV, memory::MemoryAllocatorV, state,
-                                                    method_id, 0, 0);
+    auto *request =
+        memory::New<invocation_request>(memory::KernelCommonAllocatorV, memory::MemoryAllocatorV, state, method_id, 0,
+                                        0, cpu::current_is_initialized() ? cpu::current().id() : ~u32{0});
     if (request == nullptr)
     {
         return {};
     }
     request->bytes = std::move(bytes);
     request->resources = std::move(resources);
+    const u64 request_bytes = request->bytes.size();
 
     auto responder = handle_t<responder_object>::make(state);
     if (!responder)
@@ -759,6 +781,7 @@ handle_t<invocation_state> submit_kernel_invocation(const khandle &target, u64 m
         memory::Delete<>(memory::KernelCommonAllocatorV, request);
         return {};
     }
+    record_ipc_submission(task::current(), request_bytes, true);
     return state;
 }
 
@@ -778,6 +801,104 @@ void protocol_state::endpoint_object_destroyed(protocol_endpoint *endpoint)
     auto &slot = endpoints_[endpoint->role() == endpoint_role::client ? 0 : 1];
     if (slot == endpoint)
         slot = nullptr;
+}
+
+void protocol_state::record_reply(u64 bytes)
+{
+    metric_replies_.fetch_add(1, std::memory_order_relaxed);
+    metric_bytes_copied_.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+void protocol_state::note_bytes_copied(u64 byte_count)
+{
+    metric_bytes_copied_.fetch_add(byte_count, std::memory_order_relaxed);
+    if (cpu::current_is_initialized())
+        cpu::current().edit_metrics().ipc_bytes_copied.fetch_add(byte_count, std::memory_order_relaxed);
+}
+
+void protocol_state::record_capability_transfer(u64 transferred_capabilities)
+{
+    metric_capabilities_transferred_.fetch_add(transferred_capabilities, std::memory_order_relaxed);
+    if (cpu::current_is_initialized())
+        cpu::current().edit_metrics().ipc_capabilities_transferred.fetch_add(transferred_capabilities,
+                                                                             std::memory_order_relaxed);
+}
+
+void protocol_state::record_receive(u32 caller_cpu, u64 transferred_capabilities)
+{
+    metric_receives_.fetch_add(1, std::memory_order_relaxed);
+    metric_capabilities_transferred_.fetch_add(transferred_capabilities, std::memory_order_relaxed);
+    if (cpu::current_is_initialized())
+    {
+        auto &metrics = cpu::current().edit_metrics();
+        metrics.ipc_capabilities_transferred.fetch_add(transferred_capabilities, std::memory_order_relaxed);
+        if (caller_cpu == cpu::current().id())
+            metric_local_calls_.fetch_add(1, std::memory_order_relaxed);
+        else
+            metric_remote_calls_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void protocol_state::record_failure(bool timed_out)
+{
+    if (timed_out)
+        metric_timed_out_calls_.fetch_add(1, std::memory_order_relaxed);
+    else
+        metric_failed_calls_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void protocol_state::record_histogram(na_ipc_endpoint_histogram_kind_t kind, u64 duration_ns)
+{
+    const auto index = static_cast<u32>(kind);
+    if (index >= NA_IPC_ENDPOINT_METRICS_HISTOGRAM_KIND_COUNT || !histograms_enabled())
+        return;
+    histograms_[index].record(duration_ns);
+}
+
+void protocol_state::snapshot_metrics(na_ipc_endpoint_metrics_t &result) const
+{
+    result = {};
+    result.struct_size = sizeof(result);
+    result.version = NA_IPC_ENDPOINT_METRICS_API_VERSION;
+    result.sample_time_ns = timer::get_high_resolution_time_ns();
+    result.protocol_scope = descriptor_.scope;
+    memory::intrinsic::copy(result.protocol_uuid, descriptor_.uuid.bytes, sizeof(result.protocol_uuid));
+    result.calls = metric_calls_.load(std::memory_order_relaxed);
+    result.replies = metric_replies_.load(std::memory_order_relaxed);
+    result.sends = metric_sends_.load(std::memory_order_relaxed);
+    result.receives = metric_receives_.load(std::memory_order_relaxed);
+    result.local_calls = metric_local_calls_.load(std::memory_order_relaxed);
+    result.remote_calls = metric_remote_calls_.load(std::memory_order_relaxed);
+    result.bytes_copied = metric_bytes_copied_.load(std::memory_order_relaxed);
+    result.capabilities_transferred = metric_capabilities_transferred_.load(std::memory_order_relaxed);
+    result.blocked_calls = metric_blocked_calls_.load(std::memory_order_relaxed);
+    result.failed_calls = metric_failed_calls_.load(std::memory_order_relaxed);
+    result.timed_out_calls = metric_timed_out_calls_.load(std::memory_order_relaxed);
+    result.validity = NA_IPC_ENDPOINT_METRICS_VALID_COUNTERS | NA_IPC_ENDPOINT_METRICS_VALID_CALLS |
+                      NA_IPC_ENDPOINT_METRICS_VALID_REPLIES | NA_IPC_ENDPOINT_METRICS_VALID_LOCAL_REMOTE |
+                      NA_IPC_ENDPOINT_METRICS_VALID_FAILURES | NA_IPC_ENDPOINT_METRICS_VALID_BLOCKED |
+                      NA_IPC_ENDPOINT_METRICS_VALID_TIMEOUTS | NA_IPC_ENDPOINT_METRICS_VALID_BYTES_COPIED |
+                      NA_IPC_ENDPOINT_METRICS_VALID_CAPABILITIES_TRANSFERRED;
+    constexpr u64 supported_histograms = NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_ROUND_TRIP) |
+                                         NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_QUEUE_WAIT) |
+                                         NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_RECEIVER_WAKEUP) |
+                                         NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_MESSAGE_COPY) |
+                                         NA_IPC_ENDPOINT_HISTOGRAM_BIT(NA_IPC_HISTOGRAM_CAPABILITY_TRANSFER);
+    for (u32 kind = 0; kind < NA_IPC_ENDPOINT_METRICS_HISTOGRAM_KIND_COUNT; ++kind)
+    {
+        const auto histogram = histograms_[kind].snapshot();
+        result.histogram_samples[kind] = histogram.samples;
+        result.histogram_total_ns[kind] = histogram.total_ns;
+        result.histogram_max_ns[kind] = histogram.max_ns;
+        for (u32 bucket = 0; bucket < NA_IPC_ENDPOINT_METRICS_HISTOGRAM_COUNT; ++bucket)
+            result.histogram_buckets[kind][bucket] = histogram.buckets[bucket];
+        const auto bit = NA_IPC_ENDPOINT_HISTOGRAM_BIT(kind);
+        if ((supported_histograms & bit) != 0 &&
+            (result.histogram_samples[kind] != 0 || metrics_histograms_enabled_.load(std::memory_order_relaxed)))
+            result.histogram_validity |= bit;
+    }
+    if (result.histogram_validity != 0)
+        result.validity |= NA_IPC_ENDPOINT_METRICS_VALID_HISTOGRAMS;
 }
 
 void protocol_state::notify_readiness()
@@ -802,6 +923,13 @@ na_status_t protocol_state::enqueue(invocation_request *request, bool *queued)
     // before this function finishes. Keep the invocation state alive locally
     // instead of reading it through the queued request after unlocking.
     auto state = request->state;
+    const u64 request_bytes = request->bytes.size();
+    const bool request_reply = request->responder.valid();
+    const bool histogram_sample = histograms_enabled();
+    const u64 enqueue_time_ns =
+        latency_histogram_clock_if_enabled(histogram_sample, [] { return timer::get_high_resolution_time_ns(); });
+    u64 capability_transfer_duration_ns = 0;
+    bool capability_transfer_sampled = false;
     na_status_t result = NA_STATUS_OK;
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
@@ -825,21 +953,50 @@ na_status_t protocol_state::enqueue(invocation_request *request, bool *queued)
             else
             {
                 request->queued_resource_count = resource_count;
+                if (histogram_sample)
+                {
+                    request->metrics_enqueued_at_ns = enqueue_time_ns;
+                    state->set_metrics_sample_start(enqueue_time_ns);
+                }
                 queue_->bytes += request->bytes.size();
                 queue_->resources += resource_count;
+                state->mark_protocol_admitted();
                 if (request->source_resources != nullptr)
                 {
                     auto *source_resources = request->source_resources;
                     request->source_resources = nullptr;
+                    const bool measure_transfer = histogram_sample && !request->resources.empty();
+                    const u64 transfer_start_ns = latency_histogram_clock_if_enabled(
+                        measure_transfer, [] { return timer::get_high_resolution_time_ns(); });
                     source_resources->commit_native_batch(request->resources);
+                    if (measure_transfer)
+                    {
+                        const auto transfer_end_ns = timer::get_high_resolution_time_ns();
+                        if (transfer_end_ns >= transfer_start_ns)
+                        {
+                            capability_transfer_duration_ns = transfer_end_ns - transfer_start_ns;
+                            capability_transfer_sampled = true;
+                        }
+                    }
                 }
                 if (queued != nullptr)
                     *queued = true;
             }
         }
     }
+    if (capability_transfer_sampled)
+        record_histogram(NA_IPC_HISTOGRAM_CAPABILITY_TRANSFER, capability_transfer_duration_ns);
+    if (result == NA_STATUS_WOULD_BLOCK)
+        metric_blocked_calls_.fetch_add(1, std::memory_order_relaxed);
     if (result == NA_STATUS_OK)
     {
+        if (queued != nullptr && *queued)
+        {
+            metric_sends_.fetch_add(1, std::memory_order_relaxed);
+            metric_bytes_copied_.fetch_add(request_bytes, std::memory_order_relaxed);
+            if (request_reply)
+                metric_calls_.fetch_add(1, std::memory_order_relaxed);
+        }
         if (state->cancellation_requested())
             state->cancel(this);
         if (queued != nullptr && *queued && (state->signals() & NA_SIGNAL_COMPLETED) != 0)
@@ -897,6 +1054,9 @@ na_status_t protocol_state::claim(invocation_request *&request)
     if (!queue_->fifo.claim_front())
         return NA_STATUS_WOULD_BLOCK;
     request = queue_->fifo.front();
+    if (request != nullptr && request->metrics_claimed_at_ns == 0)
+        request->metrics_claimed_at_ns = latency_histogram_clock_if_enabled(
+            histograms_enabled(), [] { return timer::get_high_resolution_time_ns(); });
     active_claims_.fetch_add(1);
     return NA_STATUS_OK;
 }
@@ -1131,9 +1291,10 @@ na_status_t create_protocol_endpoint_objects(const na_protocol_descriptor_t &des
         return NA_STATUS_ACCESS_DENIED;
     if (values.max_messages > NA_CHANNEL_MAX_MESSAGES || values.max_bytes > max_kernel_payload * 16 ||
         values.max_resources > NA_CHANNEL_MAX_RESOURCES ||
-        (values.client_meta_rights &
-         ~((na_meta_rights_t)(NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT))) != 0 ||
-        (values.server_meta_rights & ~((na_meta_rights_t)(NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT))) != 0)
+        (values.client_meta_rights & ~((na_meta_rights_t)(NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT |
+                                                          NA_RIGHT_INSPECT | NA_RIGHT_METRICS_CONTROL))) != 0 ||
+        (values.server_meta_rights &
+         ~((na_meta_rights_t)(NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_RIGHT_METRICS_CONTROL))) != 0)
         return NA_STATUS_INVALID_ARGUMENT;
 
     auto state =
@@ -1148,7 +1309,9 @@ na_status_t create_protocol_endpoint_objects(const na_protocol_descriptor_t &des
         kernel_view_metadata(descriptor.scope, descriptor.uuid, values.client_meta_rights,
                              values.client_protocol_rights, descriptor.revision, descriptor.features);
     client_meta.binding = NA_BINDING_CLIENT_END;
-    capability::metadata server_meta = client_meta;
+    capability::metadata server_meta =
+        kernel_view_metadata(descriptor.scope, descriptor.uuid, values.server_meta_rights,
+                             values.server_protocol_rights, descriptor.revision, descriptor.features);
     server_meta.binding = NA_BINDING_SERVER_END;
     client_meta.protocol_rights |= NA_PROTOCOL_RIGHT_INVOKE;
     server_meta.protocol_rights = values.server_protocol_rights | NA_PROTOCOL_RIGHT_INVOKE;
@@ -1301,11 +1464,11 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
     state->bind_self_control(state.get_control());
     if (!oneway && !state->reserve_result_budget())
         return NA_STATUS_RESOURCE_EXHAUSTED;
+    if (is_client)
+        state->set_queue_owner(client_endpoint->state_ref());
     status = state->arm_deadline(state);
     if (status != NA_STATUS_OK)
         return status;
-    if (is_client)
-        state->set_queue_owner(client_endpoint->state_ref());
 
     na_handle_t invocation_handle = NA_HANDLE_INVALID;
     capability::metadata invocation_metadata;
@@ -1330,7 +1493,7 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
     {
         auto *request = memory::New<invocation_request>(memory::KernelCommonAllocatorV, memory::MemoryAllocatorV, state,
                                                         values.method_id, state->operation_deadline(),
-                                                        task::current_process()->pid);
+                                                        task::current_process()->pid, cpu::current().id());
         if (request == nullptr)
         {
             if (!oneway)
@@ -1363,6 +1526,7 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
         request->bytes = std::move(bytes);
         request->resources = std::move(records);
         request->source_resources = &resources;
+        const u64 request_bytes = request->bytes.size();
         bool queued = false;
         status = client_endpoint->state()->enqueue(request, &queued);
         (void)queued;
@@ -1374,6 +1538,7 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
                 resources.close_native(invocation_handle);
             return restore_status == NA_STATUS_OK ? status : restore_status;
         }
+        record_ipc_submission(task::current(), request_bytes, !oneway);
         if (!oneway)
         {
             if (invocation_output_is_user)
@@ -1436,9 +1601,11 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
     }
     request->bytes = std::move(bytes);
     request->resources = std::move(records);
+    const u64 request_bytes = request->bytes.size();
     request->schedule_state.store(dispatch_request_state::queued, std::memory_order_release);
     kernel_dispatcher->enqueue(request);
     request->release();
+    record_ipc_submission(current_thread, request_bytes, !oneway);
 
     if (!oneway)
     {
@@ -1571,7 +1738,17 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
             rollback_receive();
             return finish(status);
         }
+        const bool measure_message_copy = endpoint->state()->histograms_enabled() && !request->bytes.empty();
+        const u64 message_copy_start_ns = latency_histogram_clock_if_enabled(
+            measure_message_copy, [] { return timer::get_high_resolution_time_ns(); });
         status = naos::usercopy::copy_to(values.bytes, request->bytes.data(), request->bytes.size());
+        if (status == NA_STATUS_OK)
+        {
+            endpoint->state()->note_bytes_copied(request->bytes.size());
+            if (measure_message_copy)
+                endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_MESSAGE_COPY,
+                                                    timer::get_high_resolution_time_ns() - message_copy_start_ns);
+        }
         if (status == NA_STATUS_OK && !request->resources.empty())
             status = naos::usercopy::copy_to(values.resources, reserved.data(),
                                              request->resources.size() * sizeof(na_handle_t));
@@ -1594,6 +1771,10 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
             rollback_receive();
             return finish(status);
         }
+        const u64 transfer_count = request->resources.size() + (request->responder.valid() ? 1 : 0);
+        const bool measure_capability_transfer = endpoint->state()->histograms_enabled() && transfer_count != 0;
+        const u64 capability_transfer_start_ns = latency_histogram_clock_if_enabled(
+            measure_capability_transfer, [] { return timer::get_high_resolution_time_ns(); });
         for (u64 i = 0; i < request->resources.size(); i++)
         {
             status = resources.activate_native(reserved[i], std::move(request->resources[i].resource));
@@ -1627,6 +1808,20 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
             memory::Delete<>(memory::KernelCommonAllocatorV, request);
             return finish(NA_STATUS_WOULD_BLOCK);
         }
+        if (measure_capability_transfer)
+            endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_CAPABILITY_TRANSFER,
+                                                timer::get_high_resolution_time_ns() - capability_transfer_start_ns);
+        if (request->metrics_enqueued_at_ns != 0)
+        {
+            const u64 delivered_at_ns = timer::get_high_resolution_time_ns();
+            if (request->metrics_claimed_at_ns >= request->metrics_enqueued_at_ns)
+                endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_RECEIVER_WAKEUP,
+                                                    request->metrics_claimed_at_ns - request->metrics_enqueued_at_ns);
+            endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_QUEUE_WAIT,
+                                                delivered_at_ns - request->metrics_enqueued_at_ns);
+        }
+        endpoint->state()->record_receive(request->caller_cpu,
+                                          request->resources.size() + (request->responder.valid() ? 1 : 0));
         memory::Delete<>(memory::KernelCommonAllocatorV, request);
         return finish(NA_STATUS_OK);
     }
@@ -1693,7 +1888,11 @@ na_status_t invocation_take_result(task::resource_table_t &resources, na_handle_
     freelibcxx::vector<na_handle_t> reserved(memory::KernelCommonAllocatorV);
     status = resources.reserve_native(reserved, records.size());
     if (status == NA_STATUS_OK)
+    {
         status = naos::usercopy::copy_to(values.bytes, bytes.data(), bytes.size());
+        if (status == NA_STATUS_OK)
+            invocation->state()->record_result_delivery(bytes.size(), 0);
+    }
     if (status == NA_STATUS_OK && !records.empty())
         status = naos::usercopy::copy_to(values.resources, reserved.data(), records.size() * sizeof(na_handle_t));
     values.actual_bytes = bytes.size();
@@ -1729,6 +1928,7 @@ na_status_t invocation_take_result(task::resource_table_t &resources, na_handle_
             resources.close_native(handle);
         return status;
     }
+    invocation->state()->record_result_delivery(0, records.size());
     return NA_STATUS_OK;
 }
 

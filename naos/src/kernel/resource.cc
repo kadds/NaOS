@@ -386,6 +386,16 @@ bool resource_table_t::has_native_protocol_right(u64 right)
     return false;
 }
 
+u64 resource_table_t::active_native_count()
+{
+    u64 count = 0;
+    uctx::RawReadLockUninterruptibleContext icu(native_map_lock);
+    for (auto it = native_handle_map.begin(); it != native_handle_map.end(); ++it)
+        if (it->value.state == capability::entry_state::active && it->value.object)
+            ++count;
+    return count;
+}
+
 na_signal_t resource_table_t::native_signals(na_handle_t handle)
 {
     capability::entry entry;

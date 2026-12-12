@@ -2,7 +2,7 @@
 
 use crate::virtio_dma::{DmaDirection, DmaRegion, DmaRegionError};
 use crate::virtio_pci;
-use crate::virtio_queue::{Descriptor, QueueError, SplitQueueLayout, DESC_F_NEXT, DESC_F_WRITE};
+use crate::virtio_queue::{DESC_F_NEXT, DESC_F_WRITE, Descriptor, QueueError, SplitQueueLayout};
 use crate::virtio_transport::{TransportError, VirtioPciTransport};
 use naos_idl::block_device as device_idl;
 use naos_idl::block_device_factory as factory_idl;
@@ -14,8 +14,10 @@ use naos_idl::transport::{RpcMethodReply, RpcOutcome};
 use naos_idl::{ProtocolClientEndpoint, ResourceSlot, ResourceTransferBuilder};
 use servicekit::memory::MEMORY_PAGE_SIZE;
 use servicekit::server::{EndpointResource, Request, ServeHandler, Server, ServerError};
-use servicekit::{sys, Context};
+use servicekit::{Context, sys};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use std::time::Instant;
 use std::vec::Vec;
 
 const FACTORY_URI: &str = "naos://service/pci/block-device-factory";
@@ -100,6 +102,92 @@ struct DriverState {
     next_device_id: u64,
 }
 
+#[derive(Default)]
+struct BlockMetrics {
+    read_ops: AtomicU64,
+    read_bytes: AtomicU64,
+    read_time_ns: AtomicU64,
+    write_ops: AtomicU64,
+    write_bytes: AtomicU64,
+    write_time_ns: AtomicU64,
+    discard_ops: AtomicU64,
+    discard_bytes: AtomicU64,
+    discard_time_ns: AtomicU64,
+    flush_ops: AtomicU64,
+    flush_time_ns: AtomicU64,
+    errors: AtomicU64,
+    inflight_requests: AtomicU64,
+    busy_time_ns: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+enum BlockOperation {
+    Read,
+    Write,
+    Discard,
+    Flush,
+}
+
+impl BlockMetrics {
+    fn begin(&self, operation: BlockOperation) {
+        match operation {
+            BlockOperation::Read => &self.read_ops,
+            BlockOperation::Write => &self.write_ops,
+            BlockOperation::Discard => &self.discard_ops,
+            BlockOperation::Flush => &self.flush_ops,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        self.inflight_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn finish(&self, operation: BlockOperation, bytes: u64, elapsed_ns: u64, succeeded: bool) {
+        if !succeeded {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let byte_counter = match operation {
+                BlockOperation::Read => Some(&self.read_bytes),
+                BlockOperation::Write => Some(&self.write_bytes),
+                BlockOperation::Discard => Some(&self.discard_bytes),
+                BlockOperation::Flush => None,
+            };
+            if let Some(counter) = byte_counter {
+                counter.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+        let time_counter = match operation {
+            BlockOperation::Read => &self.read_time_ns,
+            BlockOperation::Write => &self.write_time_ns,
+            BlockOperation::Discard => &self.discard_time_ns,
+            BlockOperation::Flush => &self.flush_time_ns,
+        };
+        time_counter.fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.busy_time_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.inflight_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, media_generation: u64) -> device_idl::BlockDeviceMetrics {
+        let inflight = self.inflight_requests.load(Ordering::Relaxed);
+        device_idl::BlockDeviceMetrics {
+            media_generation,
+            read_ops: self.read_ops.load(Ordering::Relaxed),
+            read_bytes: self.read_bytes.load(Ordering::Relaxed),
+            read_time_ns: self.read_time_ns.load(Ordering::Relaxed),
+            write_ops: self.write_ops.load(Ordering::Relaxed),
+            write_bytes: self.write_bytes.load(Ordering::Relaxed),
+            write_time_ns: self.write_time_ns.load(Ordering::Relaxed),
+            discard_ops: self.discard_ops.load(Ordering::Relaxed),
+            discard_bytes: self.discard_bytes.load(Ordering::Relaxed),
+            discard_time_ns: self.discard_time_ns.load(Ordering::Relaxed),
+            flush_ops: self.flush_ops.load(Ordering::Relaxed),
+            flush_time_ns: self.flush_time_ns.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            inflight_requests: inflight,
+            queue_depth: inflight,
+            busy_time_ns: self.busy_time_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BlockLease {
     resource_id: u64,
@@ -132,6 +220,7 @@ struct VirtioBlock {
     read_only: bool,
     flush_supported: bool,
     offline: bool,
+    metrics: BlockMetrics,
     #[cfg(feature = "pci-virtio-block-fault-smoke")]
     fault_injection_pending: bool,
 }
@@ -141,7 +230,7 @@ impl VirtioBlock {
         let capabilities = virtio_pci::discover_function_capabilities(&function)
             .await
             .map_err(|error| format!("Virtio PCI capability discovery failed: {error:?}"))?;
-        log::info!(
+        log::debug!(
             "Virtio PCI regions common_bar={} notify_bar={} isr_bar={} device_bar={}",
             capabilities.common.bar,
             capabilities.notify.region.bar,
@@ -305,7 +394,7 @@ impl VirtioBlock {
         if medium_id == 0 {
             return Err("Virtio function capability has zero object identity".into());
         }
-        log::info!(
+        log::debug!(
             "Virtio block online capacity_sectors={} read_only={} flush={} queue_size={} max_transfer_blocks={} read_batch_max_requests={} dma=isolated interrupt=msix",
             capacity_sectors,
             read_only,
@@ -341,6 +430,7 @@ impl VirtioBlock {
             read_only,
             flush_supported,
             offline: false,
+            metrics: BlockMetrics::default(),
             #[cfg(feature = "pci-virtio-block-fault-smoke")]
             fault_injection_pending: capacity_sectors == FAULT_TEST_DISK_SECTORS,
         })
@@ -1356,14 +1446,41 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for DriverState {
         }))
     }
 
+    async fn get_metrics<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        _value: device_idl::get_metrics_request,
+    ) -> Result<RpcMethodReply<device_idl::get_metrics_response, Self::Resource>, RpcOutcome> {
+        if self.block.offline {
+            return Err(service_outcome(ERR_ENODEV));
+        }
+        if self.target_lease(request, BLOCK_RIGHT_INSPECT).is_none() {
+            return Err(service_outcome(ERR_EACCES));
+        }
+        Ok(RpcMethodReply::new(device_idl::get_metrics_response {
+            value: self
+                .block
+                .metrics
+                .snapshot(self.block.medium_info().media_generation),
+        }))
+    }
+
     async fn read<'s>(
         &'s mut self,
         request: &mut &Request,
         value: device_idl::read_request,
     ) -> Result<RpcMethodReply<device_idl::read_response, Self::Resource>, RpcOutcome> {
-        self.read_request(request, value)
-            .await
-            .map_err(service_outcome)?;
+        let bytes = value.block_count.saturating_mul(BLOCK_BYTES);
+        self.block.metrics.begin(BlockOperation::Read);
+        let started = Instant::now();
+        let result = self.read_request(request, value).await;
+        self.block.metrics.finish(
+            BlockOperation::Read,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::read_response {}))
     }
 
@@ -1372,9 +1489,19 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for DriverState {
         request: &mut &Request,
         value: device_idl::readv_request,
     ) -> Result<RpcMethodReply<device_idl::readv_response, Self::Resource>, RpcOutcome> {
-        self.readv_request(request, value)
-            .await
-            .map_err(service_outcome)?;
+        let bytes = value.ranges.iter().fold(0_u64, |total, range| {
+            total.saturating_add(range.block_count.saturating_mul(BLOCK_BYTES))
+        });
+        self.block.metrics.begin(BlockOperation::Read);
+        let started = Instant::now();
+        let result = self.readv_request(request, value).await;
+        self.block.metrics.finish(
+            BlockOperation::Read,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::readv_response {}))
     }
 
@@ -1383,9 +1510,17 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for DriverState {
         request: &mut &Request,
         value: device_idl::write_request,
     ) -> Result<RpcMethodReply<device_idl::write_response, Self::Resource>, RpcOutcome> {
-        self.write_request(request, value)
-            .await
-            .map_err(service_outcome)?;
+        let bytes = value.block_count.saturating_mul(BLOCK_BYTES);
+        self.block.metrics.begin(BlockOperation::Write);
+        let started = Instant::now();
+        let result = self.write_request(request, value).await;
+        self.block.metrics.finish(
+            BlockOperation::Write,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::write_response {}))
     }
 
@@ -1394,21 +1529,38 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for DriverState {
         request: &mut &Request,
         _value: device_idl::flush_request,
     ) -> Result<RpcMethodReply<device_idl::flush_response, Self::Resource>, RpcOutcome> {
-        if self.block.offline {
-            return Err(service_outcome(ERR_ENODEV));
+        self.block.metrics.begin(BlockOperation::Flush);
+        let started = Instant::now();
+        let result = async {
+            if self.block.offline {
+                return Err(ERR_ENODEV);
+            }
+            if self.target_lease(request, BLOCK_RIGHT_FLUSH).is_none() {
+                return Err(ERR_EACCES);
+            }
+            self.block.flush().await
         }
-        if self.target_lease(request, BLOCK_RIGHT_FLUSH).is_none() {
-            return Err(service_outcome(ERR_EACCES));
-        }
-        self.block.flush().await.map_err(service_outcome)?;
+        .await;
+        self.block.metrics.finish(
+            BlockOperation::Flush,
+            0,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::flush_response {}))
     }
 
     async fn discard<'s>(
         &'s mut self,
-        _request: &mut &Request,
+        request: &mut &Request,
         _value: device_idl::discard_request,
     ) -> Result<RpcMethodReply<device_idl::discard_response, Self::Resource>, RpcOutcome> {
+        self.block.metrics.begin(BlockOperation::Discard);
+        self.block
+            .metrics
+            .finish(BlockOperation::Discard, 0, 0, false);
+        let _ = request;
         Err(service_outcome(ERR_EOPNOTSUPP))
     }
 }
@@ -1592,7 +1744,7 @@ fn selected_queue_size(transport: &mut VirtioPciTransport) -> Result<u16, String
             "Virtio request queue is too small: maximum={maximum}"
         ));
     }
-    log::info!(
+    log::debug!(
         "Virtio block queue selected queues={} queue=0 device_max_size={} driver_size={}",
         num_queues,
         maximum,

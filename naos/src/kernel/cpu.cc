@@ -3,6 +3,7 @@
 #include "kernel/log.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/task.hpp"
+#include "kernel/timer.hpp"
 #include "kernel/ucontext.hpp"
 KLOG_MODULE(kernel);
 namespace cpu
@@ -64,6 +65,9 @@ void init()
 
     cpu->smp_id = arch::cpu::id();
     cpu->soft_irq_wait_queue = memory::New<task::wait_queue_t>(memory::KernelCommonAllocatorV);
+    const auto now_ns = timer::get_high_resolution_time_ns();
+    cpu->metrics.last_account_time_ns.store(now_ns, std::memory_order_relaxed);
+    cpu->metrics.sample_time_ns.store(now_ns, std::memory_order_relaxed);
 
     auto &c = arch::cpu::current();
     KLOG_DEBUG("[CPU{}] exception:{} interrupt:{} kernel:{} data: {}", c.get_id(), log::hex(c.get_exception_rsp()),
@@ -73,4 +77,11 @@ void init()
 u64 count() { return arch::cpu::count(); }
 
 cpu_data_t &get(u32 id) { return *(cpu_data_t *)arch::cpu::get(id).get_user_data(); }
+
+cpu_data_t *get_if_initialized(u32 id)
+{
+    if (id >= count())
+        return nullptr;
+    return static_cast<cpu_data_t *>(arch::cpu::get(id).get_user_data());
+}
 } // namespace cpu

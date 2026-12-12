@@ -50,6 +50,7 @@ class resource_table_t
                                                       native_lookup_admission admission, void *context);
     bool has_native_object_type(kobject::type_e type);
     bool has_native_protocol_right(u64 right);
+    u64 active_native_count();
     na_signal_t native_signals(na_handle_t handle);
     na_status_t close_native(na_handle_t handle);
     na_status_t duplicate_native(na_handle_t source, na_meta_rights_t requested_rights, na_handle_t &result);

@@ -1156,15 +1156,13 @@ TEST_CASE("generated system IDL contract", "[system-idl]")
     wait_response.peak_rss_pages = 11;
     wait_response.page_size = 4096;
     wait_response.user_stack_pages = 13;
-    wait_response.file_inputs = 17;
-    wait_response.file_outputs = 19;
     wait_response.signals_delivered = 23;
     wait_response.voluntary_context_switches = 29;
     wait_response.involuntary_context_switches = 31;
     wait_response.text_pages = 37;
     wait_response.resident_pages = 41;
     REQUIRE(naos::system::Process::encode_wait_response(buffer, sizeof(buffer), wait_response, written));
-    REQUIRE(written == 120);
+    REQUIRE(written == 104);
     naos::system::Process::wait_response decoded_wait{};
     REQUIRE(naos::system::Process::decode_wait_response(buffer, written, decoded_wait));
     REQUIRE(decoded_wait.status == -1);
@@ -1173,8 +1171,6 @@ TEST_CASE("generated system IDL contract", "[system-idl]")
     REQUIRE(decoded_wait.peak_rss_pages == 11);
     REQUIRE(decoded_wait.page_size == 4096);
     REQUIRE(decoded_wait.user_stack_pages == 13);
-    REQUIRE(decoded_wait.file_inputs == 17);
-    REQUIRE(decoded_wait.file_outputs == 19);
     REQUIRE(decoded_wait.signals_delivered == 23);
     REQUIRE(decoded_wait.voluntary_context_switches == 29);
     REQUIRE(decoded_wait.involuntary_context_switches == 31);

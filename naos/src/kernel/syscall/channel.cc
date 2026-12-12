@@ -777,6 +777,66 @@ na_status_t protocol_endpoint_create(na_handle_t descriptor, const na_protocol_e
     return ipc::create_protocol_endpoint(task::current_process()->resource, descriptor, options, client, server);
 }
 
+na_status_t protocol_endpoint_metrics_get(na_handle_t endpoint_handle, na_ipc_endpoint_metrics_t *output)
+{
+    if (output == nullptr || !is_user_space_range(output, sizeof(*output)))
+        return NA_STATUS_FAULT;
+    na_ipc_endpoint_metrics_t values{};
+    const auto copy_status = naos::usercopy::copy_versioned(values, output);
+    if (copy_status != NA_STATUS_OK)
+        return copy_status;
+    if (values.struct_size != sizeof(values) || values.version != NA_IPC_ENDPOINT_METRICS_API_VERSION)
+        return NA_STATUS_INVALID_ARGUMENT;
+
+    capability::entry endpoint_entry;
+    auto &resources = task::current_process()->resource;
+    if (!resources.lookup_native(endpoint_handle, endpoint_entry) || !endpoint_entry.object)
+        return NA_STATUS_INVALID_HANDLE;
+    if ((endpoint_entry.meta.meta_rights & NA_RIGHT_INSPECT) == 0)
+        return NA_STATUS_ACCESS_DENIED;
+    const auto endpoint_type = endpoint_entry.object->get_ktype();
+    if (endpoint_type == kobject::type_e::protocol_client_end || endpoint_type == kobject::type_e::protocol_server_end)
+    {
+        auto *protocol_endpoint = endpoint_entry.object->get_unsafe<ipc::protocol_endpoint>();
+        if (protocol_endpoint->state() == nullptr)
+            return NA_STATUS_OBJECT_REVOKED;
+        protocol_endpoint->state()->snapshot_metrics(values);
+        values.endpoint_id = endpoint_entry.object->object_id();
+        values.endpoint_role = static_cast<uint64_t>(protocol_endpoint->role());
+    }
+    else if (auto *channel_endpoint = endpoint_entry.object->get<ipc::raw_channel_endpoint>();
+             channel_endpoint != nullptr)
+    {
+        if (channel_endpoint->state() == nullptr)
+            return NA_STATUS_OBJECT_REVOKED;
+        channel_endpoint->state()->snapshot_metrics(values, channel_endpoint->side(),
+                                                    endpoint_entry.object->object_id(), endpoint_entry.meta.scope);
+    }
+    else
+        return NA_STATUS_WRONG_BINDING;
+    return naos::usercopy::copy_to(reinterpret_cast<u64>(output), &values, sizeof(values));
+}
+
+na_status_t protocol_endpoint_metrics_control(na_handle_t endpoint_handle, u64 action)
+{
+    if (action != NA_IPC_METRICS_HISTOGRAMS_DISABLE && action != NA_IPC_METRICS_HISTOGRAMS_ENABLE)
+        return NA_STATUS_INVALID_ARGUMENT;
+    capability::entry endpoint_entry;
+    auto &resources = task::current_process()->resource;
+    if (!resources.lookup_native(endpoint_handle, endpoint_entry) || !endpoint_entry.object)
+        return NA_STATUS_INVALID_HANDLE;
+    if ((endpoint_entry.meta.meta_rights & NA_RIGHT_METRICS_CONTROL) == 0)
+        return NA_STATUS_ACCESS_DENIED;
+    const auto endpoint_type = endpoint_entry.object->get_ktype();
+    if (endpoint_type != kobject::type_e::protocol_client_end && endpoint_type != kobject::type_e::protocol_server_end)
+        return NA_STATUS_WRONG_BINDING;
+    auto *endpoint = endpoint_entry.object->get_unsafe<ipc::protocol_endpoint>();
+    if (endpoint->state() == nullptr)
+        return NA_STATUS_OBJECT_REVOKED;
+    endpoint->state()->set_histograms_enabled(action == NA_IPC_METRICS_HISTOGRAMS_ENABLE);
+    return NA_STATUS_OK;
+}
+
 na_status_t invoke_submit(na_handle_t target, const na_submit_frame_t *frame, na_handle_t *invocation)
 {
     return ipc::invoke_submit(task::current_process()->resource, target, frame, invocation, false);
@@ -902,6 +962,8 @@ SYSCALL(NA_SYSCALL_HANDLE_RESTRICT, handle_restrict)
 SYSCALL(NA_SYSCALL_HANDLE_GET_INFO, handle_get_info)
 SYSCALL(NA_SYSCALL_PROTOCOL_DESCRIPTOR_CREATE, protocol_descriptor_create)
 SYSCALL(NA_SYSCALL_PROTOCOL_ENDPOINT_CREATE, protocol_endpoint_create)
+SYSCALL(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET, protocol_endpoint_metrics_get)
+SYSCALL(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL, protocol_endpoint_metrics_control)
 SYSCALL(NA_SYSCALL_INVOKE_SUBMIT, invoke_submit)
 SYSCALL(NA_SYSCALL_INVOKE_SEND_ONEWAY, invoke_send_oneway)
 SYSCALL(NA_SYSCALL_INVOCATION_CANCEL, invocation_cancel)

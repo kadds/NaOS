@@ -37,11 +37,22 @@ struct CallbackState
 {
     std::atomic_uint removed{0};
     std::atomic_uint woken{0};
+    std::atomic_uint abandon_completed{0};
+    naos_ipc_invocation_t *invocation = nullptr;
 };
 
 int remove_queued(void *context)
 {
-    static_cast<CallbackState *>(context)->removed.fetch_add(1, std::memory_order_relaxed);
+    auto &callbacks = *static_cast<CallbackState *>(context);
+    callbacks.removed.fetch_add(1, std::memory_order_relaxed);
+    // Removing a queued request destroys its unconsumed responder resource.
+    // The terminal cancel/deadline result must already own the outcome before
+    // this cleanup callback runs.
+    if (callbacks.invocation != nullptr)
+    {
+        if (naos_ipc_invocation_abandon_responder(callbacks.invocation) != 0)
+            callbacks.abandon_completed.fetch_add(1, std::memory_order_relaxed);
+    }
     return 1;
 }
 
@@ -88,6 +99,7 @@ struct Fixture
         };
         auto *invocation = naos_ipc_invocation_create(&config);
         assert(invocation != nullptr);
+        callbacks.invocation = invocation;
         assert(naos_ipc_invocation_method_id(invocation) == 77);
         assert(naos_ipc_invocation_operation_deadline(invocation) == deadline);
         assert(naos_ipc_invocation_reserve_result_budget(invocation) != 0);
@@ -164,6 +176,7 @@ void test_queued_cancel_is_not_delivered()
     auto *invocation = fixture.create();
     assert(naos_ipc_invocation_cancel(invocation) != 0);
     assert(fixture.callbacks.removed == 1);
+    assert(fixture.callbacks.abandon_completed == 0);
     assert((naos_ipc_invocation_signals(invocation) & NAOS_IPC_SIGNAL_CANCEL_REQUESTED) != 0);
     claim_and_commit_empty(invocation, NAOS_IPC_EXECUTION_NOT_DELIVERED, NAOS_IPC_OUTCOME_REASON_CANCEL_REQUESTED);
     assert(fixture.callbacks.woken == 0);
@@ -208,13 +221,22 @@ void test_responder_close_while_receiving_is_terminal()
     Fixture fixture;
     auto *invocation = fixture.create();
     assert(naos_ipc_invocation_begin_receive(invocation) != 0);
-    naos_ipc_invocation_abandon_responder(invocation);
+    assert(naos_ipc_invocation_abandon_responder(invocation) == 0);
 
     // The responder may disappear after the receiver claims the request but
     // before delivery is committed.  finish_dispatch must publish a
     // terminal result instead of transitioning to an unanswerable dispatch.
     assert(naos_ipc_invocation_finish_dispatch(invocation) == 0);
     claim_and_commit_empty(invocation, NAOS_IPC_EXECUTION_OUTCOME_UNKNOWN, NAOS_IPC_OUTCOME_REASON_RESPONDER_ABANDONED);
+    naos_ipc_invocation_destroy(invocation);
+}
+
+void test_queued_responder_close_is_not_delivered()
+{
+    Fixture fixture;
+    auto *invocation = fixture.create();
+    assert(naos_ipc_invocation_abandon_responder(invocation) != 0);
+    claim_and_commit_empty(invocation, NAOS_IPC_EXECUTION_NOT_DELIVERED, NAOS_IPC_OUTCOME_REASON_RESPONDER_ABANDONED);
     naos_ipc_invocation_destroy(invocation);
 }
 
@@ -225,6 +247,7 @@ void test_deadline_publishes_not_delivered()
     auto *invocation = fixture.create(100);
     assert(naos_ipc_invocation_expire_if_due(invocation) != 0);
     assert(fixture.callbacks.removed == 1);
+    assert(fixture.callbacks.abandon_completed == 0);
     claim_and_commit_empty(invocation, NAOS_IPC_EXECUTION_NOT_DELIVERED, NAOS_IPC_OUTCOME_REASON_OPERATION_DEADLINE);
     naos_ipc_invocation_destroy(invocation);
 }
@@ -237,5 +260,6 @@ int main()
     test_dispatched_cancel_interrupts_until_failure();
     test_hardware_failure_preserves_unknown_execution_outcome();
     test_responder_close_while_receiving_is_terminal();
+    test_queued_responder_close_is_not_delivered();
     test_deadline_publishes_not_delivered();
 }

@@ -30,6 +30,7 @@ inline constexpr char boot_configset_uri[] = NAOS_SERVICE_BOOT_CONFIGSET;
 inline constexpr char boot_launch_control_uri[] = NAOS_SERVICE_BOOT_LAUNCH_CONTROL;
 inline constexpr char boot_root_image_uri[] = NAOS_SERVICE_BOOT_ROOT_IMAGE;
 inline constexpr char system_status_uri[] = NAOS_SERVICE_SYSTEM_STATUS;
+inline constexpr char system_info_uri[] = NAOS_SERVICE_SYSTEM_INFO;
 inline constexpr char firmware_root_uri[] = NAOS_SERVICE_FIRMWARE_ROOT;
 inline constexpr char pci_discovery_uri[] = NAOS_SERVICE_PCI_DISCOVERY;
 inline constexpr char acpi_fixed_hardware_uri[] = NAOS_SERVICE_ACPI_FIXED_HARDWARE;

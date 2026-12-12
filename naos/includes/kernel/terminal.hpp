@@ -300,19 +300,8 @@ template <typename CHILD, typename CHAR> class terminal
 
     void flush_dirty()
     {
-#if defined(NAOS_TEST_IRQ_LATENCY)
-        const auto flush_started_ns = timer::get_high_resolution_time_ns();
-        u64 rendered_cells = 0;
-        u64 ram_render_ns = 0;
-        u64 framebuffer_commit_ns = 0;
-#endif
         if (!begin_kernel_framebuffer_render())
-        {
-#if defined(NAOS_TEST_IRQ_LATENCY)
-            timer::record_terminal_flush(flush_started_ns, 0, 0, 0);
-#endif
             return;
-        }
 
         struct framebuffer_render_guard
         {
@@ -359,12 +348,7 @@ template <typename CHILD, typename CHAR> class terminal
             }
 
             if (dirty_.empty() || backend_ == nullptr)
-            {
-#if defined(NAOS_TEST_IRQ_LATENCY)
-                timer::record_terminal_flush(flush_started_ns, 0, 0, 0);
-#endif
                 return;
-            }
 
             view = viewport();
             dirty = dirty_;
@@ -406,22 +390,12 @@ template <typename CHILD, typename CHAR> class terminal
                         cell = {0, color, color, 0};
                     }
                     backend->commit(row - view.top, col - view.left, cell);
-#if defined(NAOS_TEST_IRQ_LATENCY)
-                    ++rendered_cells;
-#endif
                 }
             }
-#if defined(NAOS_TEST_IRQ_LATENCY)
-            timer::record_terminal_flush(flush_started_ns, rendered_cells, 0,
-                                         timer::get_high_resolution_time_ns() - flush_started_ns);
-#endif
             return;
         }
         for (int row = dirty.top; row < dirty.bottom; row++)
         {
-#if defined(NAOS_TEST_IRQ_LATENCY)
-            const auto ram_started_ns = timer::get_high_resolution_time_ns();
-#endif
             {
                 uctx::RawSpinLockUninterruptibleContext icu(lock_);
                 if (backend_ != backend)
@@ -447,9 +421,6 @@ template <typename CHILD, typename CHAR> class terminal
             if (!backend_attached)
                 return;
 
-#if defined(NAOS_TEST_IRQ_LATENCY)
-            const auto framebuffer_started_ns = timer::get_high_resolution_time_ns();
-#endif
             if (row_rendered)
             {
                 (void)backend->commit_text_row(row - view.top, dirty.left - view.left, cell_count,
@@ -460,16 +431,7 @@ template <typename CHILD, typename CHAR> class terminal
                 for (u32 col = 0; col < cell_count; ++col)
                     backend->commit(row - view.top, dirty.left - view.left + col, render_cells_[col]);
             }
-#if defined(NAOS_TEST_IRQ_LATENCY)
-            const auto row_done_ns = timer::get_high_resolution_time_ns();
-            ram_render_ns += framebuffer_started_ns - ram_started_ns;
-            framebuffer_commit_ns += row_done_ns - framebuffer_started_ns;
-            rendered_cells += cell_count;
-#endif
         }
-#if defined(NAOS_TEST_IRQ_LATENCY)
-        timer::record_terminal_flush(flush_started_ns, rendered_cells, ram_render_ns, framebuffer_commit_ns);
-#endif
     }
 
     void scroll(int lines)

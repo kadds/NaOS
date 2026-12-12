@@ -14,6 +14,13 @@ using thread_time_cf_t = cfs_thread_metadata;
 
 namespace
 {
+void record_scheduler_time(u64 start_ns)
+{
+    const auto end_ns = timer::get_high_resolution_time_ns();
+    if (end_ns >= start_ns)
+        cpu::current().edit_metrics().scheduler_time_ns.fetch_add(end_ns - start_ns, std::memory_order_relaxed);
+}
+
 u8 node_height(const thread_time_cf_t *node) { return node == nullptr ? 0 : node->height; }
 
 void update_node_metadata(thread_time_cf_t *node)
@@ -361,6 +368,15 @@ void completely_fair_scheduler::on_migrate(thread_t *thread)
     auto dt = &thread->cfs_scheduler_data;
     dt->vtime_delta = 100;
     dt->vtime = 0;
+    if (thread->cpuid != cpu::current().id())
+    {
+        if (!timer::high_resolution_time_is_cross_cpu_monotonic())
+            thread->state_metrics_valid.store(false, std::memory_order_relaxed);
+        cpu::current().edit_metrics().migrations_in.fetch_add(1, std::memory_order_relaxed);
+        if (thread->state == thread_state::ready)
+            cpu::current().edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
+        thread->migrations_in.fetch_add(1, std::memory_order_relaxed);
+    }
     thread->cpuid = cpu::current().id();
     if (thread->state == thread_state::ready)
     {
@@ -409,6 +425,8 @@ bool completely_fair_scheduler::schedule()
 {
     thread_t *cur = current();
     auto &cpu = cpu::current();
+    cpu.edit_metrics().schedule_count.fetch_add(1, std::memory_order_relaxed);
+    u64 scheduler_start_ns = timer::get_high_resolution_time_ns();
     bool has_task = false;
     while (cur->attributes & task::thread_attributes::need_schedule)
     {
@@ -440,16 +458,19 @@ bool completely_fair_scheduler::schedule()
         {
             cpu.edit_load_data().last_sched_time = timer::get_high_resolution_time();
             cpu.edit_load_data().schedule_times++;
-            next->state = task::thread_state::running;
+            task::transition_thread_state(next, task::thread_state::running);
             has_task = true;
+            record_scheduler_time(scheduler_start_ns);
             task::switch_thread(cur, next);
+            scheduler_start_ns = timer::get_high_resolution_time_ns();
         }
         else
         {
-            cur->state = task::thread_state::running;
+            task::transition_thread_state(cur, task::thread_state::running);
         }
     }
 
+    record_scheduler_time(scheduler_start_ns);
     return has_task;
 }
 

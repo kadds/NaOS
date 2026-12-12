@@ -257,6 +257,7 @@ void local_init()
     id = read_register(id_register) >> 24;
 
     cpu::current().set_apic_id(id);
+    cpu_info::capture_current_cpu_system_info(cpu::current().get_id(), id);
     if (arch::cpu::current().is_bsp())
     {
         if (version > 0xf)
@@ -287,6 +288,10 @@ void local_init()
 }
 
 u64 local_ID() { return cpu::current().get_apic_id(); }
+
+bool local_apic_enabled() { return (_rdmsr(0x1B) & (1ULL << 11)) != 0; }
+
+bool local_x2apic_enabled() { return (_rdmsr(0x1B) & (1ULL << 10)) != 0; }
 
 void local_software_enable()
 {

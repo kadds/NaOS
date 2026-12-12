@@ -30,6 +30,7 @@ use naos_idl::mount_control as mc_wire;
 use naos_idl::mount_ticket as mt_wire;
 use naos_idl::mutation_ticket as mutation_wire;
 use naos_idl::namespace_binding as namespace_wire;
+use naos_idl::process;
 use naos_idl::vfs;
 use naos_idl::{
     CallError, DispatchOutcome, FailInvocation, IncomingRequest, Invocation, MethodReply,
@@ -42,7 +43,7 @@ use crate::backend::{FileKind, MAX_PATH_BYTES, NodeId, RamFs};
 use crate::errno::Errno;
 use crate::internal::{self, NodeKey};
 use crate::mount::{ROOT_MOUNT_ID, TargetResolution, TicketState, Topology};
-use crate::server::{Binding, Entry, NsBindingState, PendingRegistration};
+use crate::server::{Binding, Entry, NsBindingState, PendingRegistration, RootMountMetrics};
 
 /// Default global symlink budget for control-plane walks that arrive without
 /// one (prepare_mount/unmount targets). Route requests carry their own.
@@ -346,6 +347,8 @@ pub struct VfsCtl<'a> {
     pub binding_clients: &'a mut BTreeMap<u64, NsBindingState>,
     pub root_anchors: &'a mut BTreeMap<u64, OwnedHandle>,
     pub mount_controls: &'a mut BTreeMap<u64, OwnedHandle>,
+    pub process_io: &'a mut crate::server::ProcessIoTable,
+    pub root_metrics: Option<&'a RootMountMetrics>,
     pub external_workers: bool,
     pub pending: &'a mut Vec<PendingRegistration>,
     pub reply_wire: &'a mut [u8],
@@ -366,6 +369,8 @@ pub fn run_vfs_admin(
         binding_clients,
         root_anchors,
         mount_controls,
+        process_io,
+        root_metrics,
         external_workers,
         pending,
         reply_wire,
@@ -380,6 +385,9 @@ pub fn run_vfs_admin(
         binding_clients,
         root_anchors,
         mount_controls,
+        process_io,
+        root_metrics,
+        caller_pid: incoming.caller_pid,
         external_workers,
         pending,
     };
@@ -399,6 +407,9 @@ struct VfsAdminService<'a> {
     binding_clients: &'a mut BTreeMap<u64, NsBindingState>,
     root_anchors: &'a mut BTreeMap<u64, OwnedHandle>,
     mount_controls: &'a mut BTreeMap<u64, OwnedHandle>,
+    process_io: &'a mut crate::server::ProcessIoTable,
+    root_metrics: Option<&'a RootMountMetrics>,
+    caller_pid: u64,
     external_workers: bool,
     pending: &'a mut Vec<PendingRegistration>,
 }
@@ -443,6 +454,96 @@ impl VfsAdminService<'_> {
             },
             mc_wire::take_sync,
         )
+    }
+
+    fn worker_metrics(&self, mount: u64) -> Result<mc_wire::MountMetrics, Errno> {
+        let ticket = control_mount_ticket_for_mount(mount).ok_or(Errno::ENodev)?;
+        let control = self.mount_controls.get(&ticket).ok_or(Errno::ENodev)?;
+        let endpoint =
+            ManuallyDrop::new(unsafe { ProtocolClientEndpoint::from_raw(control.get()) });
+        let mut request_wire = [0_u8; 32];
+        let mut invocation = mc_wire::submit_get_metrics(
+            &endpoint,
+            &mc_wire::get_metrics_request {},
+            ResourceTransferBuilder::new(),
+            &mut request_wire,
+            0,
+        )
+        .map_err(lifecycle_error)?;
+        if !wait_invocation(&invocation) {
+            return Err(Errno::ENodev);
+        }
+        let mut response_wire = [0_u8; 256];
+        mc_wire::take_get_metrics(&mut invocation, &mut response_wire)
+            .map(|response| response.value)
+            .map_err(lifecycle_error)
+    }
+
+    fn worker_process_io_page(
+        &self,
+        mount: u64,
+        after_pid: u64,
+    ) -> Result<mc_wire::ProcessIoPage, Errno> {
+        let ticket = control_mount_ticket_for_mount(mount).ok_or(Errno::ENodev)?;
+        let control = self.mount_controls.get(&ticket).ok_or(Errno::ENodev)?;
+        let endpoint =
+            ManuallyDrop::new(unsafe { ProtocolClientEndpoint::from_raw(control.get()) });
+        let request = mc_wire::list_process_io_request { after_pid };
+        let mut request_wire = [0_u8; 32];
+        let mut invocation = mc_wire::submit_list_process_io(
+            &endpoint,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut request_wire,
+            0,
+        )
+        .map_err(lifecycle_error)?;
+        let deadline_us = servicekit::monotonic_ticks().saturating_add(PROCESS_IO_QUERY_BUDGET_US);
+        if !wait_process_io_invocation(&invocation, deadline_us) {
+            return Err(Errno::ENodev);
+        }
+        let mut response_wire = [0_u8; 2048];
+        mc_wire::take_list_process_io(&mut invocation, &mut response_wire)
+            .map(|response| response.value)
+            .map_err(lifecycle_error)
+    }
+
+    fn worker_process_io_snapshot(
+        &self,
+        mount: u64,
+        backend_generation: u64,
+    ) -> Result<Vec<(u64, u64, u64)>, Errno> {
+        let mut snapshot = Vec::new();
+        let mut after_pid = 0;
+        loop {
+            let page = self.worker_process_io_page(mount, after_pid)?;
+            if page.backend_generation != backend_generation
+                || page.count > page.entries.len() as u64
+            {
+                return Err(Errno::EIo);
+            }
+            let count = page.count as usize;
+            if count == 0 {
+                break;
+            }
+
+            let mut last_pid = after_pid;
+            for entry in page.entries.iter().take(count) {
+                if entry.pid <= last_pid {
+                    return Err(Errno::EIo);
+                }
+                last_pid = entry.pid;
+                snapshot.push((entry.pid, entry.read_bytes, entry.write_bytes));
+            }
+            if count < page.entries.len() {
+                break;
+            }
+            if page.next_after_pid != last_pid {
+                return Err(Errno::EIo);
+            }
+            after_pid = page.next_after_pid;
+        }
+        Ok(snapshot)
     }
 
     fn worker_prepare_unmount(&self, mount: u64) -> Result<(), Errno> {
@@ -766,6 +867,26 @@ impl vfs::VfsHandler for VfsAdminService<'_> {
             }
         }
 
+        // Preserve owner-held per-process counters before the worker is
+        // destroyed. The worker is quiescent after prepare_unmount + sync, so
+        // all pages belong to one stable backend generation.
+        let worker_process_io = if self.external_workers {
+            let generation = self
+                .topology
+                .mount(mount)
+                .ok_or_else(|| fail(Errno::ENoent))?
+                .backend_generation;
+            match self.worker_process_io_snapshot(mount, generation) {
+                Ok(snapshot) => snapshot,
+                Err(errno) => {
+                    self.topology.rollback_drain(mount).map_err(fail)?;
+                    return Err(fail(errno));
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         // Shutdown is deliberately the final worker call.  A failure leaves
         // the mount in ACTIVE so callers may retry; successful shutdown is
         // followed immediately by topology detach and control cleanup.
@@ -776,6 +897,15 @@ impl vfs::VfsHandler for VfsAdminService<'_> {
             }
         }
         self.topology.detach(mount).map_err(fail)?;
+        for (pid, read_bytes, write_bytes) in worker_process_io {
+            self.process_io.archive(
+                pid,
+                crate::server::ProcessIoBytes {
+                    read_bytes,
+                    write_bytes,
+                },
+            );
+        }
         self.root_anchors.remove(&mount);
 
         // Release everything the detached mount owned: its backend, every
@@ -828,6 +958,276 @@ impl vfs::VfsHandler for VfsAdminService<'_> {
             },
         }))
     }
+
+    fn get_mount_metrics<'s>(
+        &'s mut self,
+        request: vfs::get_mount_metrics_request,
+    ) -> Result<MethodReply<'s, vfs::get_mount_metrics_response>, FailInvocation> {
+        let record = self
+            .topology
+            .mount(request.mount_id)
+            .ok_or_else(|| fail(Errno::ENoent))?;
+        let generation = record.backend_generation;
+        let source = if request.mount_id == ROOT_MOUNT_ID {
+            self.root_metrics
+                .map(|metrics| metrics.snapshot(generation))
+                .unwrap_or_else(|| mc_wire::MountMetrics {
+                    backend_generation: generation,
+                    validity: 0,
+                    open_ops: 0,
+                    read_ops: 0,
+                    read_bytes: 0,
+                    write_ops: 0,
+                    write_bytes: 0,
+                    stat_ops: 0,
+                    getdents_ops: 0,
+                    cache_hits: 0,
+                    cache_misses: 0,
+                    backend_read_ops: 0,
+                    backend_read_bytes: 0,
+                    backend_read_time_ns: 0,
+                    backend_write_ops: 0,
+                    backend_write_bytes: 0,
+                    backend_write_time_ns: 0,
+                    backend_flush_ops: 0,
+                    backend_flush_time_ns: 0,
+                    errors: 0,
+                    backend_errors: 0,
+                    sample_sequence: 0,
+                    sample_time_ns: 0,
+                    clock_domain: 0,
+                })
+        } else if self.external_workers {
+            let source = self.worker_metrics(request.mount_id).map_err(fail)?;
+            if source.backend_generation != generation {
+                return Err(fail(Errno::EIo));
+            }
+            source
+        } else {
+            mc_wire::MountMetrics {
+                backend_generation: generation,
+                validity: 0,
+                open_ops: 0,
+                read_ops: 0,
+                read_bytes: 0,
+                write_ops: 0,
+                write_bytes: 0,
+                stat_ops: 0,
+                getdents_ops: 0,
+                cache_hits: 0,
+                cache_misses: 0,
+                backend_read_ops: 0,
+                backend_read_bytes: 0,
+                backend_read_time_ns: 0,
+                backend_write_ops: 0,
+                backend_write_bytes: 0,
+                backend_write_time_ns: 0,
+                backend_flush_ops: 0,
+                backend_flush_time_ns: 0,
+                errors: 0,
+                backend_errors: 0,
+                sample_sequence: 0,
+                sample_time_ns: 0,
+                clock_domain: 0,
+            }
+        };
+        Ok(MethodReply::new(vfs::get_mount_metrics_response {
+            value: vfs::MountMetrics {
+                backend_generation: source.backend_generation,
+                validity: source.validity,
+                open_ops: source.open_ops,
+                read_ops: source.read_ops,
+                read_bytes: source.read_bytes,
+                write_ops: source.write_ops,
+                write_bytes: source.write_bytes,
+                stat_ops: source.stat_ops,
+                getdents_ops: source.getdents_ops,
+                cache_hits: source.cache_hits,
+                cache_misses: source.cache_misses,
+                backend_read_ops: source.backend_read_ops,
+                backend_read_bytes: source.backend_read_bytes,
+                backend_read_time_ns: source.backend_read_time_ns,
+                backend_write_ops: source.backend_write_ops,
+                backend_write_bytes: source.backend_write_bytes,
+                backend_write_time_ns: source.backend_write_time_ns,
+                backend_flush_ops: source.backend_flush_ops,
+                backend_flush_time_ns: source.backend_flush_time_ns,
+                errors: source.errors,
+                backend_errors: source.backend_errors,
+                sample_sequence: source.sample_sequence,
+                sample_time_ns: source.sample_time_ns,
+                clock_domain: source.clock_domain,
+            },
+        }))
+    }
+
+    fn get_process_io<'s>(
+        &'s mut self,
+        request: vfs::get_process_io_request,
+        request_resources: &mut ReceivedResources,
+    ) -> Result<MethodReply<'s, vfs::get_process_io_response>, FailInvocation> {
+        let child = request_resources
+            .get(request.child)
+            .ok_or_else(|| fail(Errno::EAccess))?;
+        let endpoint = ManuallyDrop::new(unsafe { ProtocolClientEndpoint::from_raw(child.get()) });
+        let mut request_wire = [0_u8; 32];
+        let mut invocation = process::submit_get_info(
+            &endpoint,
+            &process::get_info_request {},
+            ResourceTransferBuilder::new(),
+            &mut request_wire,
+            0,
+        )
+        .map_err(|_| fail(Errno::EAccess))?;
+        if !wait_invocation(&invocation) {
+            return Err(fail(Errno::EIo));
+        }
+        let mut response_wire = [0_u8; 64];
+        let identity = process::take_get_info(&mut invocation, &mut response_wire)
+            .map_err(|_| fail(Errno::EIo))?;
+        if identity.parent_pid != self.caller_pid {
+            return Err(fail(Errno::EAccess));
+        }
+        if identity.reaped == 0 {
+            return Err(fail(Errno::EBusy));
+        }
+
+        let pid = identity.pid;
+        let local = self.process_io.get(pid);
+        let mut total = local;
+        let mut query_failed = false;
+        let mut touched_mounts = Vec::new();
+        // All owner reads and cleanup RPCs share one deadline. Per-mount
+        // timeouts would make a single wait4 block vfsd for 250 ms times
+        // the number of mounted filesystem owners.
+        let owner_deadline_us =
+            servicekit::monotonic_ticks().saturating_add(PROCESS_IO_QUERY_BUDGET_US);
+        if self.external_workers {
+            let active_mounts = self.topology.active_mount_ids();
+            let mut pending_io = Vec::with_capacity(active_mounts.len());
+            for mount in active_mounts {
+                if mount == ROOT_MOUNT_ID {
+                    continue;
+                }
+                let Some(generation) = self
+                    .topology
+                    .mount(mount)
+                    .map(|record| record.backend_generation)
+                else {
+                    query_failed = true;
+                    continue;
+                };
+                let Some(ticket) = control_mount_ticket_for_mount(mount) else {
+                    query_failed = true;
+                    continue;
+                };
+                let Some(control) = self.mount_controls.get(&ticket) else {
+                    query_failed = true;
+                    continue;
+                };
+                let endpoint =
+                    ManuallyDrop::new(unsafe { ProtocolClientEndpoint::from_raw(control.get()) });
+                let request = mc_wire::take_process_io_request { pid };
+                let mut request_wire = [0_u8; 32];
+                match mc_wire::submit_take_process_io(
+                    &endpoint,
+                    &request,
+                    ResourceTransferBuilder::new(),
+                    &mut request_wire,
+                    0,
+                ) {
+                    Ok(invocation) => {
+                        touched_mounts.push(mount);
+                        // Submit to every owner before waiting. A slow mount then costs
+                        // one bounded wait wave instead of one timeout per mount.
+                        pending_io.push((generation, invocation));
+                    }
+                    Err(_) => query_failed = true,
+                }
+            }
+
+            for (generation, mut invocation) in pending_io {
+                // Stage each owner value. If any owner fails, keep successful
+                // stages so a retry can still collect the complete snapshot.
+                if !wait_process_io_invocation(&invocation, owner_deadline_us) {
+                    query_failed = true;
+                    continue;
+                }
+                let mut response_wire = [0_u8; 64];
+                let worker =
+                    match mc_wire::take_take_process_io(&mut invocation, &mut response_wire) {
+                        Ok(response) => response.value,
+                        Err(_) => {
+                            query_failed = true;
+                            continue;
+                        }
+                    };
+                if worker.backend_generation != generation {
+                    query_failed = true;
+                    continue;
+                }
+                total.read_bytes = total.read_bytes.saturating_add(worker.read_bytes);
+                total.write_bytes = total.write_bytes.saturating_add(worker.write_bytes);
+            }
+        }
+
+        // Leave all local and remote staged values intact if any owner read
+        // failed. A retry can then collect the same counters without losing
+        // the owners that already answered.
+        if query_failed {
+            return Err(fail(Errno::ENodev));
+        }
+
+        let retired_local = self.process_io.take(pid);
+        if retired_local.read_bytes != local.read_bytes
+            || retired_local.write_bytes != local.write_bytes
+        {
+            return Err(fail(Errno::ENodev));
+        }
+
+        // Retire owner snapshots only after every read and local consistency
+        // check succeeded. A failed query leaves the staged values retryable.
+        let mut pending_finish = Vec::with_capacity(touched_mounts.len());
+        for mount in touched_mounts {
+            let Some(ticket) = control_mount_ticket_for_mount(mount) else {
+                continue;
+            };
+            let Some(control) = self.mount_controls.get(&ticket) else {
+                continue;
+            };
+            let endpoint =
+                ManuallyDrop::new(unsafe { ProtocolClientEndpoint::from_raw(control.get()) });
+            let mut request_wire = [0_u8; 32];
+            match mc_wire::submit_finish_process_io(
+                &endpoint,
+                &mc_wire::finish_process_io_request { pid },
+                ResourceTransferBuilder::new(),
+                &mut request_wire,
+                0,
+            ) {
+                Ok(invocation) => pending_finish.push(invocation),
+                Err(_) => {}
+            }
+        }
+        for mut invocation in pending_finish {
+            if !wait_process_io_invocation(&invocation, owner_deadline_us) {
+                continue;
+            }
+            let mut response_wire = [0_u8; 64];
+            let _ = mc_wire::take_finish_process_io(&mut invocation, &mut response_wire);
+        }
+        // The complete snapshot is already in `total`; a best-effort cleanup
+        // failure must not turn valid wait4 usage into zeroed I/O fields.
+        self.process_io.finish(pid);
+
+        Ok(MethodReply::new(vfs::get_process_io_response {
+            value: vfs::ProcessIoMetrics {
+                validity: 1,
+                read_bytes: total.read_bytes,
+                write_bytes: total.write_bytes,
+            },
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -848,6 +1248,13 @@ struct MountTicketService<'a> {
 
 fn wait_invocation(invocation: &Invocation) -> bool {
     servicekit::wait_for_completion(invocation.get(), 5_000_000)
+}
+
+const PROCESS_IO_QUERY_BUDGET_US: u64 = 250_000;
+
+fn wait_process_io_invocation(invocation: &Invocation, deadline_us: u64) -> bool {
+    let remaining_us = deadline_us.saturating_sub(servicekit::monotonic_ticks());
+    remaining_us != 0 && servicekit::wait_for_completion(invocation.get(), remaining_us)
 }
 
 fn lifecycle_error(error: CallError) -> Errno {
@@ -1540,6 +1947,7 @@ pub struct MountControlCtx<'a> {
     /// bind_node path consults this before materializing a Directory so a
     /// moved binding cannot silently become a fresh chroot scope.
     pub binding_clients: &'a BTreeMap<u64, NsBindingState>,
+    pub process_io: &'a mut crate::server::ProcessIoTable,
     pub ticket: u64,
     /// Factory for Directory endpoint pairs (bind_root/bind_node replies).
     pub mint_directory: MintFn,
@@ -1677,11 +2085,138 @@ impl mc_wire::MountControlHandler for MountControlService<'_> {
         })
     }
 
+    fn get_process_io<'s>(
+        &'s mut self,
+        request: mc_wire::get_process_io_request,
+    ) -> Result<MethodReply<'s, mc_wire::get_process_io_response>, FailInvocation> {
+        let mount = control_mount(self.ctx.ticket).ok_or_else(|| fail(Errno::ENoent))?;
+        let generation = self
+            .ctx
+            .topology
+            .mount(mount)
+            .ok_or_else(|| fail(Errno::ENoent))?
+            .backend_generation;
+        let value = self.ctx.process_io.get(request.pid);
+        Ok(MethodReply::new(mc_wire::get_process_io_response {
+            value: mc_wire::ProcessIoMetrics {
+                backend_generation: generation,
+                read_bytes: value.read_bytes,
+                write_bytes: value.write_bytes,
+            },
+        }))
+    }
+
+    fn take_process_io<'s>(
+        &'s mut self,
+        request: mc_wire::take_process_io_request,
+    ) -> Result<MethodReply<'s, mc_wire::take_process_io_response>, FailInvocation> {
+        let mount = control_mount(self.ctx.ticket).ok_or_else(|| fail(Errno::ENoent))?;
+        let generation = self
+            .ctx
+            .topology
+            .mount(mount)
+            .ok_or_else(|| fail(Errno::ENoent))?
+            .backend_generation;
+        let value = self.ctx.process_io.take(request.pid);
+        Ok(MethodReply::new(mc_wire::take_process_io_response {
+            value: mc_wire::ProcessIoMetrics {
+                backend_generation: generation,
+                read_bytes: value.read_bytes,
+                write_bytes: value.write_bytes,
+            },
+        }))
+    }
+
+    fn finish_process_io<'s>(
+        &'s mut self,
+        request: mc_wire::finish_process_io_request,
+    ) -> Result<MethodReply<'s, mc_wire::finish_process_io_response>, FailInvocation> {
+        self.ctx.process_io.finish(request.pid);
+        Ok(MethodReply::new(mc_wire::finish_process_io_response {}))
+    }
+
+    fn list_process_io<'s>(
+        &'s mut self,
+        request: mc_wire::list_process_io_request,
+    ) -> Result<MethodReply<'s, mc_wire::list_process_io_response>, FailInvocation> {
+        let mount = control_mount(self.ctx.ticket).ok_or_else(|| fail(Errno::ENoent))?;
+        let generation = self
+            .ctx
+            .topology
+            .mount(mount)
+            .ok_or_else(|| fail(Errno::ENoent))?
+            .backend_generation;
+        let values = self.ctx.process_io.entries_after(request.after_pid, 64);
+        let mut entries = [mc_wire::ProcessIoEntry::default(); 64];
+        for (index, (pid, value)) in values.iter().enumerate() {
+            entries[index] = mc_wire::ProcessIoEntry {
+                pid: *pid,
+                read_bytes: value.read_bytes,
+                write_bytes: value.write_bytes,
+            };
+        }
+        let count = values.len();
+        let next_after_pid = if count == entries.len() {
+            entries[count - 1].pid
+        } else {
+            0
+        };
+        Ok(MethodReply::new(mc_wire::list_process_io_response {
+            value: mc_wire::ProcessIoPage {
+                backend_generation: generation,
+                next_after_pid,
+                count: count as u64,
+                entries,
+            },
+        }))
+    }
+
     fn sync<'s>(
         &'s mut self,
         _request: mc_wire::sync_request,
     ) -> Result<MethodReply<'s, mc_wire::sync_response>, FailInvocation> {
         Ok(MethodReply::new(mc_wire::sync_response {}))
+    }
+
+    fn get_metrics<'s>(
+        &'s mut self,
+        _request: mc_wire::get_metrics_request,
+    ) -> Result<MethodReply<'s, mc_wire::get_metrics_response>, FailInvocation> {
+        let mount = control_mount(self.ctx.ticket).ok_or_else(|| fail(Errno::ENoent))?;
+        let generation = self
+            .ctx
+            .topology
+            .mount(mount)
+            .ok_or_else(|| fail(Errno::ENoent))?
+            .backend_generation;
+        Ok(MethodReply::new(mc_wire::get_metrics_response {
+            value: mc_wire::MountMetrics {
+                backend_generation: generation,
+                validity: 0,
+                open_ops: 0,
+                read_ops: 0,
+                read_bytes: 0,
+                write_ops: 0,
+                write_bytes: 0,
+                stat_ops: 0,
+                getdents_ops: 0,
+                cache_hits: 0,
+                cache_misses: 0,
+                backend_read_ops: 0,
+                backend_read_bytes: 0,
+                backend_read_time_ns: 0,
+                backend_write_ops: 0,
+                backend_write_bytes: 0,
+                backend_write_time_ns: 0,
+                backend_flush_ops: 0,
+                backend_flush_time_ns: 0,
+                errors: 0,
+                backend_errors: 0,
+                sample_sequence: 0,
+                sample_time_ns: 0,
+                clock_domain: 0,
+            },
+        }))
     }
 
     fn prepare_unmount<'s>(
@@ -1817,6 +2352,8 @@ mod tests {
             binding_clients: &mut rig.binding_clients,
             root_anchors: &mut rig.root_anchors,
             mount_controls: &mut rig.mount_controls,
+            process_io: &mut rig.process_io,
+            root_metrics: None,
             external_workers: false,
             pending: &mut rig.pending,
             reply_wire,
@@ -1835,6 +2372,7 @@ mod tests {
         binding_clients: BTreeMap<u64, NsBindingState>,
         root_anchors: BTreeMap<u64, OwnedHandle>,
         mount_controls: BTreeMap<u64, OwnedHandle>,
+        process_io: crate::server::ProcessIoTable,
         parent_anchors: BTreeMap<u64, OwnedHandle>,
         pending: Vec<PendingRegistration>,
     }
@@ -1853,6 +2391,7 @@ mod tests {
                 binding_clients: BTreeMap::new(),
                 root_anchors: BTreeMap::new(),
                 mount_controls: BTreeMap::new(),
+                process_io: crate::server::ProcessIoTable::default(),
                 parent_anchors: BTreeMap::new(),
                 pending: Vec::new(),
             }
@@ -2206,6 +2745,7 @@ mod tests {
                 pending: &mut rig.pending,
                 entries: &mut rig.entries,
                 binding_clients: &rig.binding_clients,
+                process_io: &mut rig.process_io,
                 ticket,
                 mint_directory: loopback_directory_pair,
             };

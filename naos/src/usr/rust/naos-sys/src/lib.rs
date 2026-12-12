@@ -40,6 +40,7 @@ pub const RIGHT_DUPLICATE: u64 = 1 << 0;
 pub const RIGHT_TRANSFER: u64 = 1 << 1;
 pub const RIGHT_WAIT: u64 = 1 << 2;
 pub const RIGHT_INSPECT: u64 = 1 << 3;
+pub const RIGHT_METRICS_CONTROL: u64 = 1 << 4;
 pub const SIGNAL_READABLE: u64 = 1 << 0;
 pub const SIGNAL_WRITABLE: u64 = 1 << 1;
 pub const SIGNAL_PEER_CLOSED: u64 = 1 << 2;
@@ -84,7 +85,9 @@ pub const SYSCALL_MEMORY_PROTECT: u64 = 46;
 pub const SYSCALL_MEMORY_RESERVE: u64 = 47;
 pub const SYSCALL_MEMORY_RELEASE_RESERVATION: u64 = 48;
 pub const SYSCALL_IMAGE_ENTER: u64 = 49;
-pub const SYSCALL_COUNT: u64 = 50;
+pub const SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET: u64 = 50;
+pub const SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL: u64 = 51;
+pub const SYSCALL_COUNT: u64 = 52;
 pub const MEMORY_MAP_MAX_BYTES: u64 = 1 << 30;
 pub const MEMORY_RIGHT_READ: u64 = 1 << 0;
 pub const MEMORY_RIGHT_WRITE: u64 = 1 << 1;
@@ -96,6 +99,7 @@ pub const MEMORY_FLAG_IMMUTABLE: u32 = 1 << 4;
 pub const MEMORY_RIGHT_SEAL: u64 = 1 << 4;
 /// IDL-defined protocol rights used by the system boot manifest.
 pub const VFS_RIGHT_MOUNT: u64 = 1 << 19;
+pub const VFS_RIGHT_INSPECT: u64 = 1 << 20;
 pub const PCI_BLOCK_CATALOG_RIGHT_LIST: u64 = 1 << 38;
 pub const PCI_BLOCK_CATALOG_RIGHT_OPEN: u64 = 1 << 39;
 pub const MEMORY_MAP_IMMUTABLE: u32 = 1 << 6;
@@ -569,6 +573,7 @@ unsafe extern "C" {
         client: *mut Handle,
         server: *mut Handle,
     ) -> Status;
+    pub fn _na_protocol_endpoint_metrics_control(endpoint: Handle, action: u64) -> Status;
     pub fn _na_invoke_submit(
         target: Handle,
         frame: *const SubmitFrame,
@@ -598,7 +603,8 @@ mod tests {
     use super::{
         MemoryProtectFrame, MemoryReleaseReservationFrame, MemoryReserveFrame, SYSCALL_COUNT,
         SYSCALL_IMAGE_ENTER, SYSCALL_MEMORY_PROTECT, SYSCALL_MEMORY_RELEASE_RESERVATION,
-        SYSCALL_MEMORY_RESERVE,
+        SYSCALL_MEMORY_RESERVE, SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL,
+        SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET,
     };
     use core::mem::{offset_of, size_of};
 
@@ -614,12 +620,14 @@ mod tests {
     }
 
     #[test]
-    fn memory_protect_syscall_number_extends_table() {
+    fn endpoint_metrics_syscalls_extend_table() {
         assert_eq!(SYSCALL_MEMORY_PROTECT, 46);
         assert_eq!(SYSCALL_MEMORY_RESERVE, 47);
         assert_eq!(SYSCALL_MEMORY_RELEASE_RESERVATION, 48);
         assert_eq!(SYSCALL_IMAGE_ENTER, 49);
-        assert_eq!(SYSCALL_COUNT, 50);
+        assert_eq!(SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET, 50);
+        assert_eq!(SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL, 51);
+        assert_eq!(SYSCALL_COUNT, 52);
     }
 
     #[test]

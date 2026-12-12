@@ -10,6 +10,7 @@
 #include "kernel/lock.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/kasan.hpp"
+#include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/types.hpp"
 #include "kernel/ucontext.hpp"
@@ -176,6 +177,8 @@ NAOS_KASAN_NOSAN bool panic_stop_requested() noexcept
 void flush_all_tlb()
 {
     const u32 current_id = cpu::current().id();
+    const auto cpu_total = cpu::count();
+    memory::record_tlb_shootdown(cpu_total > 0 ? cpu_total - 1 : 0);
     const u64 generation = requested_tlb_flush_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
     arch::APIC::local_post_IPI_all_notself(irq::hard_vector::IPI_tlb);
 

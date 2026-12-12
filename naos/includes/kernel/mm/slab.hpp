@@ -14,6 +14,7 @@
 namespace memory
 {
 class page;
+struct slab_cache_status_t;
 
 struct slab
 {
@@ -62,6 +63,9 @@ class slab_group
     u32 page_pre_slab;
     u64 all_obj_count;
     u64 all_obj_used;
+    u64 allocation_count = 0;
+    u64 free_count = 0;
+    u64 allocation_failure_count = 0;
     slab *free_head, *used_head;
 
   private:
@@ -98,6 +102,7 @@ class slab_group
 
     const freelibcxx::string &get_name() const { return name; }
     u64 get_size() const { return size; }
+    void snapshot(slab_cache_status_t &result);
     void *alloc();
     void free(void *ptr);
 #if defined(NAOS_KASAN_SHADOW)
@@ -119,6 +124,8 @@ struct slab_cache_pool
 
   public:
     slab_group *find_slab_group(const freelibcxx::string &name);
+
+    u32 visit_status(void (*callback)(const slab_cache_status_t &, void *), void *context, u32 capacity);
 
     slab_group *create_new_slab_group(u64 size, freelibcxx::string name, u64 align, u64 flags);
     void remove_slab_group(slab_group *group);

@@ -1,4 +1,5 @@
 #include "kernel/arch/klib.hpp"
+#include "kernel/cpu.hpp"
 #include "kernel/ipc/invocation.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
@@ -271,7 +272,110 @@ void invocation_state::set_queue_owner(const handle_t<protocol_state> &owner)
 {
     uctx::RawSpinLockUninterruptibleContext guard(lock_);
     if (core_ != nullptr && naos_ipc_invocation_signals(core_) == 0)
+    {
         queue_owner_ = owner;
+        protocol_admission_pending_ = true;
+    }
+}
+
+void invocation_state::mark_protocol_admitted()
+{
+    bool record_pending = false;
+    bool reply = false;
+    bool timed_out = false;
+    u64 bytes = 0;
+    u64 capabilities = 0;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        if (!protocol_admission_pending_)
+            return;
+        protocol_admitted_ = true;
+        metrics_owner_ = queue_owner_;
+        record_pending = pending_final_metrics_;
+        reply = pending_final_reply_;
+        timed_out = pending_final_timed_out_;
+        bytes = pending_final_bytes_;
+        capabilities = pending_final_capabilities_;
+        pending_final_metrics_ = false;
+    }
+    if (record_pending)
+        record_final_metrics(reply, timed_out, bytes, capabilities);
+}
+
+void invocation_state::record_final_metrics(bool reply, bool timed_out, u64 bytes, u64 capabilities)
+{
+    handle_t<protocol_state> owner;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        if (protocol_admission_pending_ && !protocol_admitted_)
+        {
+            pending_final_metrics_ = true;
+            pending_final_reply_ = reply;
+            pending_final_timed_out_ = timed_out;
+            pending_final_bytes_ = bytes;
+            pending_final_capabilities_ = capabilities;
+            return;
+        }
+        owner = metrics_owner_;
+    }
+    bool expected = false;
+    if (!final_metrics_recorded_.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+                                                         std::memory_order_relaxed))
+        return;
+    if (owner)
+    {
+        if (reply)
+        {
+            owner->record_reply(bytes);
+            if (owner->histograms_enabled())
+            {
+                const u64 started_at_ns = metrics_started_at_ns_.exchange(0, std::memory_order_relaxed);
+                if (started_at_ns != 0)
+                {
+                    const u64 finished_at_ns = latency_histogram_clock_if_enabled(
+                        owner->histograms_enabled(), [] { return timer::get_high_resolution_time_ns(); });
+                    if (finished_at_ns >= started_at_ns && finished_at_ns != 0)
+                        owner->record_histogram(NA_IPC_HISTOGRAM_ROUND_TRIP, finished_at_ns - started_at_ns);
+                }
+            }
+        }
+        else
+            owner->record_failure(timed_out);
+    }
+    if (cpu::current_is_initialized())
+    {
+        auto &metrics = cpu::current().edit_metrics();
+        if (reply)
+        {
+            metrics.ipc_replies.fetch_add(1, std::memory_order_relaxed);
+            metrics.ipc_bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
+            metrics.ipc_capabilities_transferred.fetch_add(capabilities, std::memory_order_relaxed);
+        }
+        else if (timed_out)
+            metrics.ipc_timeouts.fetch_add(1, std::memory_order_relaxed);
+        else
+            metrics.ipc_failures.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void invocation_state::record_result_delivery(u64 bytes, u64 capabilities)
+{
+    handle_t<protocol_state> owner;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        owner = metrics_owner_;
+    }
+    if (owner)
+    {
+        owner->note_bytes_copied(bytes);
+        owner->record_capability_transfer(capabilities);
+    }
+    else if (cpu::current_is_initialized())
+    {
+        auto &metrics = cpu::current().edit_metrics();
+        metrics.ipc_bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
+        metrics.ipc_capabilities_transferred.fetch_add(capabilities, std::memory_order_relaxed);
+    }
 }
 
 void invocation_state::bind_self_control(handle_control *control)
@@ -479,6 +583,8 @@ bool invocation_state::cancel(protocol_state *queue_owner)
 {
     (void)queue_owner;
     const bool canceled = core_ != nullptr && naos_ipc_invocation_cancel(core_) != 0;
+    if (canceled && (signals() & NA_SIGNAL_COMPLETED) != 0)
+        record_final_metrics(false, false, 0, 0);
     if (canceled)
         cancel_deferred_watch();
     if (canceled && (signals() & NA_SIGNAL_COMPLETED) != 0)
@@ -515,6 +621,8 @@ void invocation_state::expire_deadline()
     if (core_ != nullptr)
         naos_ipc_invocation_expire_if_due(core_);
     if ((signals() & NA_SIGNAL_COMPLETED) != 0)
+        record_final_metrics(false, true, 0, 0);
+    if ((signals() & NA_SIGNAL_COMPLETED) != 0)
         cancel_deferred_watch();
 }
 
@@ -529,10 +637,13 @@ void invocation_state::close_client()
 
 void invocation_state::abandon_responder()
 {
-    if (core_ != nullptr)
-        naos_ipc_invocation_abandon_responder(core_);
+    const bool completed = core_ != nullptr && naos_ipc_invocation_abandon_responder(core_) != 0;
+    if (completed)
+        record_final_metrics(false, false, 0, 0);
     if ((signals() & NA_SIGNAL_COMPLETED) != 0)
+    {
         disarm_deadline();
+    }
 }
 
 bool invocation_state::consume_responder()
@@ -550,6 +661,7 @@ bool invocation_state::complete_reply(freelibcxx::vector<byte> &bytes, capabilit
 {
     if (core_ == nullptr || !response_within_limits(bytes.size(), resources.size()))
         return false;
+    const auto reply_bytes = bytes.size();
     freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelCommonAllocatorV);
     if (!make_invocation_resource_batch(resources, native_resources))
         return false;
@@ -565,6 +677,7 @@ bool invocation_state::complete_reply(freelibcxx::vector<byte> &bytes, capabilit
         source_resources->commit_native_batch(resources);
     bytes.clear();
     resources.clear();
+    record_final_metrics(true, false, reply_bytes, 0);
     disarm_deadline();
     return true;
 }
@@ -581,7 +694,10 @@ bool invocation_state::complete_failure(na_execution_outcome_t outcome, na_outco
         core_ != nullptr && naos_ipc_invocation_complete_failure(core_, static_cast<u32>(outcome),
                                                                  static_cast<u32>(reason), protocol_error) != 0;
     if (completed)
+    {
+        record_final_metrics(false, reason == NA_OUTCOME_REASON_OPERATION_DEADLINE, 0, 0);
         disarm_deadline();
+    }
     return completed;
 }
 
@@ -590,7 +706,10 @@ bool invocation_state::complete_not_delivered(na_outcome_reason_t reason)
     const bool completed =
         core_ != nullptr && naos_ipc_invocation_complete_not_delivered(core_, static_cast<u32>(reason)) != 0;
     if (completed)
+    {
+        record_final_metrics(false, false, 0, 0);
         disarm_deadline();
+    }
     return completed;
 }
 
@@ -602,7 +721,10 @@ bool invocation_state::deadline_expired(bool)
     const auto state_signals = naos_ipc_invocation_signals(core_);
     const bool completed = (state_signals & NA_SIGNAL_COMPLETED) != 0;
     if (completed)
+    {
+        record_final_metrics(false, true, 0, 0);
         disarm_deadline();
+    }
     return completed;
 }
 

@@ -1,19 +1,30 @@
 #include "invocation_handlers.hpp"
 #include "invocation_region_support.hpp"
+#include "kernel/arch/acpi/acpi.hpp"
+#include "kernel/arch/cpu.hpp"
+#include "kernel/arch/cpu_info.hpp"
+#include "kernel/arch/io_apic.hpp"
 #include "kernel/arch/klib.hpp"
+#include "kernel/arch/local_apic.hpp"
 #include "kernel/boot_elf_validation.hpp"
 #include "kernel/boot_launch_control.hpp"
 #include "kernel/boot_managed.hpp"
+#include "kernel/cpu.hpp"
 #include "kernel/errno.hpp"
+#include "kernel/firmware_version.hpp"
 #include "kernel/ipc/channel.hpp"
 #include "kernel/ipc/invocation.hpp"
+#include "kernel/kernel.hpp"
+#include "kernel/lock.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
+#include "kernel/pci/topology_lifecycle.hpp"
 #include "kernel/service_directory.hpp"
 #include "kernel/service_directory_policy.hpp"
+#include "kernel/system_info.hpp"
 #include "kernel/system_status.hpp"
 #include "kernel/task.hpp"
 #include "kernel/timer.hpp"
@@ -27,11 +38,16 @@
 #include "naos/generated/system/ServiceDirectory.hpp"
 #include "naos/generated/system/ServiceDirectory_kernel_dispatch.hpp"
 #include "naos/generated/system/Stream.hpp"
+#include "naos/generated/system/SystemInfo.hpp"
+#include "naos/generated/system/SystemInfo_kernel_dispatch.hpp"
 #include "naos/generated/system/SystemStatus.hpp"
 #include "naos/generated/system/SystemStatus_kernel_dispatch.hpp"
 #include "naos/generated/system/TerminalSlave.hpp"
 #include "naos/generated/system_uapi.h"
 #include <limits>
+
+extern "C" const u8 __kernel_build_id_start[];
+extern "C" const u8 __kernel_build_id_end[];
 
 KLOG_MODULE(ipc);
 
@@ -52,6 +68,121 @@ using dispatch_detail::kernel_view_metadata;
 using dispatch_detail::max_kernel_payload;
 using dispatch_detail::request_region_object;
 using dispatch_detail::status_sample_sequence;
+
+struct system_info_platform_snapshot
+{
+    pci::platform_generation_lineage lineage{};
+    u32 firmware_kind = 0;
+    u32 acpi_revision = 0;
+    u32 platform_health = 0;
+    u32 pci_root_count = 0;
+    bool valid = false;
+};
+
+lock::rw_lock_t system_info_platform_lock;
+system_info_platform_snapshot system_info_platform{};
+
+bool read_kernel_build_id(u8 *output, u32 capacity, u32 &written)
+{
+    written = 0;
+    if (output == nullptr || capacity < 20)
+        return false;
+    const auto start = reinterpret_cast<uintptr_t>(__kernel_build_id_start);
+    const auto end = reinterpret_cast<uintptr_t>(__kernel_build_id_end);
+    if (end < start || end - start < 16)
+        return false;
+    const auto *note = reinterpret_cast<const u8 *>(start);
+    const auto read_u32 = [](const u8 *bytes) {
+        return static_cast<u32>(bytes[0]) | static_cast<u32>(bytes[1]) << 8 | static_cast<u32>(bytes[2]) << 16 |
+               static_cast<u32>(bytes[3]) << 24;
+    };
+    const u32 name_bytes = read_u32(note);
+    const u32 description_bytes = read_u32(note + 4);
+    const u32 type = read_u32(note + 8);
+    constexpr u32 name_offset = 12;
+    constexpr u32 description_offset = 16;
+    if (name_bytes != 4 || description_bytes != 20 || type != 3 || end - start < description_offset + 20 ||
+        note[name_offset] != 'G' || note[name_offset + 1] != 'N' || note[name_offset + 2] != 'U' ||
+        note[name_offset + 3] != '\0')
+        return false;
+    memcpy(output, note + description_offset, 20);
+    written = 20;
+    return true;
+}
+
+naos::system::SystemStatus::CpuStatus snapshot_cpu_status(u32 index, bool shared_clock_domain)
+{
+    const auto &metrics = cpu::get(index).get_metrics();
+    naos::system::SystemStatus::CpuStatus sample{};
+    sample.cpu_id = index;
+    sample.sample_time_ns = metrics.sample_time_ns.load(std::memory_order_relaxed);
+    sample.clock_domain = shared_clock_domain ? 1 : 2 + index;
+    sample.user_time_ns = metrics.user_time_ns.load(std::memory_order_relaxed);
+    sample.kernel_time_ns = metrics.kernel_time_ns.load(std::memory_order_relaxed);
+    sample.irq_time_ns = metrics.irq_time_ns.load(std::memory_order_relaxed);
+    sample.idle_time_ns = metrics.idle_time_ns.load(std::memory_order_relaxed);
+    sample.scheduler_time_ns = metrics.scheduler_time_ns.load(std::memory_order_relaxed);
+    // Timer ticks classify an entire interval from the interrupted context.
+    // Move any measured scheduler subinterval that landed in an idle/user
+    // bucket back into kernel time, preserving total accounted CPU time.
+    if (sample.scheduler_time_ns > sample.kernel_time_ns)
+    {
+        const u64 missing_kernel_ns = sample.scheduler_time_ns - sample.kernel_time_ns;
+        const u64 from_idle_ns = sample.idle_time_ns < missing_kernel_ns ? sample.idle_time_ns : missing_kernel_ns;
+        const u64 remaining_ns = missing_kernel_ns - from_idle_ns;
+        if (sample.user_time_ns >= remaining_ns)
+        {
+            sample.idle_time_ns -= from_idle_ns;
+            sample.user_time_ns -= remaining_ns;
+            sample.kernel_time_ns += missing_kernel_ns;
+        }
+    }
+    sample.context_switches = metrics.context_switches.load(std::memory_order_relaxed);
+    sample.preemptions = metrics.preemptions.load(std::memory_order_relaxed);
+    sample.migrations_in = metrics.migrations_in.load(std::memory_order_relaxed);
+    sample.migrations_out = metrics.migrations_out.load(std::memory_order_relaxed);
+    sample.interrupts = metrics.interrupts.load(std::memory_order_relaxed);
+    sample.ipis = metrics.ipis.load(std::memory_order_relaxed);
+    sample.syscalls = metrics.syscalls.load(std::memory_order_relaxed);
+    sample.page_faults = metrics.page_faults.load(std::memory_order_relaxed);
+    sample.schedule_count = metrics.schedule_count.load(std::memory_order_relaxed);
+    sample.voluntary_switches = metrics.voluntary_switches.load(std::memory_order_relaxed);
+    sample.involuntary_switches = metrics.involuntary_switches.load(std::memory_order_relaxed);
+    sample.idle_entries = metrics.idle_entries.load(std::memory_order_relaxed);
+    sample.idle_exits = metrics.idle_exits.load(std::memory_order_relaxed);
+    sample.wakeup_local = metrics.wakeup_local.load(std::memory_order_relaxed);
+    sample.wakeup_remote = metrics.wakeup_remote.load(std::memory_order_relaxed);
+    sample.reschedule_ipis = metrics.reschedule_ipis.load(std::memory_order_relaxed);
+    sample.time_slice_expirations = metrics.time_slice_expirations.load(std::memory_order_relaxed);
+    sample.runqueue_length = metrics.runqueue_length.load(std::memory_order_relaxed);
+    sample.runqueue_wait_time_ns = metrics.runqueue_wait_time_ns.load(std::memory_order_relaxed);
+    sample.load_balance_count = metrics.load_balance_count.load(std::memory_order_relaxed);
+    sample.ipc_calls = metrics.ipc_calls.load(std::memory_order_relaxed);
+    sample.ipc_replies = metrics.ipc_replies.load(std::memory_order_relaxed);
+    sample.ipc_sends = metrics.ipc_sends.load(std::memory_order_relaxed);
+    sample.ipc_receives = metrics.ipc_receives.load(std::memory_order_relaxed);
+    sample.ipc_bytes_copied = metrics.ipc_bytes_copied.load(std::memory_order_relaxed);
+    sample.ipc_capabilities_transferred = metrics.ipc_capabilities_transferred.load(std::memory_order_relaxed);
+    sample.ipc_failures = metrics.ipc_failures.load(std::memory_order_relaxed);
+    sample.ipc_timeouts = metrics.ipc_timeouts.load(std::memory_order_relaxed);
+    sample.validity = NA_CPU_STATUS_VALIDITY_HAS_SCHEDULER_COUNTERS | NA_CPU_STATUS_VALIDITY_HAS_INTERRUPT_COUNTERS |
+                      NA_CPU_STATUS_VALIDITY_HAS_RUNQUEUE | NA_CPU_STATUS_VALIDITY_HAS_WAKEUP_COUNTERS |
+                      NA_CPU_STATUS_VALIDITY_HAS_IPC_COUNTERS | NA_CPU_STATUS_VALIDITY_HAS_TIME_SLICE_EXPIRATIONS;
+    // The scheduler does not currently perform automatic load balancing, so
+    // this measured counter remains zero and its capability state is known.
+    sample.validity |= NA_CPU_STATUS_VALIDITY_HAS_AUTOMATIC_LOAD_BALANCING;
+    // The per-CPU clock buckets are not valid until a timer interval has
+    // actually been accounted. Scheduler time is only advertised when the
+    // sampled kernel bucket can contain it, as required by the ABI contract.
+    const bool cpu_time_available = metrics.accounted_time_intervals.load(std::memory_order_relaxed) != 0;
+    if (cpu_time_available)
+        sample.validity |= NA_CPU_STATUS_VALIDITY_HAS_CPU_TIME;
+    if (cpu_time_available && sample.schedule_count != 0 && sample.scheduler_time_ns <= sample.kernel_time_ns)
+        sample.validity |= NA_CPU_STATUS_VALIDITY_HAS_SCHEDULER_TIME;
+    return sample;
+}
+
+static_assert(sizeof(naos::system::SystemStatus::CpuStatus) == 37 * sizeof(u64));
 
 bool service_directory_mutation_allowed(const service::directory &directory, const char *data, u32 size,
                                         u64 protocol_rights)
@@ -610,15 +741,56 @@ struct system_status_kernel_handler
         return kernel_dispatch::method_result::success();
     }
 
+    kernel_dispatch::method_result read_cpus(const naos::system::SystemStatus::read_cpus_request &request,
+                                             naos::system::SystemStatus::read_cpus_response &response,
+                                             capability::transfer_record_list &resources,
+                                             capability::transfer_record_list &)
+    {
+        u64 region_offset = 0;
+        auto *region =
+            request_region_object(resources, request.buffer.value, NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_WRITE, 0,
+                                  request.size, region_offset);
+        if (region == nullptr || !region->writable(region_offset, request.size))
+        {
+            return kernel_dispatch::method_result::error(EINVAL);
+        }
+
+        const u64 cpu_count = cpu::count();
+        response.required_bytes = cpu_count * sizeof(naos::system::SystemStatus::CpuStatus);
+        response.sample_sequence = status_sample_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        response.sample_time_ns = timer::get_high_resolution_time_ns();
+        response.clock_domain = timer::high_resolution_time_is_cross_cpu_monotonic() ? 1 : 2 + cpu::current().id();
+        if (request.size < response.required_bytes)
+            return kernel_dispatch::method_result::success();
+
+        const bool shared_clock_domain = timer::high_resolution_time_is_cross_cpu_monotonic();
+        for (u32 index = 0; index < cpu_count; ++index)
+        {
+            const auto sample = snapshot_cpu_status(index, shared_clock_domain);
+            u64 written = 0;
+            const auto offset = region_offset + index * sizeof(sample);
+            const auto write_status = region->write(offset, reinterpret_cast<const byte *>(&sample), sizeof(sample),
+                                                    written);
+            if (write_status != NA_STATUS_OK || written != sizeof(sample))
+            {
+                return kernel_dispatch::method_result::error(EINVAL);
+            }
+        }
+        response.count = cpu_count;
+        return kernel_dispatch::method_result::success();
+    }
+
     kernel_dispatch::method_result get(const naos::system::SystemStatus::get_request &,
                                        naos::system::SystemStatus::get_response &response,
                                        const capability::transfer_record_list &, capability::transfer_record_list &)
     {
         const auto allocator = memory::allocator_status();
         task::memory_accounting_t accounting;
-        task::get_system_memory_accounting(accounting);
+        if (!task::get_system_memory_accounting(accounting))
+            return kernel_dispatch::method_result::error(ENOMEM);
         response.value.sample_sequence = status_sample_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-        response.value.sample_time_us = timer::get_high_resolution_time();
+        response.value.sample_time_ns = timer::get_high_resolution_time_ns();
+        response.value.sample_time_us = response.value.sample_time_ns / 1000;
         response.value.page_size = memory::page_size;
         response.value.physical_pages = allocator.physical_pages;
         response.value.usable_pages = allocator.usable_pages;
@@ -628,14 +800,17 @@ struct system_status_kernel_handler
         response.value.anonymous_pages = accounting.anonymous_pages;
         response.value.file_cache_pages = accounting.file_cache_pages;
         response.value.shared_pages = accounting.shared_pages;
-        response.value.reclaimable_pages = allocator.available_pages - allocator.free_pages;
+        response.value.reclaimable_pages = 0;
         response.value.kernel_reclaimable_pages = 0;
         const u64 allocated_pages =
             allocator.usable_pages > allocator.free_pages ? allocator.usable_pages - allocator.free_pages : 0;
         // User mappings are currently reported as mapping counts, so this is a
         // conservative attribution rather than a unique-frame total when shared mappings exist.
-        response.value.kernel_pages =
+        const u64 unclassified_kernel_pages =
             allocated_pages > accounting.rss_pages ? allocated_pages - accounting.rss_pages : 0;
+        response.value.kernel_pages = unclassified_kernel_pages > accounting.kernel_stack_pages
+                                          ? unclassified_kernel_pages
+                                          : accounting.kernel_stack_pages;
         response.value.kernel_unreclaimable_pages = response.value.kernel_pages;
         response.value.user_resident_pages = accounting.rss_pages;
         response.value.user_committed_pages = accounting.committed_pages;
@@ -649,8 +824,466 @@ struct system_status_kernel_handler
         response.value.thread_count = accounting.thread_count;
         response.value.vma_count = accounting.vma_count;
         response.value.page_faults = accounting.page_faults;
-        response.value.allocation_failures = 0;
-        response.value.flags = 0;
+        response.value.clock_domain =
+            timer::high_resolution_time_is_cross_cpu_monotonic() ? 1 : 2 + cpu::current().id();
+        response.value.allocation_requests = allocator.allocation_requests;
+        response.value.allocation_failures = allocator.allocation_failures;
+        response.value.requested_pages = allocator.requested_pages;
+        response.value.buddy_max_order = memory::allocator_status_t::buddy_order_count - 1;
+        response.value.flags = NA_SYSTEM_STATUS_FLAG_HAS_ALLOCATION_FAILURES | NA_SYSTEM_STATUS_FLAG_HAS_BUDDY_STATS |
+                               NA_SYSTEM_STATUS_FLAG_HAS_ALLOCATION_FAILURE_ORDERS |
+                               NA_SYSTEM_STATUS_FLAG_HAS_VM_COUNTERS | NA_SYSTEM_STATUS_FLAG_HAS_IPC_COUNTERS |
+                               NA_SYSTEM_STATUS_FLAG_HAS_KERNEL_PAGE_ESTIMATE;
+        for (u32 order = 0; order < memory::allocator_status_t::buddy_order_count; ++order)
+        {
+            response.value.buddy_free_blocks[order] = allocator.buddy_free_blocks[order];
+            response.value.buddy_allocations[order] = allocator.buddy_allocations[order];
+            response.value.buddy_frees[order] = allocator.buddy_frees[order];
+        }
+        for (u32 order = 0; order < memory::allocator_status_t::buddy_failure_order_count; ++order)
+            response.value.allocation_failures_by_order[order] = allocator.allocation_failures_by_order[order];
+        const auto vm_counters = memory::vm_metrics();
+        response.value.cow_faults = vm_counters.cow_faults;
+        response.value.tlb_shootdowns = vm_counters.tlb_shootdowns;
+        response.value.tlb_shootdown_cpus = vm_counters.tlb_shootdown_cpus;
+        response.value.dma_mapped_pages = vm_counters.dma_mapped_pages;
+        response.value.dma_unique_pinned_pages = vm_counters.dma_unique_pinned_pages;
+        response.value.kernel_stack_pages = accounting.kernel_stack_pages;
+        response.value.kernel_heap_pages =
+            allocator.physical_category_pages[static_cast<u32>(memory::physical_page_category::kernel_heap)];
+        response.value.kernel_stack_owned_pages =
+            allocator.physical_category_pages[static_cast<u32>(memory::physical_page_category::kernel_stack)];
+        response.value.page_table_pages =
+            allocator.physical_category_pages[static_cast<u32>(memory::physical_page_category::page_tables)];
+        response.value.user_anonymous_owned_pages =
+            allocator.physical_category_pages[static_cast<u32>(memory::physical_page_category::user_anonymous)];
+        response.value.shared_memory_owned_pages =
+            allocator.physical_category_pages[static_cast<u32>(memory::physical_page_category::shared_memory)];
+        response.value.kernel_other_pages =
+            allocator.physical_category_pages[static_cast<u32>(memory::physical_page_category::kernel_other)];
+        if (allocator.physical_categories_valid)
+            response.value.flags |= NA_SYSTEM_STATUS_FLAG_HAS_PHYSICAL_PAGE_CATEGORIES;
+        response.value.flags |= NA_SYSTEM_STATUS_FLAG_HAS_DMA_PINNED_PAGES;
+        response.value.ipc_calls = 0;
+        response.value.ipc_replies = 0;
+        response.value.ipc_sends = 0;
+        response.value.ipc_receives = 0;
+        response.value.ipc_bytes_copied = 0;
+        response.value.ipc_capabilities_transferred = 0;
+        response.value.ipc_failures = 0;
+        response.value.ipc_timeouts = 0;
+        constexpr u32 slab_cache_capacity = 32;
+        response.value.slab_cache_count = memory::visit_slab_cache_status(
+            [](const memory::slab_cache_status_t &source, void *context) {
+                auto &value = *static_cast<naos::system::SystemStatus::SystemStatus *>(context);
+                const auto index = value.slab_cache_count++;
+                auto &destination = value.slab_caches[index];
+                for (u32 name_index = 0; name_index < sizeof(source.name); ++name_index)
+                    destination.name[name_index] = static_cast<u8>(source.name[name_index]);
+                destination.object_size = source.object_size;
+                destination.active_objects = source.active_objects;
+                destination.total_objects = source.total_objects;
+                destination.empty_slabs = source.empty_slabs;
+                destination.allocations = source.allocations;
+                destination.frees = source.frees;
+                destination.validity = source.validity;
+                destination.allocation_failures = source.allocation_failures;
+                destination.per_cpu_cache_objects = source.per_cpu_cache_objects;
+            },
+            &response.value, slab_cache_capacity);
+        if (response.value.slab_cache_count != 0)
+            response.value.flags |= NA_SYSTEM_STATUS_FLAG_HAS_SLAB_STATS;
+        response.value.cpu_count = cpu::count();
+        const bool shared_clock_domain = timer::high_resolution_time_is_cross_cpu_monotonic();
+        for (u32 index = 0; index < response.value.cpu_count; ++index)
+        {
+            const auto sample = snapshot_cpu_status(index, shared_clock_domain);
+            response.value.ipc_calls += sample.ipc_calls;
+            response.value.ipc_replies += sample.ipc_replies;
+            response.value.ipc_sends += sample.ipc_sends;
+            response.value.ipc_receives += sample.ipc_receives;
+            response.value.ipc_bytes_copied += sample.ipc_bytes_copied;
+            response.value.ipc_capabilities_transferred += sample.ipc_capabilities_transferred;
+            response.value.ipc_failures += sample.ipc_failures;
+            response.value.ipc_timeouts += sample.ipc_timeouts;
+        }
+        return kernel_dispatch::method_result::success();
+    }
+};
+
+struct system_info_kernel_handler
+{
+    na_status_t invalid_request() { return NA_STATUS_INVALID_MESSAGE; }
+
+    kernel_dispatch::method_result get(const naos::system::SystemInfo::get_request &,
+                                       naos::system::SystemInfo::get_response &response,
+                                       const capability::transfer_record_list &, capability::transfer_record_list &)
+    {
+        auto &info = response.value;
+        const auto allocator = memory::allocator_status();
+        const auto leaf1 = arch::cpu_info::read_boot_cpuid(1);
+        const auto leaf7 = arch::cpu_info::read_boot_cpuid(7);
+        const auto extended1 = arch::cpu_info::read_boot_cpuid(0x80000001);
+        const u32 base_family = (leaf1.eax >> 8) & 0x0f;
+        const u32 extended_family = (leaf1.eax >> 20) & 0xff;
+        const u32 base_model = (leaf1.eax >> 4) & 0x0f;
+        const u32 extended_model = (leaf1.eax >> 16) & 0x0f;
+
+        info.validity = NA_SYSTEM_INFO_VALIDITY_HAS_CPU_IDENTITY | NA_SYSTEM_INFO_VALIDITY_HAS_CPU_FEATURES |
+                        NA_SYSTEM_INFO_VALIDITY_HAS_MEMORY_TOTALS;
+        if (read_kernel_build_id(info.build_id.data(), static_cast<u32>(info.build_id.size()), info.build_id_bytes))
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_BUILD_ID;
+        info.boot_id = 0;
+        if (arch::ACPI::get_boot_id(info.boot_id))
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_BOOT_ID;
+        info.uptime_ns = timer::get_high_resolution_time_ns();
+        if (info.uptime_ns != 0)
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_UPTIME;
+        if (kernel_args != nullptr && kernel_args->command_line != 0)
+        {
+            const auto *arguments = memory::pa2va<const char *>(phy_addr_t::from(kernel_args->command_line));
+            for (u32 index = 0; index < sizeof(info.boot_arguments); ++index)
+            {
+                const char value = arguments[index];
+                if (value == '\0')
+                    break;
+                info.boot_arguments[index] = static_cast<u8>(value);
+                info.boot_arguments_bytes++;
+            }
+            // The boot loader provides a NUL-terminated string but no length.
+            // Treat a full buffer as possibly truncated instead of probing one
+            // byte past the copied range.
+            info.boot_arguments_truncated = info.boot_arguments_bytes == sizeof(info.boot_arguments) ? 1 : 0;
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_BOOT_ARGUMENTS;
+        }
+        info.cpu_count = cpu::count();
+        info.page_size = memory::page_size;
+        info.physical_pages = allocator.physical_pages;
+        info.usable_pages = allocator.usable_pages;
+        info.reserved_pages = allocator.reserved_pages;
+        info.boot_cpu_family = base_family == 0x0f ? base_family + extended_family : base_family;
+        info.boot_cpu_model =
+            (base_family == 0x06 || base_family == 0x0f) ? (extended_model << 4) | base_model : base_model;
+        info.boot_cpu_stepping = leaf1.eax & 0x0f;
+        info.boot_cpu_cache_line_bytes = ((leaf1.ebx >> 8) & 0xff) * 8;
+        info.boot_cpu_tsc_frequency_hz = arch::cpu_info::get_feature(arch::cpu_info::feature::tsc_frequency);
+        info.boot_cpu_cpuid_1_ecx = leaf1.ecx;
+        info.boot_cpu_cpuid_1_edx = leaf1.edx;
+        info.boot_cpu_cpuid_7_ebx = leaf7.ebx;
+        info.boot_cpu_cpuid_ext_1_ecx = extended1.ecx;
+        info.boot_cpu_cpuid_ext_1_edx = extended1.edx;
+        info.boot_cpu_max_basic_leaf = arch::cpu_info::max_basic_cpuid();
+        info.boot_cpu_max_extended_leaf = arch::cpu_info::max_extended_cpuid();
+        const char *vendor = arch::cpu_info::get_cpu_manufacturer();
+        const char *brand = arch::cpu_info::get_cpu_brand_name();
+        for (u32 index = 0; index < 12 && vendor[index] != '\0'; ++index)
+            info.boot_cpu_vendor[index] = static_cast<u8>(vendor[index]);
+        for (u32 index = 0; index < 32 && brand[index] != '\0'; ++index)
+            info.boot_cpu_model_name[index] = static_cast<u8>(brand[index]);
+        for (u32 index = 0; index < 16 && brand[index + 32] != '\0'; ++index)
+            info.boot_cpu_model_name_tail[index] = static_cast<u8>(brand[index + 32]);
+        if (info.boot_cpu_cache_line_bytes != 0)
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_CACHE_LINE;
+        if (info.boot_cpu_tsc_frequency_hz != 0)
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_TSC_FREQUENCY;
+        const auto cache_count = arch::cpu_info::boot_cpu_cache_count();
+        const auto reported_cache_count =
+            cache_count < info.boot_cpu_caches.size() ? cache_count : static_cast<u32>(info.boot_cpu_caches.size());
+        info.boot_cpu_cache_count = 0;
+        for (u32 index = 0; index < reported_cache_count; ++index)
+        {
+            arch::cpu_info::boot_cpu_cache_info cache{};
+            if (!arch::cpu_info::read_boot_cpu_cache(index, cache))
+                break;
+            auto &record = info.boot_cpu_caches[index];
+            record.level = cache.level;
+            record.kind = cache.kind;
+            record.line_bytes = cache.line_bytes;
+            record.total_bytes = cache.total_bytes;
+            record.ways = cache.ways;
+            record.sets = cache.sets;
+            record.shared_logical_processors = cache.shared_logical_processors;
+            record.logical_cpu_id = 0;
+            info.boot_cpu_cache_count++;
+        }
+        info.boot_cpu_cache_truncated = arch::cpu_info::boot_cpu_cache_truncated() ? 1 : 0;
+        if (info.boot_cpu_cache_count != 0)
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_CPU_CACHE_TOPOLOGY;
+
+        info.supported_page_size_count = 0;
+        info.supported_page_sizes[info.supported_page_size_count++] = memory::page_size;
+        if ((leaf1.edx & (1u << 3)) != 0)
+            info.supported_page_sizes[info.supported_page_size_count++] = 2 * 1024 * 1024;
+        if ((extended1.edx & (1u << 26)) != 0)
+            info.supported_page_sizes[info.supported_page_size_count++] = 1024ULL * 1024 * 1024;
+        if (info.supported_page_size_count != 0)
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_PAGE_SIZES;
+
+        info.physical_memory_range_count = 0;
+        info.physical_memory_ranges_truncated = 0;
+        if (kernel_args != nullptr && kernel_args->mmap != 0 && kernel_args->mmap_count != 0)
+        {
+            const auto *ranges = memory::pa2va<const kernel_memory_map_item *>(phy_addr_t::from(kernel_args->mmap));
+            const auto capacity = info.physical_memory_ranges.size();
+            const auto reported_range_count = kernel_args->mmap_count < capacity ? kernel_args->mmap_count : capacity;
+            for (u64 index = 0; index < reported_range_count; ++index)
+            {
+                auto &record = info.physical_memory_ranges[index];
+                record.base = ranges[index].addr;
+                record.length = ranges[index].len;
+                record.kind = static_cast<u64>(ranges[index].map_type);
+                info.physical_memory_range_count++;
+            }
+            info.physical_memory_ranges_truncated = kernel_args->mmap_count > capacity ? 1 : 0;
+            if (info.physical_memory_range_count != 0)
+                info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_MEMORY_RANGES;
+        }
+        u32 processors_copied = 0;
+        u32 processor_total = 0;
+        if (arch::ACPI::copy_local_apic_list(nullptr, 0, 0, processors_copied, processor_total))
+        {
+            info.processor_count = processor_total;
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_CPU_TOPOLOGY;
+        }
+        if (arch::cpu::has_init())
+        {
+            info.local_apic_features = (arch::cpu_info::has_feature(arch::cpu_info::feature::apic) ? 1u : 0u) |
+                                       (arch::cpu_info::has_feature(arch::cpu_info::feature::x2apic) ? 2u : 0u);
+            info.local_apic_state =
+                (arch::APIC::local_apic_enabled() ? 1u : 0u) | (arch::APIC::local_x2apic_enabled() ? 2u : 0u);
+            info.io_apic_count = arch::APIC::io_apic_count();
+            info.io_apic_initialized = arch::APIC::io_is_initialized() ? 1u : 0u;
+            if (!arch::ACPI::has_init())
+                info.interrupt_remapping_state = 0;
+            else if (arch::ACPI::interrupt_remapping_activation_uncertain())
+                info.interrupt_remapping_state = 3;
+            else if (arch::ACPI::interrupt_remapping_enabled())
+                info.interrupt_remapping_state = 2;
+            else if (arch::ACPI::interrupt_remapping_ready())
+                info.interrupt_remapping_state = 1;
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_INTERRUPT_CONTROLLER_STATUS;
+        }
+        iommu::provider_initialization_report intel_iommu{};
+        iommu::provider_initialization_report amd_iommu{};
+        if (arch::ACPI::get_iommu_provider_report(iommu::provider_kind::intel_vtd, intel_iommu) &&
+            arch::ACPI::get_iommu_provider_report(iommu::provider_kind::amd_vi, amd_iommu))
+        {
+            const iommu::provider_initialization_report reports[] = {intel_iommu, amd_iommu};
+            for (u32 index = 0; index < sizeof(reports) / sizeof(reports[0]); ++index)
+            {
+                auto &destination = info.iommu_providers[index];
+                destination.kind = index == 0 ? static_cast<u32>(iommu::provider_kind::intel_vtd)
+                                              : static_cast<u32>(iommu::provider_kind::amd_vi);
+                destination.status = reports[index].status;
+                destination.state_uncertain = reports[index].state_uncertain ? 1u : 0u;
+                destination.fault_delivery = static_cast<u32>(reports[index].fault_delivery);
+                destination.selected_units = reports[index].selected_units;
+                destination.active_units = reports[index].active_units;
+                destination.invalidation_ready_units = reports[index].invalidation_ready_units;
+                destination.interrupt_remapping_units = reports[index].interrupt_remapping_units;
+                destination.default_deny_ready = reports[index].default_deny_ready ? 1u : 0u;
+                destination.firmware_generation = reports[index].firmware_generation;
+            }
+            info.msi_routing_provider_count = iommu::kernel_provider_router().pci_msi_route_provider_count();
+            info.validity |= NA_SYSTEM_INFO_VALIDITY_HAS_IOMMU_STATUS;
+        }
+        {
+            uctx::RawReadLockUninterruptibleContext guard(system_info_platform_lock);
+            if (system_info_platform.valid &&
+                pci::topology_lifetime().is_platform_generation_current(system_info_platform.lineage))
+            {
+                const auto &platform = system_info_platform;
+                info.firmware_kind = platform.firmware_kind;
+                info.acpi_revision = platform.acpi_revision;
+                info.firmware_generation = platform.lineage.firmware_generation;
+                info.aml_namespace_generation = platform.lineage.aml_namespace_generation;
+                info.platform_topology_generation = platform.lineage.platform_topology_generation;
+                info.pci_fabric_generation = platform.lineage.pci_fabric_generation;
+                info.platform_health = platform.platform_health;
+                info.pci_root_count = platform.pci_root_count;
+                info.platform_source = 1; // platformd
+                info.validity |=
+                    NA_SYSTEM_INFO_VALIDITY_HAS_PLATFORM_FIRMWARE | NA_SYSTEM_INFO_VALIDITY_HAS_PLATFORM_PCI_TOPOLOGY;
+            }
+        }
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result read_cpu_topology(const naos::system::SystemInfo::read_cpu_topology_request &request,
+                                                     naos::system::SystemInfo::read_cpu_topology_response &response,
+                                                     capability::transfer_record_list &resources,
+                                                     capability::transfer_record_list &)
+    {
+        u64 region_offset = 0;
+        auto *region =
+            request_region_object(resources, request.buffer.value, NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_WRITE, 0,
+                                  request.size, region_offset);
+        if (region == nullptr || !region->writable(region_offset, request.size))
+            return kernel_dispatch::method_result::error(EINVAL);
+        if (!arch::ACPI::has_init())
+            return kernel_dispatch::method_result::error(ENOTSUP);
+
+        u32 copied_count = 0;
+        u32 total_count = 0;
+        if (!arch::ACPI::copy_local_apic_list(nullptr, 0, 0, copied_count, total_count))
+            return kernel_dispatch::method_result::error(ENOTSUP);
+        const u64 topology_bytes = static_cast<u64>(total_count) * sizeof(naos::system::SystemInfo::CpuTopologyEntry);
+        u64 total_cache_count = 0;
+        constexpr u32 page_capacity = 16;
+        arch::ACPI::lapic_info page[page_capacity]{};
+        u32 start_index = 0;
+        while (start_index < total_count)
+        {
+            u32 page_count = 0;
+            u32 observed_total = 0;
+            if (!arch::ACPI::copy_local_apic_list(page, page_capacity, start_index, page_count, observed_total) ||
+                observed_total != total_count || page_count == 0)
+                return kernel_dispatch::method_result::error(ESTALE);
+            for (u32 index = 0; index < page_count; ++index)
+            {
+                for (u32 cpu_index = 0; cpu_index < arch::cpu::count(); ++cpu_index)
+                {
+                    if (arch::cpu::get(cpu_index).get_apic_id() != page[index].apic_id)
+                        continue;
+                    if (const auto *local = arch::cpu_info::local_cpu_system_info_for(cpu_index))
+                        total_cache_count += local->cache_count;
+                    break;
+                }
+            }
+            start_index += page_count;
+        }
+        constexpr u64 max_u64 = ~u64(0);
+        if (total_cache_count > (max_u64 - topology_bytes) / sizeof(naos::system::SystemInfo::CpuCacheInfo))
+            return kernel_dispatch::method_result::error(EOVERFLOW);
+        const u64 cache_bytes = total_cache_count * sizeof(naos::system::SystemInfo::CpuCacheInfo);
+        response.required_bytes = topology_bytes + cache_bytes;
+        response.cache_record_count = total_cache_count;
+        response.sample_sequence = status_sample_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        response.sample_time_ns = timer::get_high_resolution_time_ns();
+        if (request.size < response.required_bytes)
+            return kernel_dispatch::method_result::success();
+
+        start_index = 0;
+        u64 cache_cursor = 0;
+        while (start_index < total_count)
+        {
+            u32 page_count = 0;
+            u32 observed_total = 0;
+            if (!arch::ACPI::copy_local_apic_list(page, page_capacity, start_index, page_count, observed_total) ||
+                observed_total != total_count || page_count == 0)
+                return kernel_dispatch::method_result::error(ESTALE);
+            for (u32 index = 0; index < page_count; ++index)
+            {
+                const auto &source = page[index];
+                naos::system::SystemInfo::CpuTopologyEntry entry{};
+                entry.firmware_uid = source.processor_id;
+                entry.apic_id = source.apic_id;
+                entry.state = source.enabled ? 1u : 0u;
+                entry.logical_cpu_id = ~u32(0);
+                entry.numa_node_id = ~u32(0);
+                entry.package_id = ~u32(0);
+                entry.core_id = ~u32(0);
+                entry.thread_id = ~u32(0);
+                entry.cache_offset = topology_bytes + cache_cursor * sizeof(naos::system::SystemInfo::CpuCacheInfo);
+                (void)arch::ACPI::get_numa_domain(source.apic_id, entry.numa_node_id);
+                for (u32 cpu_index = 0; cpu_index < arch::cpu::count(); ++cpu_index)
+                {
+                    if (arch::cpu::get(cpu_index).get_apic_id() == source.apic_id)
+                    {
+                        entry.state |= 2u;
+                        entry.logical_cpu_id = cpu_index;
+                        if (const auto *local = arch::cpu_info::local_cpu_system_info_for(cpu_index))
+                        {
+                            entry.cpuid_valid = 1;
+                            entry.family = local->family;
+                            entry.model = local->model;
+                            entry.stepping = local->stepping;
+                            entry.max_basic_leaf = local->max_basic_leaf;
+                            entry.max_extended_leaf = local->max_extended_leaf;
+                            entry.cpuid_1_ecx = local->cpuid_1_ecx;
+                            entry.cpuid_1_edx = local->cpuid_1_edx;
+                            entry.cpuid_7_ebx = local->cpuid_7_ebx;
+                            entry.cpuid_ext_1_ecx = local->cpuid_ext_1_ecx;
+                            entry.cpuid_ext_1_edx = local->cpuid_ext_1_edx;
+                            for (u32 byte = 0; byte < sizeof(local->vendor); ++byte)
+                                entry.vendor[byte] = static_cast<u8>(local->vendor[byte]);
+                            for (u32 byte = 0; byte < sizeof(local->brand); ++byte)
+                                entry.brand[byte] = static_cast<u8>(local->brand[byte]);
+                            if (local->topology_valid)
+                            {
+                                entry.topology_valid = 1;
+                                entry.package_id = local->package_id;
+                                entry.core_id = local->core_id;
+                                entry.thread_id = local->thread_id;
+                            }
+                            entry.cache_truncated = local->cache_truncated ? 1u : 0u;
+                            entry.cache_count = local->cache_count;
+                            for (u32 cache_index = 0; cache_index < local->cache_count; ++cache_index)
+                            {
+                                const auto &cache = local->caches[cache_index];
+                                naos::system::SystemInfo::CpuCacheInfo record{};
+                                record.level = cache.level;
+                                record.kind = cache.kind;
+                                record.line_bytes = cache.line_bytes;
+                                record.total_bytes = cache.total_bytes;
+                                record.ways = cache.ways;
+                                record.sets = cache.sets;
+                                record.shared_logical_processors = cache.shared_logical_processors;
+                                record.logical_cpu_id = cpu_index;
+                                u64 cache_written = 0;
+                                const u64 cache_offset = region_offset + topology_bytes + cache_cursor * sizeof(record);
+                                if (region->write(cache_offset, reinterpret_cast<const byte *>(&record), sizeof(record),
+                                                  cache_written) != NA_STATUS_OK ||
+                                    cache_written != sizeof(record))
+                                    return kernel_dispatch::method_result::error(EINVAL);
+                                cache_cursor++;
+                            }
+                        }
+                        break;
+                    }
+                }
+                u64 written = 0;
+                const u64 output_offset = region_offset + static_cast<u64>(start_index + index) * sizeof(entry);
+                if (region->write(output_offset, reinterpret_cast<const byte *>(&entry), sizeof(entry), written) !=
+                        NA_STATUS_OK ||
+                    written != sizeof(entry))
+                    return kernel_dispatch::method_result::error(EINVAL);
+            }
+            start_index += page_count;
+        }
+        response.count = total_count;
+        if (cache_cursor != total_cache_count)
+            return kernel_dispatch::method_result::error(ESTALE);
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result publish_platform(const naos::system::SystemInfo::publish_platform_request &decoded,
+                                                    naos::system::SystemInfo::publish_platform_response &,
+                                                    const capability::transfer_record_list &,
+                                                    capability::transfer_record_list &)
+    {
+        u64 boot_epoch = 0;
+        u64 firmware_generation = 0;
+        if (decoded.firmware_kind != 1 || decoded.pci_root_count > 64 ||
+            !firmware::decode_version(decoded.firmware_version, boot_epoch, firmware_generation))
+            return kernel_dispatch::method_result::error(EINVAL);
+
+        pci::platform_generation_lineage lineage{};
+        if (!pci::topology_lifetime().get_platform_generation_lineage(lineage) ||
+            !pci::topology_lifetime().is_platform_generation_current(lineage) || lineage.boot_epoch != boot_epoch ||
+            lineage.firmware_generation != firmware_generation ||
+            lineage.aml_namespace_generation != decoded.aml_namespace_generation ||
+            lineage.platform_topology_generation != decoded.platform_topology_generation ||
+            lineage.pci_fabric_generation != decoded.pci_fabric_generation)
+            return kernel_dispatch::method_result::error(ESTALE);
+
+        uctx::RawWriteLockUninterruptibleContext guard(system_info_platform_lock);
+        system_info_platform.lineage = lineage;
+        system_info_platform.firmware_kind = decoded.firmware_kind;
+        system_info_platform.acpi_revision = decoded.acpi_revision;
+        system_info_platform.platform_health = decoded.platform_health;
+        system_info_platform.pci_root_count = decoded.pci_root_count;
+        system_info_platform.valid = true;
         return kernel_dispatch::method_result::success();
     }
 };
@@ -1278,12 +1911,21 @@ na_status_t dispatch_boot_launch_control(kernel_dispatch::kernel_view_context &c
 }
 
 na_status_t publish_system_status_call(invocation_state &state, system_status_service::object &, u64 method_id,
-                                       const freelibcxx::vector<byte> &request)
+                                       const freelibcxx::vector<byte> &request,
+                                       capability::transfer_record_list &resources)
 {
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
     system_status_kernel_handler handler;
     return naos::system::SystemStatus::SystemStatusKernelDispatcher::dispatch(handler, state, method_id, request,
                                                                               resources);
+}
+
+na_status_t publish_system_info_call(invocation_state &state, system_info_service::object &, u64 method_id,
+                                     const freelibcxx::vector<byte> &request,
+                                     capability::transfer_record_list &resources)
+{
+    system_info_kernel_handler handler;
+    return naos::system::SystemInfo::SystemInfoKernelDispatcher::dispatch(handler, state, method_id, request,
+                                                                          resources);
 }
 
 } // namespace
@@ -1292,7 +1934,12 @@ namespace
 {
 na_status_t dispatch_system_status(kernel_dispatch::kernel_view_context &context, system_status_service::object &object)
 {
-    return publish_system_status_call(context.state, object, context.method_id, context.request);
+    return publish_system_status_call(context.state, object, context.method_id, context.request, context.resources);
+}
+
+na_status_t dispatch_system_info(kernel_dispatch::kernel_view_context &context, system_info_service::object &object)
+{
+    return publish_system_info_call(context.state, object, context.method_id, context.request, context.resources);
 }
 
 na_status_t dispatch_service_directory(kernel_dispatch::kernel_view_context &context, service::directory &object)
@@ -1306,6 +1953,8 @@ na_status_t dispatch_service_directory(kernel_dispatch::kernel_view_context &con
 constexpr kernel_dispatch::kernel_view_route service_kernel_view_route_entries[] = {
     kernel_dispatch::make_kernel_view_route<system_status_service::object, dispatch_system_status>(
         NA_SCOPE_SYSTEM_STATUS, naos::system::SystemStatus::descriptor),
+    kernel_dispatch::make_kernel_view_route<system_info_service::object, dispatch_system_info>(
+        NA_SCOPE_SYSTEM_INFO, naos::system::SystemInfo::descriptor),
     kernel_dispatch::make_kernel_view_route<service::directory, dispatch_service_directory>(
         NA_SCOPE_SERVICE_DIRECTORY, naos::system::ServiceDirectory::descriptor),
 };

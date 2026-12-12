@@ -40,9 +40,9 @@ GRUB 从选中的系统分区加载挂载真实根所需的 ELF，并通过已�
 
 CMake 生成系统树，启动器把它 staging 到 build-local FAT32 分区，并从同一构建生成 ISO。重复使用旧 build 目录时，启动器先移除过时启动路径，再刷新系统树，避免旧 ELF 填满持久化分区。
 
-离线工具负责创建或准备磁盘。普通服务启动不会格式化媒体。`run.py` 管理 build-local 镜像、QEMU 进程和退出状态。启动烟测的串口判定由测试 wrapper 完成。Debug smoke 构建可启用 `NAOS_TEST_KERNEL_LOG_MIRROR`，把服务 stdout 日志额外镜像到 kernel log，供串口验收读取；普通 Release 服务日志只走 stdout。
+离线工具负责创建或准备磁盘。普通服务启动不会格式化媒体。`run.py` 管理 build-local 镜像、QEMU 进程和退出状态。启动烟测的串口判定由测试 wrapper 完成。
 
-常规用户态服务通过 bootstrap stdout Stream 输出日志，使日志遵循进程的 stdio 绑定和重定向。C/C++ 服务使用 stdio，Rust 服务的 `log` facade 写入同一个 stdout Stream。需要让烟测结果同时出现在 native kernel log 和 stdout 时，烟测代码显式写入两个通道。Debug CMake smoke 构建默认启用 `NAOS_TEST_KERNEL_LOG_MIRROR`，使串口 wrapper 能检查普通服务启动日志；Release 默认关闭该镜像。运行时在 bootstrap 完成前以及分配器无法正常工作的紧急错误保留低层 `_s_log` 路径。
+常规用户态服务通过 bootstrap stdout Stream 输出日志，使日志遵循进程的 stdio 绑定和重定向。C/C++ 服务使用 stdio，Rust 服务的 `log` facade 写入同一个 stdout Stream。需要让烟测结果同时出现在 native kernel log 和 stdout 时，烟测代码显式写入两个通道。运行时在 bootstrap 完成前以及分配器无法正常工作的紧急错误保留低层 `_s_log` 路径。
 
 ## 3. 后果
 

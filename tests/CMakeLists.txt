@@ -165,6 +165,9 @@ add_naos_catch_test(formatter_array_test formatter_array_test.cc)
 add_naos_catch_test(kernel_memory_primitives_test kernel_memory_primitives_test.cc
     ${PROJECT_SOURCE_DIR}/naos/src/kernel/memory_primitives.cc)
 target_compile_options(kernel_memory_primitives_test PRIVATE -fno-builtin -U_DEBUG)
+add_naos_catch_test(buddy_allocator_test buddy_allocator_test.cc)
+add_naos_catch_test(memory_page_dma_pin_test memory_page_dma_pin_test.cc)
+add_naos_catch_test(ipc_latency_histogram_test ipc_latency_histogram_test.cc)
 add_naos_catch_test(murmur_hash_unaligned_test murmur_hash_unaligned_test.cc)
 add_naos_catch_test(framebuffer_byte_io_test framebuffer_byte_io_test.cc
     ${PROJECT_SOURCE_DIR}/naos/src/kernel/framebuffer_io.cc)
@@ -306,23 +309,6 @@ add_naos_catch_test(memory_object_device_mmio_policy_test memory_object_device_m
 add_naos_catch_test(pci_dma_quiesce_test pci_dma_quiesce_test.cc
     ${PROJECT_SOURCE_DIR}/naos/src/kernel/pci/dma_quiesce.cc)
 add_naos_catch_test(io_mapping_allocator_test io_mapping_allocator_test.cc)
-
-# The boot markers below are asserted by the test-owned wrapper, and reaching
-# them is what passes this test: the guest has no smoke of its own to run, so
-# QEMU stays up until --timeout and the timeout is only a lifecycle bound. The window
-# is therefore a boot *deadline*, and it has to absorb a busy host: the guest
-# clock dilates when the machine is loaded (parallel builds, other emulators), so
-# a window that is merely a large multiple of a quiet boot still flaked at 45s.
-# 90s is the value the margins were measured against; shortening it trades gate
-# reliability for wall clock, which is the wrong trade for a boot gate.
-add_test(NAME boot_smoke_archive
-    COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
-            --build-dir ${CMAKE_BINARY_DIR}
-            --timeout 90
-            --check-boot
-            --expect-marker "PlatformPowerControl published uri=naos://system/platform/power/control"
-            q --iso -m 512 -n --no-reboot)
-set_tests_properties(boot_smoke_archive PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 
 # Exercise read-only ECAM discovery and DMAR inventory on Q35 with a virtual
 # Intel IOMMU. Keep this separate from i440fx/pc, which validates no-MCFG boot.
@@ -917,12 +903,21 @@ if(NAOS_TEST_ACPI_INIT_CAPABILITY_ROLLBACK)
 endif()
 
 # The FAT filesystem worker mounts the prepared VirtIO system disk before
-# vfsd starts initd and its managed services.
+# vfsd starts initd and its managed services. An opt-in hook powers the guest
+# off after the service assertions, avoiding a timeout-only successful boot.
 add_test(NAME boot_smoke_userland_services
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
             --build-dir ${CMAKE_BINARY_DIR}
             --timeout 90
-            --check-boot
+            --init-script ${PROJECT_SOURCE_DIR}/tests/boot_poweroff_init.sh
+            --expect-qemu-exit
+            --expect-marker "ACPI S5 static sleep types available"
+            --expect-marker "PlatformPowerControl published uri=naos://system/platform/power/control"
+            --expect-marker "vfsd: INFO: ready service=naos://service/fs/vfs"
+            --expect-marker "initd: INFO: configset bytes="
+            --expect-marker "consoled: ready service=naos://system/console"
+            --expect-marker "poweroff: submitting PlatformPowerControl power-off request"
+            --forbid-marker "ACPI S5 sleep transition unavailable"
             q --iso -m 512 -n --no-reboot)
 set_tests_properties(boot_smoke_userland_services PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 
@@ -934,22 +929,37 @@ foreach(INITD_CONFIG_CASE valid missing duplicate malformed-utf8 malformed-toml)
 endforeach()
 
 if(NAOS_PACKAGE_SMOKE_ENABLED)
-    add_test(NAME boot_smoke_initd_prototype
+    add_test(NAME boot_smoke_system_metrics
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
                 --build-dir ${CMAKE_BINARY_DIR}
-                --timeout 45
+                --timeout 90
                 --no-gdb
-                --check-boot
-                --init-script ${PROJECT_SOURCE_DIR}/tests/initd_prototype_init.sh
+                --init-script ${PROJECT_SOURCE_DIR}/tests/system_metrics_init.sh
+                --expect-qemu-exit
+                --expect-marker "ACPI S5 static sleep types available"
+                --expect-marker "PlatformPowerControl published uri=naos://system/platform/power/control"
+                --expect-marker "system-metrics: PASS"
+                --expect-marker "system-metrics: cpu-load accounting PASS"
+                --expect-marker "system-metrics: futex blocked lifecycle PASS"
+                --expect-marker "system-metrics: high-order stack allocation lifecycle PASS"
+                --expect-marker "system-metrics: endpoint histogram permission and control PASS"
+                --expect-marker "system-metrics: endpoint invocation outcome metrics PASS"
+                --expect-marker "system-metrics: endpoint backpressure and resource rollback PASS"
+                --expect-marker "system-metrics: histogram overhead measurement complete"
+                --expect-marker "SYSTEM_METRICS_PS_THREADS_DONE status=0"
+                --expect-marker "SYSTEM_METRICS_FREE_DONE status=0"
+                --expect-marker "SYSTEM_METRICS_IO_DONE status=0 read_blocks=4 write_blocks=4"
                 --expect-marker "initd prototype sealed BusyBox bytes="
                 --expect-marker "initd prototype foreground shell pid="
+                --expect-marker "initd prototype passed"
                 --expect-marker "initd prototype shell reaped status=0"
                 --expect-marker "initd prototype timed-out shell killed and reaped"
                 --expect-marker "initd prototype ConsoleFrontend get_status rows="
-                --expect-marker "initd prototype passed"
+                --expect-marker "poweroff: submitting PlatformPowerControl power-off request"
                 --forbid-marker "initd prototype failed"
-                q --iso -m 512 -n --no-reboot)
-    set_tests_properties(boot_smoke_initd_prototype PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+                --forbid-marker "ACPI S5 sleep transition unavailable"
+                q --machine q35 --iso -n --no-reboot -m 512)
+    set_tests_properties(boot_smoke_system_metrics PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 
     add_test(NAME boot_initd_early_authority
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/initd_config_boot_smoke.py

@@ -1,4 +1,5 @@
 use super::*;
+use naos_idl::process as process_idl;
 
 pub(super) fn report(level: log::Level, arguments: core::fmt::Arguments<'_>) {
     if !log::log_enabled!(level) {

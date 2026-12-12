@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernel/arch/acpi/boot_tables.hpp"
+#include "kernel/iommu/backend.hpp"
 #include "kernel/pci/dma_quiesce.hpp"
 #include "kernel/physical_resource.hpp"
 
@@ -29,6 +30,7 @@ bool quiesce_dma(acpi_boot::snapshot &snapshot, u32 &functions_seen, u32 &bus_ma
                  pci::dma_quiesce::error &failure);
 bool initialize_providers(acpi_boot::snapshot &snapshot, bool pci_dma_quiesced, physical_resource::root &resource_root,
                           range_validator validate_device_range, range_validator validate_register_range);
+bool get_provider_report(iommu::provider_kind provider, iommu::provider_initialization_report &report);
 void enable_fault_interrupts();
 void start_deferred_services();
 } // namespace pci_runtime

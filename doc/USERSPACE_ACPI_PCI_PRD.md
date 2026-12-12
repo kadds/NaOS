@@ -1178,6 +1178,9 @@ S5/reboot 请求现在经 `PlatformPowerControl` -> platformd policy -> kernel `
 owner-bound abort、owner-exit cleanup 与在跨 CPU 单调时钟可用时的 30 秒失效。`/bin/poweroff` 与 `/bin/reboot` 已迁移到该服务。服务先独立
 认领 fixed-register transition owner；SCI 未认领且保持 masked 时仍可执行与 AML 无关的 FADT reset handoff。若 `_S5` 缺失或无效，
 power-off 方法单独 fail-closed，不影响 reboot 方法发布。静态 `_S5` Package 查询不因 namespace 中其它设备使用 Global Lock 而拒绝。
+`_S5` 解析接受含两个 sleep type 的 2 项 Package，以及后跟两个 reserved 项的 4 项 Package；其他长度仍 fail-closed。Q35 的
+`boot_smoke_system_metrics` 在同一次启动中验证四项形式可解析、metrics、wait4 I/O 和 initd prototype 结果，并由 guest
+`/bin/poweroff` 完成 typed S5 transition 使 QEMU 正常退出。
 若 SCI 正在处理事件则 transition prepare
 拒绝；SCI degraded 时 commit 必须重新成功 mask 硬件 source 才可写寄存器。`poweroff` 收到 transition reply 仍表示机器未实际断电，
 命令会报告 outcome 并返回失败；硬件写入成功不能证明电源已关闭。QEMU 固件中的 Global Lock dependency 由 typed FACS/SCI backend

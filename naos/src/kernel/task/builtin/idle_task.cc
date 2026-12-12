@@ -305,9 +305,6 @@ void main(void *arg)
         // here so allocation and process creation stay out of timer context.
         if (cpu::current().is_bsp())
             naos::ipc::retry_orphaned_channel_collector();
-#if defined(NAOS_TEST_IRQ_LATENCY)
-        timer::report_irq_latency();
-#endif
         cpu_halt();
     }
 }

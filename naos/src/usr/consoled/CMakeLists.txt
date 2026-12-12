@@ -6,9 +6,6 @@ set_source_files_properties(${DIR_SRCS} PROPERTIES COMPILE_FLAGS "${CXX_X64} ${F
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rfsroot/bin/sys)
 
 add_executable(consoled ${DIR_ALL})
-if(NAOS_TEST_KERNEL_LOG_MIRROR)
-    target_compile_definitions(consoled PRIVATE NAOS_TEST_KERNEL_LOG_MIRROR=1)
-endif()
 add_dependencies(consoled naos_system_idl libvterm_naos)
 target_include_directories(consoled PRIVATE
     ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR}

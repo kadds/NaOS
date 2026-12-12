@@ -278,7 +278,7 @@ class invocation
     bool cancel() noexcept;
     bool expire_if_due() noexcept;
     void close_client() noexcept;
-    void abandon_responder() noexcept;
+    bool abandon_responder() noexcept;
     bool consume_responder() noexcept;
     bool reserve_result_budget() noexcept;
     bool response_within_limits(std::uint64_t bytes, std::uint64_t resources) const noexcept;

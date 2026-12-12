@@ -43,9 +43,6 @@ void log_to_stdout(const char *message)
 {
     std::printf("%s", message);
     std::fflush(stdout);
-#if defined(NAOS_TEST_KERNEL_LOG_MIRROR)
-    _s_log(message);
-#endif
 }
 
 std::uint64_t monotonic_micros()
@@ -57,15 +54,6 @@ std::uint64_t monotonic_micros()
 }
 
 std::uint64_t monotonic_millis() { return monotonic_micros() / 1'000; }
-
-void log_startup_duration(const char *phase, std::uint64_t started)
-{
-    char message[128]{};
-    const auto elapsed = monotonic_micros() - started;
-    std::snprintf(message, sizeof(message), "consoled: startup phase=%s elapsed_us=%llu\n", phase,
-                  static_cast<unsigned long long>(elapsed));
-    log_to_stdout(message);
-}
 
 na_handle_t input_event_source = NA_HANDLE_INVALID;
 
@@ -1107,16 +1095,13 @@ int scrollback_clear(void *user)
 
 int main(int argc, char **argv)
 {
-    const auto startup_started = monotonic_micros();
     log_to_stdout("consoled: starting\n");
     nao::event_loop loop;
     int master_fd = -1;
     if (argc > 1)
         master_fd = atoi(argv[1]);
     framebuffer_state framebuffer;
-    auto phase_started = monotonic_micros();
     const int framebuffer_error = acquire_framebuffer(framebuffer);
-    log_startup_duration("framebuffer_acquire_and_map", phase_started);
     if (framebuffer_error != 0)
     {
         char message[128]{};
@@ -1130,10 +1115,8 @@ int main(int argc, char **argv)
     int rows = static_cast<int>(info.height / 16);
     int cols = static_cast<int>(info.width / 8);
     int pitch_pixels = static_cast<int>(info.pitch / sizeof(std::uint32_t));
-    phase_started = monotonic_micros();
     auto *backbuffer =
         static_cast<std::uint32_t *>(calloc(static_cast<std::size_t>(rows * 16) * pitch_pixels, sizeof(std::uint32_t)));
-    log_startup_duration("backbuffer_allocate_and_zero", phase_started);
     if (backbuffer == nullptr)
     {
         log_to_stdout("consoled: backbuffer alloc failed\n");
@@ -1142,7 +1125,6 @@ int main(int argc, char **argv)
     renderer render_state{rows, cols, pitch_pixels, backbuffer, false, {}, false, {}, &console_scrollback};
     bool framebuffer_enabled = true;
 
-    phase_started = monotonic_micros();
     VTerm *vt = vterm_new(rows, cols);
     if (vt == nullptr)
     {
@@ -1163,14 +1145,12 @@ int main(int argc, char **argv)
     vterm_set_utf8(vt, 1);
     add_damage(render_state, {0, rows, 0, cols});
     render_damage(screen, render_state, scanout);
-    log_startup_duration("vterm_init_and_first_full_render", phase_started);
 
     const auto render_terminal = [&]() {
         if (framebuffer_enabled)
             render_damage(screen, render_state, scanout);
     };
 
-    phase_started = monotonic_micros();
     na_handle_t master = NA_HANDLE_INVALID;
     if (master_fd < 0)
     {
@@ -1196,8 +1176,6 @@ int main(int argc, char **argv)
         log_to_stdout(message);
         return 1;
     }
-    log_startup_duration("terminal_master_connect", phase_started);
-
     struct winsize ws{};
     ws.ws_row = static_cast<unsigned short>(rows);
     ws.ws_col = static_cast<unsigned short>(cols);
@@ -1208,7 +1186,6 @@ int main(int argc, char **argv)
     else
         (void)master_set_winsize(master, rows, cols, info.width, info.height);
 
-    phase_started = monotonic_micros();
     na_handle_t input_receiver = NA_HANDLE_INVALID;
     std::uint64_t input_retry_after = 0;
     std::uint64_t input_retry_delay = 100;
@@ -1226,9 +1203,6 @@ int main(int argc, char **argv)
     {
         log_to_stdout("consoled: input subscribed\n");
     }
-    log_startup_duration("input_subscription", phase_started);
-    log_startup_duration("entry_to_input_subscription", startup_started);
-
     const int frontend_error = publish_frontend_listener();
     if (frontend_error != 0)
     {

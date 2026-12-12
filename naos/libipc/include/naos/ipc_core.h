@@ -366,7 +366,7 @@ int naos_ipc_invocation_execution_interrupted(const naos_ipc_invocation_t *invoc
 int naos_ipc_invocation_cancel(naos_ipc_invocation_t *invocation);
 int naos_ipc_invocation_expire_if_due(naos_ipc_invocation_t *invocation);
 void naos_ipc_invocation_close_client(naos_ipc_invocation_t *invocation);
-void naos_ipc_invocation_abandon_responder(naos_ipc_invocation_t *invocation);
+int naos_ipc_invocation_abandon_responder(naos_ipc_invocation_t *invocation);
 int naos_ipc_invocation_consume_responder(naos_ipc_invocation_t *invocation);
 int naos_ipc_invocation_reserve_result_budget(naos_ipc_invocation_t *invocation);
 int naos_ipc_invocation_response_within_limits(const naos_ipc_invocation_t *invocation, uint64_t bytes,

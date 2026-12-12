@@ -15,6 +15,7 @@ use crate::topology_health::{PlatformHealthInputs, compute_platform_health};
 use naos_idl::acpi_fixed_hardware;
 use naos_idl::firmware_root;
 use naos_idl::platform_pci_topology;
+use naos_idl::system_info;
 use naos_idl::transport::{RpcMethodReply, RpcOutcome};
 use naos_idl::{OwnedHandle, ProtocolClientEndpoint, ResourceSlot, ResourceTransferBuilder};
 use rust_acpi_naos::GpeDispatchResult;
@@ -29,6 +30,7 @@ use std::time::Duration;
 const FIRMWARE_ROOT_URI: &str = "naos://kernel/firmware/root";
 const ACPI_FIXED_HARDWARE_URI: &str = "naos://kernel/hw/acpi-fixed";
 const PLATFORM_PCI_TOPOLOGY_URI: &str = "naos://system/platform/pci-topology";
+const SYSTEM_INFO_URI: &str = "naos://service/system/info";
 const PLATFORM_POWER_CONTROL_URI: &str = "naos://system/platform/power/control";
 const MAX_GPE_EVENTS_PER_SCI: usize = 128;
 const SCI_WORK_UNIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -250,7 +252,7 @@ impl platform_pci_topology::PlatformPciTopologyServiceKitHandler<()> for Topolog
         RpcMethodReply<platform_pci_topology::negotiate_pci_features_response<'s>, Self::Resource>,
         RpcOutcome,
     > {
-        log::info!(
+        log::debug!(
             "PlatformPciTopology _OSC cache request root_id={:016x} requested_support={:08x} requested_control={:08x} firmware_version={} topology_generation={:016x}",
             request.root_id,
             request.requested_support,

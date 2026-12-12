@@ -5,6 +5,7 @@
 #include "kernel/mm/page.hpp"
 #include "kernel/types.hpp"
 #include "ucontext.h"
+#include <atomic>
 
 namespace memory
 {
@@ -20,6 +21,7 @@ class zone
     void initialize_runtime_allocator();
 
     u64 free_pages() const;
+    u64 free_blocks(int order);
     u64 reserved_pages() const { return reserved_page_count; }
     u64 total_pages() const { return page_count; }
 
@@ -34,7 +36,7 @@ class zone
 
     phy_addr_t malloc(u64 pages, u64 requested_bytes);
     void page_add_reference(phy_addr_t ptr);
-    void free(phy_addr_t ptr);
+    bool free(phy_addr_t ptr);
 
     page *address_to_page(phy_addr_t ptr) const;
     phy_addr_t page_to_address(page *p) const;
@@ -80,9 +82,11 @@ class zones : public freelibcxx::Allocator
 
     // virtual address
     void *allocate(size_t size, size_t align) noexcept override;
+    void *allocate_category(size_t size, size_t align, physical_page_category category) noexcept;
     /// Non-panicking contiguous allocation for hardware tables whose
     /// admission path must fail closed when physical memory is unavailable.
     void *try_allocate(size_t size, size_t align) noexcept;
+    void *try_allocate_category(size_t size, size_t align, physical_page_category category) noexcept;
     // virtual address
     void deallocate(void *ptr) noexcept override;
 
@@ -100,6 +104,18 @@ class zones : public freelibcxx::Allocator
 
     u64 free_pages() const;
     u64 reserved_pages() const;
+    u64 free_blocks(int order);
+    void record_allocation_request(u64 requested_pages);
+    void record_allocation_order(int order);
+    void record_free(int order);
+    void record_allocation_failure(int order);
+    void record_physical_category_pages(physical_page_category category, i64 delta_pages);
+    void copy_allocation_counters(u64 &requests, u64 &failures, u64 &requested_pages, u64 *allocations, u64 *frees,
+                                  u64 *failures_by_order) const;
+    bool copy_physical_category_pages(u64 *categories) const;
+    static constexpr int buddy_max_order = 11;
+    static constexpr u32 buddy_order_count = buddy_max_order + 1;
+    static constexpr u32 buddy_failure_order_count = buddy_max_order + 2;
 
     int high_memory_index() const { return high_memory_index_; }
 
@@ -123,7 +139,15 @@ class zones : public freelibcxx::Allocator
 
     /// zone element count
     int count_;
-    /// zones array
+    // Used only while the runtime CPU-local metrics are not initialized.
+    std::atomic_uint64_t early_allocation_requests_{0};
+    std::atomic_uint64_t early_allocation_failures_{0};
+    std::atomic_uint64_t early_requested_pages_{0};
+    std::atomic_uint64_t early_allocations_by_order_[buddy_max_order + 1]{};
+    std::atomic_uint64_t early_frees_by_order_[buddy_max_order + 1]{};
+    std::atomic_uint64_t early_allocation_failures_by_order_[buddy_failure_order_count]{};
+    std::atomic_int64_t early_physical_category_pages_[static_cast<u32>(physical_page_category::count)]{};
+    /// Keep the flexible array last so runtime zone storage cannot overlap state.
     zone zone_array_[0];
 };
 

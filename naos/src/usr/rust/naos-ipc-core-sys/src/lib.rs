@@ -300,7 +300,7 @@ unsafe extern "C" {
     pub fn naos_ipc_invocation_cancel(invocation: *mut Invocation) -> i32;
     pub fn naos_ipc_invocation_expire_if_due(invocation: *mut Invocation) -> i32;
     pub fn naos_ipc_invocation_close_client(invocation: *mut Invocation);
-    pub fn naos_ipc_invocation_abandon_responder(invocation: *mut Invocation);
+    pub fn naos_ipc_invocation_abandon_responder(invocation: *mut Invocation) -> i32;
     pub fn naos_ipc_invocation_consume_responder(invocation: *mut Invocation) -> i32;
     pub fn naos_ipc_invocation_reserve_result_budget(invocation: *mut Invocation) -> i32;
     pub fn naos_ipc_invocation_response_within_limits(

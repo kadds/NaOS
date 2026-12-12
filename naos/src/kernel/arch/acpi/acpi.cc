@@ -235,6 +235,15 @@ bool subtable_bounds(const table_record &table, u64 &offset, u8 &type, u8 &lengt
 
 bool has_init() { return acpi_init; }
 
+bool get_boot_id(u64 &boot_id)
+{
+    boot_id = 0;
+    if (!acpi_init || firmware_snapshot == nullptr || firmware_snapshot->boot_epoch == 0)
+        return false;
+    boot_id = firmware_snapshot->boot_epoch;
+    return true;
+}
+
 void init()
 {
     if (acpi_init || kernel_args == nullptr)
@@ -471,8 +480,8 @@ void init()
             pci_runtime::quiesce_dma(*snapshot, pci_functions_seen, pci_bus_masters_disabled, pci_quiesce_failure);
         if (pci_dma_quiesced)
         {
-            KLOG_INFO("ACPI: PCI DMA quiesced functions={} bus_masters_disabled={}", pci_functions_seen,
-                      pci_bus_masters_disabled);
+            KLOG_DEBUG("ACPI: PCI DMA quiesced functions={} bus_masters_disabled={}", pci_functions_seen,
+                       pci_bus_masters_disabled);
         }
         else
         {
@@ -596,6 +605,56 @@ freelibcxx::vector<lapic_info> get_local_apic_list()
         }
     }
     return result;
+}
+
+bool copy_local_apic_list(lapic_info *records, u32 capacity, u32 start_index, u32 &copied_count, u32 &total_count)
+{
+    copied_count = 0;
+    total_count = 0;
+    if ((capacity != 0 && records == nullptr) || !acpi_init)
+        return false;
+    const auto *madt = find_table(acpi_boot::signature_value("APIC"));
+    if (madt == nullptr || madt->length < 44)
+        return false;
+
+    u64 offset = 44;
+    while (offset < madt->length)
+    {
+        const u64 start = offset;
+        u8 type = 0;
+        u8 length = 0;
+        if (!subtable_bounds(*madt, offset, type, length))
+            return false;
+
+        lapic_info info{};
+        u32 flags = 0;
+        if (type == 0 && length >= 8)
+        {
+            info.processor_id = static_cast<u8>(madt->snapshot[start + 2]);
+            info.apic_id = static_cast<u8>(madt->snapshot[start + 3]);
+            if (!read_u32(*madt, start + 4, flags))
+                return false;
+            info.enabled = (flags & 1) != 0;
+        }
+        else if (type == 9 && length >= 16)
+        {
+            u32 uid = 0;
+            if (!read_u32(*madt, start + 4, info.apic_id) || !read_u32(*madt, start + 8, flags) ||
+                !read_u32(*madt, start + 12, uid))
+                return false;
+            info.processor_id = uid;
+            info.enabled = (flags & 1) != 0;
+        }
+        else
+        {
+            continue;
+        }
+
+        if (total_count >= start_index && copied_count < capacity)
+            records[copied_count++] = info;
+        total_count++;
+    }
+    return true;
 }
 
 freelibcxx::vector<override_irq> get_override_irq_list()
@@ -732,6 +791,53 @@ freelibcxx::hash_map<u32, numa_info> get_numa_info()
         }
     }
     return result;
+}
+
+bool get_numa_domain(u32 apic_id, u32 &domain)
+{
+    const auto *srat = find_table(acpi_boot::signature_value("SRAT"));
+    if (srat == nullptr || srat->length < 48)
+        return false;
+    u64 offset = 48;
+    while (offset < srat->length)
+    {
+        const u64 start = offset;
+        u8 type = 0;
+        u8 length = 0;
+        if (!subtable_bounds(*srat, offset, type, length))
+            return false;
+
+        u32 processor_apic_id = 0;
+        u32 processor_domain = 0;
+        u32 flags = 0;
+        if (type == 0 && length >= 16)
+        {
+            processor_apic_id = static_cast<u8>(srat->snapshot[start + 3]);
+            processor_domain = static_cast<u32>(static_cast<u8>(srat->snapshot[start + 2])) |
+                               static_cast<u32>(static_cast<u8>(srat->snapshot[start + 9])) << 8 |
+                               static_cast<u32>(static_cast<u8>(srat->snapshot[start + 10])) << 16 |
+                               static_cast<u32>(static_cast<u8>(srat->snapshot[start + 11])) << 24;
+            if (!read_u32(*srat, start + 4, flags))
+                return false;
+        }
+        else if (type == 2 && length >= 16)
+        {
+            if (!read_u32(*srat, start + 4, processor_domain) || !read_u32(*srat, start + 8, processor_apic_id) ||
+                !read_u32(*srat, start + 12, flags))
+                return false;
+        }
+        else
+        {
+            continue;
+        }
+
+        if (processor_apic_id == apic_id && (flags & 1) != 0)
+        {
+            domain = processor_domain;
+            return true;
+        }
+    }
+    return false;
 }
 
 handle_t<firmware::root> firmware_root()

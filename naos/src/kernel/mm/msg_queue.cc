@@ -102,7 +102,8 @@ bool write_for_write(message_queue_t *queue, flag_t flags)
         if (flags & msg_flags::no_block)
             return false;
         queue->sender_wait_queue.do_wait(
-            [queue] { return queue->msg_count < queue->maximum_msg_count || queue->close; });
+            [queue] { return queue->msg_count < queue->maximum_msg_count || queue->close; }, nullptr, nullptr, nullptr,
+            false, task::block_reason::ipc_send);
         if (unlikely(queue->close))
             return false;
     }
@@ -171,7 +172,8 @@ i64 write_msg(message_queue_t *queue, msg_type type, const byte *buffer, u64 len
             }
 
             const auto result = queue->sender_wait_queue.do_wait_result(
-                [queue] { return queue->msg_count < queue->maximum_msg_count || queue->close; });
+                [queue] { return queue->msg_count < queue->maximum_msg_count || queue->close; }, nullptr, nullptr,
+                nullptr, false, nullptr, task::block_reason::ipc_send);
             if (result == task::wait_result::process_exit)
             {
                 destroy_message_pack(msg);
@@ -259,8 +261,9 @@ i64 read_msg(message_queue_t *queue, msg_type type, byte *buffer, u64 length, fl
             wait->queue = queue;
             wait->type = type;
             wait->flags = flags;
-            const auto result =
-                queue->receiver_wait_queue.do_wait_result([wait] { return wait_reader_condition(wait); });
+            const auto result = queue->receiver_wait_queue.do_wait_result(
+                [wait] { return wait_reader_condition(wait); }, nullptr, nullptr, nullptr, false, nullptr,
+                task::block_reason::ipc_receive);
             memory::Delete<>(memory::KernelCommonAllocatorV, wait);
             if (result == task::wait_result::process_exit)
                 task::do_exit_thread(0);

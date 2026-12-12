@@ -18,12 +18,14 @@ extern "C" {
 #define NAOS_SERVICE_INPUT_EVENT_SOURCE "naos://service/input"
 #define NAOS_SERVICE_FRAMEBUFFER "naos://service/framebuffer"
 #define NAOS_SERVICE_VFS "naos://service/fs/vfs"
+#define NAOS_SERVICE_VFS_ADMIN "naos://service/fs/vfs/admin"
 #define NAOS_SERVICE_MANAGED_LAUNCHER "naos://service/fs/vfs/managed-launch"
 /* Kernel-published read-only boot-module images. Access is granted by URI. */
 #define NAOS_SERVICE_BOOT_CONFIGSET "naos://service/boot/module/configset"
 #define NAOS_SERVICE_BOOT_LAUNCH_CONTROL "naos://service/boot/launch-control"
 #define NAOS_SERVICE_BOOT_ROOT_IMAGE "naos://service/boot/root-image"
 #define NAOS_SERVICE_SYSTEM_STATUS "naos://service/system/status"
+#define NAOS_SERVICE_SYSTEM_INFO "naos://service/system/info"
 #define NAOS_SERVICE_FIRMWARE_ROOT "naos://kernel/firmware/root"
 #define NAOS_SERVICE_PCI_DISCOVERY "naos://kernel/hw/pci-discovery"
 /* Fixed key in a grant-private directory, not a globally named PCI function. */

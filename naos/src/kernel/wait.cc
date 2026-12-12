@@ -15,7 +15,8 @@ bool process_exit_requested(const thread_t *thread)
 
 wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condition, const void *key_domain,
                                          const void *key_address, std::atomic_uint64_t *wake_sequence,
-                                         bool register_before_check, freelibcxx::function_ref<bool()> interrupted)
+                                         bool register_before_check, freelibcxx::function_ref<bool()> interrupted,
+                                         block_reason reason)
 {
     auto *thd = current();
     if (process_exit_requested(thd))
@@ -64,6 +65,7 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
             thd->attributes |= task::thread_attributes::voluntary_context_switch;
             thd->attributes |= task::thread_attributes::need_schedule;
             thd->do_wait_queue_now = this;
+            thd->wait_reason.store(reason, std::memory_order_relaxed);
             scheduler::update_state(thd, thread_state::stop);
         }
     }
@@ -126,6 +128,7 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
                 context.wake_requested = false;
                 thd->attributes |= task::thread_attributes::voluntary_context_switch;
                 thd->attributes |= task::thread_attributes::need_schedule;
+                thd->wait_reason.store(reason, std::memory_order_relaxed);
                 scheduler::update_state(thd, thread_state::stop);
                 registered = true;
             }
@@ -156,16 +159,17 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
 }
 
 bool wait_queue_t::do_wait(freelibcxx::function_ref<bool()> condition, const void *key_domain, const void *key_address,
-                           std::atomic_uint64_t *wake_sequence, bool register_before_check)
+                           std::atomic_uint64_t *wake_sequence, bool register_before_check, block_reason reason)
 {
-    const auto result = do_wait_result(condition, key_domain, key_address, wake_sequence, register_before_check);
+    const auto result =
+        do_wait_result(condition, key_domain, key_address, wake_sequence, register_before_check, nullptr, reason);
     if (result == wait_result::process_exit)
         do_exit_thread(0);
     return result == wait_result::condition_met;
 }
 
 bool wait_queue_t::block_current(freelibcxx::function_ref<bool()> condition, const void *key_domain,
-                                 const void *key_address)
+                                 const void *key_address, block_reason reason)
 {
     auto *thd = current();
     if (thd == nullptr || thd->do_wait_queue_now != nullptr)
@@ -190,6 +194,7 @@ bool wait_queue_t::block_current(freelibcxx::function_ref<bool()> condition, con
         thd->do_wait_queue_now = this;
         thd->attributes |= thread_attributes::voluntary_context_switch;
         thd->attributes |= thread_attributes::need_schedule;
+        thd->wait_reason.store(reason, std::memory_order_relaxed);
         scheduler::update_state(thd, thread_state::stop);
     }
 

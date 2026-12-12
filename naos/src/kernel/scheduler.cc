@@ -156,6 +156,8 @@ void update_state_ipi(u64 data)
 
 void update_state(thread_t *thread, thread_state state)
 {
+    if (state == thread_state::ready)
+        thread->wake_source_cpu.store(cpu::current().id(), std::memory_order_relaxed);
     if (thread->cpuid == cpu::current().id())
     {
         thread->scheduler->update_state(thread, state);
@@ -169,6 +171,8 @@ void update_state(thread_t *thread, thread_state state)
 
 void update_state_async(thread_t *thread, thread_state state, std::atomic_uint32_t *wake_reference)
 {
+    if (state == thread_state::ready)
+        thread->wake_source_cpu.store(cpu::current().id(), std::memory_order_relaxed);
     if (thread->cpuid == cpu::current().id())
     {
         thread->scheduler->update_state(thread, state);
@@ -193,6 +197,8 @@ void update_state_async(thread_t *thread, thread_state state, std::atomic_uint32
 
 void update_state_sync(thread_t *thread, thread_state state)
 {
+    if (state == thread_state::ready)
+        thread->wake_source_cpu.store(cpu::current().id(), std::memory_order_relaxed);
     if (thread->cpuid == cpu::current().id())
     {
         thread->scheduler->update_state(thread, state);
@@ -310,6 +316,26 @@ void timer_tick(timeclock::microsecond_t) noexcept
     const auto now = timer::get_high_resolution_time();
     const auto delta = load.last_account_time == 0 ? 0 : now - load.last_account_time;
     load.last_account_time = now;
+    auto &metrics = cpu::current().edit_metrics();
+    const auto now_ns = timer::get_high_resolution_time_ns();
+    const auto previous_account_ns = metrics.last_account_time_ns.exchange(now_ns, std::memory_order_relaxed);
+    if (previous_account_ns != 0 && now_ns >= previous_account_ns)
+    {
+        const auto interval_ns = now_ns - previous_account_ns;
+        const auto measured_irq_ns = metrics.pending_irq_time_ns.exchange(0, std::memory_order_relaxed);
+        const auto irq_ns = measured_irq_ns < interval_ns ? measured_irq_ns : interval_ns;
+        metrics.irq_time_ns.fetch_add(irq_ns, std::memory_order_relaxed);
+        const auto non_irq_ns = interval_ns - irq_ns;
+        if (thd == cpu::current().get_idle_task())
+            metrics.idle_time_ns.fetch_add(non_irq_ns, std::memory_order_relaxed);
+        else if (cpu::current().timer_was_kernel_space())
+            metrics.kernel_time_ns.fetch_add(non_irq_ns, std::memory_order_relaxed);
+        else
+            metrics.user_time_ns.fetch_add(non_irq_ns, std::memory_order_relaxed);
+        if (interval_ns != 0)
+            metrics.accounted_time_intervals.fetch_add(1, std::memory_order_relaxed);
+    }
+    metrics.sample_time_ns.store(now_ns, std::memory_order_relaxed);
     if (delta != 0 && thd != nullptr && thd->process != nullptr &&
         (thd->process->attributes.load() & process_attributes::userspace) != 0)
     {
@@ -362,6 +388,10 @@ void timer_tick(timeclock::microsecond_t) noexcept
             {
                 if (real_time_schedulers->commit_migrate(task))
                 {
+                    cpu::current().edit_metrics().migrations_out.fetch_add(1, std::memory_order_relaxed);
+                    task->migrations_out.fetch_add(1, std::memory_order_relaxed);
+                    if (task->state == thread_state::ready)
+                        cpu::current().edit_metrics().runqueue_length.fetch_sub(1, std::memory_order_relaxed);
                     SMP::reschedule_cpu(targe_cpu->id());
                     return;
                 }
@@ -375,7 +405,13 @@ void timer_tick(timeclock::microsecond_t) noexcept
             if (reschedule_task_push(task, targe_cpu->id()))
             {
                 if (normal_schedulers->commit_migrate(task))
+                {
+                    cpu::current().edit_metrics().migrations_out.fetch_add(1, std::memory_order_relaxed);
+                    task->migrations_out.fetch_add(1, std::memory_order_relaxed);
+                    if (task->state == thread_state::ready)
+                        cpu::current().edit_metrics().runqueue_length.fetch_sub(1, std::memory_order_relaxed);
                     SMP::reschedule_cpu(targe_cpu->id());
+                }
                 else
                     cancel_reschedule(task);
             }

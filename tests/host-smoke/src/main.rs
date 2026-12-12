@@ -278,6 +278,39 @@ async fn block_acceptance(
     .await;
     assert_eq!(readonly_write.outcome.protocol_error, -13);
 
+    let readv_memory = MemoryObject::new(8 * 512).expect("readv memory object");
+    readv_memory
+        .register(&writable_endpoint)
+        .expect("register readv region");
+    let readv_descriptor = readv_memory
+        .descriptor(0, 8 * 512, BulkDirection::Out, BULK_RIGHT_WRITE)
+        .expect("readv descriptor");
+    let readv_resource = readv_memory.resource_descriptor(readv_descriptor, true);
+    let readv = block_device::readv_request {
+        ranges: (0..8)
+            .map(|index| block_device::BlockDeviceReadRange {
+                lba: index * 2,
+                block_count: 1,
+                buffer_offset: index * 512,
+            })
+            .collect(),
+        buffer: ResourceSlot::new(0).unwrap(),
+        flags: 0,
+    };
+    let readv_payload = encode(|wire| block_device::encode_readv_request(&readv, wire));
+    let readv_response = invoke_with_bulk(
+        transport,
+        &writable_endpoint,
+        block_device::PROTOCOL_UUID,
+        block_device::PROTOCOL_REVISION,
+        block_device::METHOD_READV,
+        &readv_payload,
+        std::slice::from_ref(&readv_resource),
+        std::slice::from_ref(&readv_descriptor),
+    )
+    .await;
+    assert_eq!(readv_response.outcome.protocol_error, 0);
+
     let flush =
         encode(|wire| block_device::encode_flush_request(&block_device::flush_request {}, wire));
     let flushed = invoke(

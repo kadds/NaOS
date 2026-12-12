@@ -310,12 +310,21 @@ impl<D: BlockClient + Clone> FatWorker<D> {
                 .total_sectors(info.block_count as u32)
                 .fat_type(FatType::Fat32),
         )
-        .map_err(|e| map_io_error(&e))?;
+        .map_err(|error| {
+            log::error!("FAT formatter block I/O failed: {error:?}");
+            map_io_error(&error)
+        })?;
         // Formatting writes metadata through the adapter; publish it before
         // opening a FileSystem so a subsequent mount sees a clean volume.
-        adapter.flush_plain().map_err(map_block_error)?;
+        adapter.flush_plain().map_err(|error| {
+            log::error!("FAT formatter final block flush failed: {error:?}");
+            map_block_error(error)
+        })?;
         drop(adapter);
-        Self::mount(client)
+        Self::mount(client).map_err(|error| {
+            log::error!("FAT formatter remount failed: {error:?}");
+            error
+        })
     }
 
     /// Mount a formatted volume served by `client`.
@@ -324,7 +333,10 @@ impl<D: BlockClient + Clone> FatWorker<D> {
         let info = *adapter.info();
         let read_cache_stats = adapter.read_cache_stats();
         let fs = FileSystem::new(adapter, FsOptions::new().time_provider(&FIXED_TIME_SOURCE))
-            .map_err(|e| map_io_error(&e))?;
+            .map_err(|error| {
+                log::error!("FAT filesystem open failed: {error:?}");
+                map_io_error(&error)
+            })?;
         Ok(Self {
             fs,
             read_cache_stats,

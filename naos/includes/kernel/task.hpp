@@ -110,8 +110,6 @@ struct statistics_t
     u64 page_faults = 0;
     u64 peak_rss_pages = 0;
     u64 user_stack_pages = 0;
-    u64 file_inputs = 0;
-    u64 file_outputs = 0;
     u64 signals_delivered = 0;
     u64 voluntary_context_switches = 0;
     u64 involuntary_context_switches = 0;
@@ -139,12 +137,17 @@ struct memory_accounting_t
     u64 peak_rss_pages = 0;
     u64 user_time_us = 0;
     u64 system_time_us = 0;
+    u64 context_switches = 0;
+    u64 voluntary_context_switches = 0;
+    u64 involuntary_context_switches = 0;
 };
 
 /// The process struct
 struct process_t
 {
     process_id pid;
+    /// Process IDs are monotonic for the boot lifetime and are never reused.
+    u64 start_time_ns = 0;
     char name[32]{};
     /// NUL-terminated argv joined with single spaces. This is dynamically
     /// sized because Process.get_command_line writes into an external
@@ -207,9 +210,10 @@ struct process_t
     std::atomic_bool storage_released;
     std::atomic_uint64_t thread_count{0};
     std::atomic_bool exit_cleanup_started{false};
-    std::atomic_uint64_t file_inputs{0};
-    std::atomic_uint64_t file_outputs{0};
     std::atomic_uint64_t signals_delivered{0};
+    /// IPC calls from threads that have exited; live-thread counts are
+    /// aggregated from each thread's local counter on snapshot.
+    u64 ipc_calls = 0;
 
     thread_t *main_thread;
     u64 ret_val;
@@ -300,6 +304,8 @@ enum class thread_state : u8
 
 struct thread_snapshot_entry
 {
+    u64 sample_time_ns = 0;
+    u64 clock_domain = 0;
     thread_id tid = 0;
     thread_state state{};
     flag_t attributes = 0;
@@ -308,6 +314,21 @@ struct thread_snapshot_entry
     i8 dynamic_priority = 0;
     u64 user_time_us = 0;
     u64 system_time_us = 0;
+    u64 cpu_affinity_mask = 0;
+    u64 runnable_time_ns = 0;
+    u64 blocked_time_ns = 0;
+    u64 context_switches = 0;
+    u64 voluntary_context_switches = 0;
+    u64 involuntary_context_switches = 0;
+    u64 wait_reason = 0;
+    u64 validity = 0;
+    u64 page_faults = 0;
+    u64 syscalls = 0;
+    u64 ipc_calls = 0;
+    u64 wakeups = 0;
+    u64 preemptions = 0;
+    u64 migrations_in = 0;
+    u64 migrations_out = 0;
     char name[32]{};
 };
 
@@ -404,6 +425,22 @@ struct thread_t
     u32 cpuid = 0;
     cpu_mask_t cpumask;
     statistics_t statistics;
+    std::atomic_uint64_t runnable_time_ns{0};
+    std::atomic_uint64_t blocked_time_ns{0};
+    std::atomic_uint64_t state_since_ns{0};
+    std::atomic_uint32_t wake_source_cpu{~u32{0}};
+    std::atomic_uint64_t context_switches{0};
+    std::atomic_uint64_t voluntary_switches{0};
+    std::atomic_uint64_t involuntary_switches{0};
+    std::atomic_uint64_t page_faults{0};
+    std::atomic_uint64_t syscalls{0};
+    std::atomic_uint64_t ipc_calls{0};
+    std::atomic_uint64_t wakeups{0};
+    std::atomic_uint64_t preemptions{0};
+    std::atomic_uint64_t migrations_in{0};
+    std::atomic_uint64_t migrations_out{0};
+    std::atomic<block_reason> wait_reason{block_reason::none};
+    std::atomic_bool state_metrics_valid{true};
     preempt_t preempt_data;
     wait_queue_t wait_queue;
     std::atomic_int wait_counter;
@@ -452,6 +489,7 @@ bool has_init();
 void sync_current_kernel_space();
 void start_task_idle();
 void switch_thread(thread_t *old, thread_t *new_task);
+void transition_thread_state(thread_t *thread, thread_state state);
 
 /// Install or revoke the kernel-internal direct-I/O lease associated with a
 /// thread.  No userspace syscall exposes this mutation.
@@ -569,10 +607,11 @@ NoReturn void do_exit(i64 value);
 bool do_sleep(timeclock::microsecond_t duration);
 
 i64 wait_process_children(process_t *parent, i64 requested_pid, flag_t flags, i64 &ret, process_id &waited_pid,
-                          statistics_t &statistics);
+                          statistics_t &statistics, khandle *waited_process = nullptr);
 i64 wait_process_children(process_t *parent, i64 requested_pid, flag_t flags, i64 &ret, process_id &waited_pid,
                           statistics_t &statistics, freelibcxx::function_ref<bool()> interrupt,
-                          freelibcxx::function_ref<void(wait_queue_t *)> register_wait_queue);
+                          freelibcxx::function_ref<void(wait_queue_t *)> register_wait_queue,
+                          khandle *waited_process = nullptr);
 i64 wait_process_handle(process_t *parent, process_t *target, flag_t flags, i64 &ret, process_id &waited_pid,
                         statistics_t &statistics);
 i64 wait_process_handle(process_t *parent, process_t *target, flag_t flags, i64 &ret, process_id &waited_pid,
@@ -608,6 +647,7 @@ i64 open_process_snapshot(process_id after_pid, u64 limit, freelibcxx::vector<pr
 
 i64 open_thread_snapshot(process_t *process, thread_id after_tid, u64 limit,
                          freelibcxx::vector<thread_snapshot_entry> &entries, thread_id &next_tid);
+u64 process_ipc_calls(process_t *process);
 
 na_status_t read_process_command_line(process_t *process, naos::data_plane::memory_object &buffer, u64 size,
                                       u64 &actual_bytes, u64 &required_bytes);
@@ -616,7 +656,7 @@ na_status_t read_process_name(process_t *process, naos::data_plane::memory_objec
 thread_t *find_tid(process_t *process, thread_id tid);
 
 void get_process_memory_accounting(const process_t *process, memory_accounting_t &accounting);
-void get_system_memory_accounting(memory_accounting_t &accounting);
+bool get_system_memory_accounting(memory_accounting_t &accounting);
 
 /// Create a new session for a process and make it the session and process-group
 /// leader. Returns a negative kernel errno on failure, or the new session id.
