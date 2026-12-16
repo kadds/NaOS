@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernel/capability.hpp"
+#include "kernel/mm/data_plane.hpp"
 #include "kernel/service_directory.hpp"
 #include "kernel/task.hpp"
 
@@ -29,6 +30,7 @@ na_status_t decode_arguments(const char *path, const capability::transferred_res
 na_status_t install_managed_bootstrap(task::process_t &process, handle_t<service::directory> view,
                                       u64 directory_protocol_rights, u64 directory_meta_rights,
                                       const bootstrap_resources &resources);
+handle_t<naos::data_plane::memory_object> make_boot_interpreter_image();
 i64 decode_dependencies(const u8 *data, u64 bytes, u32 count, freelibcxx::vector<expected_dependency> &expected,
                         bool stage = false);
 i64 bind_dependencies(task::process_t &process, freelibcxx::vector<expected_dependency> &&expected);

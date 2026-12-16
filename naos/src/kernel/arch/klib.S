@@ -153,6 +153,7 @@ _sys_call:
 	pushq %r14
 	pushq %r15
 
+    movq $256, 0x90(%rsp) # mark the synthetic syscall register frame
 
     callq save_sse_context
     callq naos_record_syscall
@@ -184,6 +185,7 @@ sys_call_label2:
 	callq *(%rbx,%rax,8)
     movq %rax, 0x88(%rsp) # return value
 
+    movq %rsp, %rdi
     callq userland_return
 
     cli
@@ -191,7 +193,12 @@ sys_call_label2:
 
 .globl _sys_ret
 _sys_ret:
-    sti
+    cmpq $257, 0x90(%rsp) # sigreturn to an interrupted user register frame
+    je _sys_iret_ret
+    # Keep interrupts disabled across popq %rsp, swapgs, and sysretq: an IRQ
+    # after popq %rsp would run in ring0 on the user stack, and after swapgs
+    # with the user GS base. sysretq reloads RFLAGS (including IF) from %r11.
+    cli
     popq %r15
 	popq %r14
 	popq %r13
@@ -214,11 +221,34 @@ _sys_ret:
     popq %rax
     addq $0x28, %rsp
     popq %rsp
-    # No interrupts between swapgs and sysretq: an IRQ taken here runs in ring0
-    # with the user GS base. sysretq reloads RFLAGS from %r11.
-    cli
     swapgs
     sysretq
+
+_sys_iret_ret:
+    cli
+    popq %r15
+	popq %r14
+	popq %r13
+	popq %r12
+	popq %r11
+	popq %r10
+	popq %r9
+	popq %r8
+	popq %rbx
+	popq %rcx
+	popq %rdx
+	popq %rsi
+    popq %rdi
+	popq %rbp
+	popq %rax
+	movq %rax, %ds
+	popq %rax
+	movq %rax, %es
+    addq $0x8, %rsp # func
+    popq %rax
+    addq $0x10, %rsp # skip rax/vector/error fields and land on RIP
+    swapgs
+    iretq
 
 
 // rdi: reg pointer

@@ -1,0 +1,9 @@
+[package]
+name = "naos-memory"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+naos-idl = { path = "../naos-idl", features = ["alloc"] }
+naos-sys = { path = "../naos-sys" }

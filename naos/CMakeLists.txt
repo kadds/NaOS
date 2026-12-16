@@ -36,7 +36,7 @@ add_custom_command(
 file(GLOB NAOS_LIBVTERM_SOURCES CONFIGURE_DEPENDS
     ${NAOS_LIBVTERM_SOURCE_DIR}/src/*.c)
 set_source_files_properties(${NAOS_LIBVTERM_SOURCES}
-    PROPERTIES COMPILE_FLAGS "${CXX_X64} ${FREE_C_FLAGS}")
+    PROPERTIES COMPILE_FLAGS "${CXX_X64} ${NAOS_USER_C_FLAGS}")
 add_library(libvterm_naos STATIC ${NAOS_LIBVTERM_SOURCES} ${NAOS_LIBVTERM_ENCODING_SOURCES})
 target_include_directories(libvterm_naos PUBLIC ${NAOS_LIBVTERM_SOURCE_DIR}/include)
 target_include_directories(libvterm_naos PRIVATE

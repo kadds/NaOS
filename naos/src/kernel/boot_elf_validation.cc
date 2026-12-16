@@ -17,15 +17,14 @@ using bin_handle::elf_format::elf_header_64;
 using bin_handle::elf_format::program_64;
 
 na_status_t validate_program_table(naos::data_plane::memory_object &object, const khandle &backing,
-                                   const elf_header_64 &header, bool &loader_first)
+                                   const elf_header_64 &header)
 {
-    constexpr u16 et_exec = 2;
     constexpr u16 et_dyn = 3;
     constexpr u16 em_x86_64 = 62;
     using namespace bin_handle::elf_format;
 
     if (!is_valid(header) || !valid_entry_sizes(header) || header.phnum == 0 || header.phnum > 128 ||
-        (header.type != et_exec && header.type != et_dyn) || header.machine != em_x86_64 || header.version != 1)
+        header.type != et_dyn || header.machine != em_x86_64 || header.version != 1)
         return NA_STATUS_INVALID_ARGUMENT;
     if (header.phoff < sizeof(elf_header_64) || header.phoff > object.size())
         return NA_STATUS_INVALID_ARGUMENT;
@@ -58,12 +57,6 @@ na_status_t validate_program_table(naos::data_plane::memory_object &object, cons
     for (u16 index = 0; index < header.phnum; ++index)
     {
         const auto &program = programs[index];
-        if (program.type == program_type::interp ||
-            (header.type == et_dyn && (program.type == program_type::tls || program.type == program_type::gnu_relro)))
-        {
-            memory::KernelCommonAllocatorV->deallocate(programs);
-            return NA_STATUS_NOT_SUPPORTED;
-        }
         if (program.offset > object.size() || program.file_size > object.size() - program.offset)
         {
             memory::KernelCommonAllocatorV->deallocate(programs);
@@ -94,13 +87,6 @@ na_status_t validate_program_table(naos::data_plane::memory_object &object, cons
         memory::KernelCommonAllocatorV->deallocate(programs);
         return NA_STATUS_INVALID_ARGUMENT;
     }
-    if (header.type == et_exec && has_dynamic)
-    {
-        memory::KernelCommonAllocatorV->deallocate(programs);
-        return NA_STATUS_NOT_SUPPORTED;
-    }
-
-    loader_first = header.type == et_dyn;
     auto mapping_header = header;
     if (header.type == et_dyn)
     {
@@ -145,9 +131,8 @@ na_status_t validate_program_table(naos::data_plane::memory_object &object, cons
 }
 } // namespace
 
-na_status_t validate_sealed_elf(const capability::transferred_resource &image, bool &loader_first)
+na_status_t validate_sealed_elf(const capability::transferred_resource &image)
 {
-    loader_first = false;
     auto object_handle = image.object().as<naos::data_plane::memory_object>();
     auto *object = object_handle ? &*object_handle : nullptr;
     const auto &meta = image.meta();
@@ -165,6 +150,6 @@ na_status_t validate_sealed_elf(const capability::transferred_resource &image, b
         actual != sizeof(header_bytes))
         return NA_STATUS_IO_ERROR;
     const auto &header = *reinterpret_cast<const elf_header_64 *>(header_bytes);
-    return validate_program_table(*object, image.object(), header, loader_first);
+    return validate_program_table(*object, image.object(), header);
 }
 } // namespace boot

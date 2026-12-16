@@ -24,7 +24,11 @@ pub enum SpawnError {
 }
 
 #[cfg(any(test, target_os = "naos"))]
-pub(crate) fn start_outcome_is_definitive_rejection(execution: u32, reason: u32, protocol_error: i64) -> bool {
+pub(crate) fn start_outcome_is_definitive_rejection(
+    execution: u32,
+    reason: u32,
+    protocol_error: i64,
+) -> bool {
     execution == 0 && reason == 0 && protocol_error != 0
 }
 
@@ -245,8 +249,11 @@ mod naos_boot {
         service_directory: OwnedHandle,
     ) -> Result<(u64, OwnedHandle), SpawnError> {
         let path = c"/bin/sys/initd";
-        let PreparedEarlyService { pid, process, parent } =
-            prepare_process_image(executable.into_handle(), path, &[path], &[])?;
+        let PreparedEarlyService {
+            pid,
+            process,
+            parent,
+        } = prepare_process_image(executable.into_handle(), path, &[path], &[])?;
         let stdin = unsafe { OwnedHandle::from_raw(duplicate(context.stdin_stream())?) };
         let stdout = unsafe { OwnedHandle::from_raw(duplicate(context.stdout_stream())?) };
         let stderr = unsafe { OwnedHandle::from_raw(duplicate(context.stderr_stream())?) };
@@ -266,7 +273,11 @@ mod naos_boot {
             reserved0: 0,
             reserved1: 0,
         };
-        send_bootstrap(&parent, &message, [root, cwd, service_directory, stdin, stdout, stderr])?;
+        send_bootstrap(
+            &parent,
+            &message,
+            [root, cwd, service_directory, stdin, stdout, stderr],
+        )?;
         Ok((pid, process))
     }
 
@@ -428,8 +439,6 @@ mod naos_boot {
             parent,
         })
     }
-
-
 }
 
 #[cfg(target_os = "naos")]

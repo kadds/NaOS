@@ -2,7 +2,9 @@
 
 #include "kernel/arch/klib.hpp"
 #include "kernel/errno.hpp"
+#include "kernel/kernel.hpp"
 #include "kernel/mm/data_plane.hpp"
+#include "kernel/mm/memory.hpp"
 #include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/terminal_views.hpp"
@@ -15,6 +17,23 @@ namespace boot
 {
 namespace
 {
+const boot_module *find_boot_interpreter_module()
+{
+    if (kernel_args == nullptr || kernel_args->boot_module_count > max_boot_modules)
+        return nullptr;
+    const boot_module *found = nullptr;
+    for (u64 index = 0; index < kernel_args->boot_module_count; ++index)
+    {
+        const auto &module = kernel_args->boot_modules[index];
+        if (strcmp(module.name, "ld-naos") != 0)
+            continue;
+        if (found != nullptr || module.size == 0)
+            return nullptr;
+        found = &module;
+    }
+    return found;
+}
+
 bool valid_utf8(const byte *data, u64 size)
 {
     for (u64 i = 0; i < size;)
@@ -97,6 +116,20 @@ bool valid_stdio(const capability::transferred_resource *ref)
            binding_is(ref, NA_BINDING_CLIENT_END, NA_SCOPE_TERMINAL_SLAVE, naos::system::TerminalSlave::protocol_uuid);
 }
 } // namespace
+
+handle_t<naos::data_plane::memory_object> make_boot_interpreter_image()
+{
+    const auto *module = find_boot_interpreter_module();
+    if (module == nullptr)
+        return {};
+    auto *image = memory::pa2va<byte *>(phy_addr_t::from(module->start));
+    if (image == nullptr || module->size == 0)
+        return {};
+    auto object = handle_t<naos::data_plane::memory_object>::make(image, module->size);
+    if (!object || object->size() != module->size)
+        return {};
+    return object;
+}
 
 i64 decode_dependencies(const u8 *data, u64 bytes, u32 count, freelibcxx::vector<expected_dependency> &expected,
                         bool stage)

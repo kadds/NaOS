@@ -196,6 +196,8 @@ pub struct Boot {
     #[serde(default)]
     pub required_modules: Vec<String>,
     #[serde(default)]
+    pub library_modules: Vec<String>,
+    #[serde(default)]
     pub namespace: Namespace,
 }
 
@@ -812,6 +814,14 @@ fn validate<C: ProtocolCatalog>(
             ));
         }
     }
+    for (index, module) in manifest.boot.library_modules.iter().enumerate() {
+        if module.len() > 15 || !valid_token(module) || !modules.insert(module.as_str()) {
+            return Err(ConfigError::field(
+                format!("boot.library_modules[{index}]"),
+                "invalid or repeated boot library token",
+            ));
+        }
+    }
     Ok(ValidatedManifest {
         manifest: manifest.clone(),
         startup_order,
@@ -830,7 +840,9 @@ fn validate_grant_limits(manifest: &Manifest) -> Result<(), ConfigError> {
         observed.extend(service.requires.iter().map(String::as_str));
         observed.extend(service.ready.uris.iter().map(String::as_str));
         observed.extend(service.when_present.iter().map(String::as_str));
-        let count = namespace_grant_count(&service.namespace, None) + service.provides.len();
+        let count = namespace_grant_count(&service.namespace, None)
+            + service.provides.len()
+            + manifest.boot.library_modules.len();
         if count > MAX_SERVICE_DIRECTORY_GRANTS {
             return Err(ConfigError::field(
                 format!("services[{index}].namespace"),
@@ -841,14 +853,16 @@ fn validate_grant_limits(manifest: &Manifest) -> Result<(), ConfigError> {
     if let Some(session) = &manifest.session {
         observed.insert(session.terminal_uri.as_str());
         observed.extend(session.frontend_uri.as_deref());
-        let shell_count = namespace_grant_count(&session.namespace, None);
+        let shell_count =
+            namespace_grant_count(&session.namespace, None) + manifest.boot.library_modules.len();
         if shell_count > MAX_SERVICE_DIRECTORY_GRANTS {
             return Err(ConfigError::field(
                 "session.namespace",
                 "session namespace grants exceed the 512 entry limit",
             ));
         }
-        let hook_count = namespace_grant_count(&session.namespace, Some(&session.hook_namespace));
+        let hook_count = namespace_grant_count(&session.namespace, Some(&session.hook_namespace))
+            + manifest.boot.library_modules.len();
         if hook_count > MAX_SERVICE_DIRECTORY_GRANTS {
             return Err(ConfigError::field(
                 "session.hook_namespace",

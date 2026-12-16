@@ -347,6 +347,55 @@ struct FileBinding {
     description: u64,
 }
 
+#[derive(Default)]
+struct ContentVersions {
+    next: u64,
+    by_path: BTreeMap<String, u64>,
+}
+
+impl ContentVersions {
+    fn new() -> Self {
+        Self {
+            next: 1,
+            by_path: BTreeMap::new(),
+        }
+    }
+
+    fn allocate(&mut self) -> Result<u64, FailInvocation> {
+        let generation = self.next;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| fail(FsError::new(Errno::EInval)))?;
+        Ok(generation)
+    }
+
+    fn current(&mut self, path: &str) -> Result<u64, FailInvocation> {
+        if let Some(generation) = self.by_path.get(path) {
+            return Ok(*generation);
+        }
+        let generation = self.allocate()?;
+        self.by_path.insert(String::from(path), generation);
+        Ok(generation)
+    }
+
+    /// Reserve a fresh version before a mutation. The caller publishes it
+    /// before touching FAT so a partial failed write cannot retain a stale
+    /// source identity.
+    fn prepare_update(&mut self, path: &str) -> Result<Option<u64>, FailInvocation> {
+        if !self.by_path.contains_key(path) {
+            return Ok(None);
+        }
+        self.allocate().map(Some)
+    }
+
+    fn commit_update(&mut self, path: &str, generation: Option<u64>) {
+        if let Some(generation) = generation {
+            self.by_path.insert(String::from(path), generation);
+        }
+    }
+}
+
 pub struct MountControlServer<D: BlockClient + Clone> {
     control: ProtocolServerEndpoint,
     service: Option<FatService<D>>,
@@ -368,7 +417,7 @@ pub struct MountControlServer<D: BlockClient + Clone> {
     request_wire: Vec<u8>,
     reply_wire: Vec<u8>,
     lookup_name: Vec<u8>,
-    next_generation: u64,
+    content_versions: ContentVersions,
     shutdown_pending: bool,
     stopped: bool,
     metrics: Rc<Cell<FsOperationMetrics>>,
@@ -392,7 +441,7 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
             request_wire: vec![0; MAX_WIRE_BYTES],
             reply_wire: vec![0; MAX_WIRE_BYTES],
             lookup_name: Vec::new(),
-            next_generation: 1,
+            content_versions: ContentVersions::new(),
             shutdown_pending: false,
             stopped: false,
             metrics: Rc::new(Cell::new(FsOperationMetrics::default())),
@@ -479,7 +528,7 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
                     let mut h = FileContext {
                         service: worker,
                         state,
-                        next_generation: &mut self.next_generation,
+                        content_versions: &mut self.content_versions,
                         region,
                         metrics: Rc::clone(&self.metrics),
                         caller_pid: incoming.caller_pid,
@@ -528,6 +577,7 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
                         pending: &mut self.pending_directories,
                         pending_files: &mut self.pending_files,
                         renames: &mut self.pending_renames,
+                        content_versions: &mut self.content_versions,
                         mutation_namespace: self.mutation_namespace.clone(),
                         backend_generation: self.backend_generation,
                         region,
@@ -610,6 +660,18 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
                 return;
             }
         };
+        let identity_path = absolute(&new_path);
+        let generation = if old_path != new_path {
+            match self.content_versions.prepare_update(&identity_path) {
+                Ok(generation) => generation,
+                Err(error) => {
+                    let _ = responder.fail(error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let Some(worker) = self.service.as_ref() else {
             let _ = responder.fail(fail(FsError::new(Errno::EIo)));
             return;
@@ -646,6 +708,8 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
             let _ = responder.fail(error);
             return;
         }
+        self.content_versions
+            .commit_update(&identity_path, generation);
         self.pending_renames.push((old_path, new_path));
         let mut response_wire = [0_u8; 64];
         let written = directory::encode_rename_at_response(
@@ -704,6 +768,7 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
                                 pending: &mut self.pending_directories,
                                 pending_files: &mut self.pending_files,
                                 renames: &mut self.pending_renames,
+                                content_versions: &mut self.content_versions,
                                 mutation_namespace: self.mutation_namespace.clone(),
                                 backend_generation: self.backend_generation,
                                 region,
@@ -1028,6 +1093,7 @@ struct DirectoryContext<'a, D: BlockClient + Clone> {
     pending: &'a mut Vec<DirectoryBinding>,
     pending_files: &'a mut Vec<FileBinding>,
     renames: &'a mut Vec<(String, String)>,
+    content_versions: &'a mut ContentVersions,
     mutation_namespace: Option<Rc<naos_idl::ProtocolClientEndpoint>>,
     backend_generation: u64,
     /// Slot-0 region handle of the request being dispatched, already checked
@@ -1321,6 +1387,13 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
                 return Err(fail(FsError::new(Errno::ENotDir)));
             }
             if r.flags & OPEN_TRUNC != 0 {
+                let path = absolute(&p);
+                let generation = if n.size != 0 {
+                    self.content_versions.prepare_update(&path)?
+                } else {
+                    None
+                };
+                self.content_versions.commit_update(&path, generation);
                 self.service.truncate(&p).map_err(fail)?;
             }
             let (slot, t) = self.open_file(absolute(&p), r.mode)?;
@@ -1424,6 +1497,12 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
         } else {
             crate::namespace_binding::OP_UNLINK
         };
+        let path = absolute(&p);
+        let generation = if r.flags & CREATE_DIRECTORY == 0 {
+            self.content_versions.prepare_update(&path)?
+        } else {
+            None
+        };
         with_mutation(
             self.mutation_namespace(),
             operation,
@@ -1441,6 +1520,7 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
                 }
             },
         )?;
+        self.content_versions.commit_update(&path, generation);
         Ok(MethodReply::new(directory::remove_response {}))
     }
     fn path<'s>(
@@ -1467,6 +1547,12 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
     ) -> Result<MethodReply<'s, directory::rename_response>, FailInvocation> {
         let old_path = self.join_path(r.first)?;
         let new_path = self.join_path(r.second)?;
+        let identity_path = absolute(&new_path);
+        let generation = if old_path != new_path {
+            self.content_versions.prepare_update(&identity_path)?
+        } else {
+            None
+        };
         let old_side = self.old_side(&old_path)?;
         let new_side = self.new_side(&new_path)?;
         with_mutation(
@@ -1480,6 +1566,8 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
             &new_side.name,
             || self.service.rename(&old_path, &new_path),
         )?;
+        self.content_versions
+            .commit_update(&identity_path, generation);
         self.renames.push((old_path, new_path));
         Ok(MethodReply::new(directory::rename_response {}))
     }
@@ -1562,7 +1650,7 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
 struct FileContext<'a, D: BlockClient + Clone> {
     service: &'a mut FatService<D>,
     state: &'a mut FileBinding,
-    next_generation: &'a mut u64,
+    content_versions: &'a mut ContentVersions,
     /// Slot-0 region handle of the request being dispatched, already checked
     /// by the generated binding/scope/rights/disposition validation.
     region: Option<sys::Handle>,
@@ -1652,6 +1740,9 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         }
         let handle = region_handle(self.region)?;
         let description = self.description()?;
+        let generation = self.content_versions.prepare_update(&description.path)?;
+        self.content_versions
+            .commit_update(&description.path, generation);
         let offset = r.offset as u64;
         let count = servicekit::memory::with_region_read(handle, 0, bytes, |data| {
             self.service.write_at(&description.path, offset, data)
@@ -1714,6 +1805,14 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
     ) -> Result<MethodReply<'s, file::truncate_response>, FailInvocation> {
         self.writable()?;
         let description = self.description()?;
+        let old_size = self.service.lookup(&description.path).map_err(fail)?.size;
+        let generation = if old_size != r.length {
+            self.content_versions.prepare_update(&description.path)?
+        } else {
+            None
+        };
+        self.content_versions
+            .commit_update(&description.path, generation);
         self.service
             .truncate_to(&description.path, r.length)
             .map_err(fail)?;
@@ -1798,6 +1897,9 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         }
         let handle = region_handle(self.region)?;
         let description = self.description()?;
+        let generation = self.content_versions.prepare_update(&description.path)?;
+        self.content_versions
+            .commit_update(&description.path, generation);
         let o = if description.flags & OPEN_APPEND != 0 {
             self.service.lookup(&description.path).map_err(fail)?.size as i64
         } else {
@@ -1890,6 +1992,8 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         }
         let handle = region_handle(self.region)?;
         let path = self.description()?.path;
+        let generation = self.content_versions.prepare_update(&path)?;
+        self.content_versions.commit_update(&path, generation);
         let count = servicekit::memory::with_region_read(handle, 0, bytes, |data| {
             let mut copied = 0usize;
             let mut offset = r.offset as u64;
@@ -1996,6 +2100,8 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         let handle = region_handle(self.region)?;
         let description = self.description()?;
         let path = description.path;
+        let generation = self.content_versions.prepare_update(&path)?;
+        self.content_versions.commit_update(&path, generation);
         let offset = if description.flags & OPEN_APPEND != 0 {
             self.service.lookup(&path).map_err(fail)?.size
         } else {
@@ -2046,10 +2152,15 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
         self.readable()?;
         let description = self.description()?;
-        // Open once for this snapshot and get the size from the same file
-        // view, avoiding a separate path lookup before the open.
+        let generation = self.content_versions.current(&description.path)?;
+        let metadata = self.service.lookup(&description.path).map_err(fail)?;
+        // This server dispatches requests serially, so no write can interleave
+        // between the metadata lookup and the snapshot read.
         let mut file = self.service.open_file(&description.path).map_err(fail)?;
         let size = file.size().map_err(fail)?;
+        if metadata.size != size || metadata.kind != NodeKind::File {
+            return Err(fail(FsError::new(Errno::EIo)));
+        }
         if size == 0 {
             return Err(fail(FsError::new(Errno::EInval)));
         }
@@ -2079,8 +2190,7 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
                 offset = end;
             }
             drop(mapping);
-            let object = object
-                .into_immutable_blocking()
+            let object = servicekit::memory::into_immutable_blocking(object)
                 .map_err(|_| fail(FsError::new(Errno::EIo)))?;
             object
         };
@@ -2098,13 +2208,13 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         let slot = resources
             .push_move(object)
             .map_err(|_| fail(FsError::new(Errno::EIo)))?;
-        let generation = *self.next_generation;
-        *self.next_generation = self.next_generation.wrapping_add(1);
         let reply = MethodReply::with_resources(
             file::materialize_response {
                 object: slot,
                 length: size,
                 generation,
+                device: self.service.device_id(),
+                inode: metadata.ino,
             },
             resources,
         );
@@ -2155,5 +2265,18 @@ mod tests {
         assert_eq!(result.size, 512);
         assert_eq!(result.mode & 0o170000, 0o100000);
         assert_eq!(result.blocks, 1);
+    }
+
+    #[test]
+    fn content_version_is_stable_until_a_mutation() {
+        let mut versions = ContentVersions::new();
+        let first = versions.current("/libsample.so").unwrap();
+        assert_eq!(versions.current("/libsample.so").unwrap(), first);
+
+        let update = versions.prepare_update("/libsample.so").unwrap();
+        versions.commit_update("/libsample.so", update);
+        let second = versions.current("/libsample.so").unwrap();
+        assert_ne!(second, first);
+        assert_eq!(versions.current("/libsample.so").unwrap(), second);
     }
 }

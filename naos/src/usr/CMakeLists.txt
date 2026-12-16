@@ -16,12 +16,15 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/busybox-build.cmake)
 add_custom_target(make-rfs-symbol ALL
     COMMAND ${UTIL_LN} ${ROOT_FS_DIR}
     DEPENDS kernel initd ttyd consoled busybox vfsd exfatd platformd pcied edud virtioblkd
-            ld-naos free ps poweroff reboot make-kernel-symbol ${UTIL_LN} ${NAOS_GUEST_SMOKE_TARGETS}
+            ld-naos naos_symbols perf bpf free ps poweroff reboot make-kernel-symbol ${UTIL_LN} ${NAOS_GUEST_SMOKE_TARGETS}
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
 add_custom_target(update-fake-resource ALL
     COMMAND cp -rf ./run/fakeroot/* ${ROOT_FS_DIR}
     COMMAND ${CMAKE_COMMAND} -E rm -f ${ROOT_FS_DIR}/etc/init.sh
+            ${ROOT_FS_DIR}/bin/dlopen-smoke-plugin.so
+            ${ROOT_FS_DIR}/bin/dlopen-rust-plugin.so
+            ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/lib/libdlopendep.so
     COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin/sys
     COMMAND ${CMAKE_COMMAND} -E rm -f
             ${ROOT_FS_DIR}/bin/naos-vfsd

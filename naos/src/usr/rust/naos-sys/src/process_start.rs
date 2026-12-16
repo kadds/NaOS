@@ -11,6 +11,9 @@ pub const PROCESS_START_V1_VERSION: u32 = 1;
 pub const PROCESS_START_MAX_ARGC: u64 = 256;
 pub const PROCESS_START_MAX_ENVC: u64 = 256;
 pub const PROCESS_START_MAX_PAYLOAD_BYTES: u64 = 1 << 20;
+pub const PROCESS_START_FLAG_EXEC: u32 = 1 << 0;
+pub const PROCESS_START_FLAG_EARLY_SERVICE: u32 = 1 << 1;
+const PROCESS_START_KNOWN_FLAGS: u32 = PROCESS_START_FLAG_EXEC | PROCESS_START_FLAG_EARLY_SERVICE;
 
 /// Fixed prefix of the immutable startup allocation.
 #[repr(C)]
@@ -18,6 +21,8 @@ pub const PROCESS_START_MAX_PAYLOAD_BYTES: u64 = 1 << 20;
 pub struct ProcessStartV1 {
     pub struct_size: u32,
     pub version: u32,
+    pub flags: u32,
+    pub reserved0: u32,
     pub total_size: u64,
     pub loader_generation: u64,
     pub target_image: Handle,
@@ -36,7 +41,7 @@ pub struct ProcessStartV1 {
 }
 
 const HEADER_BYTES: usize = size_of::<ProcessStartV1>();
-const _: () = assert!(HEADER_BYTES == 128);
+const _: () = assert!(HEADER_BYTES == 136);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessStartError {
@@ -147,7 +152,12 @@ fn validated_total_size(header: &ProcessStartV1) -> Result<usize, ProcessStartEr
     if header.version != PROCESS_START_V1_VERSION {
         return Err(ProcessStartError::UnsupportedVersion);
     }
-    if header.struct_size != HEADER_BYTES as u32 {
+    if header.struct_size != HEADER_BYTES as u32
+        || header.reserved0 != 0
+        || header.flags & !PROCESS_START_KNOWN_FLAGS != 0
+        || header.flags & PROCESS_START_FLAG_EARLY_SERVICE != 0
+            && header.flags & PROCESS_START_FLAG_EXEC != 0
+    {
         return Err(ProcessStartError::InvalidHeaderSize);
     }
     if !(HEADER_BYTES as u64..=HEADER_BYTES as u64 + PROCESS_START_MAX_PAYLOAD_BYTES)
@@ -247,17 +257,17 @@ mod tests {
         write_u32(&mut record, 0, HEADER_BYTES as u32);
         write_u32(&mut record, 4, PROCESS_START_V1_VERSION);
         for (offset, value) in [
-            (8, RECORD_BYTES as u64),
-            (16, 12),
-            (24, 42),
-            (32, HEADER_BYTES as u64),
-            (40, ARGV.len() as u64),
-            (48, 3),
-            (56, ENV_OFFSET as u64),
-            (64, ENV.len() as u64),
-            (72, 1),
-            (112, 5),
+            (16, RECORD_BYTES as u64),
+            (24, 12),
+            (32, 42),
+            (40, HEADER_BYTES as u64),
+            (48, ARGV.len() as u64),
+            (56, 3),
+            (64, ENV_OFFSET as u64),
+            (72, ENV.len() as u64),
+            (80, 1),
             (120, 5),
+            (128, 5),
         ] {
             write_u64(&mut record, offset, value);
         }
@@ -317,7 +327,7 @@ mod tests {
             HEADER_BYTES as u64 + PROCESS_START_MAX_PAYLOAD_BYTES + 1,
             u64::MAX,
         ] {
-            write_u64(&mut record, 8, size);
+            write_u64(&mut record, offset_of!(ProcessStartV1, total_size), size);
             assert_eq!(
                 ProcessStart::parse(&record).unwrap_err(),
                 ProcessStartError::InvalidTotalSize
@@ -394,8 +404,8 @@ mod tests {
     #[test]
     fn accepts_empty_lists_with_zero_offsets_and_lengths() {
         let mut record = fixture();
-        record[32..80].fill(0);
-        write_u64(&mut record, 8, HEADER_BYTES as u64);
+        record[offset_of!(ProcessStartV1, argv_offset)..offset_of!(ProcessStartV1, envc) + 8].fill(0);
+        write_u64(&mut record, offset_of!(ProcessStartV1, total_size), HEADER_BYTES as u64);
         let start = ProcessStart::parse(&record).unwrap();
         assert_eq!(start.argv().len(), 0);
         assert_eq!(start.env().len(), 0);

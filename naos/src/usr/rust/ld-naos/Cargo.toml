@@ -3,13 +3,21 @@ name = "ld-naos"
 version = "0.1.0"
 edition = "2024"
 publish = false
+autobins = false
 
-[[bin]]
-name = "ld-naos"
+[lib]
+name = "ld_naos"
 path = "src/main.rs"
+crate-type = ["cdylib"]
+
+[features]
+smoke-faults = []
 
 [dependencies]
 naos-elf-loader-core = { path = "../naos-elf-loader-core" }
 naos-idl = { path = "../naos-idl" }
-servicekit = { path = "../servicekit" }
+naos-memory = { path = "../naos-memory" }
+naos-runtime = { path = "../naos-runtime", features = ["alloc", "entry", "loader-tls-bootstrap"] }
+naos-sys = { path = "../naos-sys" }
 log = { version = "0.4.34", default-features = false }
+object = { version = "=0.41.0", default-features = false, features = ["read"] }

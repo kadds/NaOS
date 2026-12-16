@@ -9,6 +9,7 @@ default = []
 linux = []
 entry = []
 alloc = []
+loader-tls-bootstrap = []
 
 [dependencies]
 naos-sys = { path = "../naos-sys" }

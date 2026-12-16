@@ -145,15 +145,16 @@ void *print_stack(const regs_t *regs, int max_depth)
         __asm__ __volatile__("movq %%fs, %0 \n\t movq %%gs, %1\n\t" : "=r"(fs), "=r"(gs) : :);
         KLOG_RAW("registers(with intr regs):");
         (void)0;
-        KLOG_RAW("\nrax={}, rbx={}, rcx={}, rdx={}, r8={}, r9={}, r10={}, r11={}, r12={}, r13={}, r14={}, r15={}, "
-                 "rdi={}, rsi={}, cs={}, ds={}, es={}, fs={}, gs={}, ss={}, rip={}, rsp={}, rbp={}, rflags={}, "
-                 "vector={}, error_code={}\n",
-                 log::hex(regs->rax), log::hex(regs->rbx), log::hex(regs->rcx), log::hex(regs->rdx), log::hex(regs->r8),
-                 log::hex(regs->r9), log::hex(regs->r10), log::hex(regs->r11), log::hex(regs->r12), log::hex(regs->r13),
-                 log::hex(regs->r14), log::hex(regs->r15), log::hex(regs->rdi), log::hex(regs->rsi), log::hex(regs->cs),
-                 log::hex(regs->ds), log::hex(regs->es), log::hex(fs), log::hex(gs), log::hex(regs->ss),
-                 log::hex(regs->rip), log::hex(regs->rsp), log::hex(regs->rbp), log::hex(regs->rflags),
-                 log::hex(regs->vector), log::hex(regs->error_code));
+        KLOG_RAW("\nrax={}, rbx={}, rcx={}, rdx={}, r8={}, r9={}, r10={}, r11={},\n", log::hex(regs->rax),
+                 log::hex(regs->rbx), log::hex(regs->rcx), log::hex(regs->rdx), log::hex(regs->r8), log::hex(regs->r9),
+                 log::hex(regs->r10), log::hex(regs->r11));
+        KLOG_RAW("r12={}, r13={}, r14={}, r15={}, rdi={}, rsi={},\n", log::hex(regs->r12), log::hex(regs->r13),
+                 log::hex(regs->r14), log::hex(regs->r15), log::hex(regs->rdi), log::hex(regs->rsi));
+        KLOG_RAW("cs={}, ds={}, es={}, fs={}, gs={}, ss={},\n", log::hex(regs->cs), log::hex(regs->ds),
+                 log::hex(regs->es), log::hex(fs), log::hex(gs), log::hex(regs->ss));
+        KLOG_RAW("rip={}, rsp={}, rbp={}, rflags={}, vector={}, error_code={}\n", log::hex(regs->rip),
+                 log::hex(regs->rsp), log::hex(regs->rbp), log::hex(regs->rflags), log::hex(regs->vector),
+                 log::hex(regs->error_code));
     }
     else
     {

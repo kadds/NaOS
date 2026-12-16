@@ -16,9 +16,9 @@ function(add_naos_command target)
     add_executable(${target} ${ARGN})
     add_dependencies(${target} naos_system_idl)
     target_include_directories(${target} PRIVATE ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/naos/include)
-    set_source_files_properties(${ARGN} PROPERTIES COMPILE_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS}")
+    set_source_files_properties(${ARGN} PROPERTIES COMPILE_FLAGS "${CXX_X64} ${NAOS_USER_CXX_FLAGS}")
     set_target_properties(${target} PROPERTIES
-        LINK_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS} ${LINKER_X64} ${FREE_LINKER_FLAGS} ${EXTEND_LDS}")
+        LINK_FLAGS "${CXX_X64} ${NAOS_USER_CXX_FLAGS} ${LINKER_X64} ${NAOS_USER_LINK_FLAGS} ${EXTEND_LDS}")
     target_link_libraries(${target} freelibcxx mlibc crt1)
 
     add_custom_command(TARGET ${target} POST_BUILD
@@ -34,3 +34,19 @@ add_naos_command(free free.cc)
 add_naos_command(ps ps.cc)
 add_naos_command(poweroff poweroff.cc power_transition_command.cc)
 add_naos_command(reboot reboot_main.cc power_transition_command.cc)
+add_naos_command(perf symbol_command.cc)
+target_compile_definitions(perf PRIVATE NAOS_PERF=1)
+add_naos_command(bpf symbol_command.cc)
+# Link the installed Rust symbol service as an ELF startup dependency. Its
+# producing target is declared in the later Rust subdirectory.
+foreach(target IN ITEMS perf bpf)
+    target_link_libraries(${target} ${PROJECT_BINARY_DIR}/bin/system/lib/libnaos_symbols.so)
+    # ld-naos provides the shared crate's allocator imports through its
+    # synthetic runtime module after mapping the executable's startup scope.
+    target_link_options(${target} PRIVATE -Wl,--allow-shlib-undefined)
+endforeach()
+foreach(target IN ITEMS perf bpf)
+    target_include_directories(${target} PRIVATE
+        ${PROJECT_SOURCE_DIR}/naos/src/usr/rust/naos-sys/include
+        ${PROJECT_SOURCE_DIR}/naos/src/usr/rust/naos-symbols/include)
+endforeach()

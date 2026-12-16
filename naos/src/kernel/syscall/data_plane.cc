@@ -67,6 +67,7 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
     naos::data_plane::memory_object *memory_object = nullptr;
     khandle backing;
     capability::metadata object_meta;
+    bool physical_write_authorized = false;
     if (values.object != NA_HANDLE_INVALID)
     {
         capability::entry entry;
@@ -80,16 +81,24 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
             if (((values.flags & NA_MEMORY_MAP_READ) != 0 || immutable_map) &&
                 (entry.meta.protocol_rights & NA_MEMORY_RIGHT_READ) == 0)
                 return NA_STATUS_ACCESS_DENIED;
-            if ((values.flags & NA_MEMORY_MAP_WRITE) != 0 && (entry.meta.protocol_rights & NA_MEMORY_RIGHT_WRITE) == 0)
-                return NA_STATUS_ACCESS_DENIED;
+            const bool shared_mapping = (values.flags & NA_MEMORY_MAP_SHARED) != 0;
+            // Private writable mappings populate process-owned pages on
+            // fault. WRITE authority is required only when writes can reach
+            // the shared MemoryObject itself.
             memory_object = entry.object->get<naos::data_plane::memory_object>();
             if (memory_object == nullptr || values.offset > entry.meta.view_length ||
                 values.length > entry.meta.view_length - values.offset)
                 return NA_STATUS_INVALID_ARGUMENT;
+            if ((values.flags & NA_MEMORY_MAP_WRITE) != 0 &&
+                (shared_mapping || memory_object->physical().get() != nullptr))
+            {
+                physical_write_authorized = (entry.meta.protocol_rights & NA_MEMORY_RIGHT_WRITE) != 0;
+                if (!physical_write_authorized)
+                    return NA_STATUS_ACCESS_DENIED;
+            }
             if (!naos::data_plane::memory_object_device_mmio_mapping_is_allowed(memory_object->flags(), values.flags))
                 return NA_STATUS_ACCESS_DENIED;
-            if ((immutable_map && !memory_object->immutable()) ||
-                ((values.flags & NA_MEMORY_MAP_WRITE) != 0 && memory_object->immutable()))
+            if (immutable_map && !memory_object->immutable())
                 return NA_STATUS_ACCESS_DENIED;
             backing = entry.object;
         }
@@ -140,6 +149,12 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
             return NA_STATUS_INVALID_ARGUMENT;
         if (values.length > std::numeric_limits<u64>::max() - delta)
             return NA_STATUS_INVALID_ARGUMENT;
+        if (immutable_map && !memory_object->page_backed())
+        {
+            const auto publish_status = memory_object->publish_shared_pages(true);
+            if (publish_status != NA_STATUS_OK)
+                return publish_status;
+        }
         map_length = values.length + delta;
         data_offset = delta;
         object_offset = aligned_offset;
@@ -151,7 +166,7 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         if (memory_object == nullptr ||
             !vm_info->map_memory_object_reserved(values.reserved0, values.hint, std::move(backing), memory_object,
                                                  object_offset, data_offset, values.length, map_length, vm_flags,
-                                                 &map_failure))
+                                                 &map_failure, physical_write_authorized))
             return map_failure;
         values.address = values.hint;
     }
@@ -159,7 +174,8 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
     {
         vm = memory_object != nullptr
                  ? vm_info->map_memory_object(values.hint, std::move(backing), memory_object, object_offset,
-                                              data_offset, values.length, map_length, vm_flags, &map_failure)
+                                              data_offset, values.length, map_length, vm_flags, &map_failure,
+                                              physical_write_authorized)
                  : vm_info->vma().allocate_map((values.length + memory::page_size - 1) & ~(memory::page_size - 1),
                                                vm_flags | memory::vm::flags::lock | memory::vm::flags::user_mode |
                                                    memory::vm::flags::expand,
@@ -187,15 +203,17 @@ na_status_t memory_reserve(na_memory_reserve_frame_t *frame)
     auto status = copy_in(frame, values);
     if (status != NA_STATUS_OK)
         return status;
-    if (values.struct_size != sizeof(values) || values.flags != 0 || values.length == 0 ||
-        (values.length & (memory::page_size - 1)) != 0 || values.length > NA_MEMORY_MAP_MAX_BYTES ||
-        values.address != 0 || values.token != 0 || values.reserved0 != 0 || values.reserved1 != 0 ||
+    if (values.struct_size != sizeof(values) || (values.flags & ~NA_MEMORY_RESERVE_INHERIT) != 0 ||
+        values.length == 0 || (values.length & (memory::page_size - 1)) != 0 ||
+        values.length > NA_MEMORY_MAP_MAX_BYTES || values.address != 0 || values.token != 0 || values.reserved0 != 0 ||
+        values.reserved1 != 0 ||
         (values.hint != 0 && ((values.hint & (memory::page_size - 1)) != 0 ||
                               !is_user_space_range(reinterpret_cast<const void *>(values.hint), values.length))))
         return NA_STATUS_INVALID_ARGUMENT;
 
     auto *vm_info = reinterpret_cast<memory::vm::info_t *>(task::current_process()->mm_info);
-    if (!vm_info->vma().reserve_span_persistent(values.hint, values.length, values.address, values.token))
+    if (!vm_info->vma().reserve_span_persistent(
+            values.hint, values.length, (values.flags & NA_MEMORY_RESERVE_INHERIT) != 0, values.address, values.token))
         return values.hint == 0 ? NA_STATUS_RESOURCE_EXHAUSTED : NA_STATUS_INVALID_ARGUMENT;
     status = usercopy::copy_to(reinterpret_cast<u64>(frame), &values, sizeof(values));
     if (status != NA_STATUS_OK)
@@ -283,7 +301,9 @@ na_status_t memory_create(u64 size, u64 flags, na_handle_t *result)
     if (result == nullptr || !is_user_space_range(result, sizeof(*result)))
         return NA_STATUS_FAULT;
 
-    if ((flags & ~static_cast<u64>(NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_SEALABLE)) != 0)
+    constexpr u64 allowed_flags = NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_SEALABLE | NA_MEMORY_FLAG_LOADER_IMAGE;
+    if ((flags & ~allowed_flags) != 0 ||
+        ((flags & NA_MEMORY_FLAG_LOADER_IMAGE) != 0 && (flags & NA_MEMORY_FLAG_SEALABLE) == 0))
         return NA_STATUS_INVALID_ARGUMENT;
     // Oversized requests are the EFBIG-equivalent negative path
     // (USERSPACE_FILESYSTEM_ADR §5.3.2); the global cap is never raised here.
@@ -310,6 +330,8 @@ na_status_t memory_create(u64 size, u64 flags, na_handle_t *result)
                                ((flags & NA_MEMORY_FLAG_READ_ONLY) != 0 ? 0 : NA_MEMORY_RIGHT_WRITE);
     if ((flags & NA_MEMORY_FLAG_SEALABLE) != 0)
         metadata.protocol_rights |= NA_MEMORY_RIGHT_SEAL;
+    if ((flags & NA_MEMORY_FLAG_LOADER_IMAGE) != 0)
+        metadata.protocol_rights |= NA_MEMORY_RIGHT_LOAD_IMAGE;
 
     auto &resources = task::current_process()->resource;
     const auto handle_out = resources.install_native(std::move(object), metadata);

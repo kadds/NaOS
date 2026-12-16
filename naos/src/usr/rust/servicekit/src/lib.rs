@@ -20,8 +20,6 @@ extern crate alloc;
 pub mod admission;
 pub mod boot;
 pub mod client;
-#[cfg(target_os = "naos")]
-pub mod managed_boot;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -30,6 +28,8 @@ mod linux;
 // resource-id endpoint type is part of the production servicekit API.
 #[cfg(test)]
 mod linux_ipc;
+#[cfg(target_os = "naos")]
+pub mod managed_boot;
 pub mod memory;
 #[cfg(target_os = "naos")]
 mod naos;
@@ -79,7 +79,7 @@ pub use naos_runtime;
 pub use naos::{
     Channel, Context, PCI_FUNCTION_URI, ReadinessSet, RegisterServiceError, accept_listener,
     connect_until, create_service_directory_view, list_service_uris, monotonic_ticks,
-    publish_listener, register_service, register_service_async, resolve_resource, resolve_service,
-    resolve_until, run, take_root_and_current, wait_for_completion, wait_for_service_prefix,
-    wait_ready, wait_ready_async,
+    publish_listener, register_service, register_service_async, resolve_resource,
+    resolve_resource_for_loader, resolve_service, resolve_until, run, take_root_and_current,
+    wait_for_completion, wait_for_service_prefix, wait_ready, wait_ready_async,
 };

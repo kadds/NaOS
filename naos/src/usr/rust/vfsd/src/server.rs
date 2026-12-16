@@ -40,9 +40,8 @@ use naos_sys as sys;
 use crate::backend::{FileKind, Metadata, NodeId, RamFs};
 use crate::errno::Errno;
 use crate::mount_admin::{
-    binding_references_mount, ns_state_references_mount, run_mount_control, run_mount_ticket,
-    run_mutation_ticket, run_namespace_binding, run_vfs_admin, MountControlCtx, NamespaceCtx,
-    VfsCtl,
+    MountControlCtx, NamespaceCtx, VfsCtl, binding_references_mount, ns_state_references_mount,
+    run_mount_control, run_mount_ticket, run_mutation_ticket, run_namespace_binding, run_vfs_admin,
 };
 
 /// Pseudo st_dev reported for the single RAM instance (VFS ADR §6.2).
@@ -403,7 +402,6 @@ pub struct VfsServer {
     /// be reconstructed from the server handle later.
     client_by_server: BTreeMap<sys::Handle, u64>,
     pending: Vec<PendingRegistration>,
-    next_generation: u64,
     /// Mount topology, shared reservation table and ticket machines.
     topology: crate::mount::Topology,
     /// Backend instances of committed child mounts keyed by mount id.
@@ -441,7 +439,6 @@ impl VfsServer {
             clients: BTreeMap::new(),
             client_by_server: BTreeMap::new(),
             pending: Vec::new(),
-            next_generation: 1,
             topology: crate::mount::Topology::new(0),
             backends: BTreeMap::new(),
             pending_backends: BTreeMap::new(),
@@ -579,7 +576,6 @@ impl VfsServer {
                 clients,
                 client_by_server,
                 pending,
-                next_generation,
                 topology,
                 backends,
                 pending_backends,
@@ -670,11 +666,9 @@ impl VfsServer {
                     };
                     let mut handler = FileContext {
                         fs: backend,
-                        mount,
                         fd,
                         mode,
                         region,
-                        next_generation,
                         caller_pid: incoming.caller_pid,
                         process_io,
                         root_metrics: if mount == crate::mount::ROOT_MOUNT_ID {
@@ -2309,11 +2303,9 @@ impl DirectoryHandler for DirectoryContext<'_> {
 // ---------------------------------------------------------------------------
 struct FileContext<'a> {
     fs: &'a mut RamFs,
-    mount: u64,
     fd: u64,
     mode: u64,
     region: Option<sys::Handle>,
-    next_generation: &'a mut u64,
     caller_pid: u64,
     process_io: &'a mut ProcessIoTable,
     root_metrics: Option<&'a RootMountMetrics>,
@@ -2742,18 +2734,21 @@ impl FileHandler for FileContext<'_> {
     ) -> Result<MethodReply<'s, file::materialize_response>, FailInvocation> {
         // Admission linearization point: the snapshot is immutable from here
         // on (USERSPACE_FILESYSTEM_ADR §5.4).
-        let snapshot = self.fs.snapshot(self.fd).map_err(fail)?;
-        if snapshot.is_empty() {
+        let metadata = self.fs.fstat(self.fd).map_err(fail)?;
+        if metadata.size == 0 {
             // Zero-length MemoryObjects are unrepresentable in the kernel
             // contract (memory_create rejects size 0); surface that instead
             // of pretending success.
             return Err(fail(Errno::EInval));
         }
-        if snapshot.len() as u64 > sys::MEMORY_OBJECT_MAX_BYTES {
+        if metadata.size > sys::MEMORY_OBJECT_MAX_BYTES {
             return Err(FailInvocation::domain(-Errno::EFbig.to_i32() as i64));
         }
-        let generation = *self.next_generation;
-        *self.next_generation = self.next_generation.wrapping_add(1);
+        let (snapshot, generation) = self.fs.snapshot_with_generation(self.fd).map_err(fail)?;
+        if snapshot.len() as u64 != metadata.size {
+            return Err(fail(Errno::EIo));
+        }
+        let length = snapshot.len() as u64;
         let object =
             crate::mobj::create_and_fill_read_only(&snapshot).map_err(|_| fail(Errno::EIo))?;
         let mut resources: ResourceTransferBuilder<'static> = ResourceTransferBuilder::new();
@@ -2761,8 +2756,10 @@ impl FileHandler for FileContext<'_> {
         Ok(MethodReply::with_resources(
             file::materialize_response {
                 object: slot,
-                length: snapshot.len() as u64,
+                length,
                 generation,
+                device: PSEUDO_DEVICE,
+                inode: metadata.node_id,
             },
             resources,
         ))
@@ -3053,34 +3050,40 @@ mod tests {
             region: None,
             scratch: Vec::new(),
         };
-        assert!(DirectoryHandler::symlink(
-            &mut context,
-            directory::symlink_request {
-                first_size: 6,
-                second_size: 2,
-                first: b"target",
-                second: b"/x",
-            },
-        )
-        .is_err());
-        assert!(DirectoryHandler::link(
-            &mut context,
-            directory::link_request {
-                first_size: 6,
-                second_size: 7,
-                first: b"/hello",
-                second: b"/linked",
-            },
-        )
-        .is_err());
-        assert!(DirectoryHandler::readlink(
-            &mut context,
-            directory::readlink_request {
-                size: 2,
-                path: b"/x"
-            },
-        )
-        .is_err());
+        assert!(
+            DirectoryHandler::symlink(
+                &mut context,
+                directory::symlink_request {
+                    first_size: 6,
+                    second_size: 2,
+                    first: b"target",
+                    second: b"/x",
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            DirectoryHandler::link(
+                &mut context,
+                directory::link_request {
+                    first_size: 6,
+                    second_size: 7,
+                    first: b"/hello",
+                    second: b"/linked",
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            DirectoryHandler::readlink(
+                &mut context,
+                directory::readlink_request {
+                    size: 2,
+                    path: b"/x"
+                },
+            )
+            .is_err()
+        );
         drop(context);
         assert_eq!(
             fs.lookup_scoped(root, root, b"/x", false),

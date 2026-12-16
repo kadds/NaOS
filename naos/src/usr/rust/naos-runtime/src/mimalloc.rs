@@ -250,7 +250,9 @@ unsafe fn allocate_raw(layout: Layout, zeroed: bool) -> *mut u8 {
     let Some(allocation_size) = layout.size().checked_add(layout.align() - 1) else {
         return ptr::null_mut();
     };
-    if allocation_size > MEMORY_MAP_MAX_BYTES as usize {
+    // An alignment as large as a whole mapping leaves no room for
+    // mimalloc's segment metadata when it overallocates for alignment.
+    if layout.align() >= MEMORY_MAP_MAX_BYTES as usize || allocation_size > MEMORY_MAP_MAX_BYTES as usize {
         return ptr::null_mut();
     }
     unsafe {

@@ -27,15 +27,21 @@ mod thread;
 #[cfg(feature = "alloc")]
 mod startup;
 
+pub mod loader;
+
 mod wait;
 
-pub use wait::{wait_for_completion, wait_ready, ReadyEvent, BlockingWaiter};
+pub use wait::{BlockingWaiter, ReadyEvent, wait_for_completion, wait_ready};
 
 #[cfg(feature = "alloc")]
 pub use thread::{
-    discover_static_tls, discover_static_tls_with_bias, initialize_main_tls, spawn, JoinHandle,
-    ThreadError, ThreadLocal, TlsError, TlsTcbPrefix, TlsTemplate,
+    JoinHandle, ThreadError, ThreadLocal, TlsError, TlsTcbPrefix, TlsTemplate, adopt_main_tls,
+    discover_static_tls, discover_static_tls_with_bias, install_initial_tcb, populate_initial_tls,
+    spawn,
 };
+
+#[cfg(all(feature = "alloc", target_os = "naos"))]
+pub use thread::register_thread_exit_handler;
 
 #[cfg(feature = "alloc")]
 #[global_allocator]
@@ -102,7 +108,19 @@ pub unsafe extern "C" fn __naos_runtime_realloc(
 
 #[cfg(all(feature = "alloc", not(test)))]
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __naos_runtime_abort() -> ! {
+    // No locks or user callbacks are safe after a fatal runtime failure.
+    unsafe { sys::_s_exit(134) }
+}
+
+#[cfg(all(feature = "alloc", not(test)))]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __naos_runtime_exit(status: i64) -> ! {
+    #[cfg(target_os = "naos")]
+    {
+        thread::run_current_thread_exit_handlers();
+        loader::thread_event(sys::loader::PROCESS_EXIT, 0);
+    }
     unsafe { sys::_s_exit(status) }
 }
 
@@ -542,6 +560,31 @@ unsafe fn bootstrap_with_flags(
 /// flag.  This keeps Cargo feature unification from accidentally making a
 /// channel child issue an early-service request.
 pub unsafe fn bootstrap(stack: *const usize) -> Result<(InitialStack, Bootstrap), RuntimeError> {
+    let parsed = unsafe { InitialStack::parse(stack) }.map_err(RuntimeError::Stack)?;
+    if let Some(address) = parsed.auxv_value(sys::AT_NAOS_PROCESS_START as usize) {
+        let start = unsafe { sys::process_start::ProcessStart::from_ptr(address as *const _) }
+            .map_err(|_| RuntimeError::InvalidBootstrap)?;
+        let header = start.header();
+        let frame = sys::BootstrapFrame {
+            struct_size: size_of::<sys::BootstrapFrame>() as u32,
+            flags: if header.flags & sys::process_start::PROCESS_START_FLAG_EARLY_SERVICE != 0 {
+                sys::BOOTSTRAP_FLAG_EARLY_SERVICE
+            } else {
+                0
+            },
+            root_directory: header.root_directory,
+            current_directory: header.current_directory,
+            service_directory: header.service_directory,
+            stdin_stream: header.stdin_stream,
+            stdout_stream: header.stdout_stream,
+            stderr_stream: header.stderr_stream,
+            ..Default::default()
+        };
+        if header.loader_generation == 0 || !validate_bootstrap(&frame) {
+            return Err(RuntimeError::InvalidBootstrap);
+        }
+        return Ok((parsed, Bootstrap::from_frame(frame)));
+    }
     match unsafe { bootstrap_with_flags(stack, 0) } {
         Err(RuntimeError::BootstrapStatus(status)) if status == sys::STATUS_NOT_SUPPORTED => unsafe {
             bootstrap_with_flags(stack, sys::BOOTSTRAP_FLAG_EARLY_SERVICE)
@@ -556,6 +599,17 @@ unsafe extern "C" {
     fn rust_main_entry() -> i32;
 }
 
+#[cfg(all(target_os = "naos", feature = "loader-tls-bootstrap"))]
+unsafe extern "C" {
+    fn __naos_loader_tls_bootstrap(
+        owner: usize,
+        image: *const u8,
+        file_size: usize,
+        memory_size: usize,
+        alignment: usize,
+    ) -> i32;
+}
+
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __naos_runtime_start(stack: *const usize, load_bias: usize) -> ! {
@@ -563,6 +617,22 @@ pub unsafe extern "C" fn __naos_runtime_start(stack: *const usize, load_bias: us
         Ok(parsed) => {
             #[cfg(feature = "alloc")]
             {
+                let has_process_start = parsed
+                    .auxv_value(sys::AT_NAOS_PROCESS_START as usize)
+                    .is_some();
+                let load_bias = match parsed
+                    .auxv_value(sys::AT_NAOS_EXEC_BASE as usize)
+                    .filter(|&bias| bias != 0)
+                {
+                    Some(bias) => bias,
+                    None if !has_process_start => load_bias,
+                    None => {
+                        unsafe {
+                            sys::_s_log(b"naos-runtime: missing executable load bias\0".as_ptr())
+                        };
+                        unsafe { sys::_s_exit(1) };
+                    }
+                };
                 let template = match unsafe {
                     thread::discover_static_tls_with_bias(
                         parsed.auxv_value(AT_PHDR).unwrap_or(0),
@@ -577,9 +647,41 @@ pub unsafe extern "C" fn __naos_runtime_start(stack: *const usize, load_bias: us
                         unsafe { sys::_s_exit(1) };
                     }
                 };
-                if let Err(_) = initialize_main_tls(template) {
+                if thread::adopt_main_tls(template).is_err() {
                     unsafe { sys::_s_log(b"naos-runtime: TLS initialization failed\0".as_ptr()) };
                     unsafe { sys::_s_exit(1) };
+                }
+                #[cfg(all(target_os = "naos", feature = "loader-tls-bootstrap"))]
+                {
+                    let Some(template) = template else {
+                        unsafe {
+                            sys::_s_log(b"naos-runtime: loader TLS image missing\0".as_ptr())
+                        };
+                        unsafe { sys::_s_exit(1) };
+                    };
+                    let owner: usize;
+                    unsafe {
+                        core::arch::asm!(
+                            "movq %fs:0, {0}",
+                            out(reg) owner,
+                            options(att_syntax, nostack, preserves_flags)
+                        );
+                    }
+                    if unsafe {
+                        __naos_loader_tls_bootstrap(
+                            owner,
+                            template.image(),
+                            template.file_size(),
+                            template.memory_size(),
+                            template.alignment(),
+                        )
+                    } != 0
+                    {
+                        unsafe {
+                            sys::_s_log(b"naos-runtime: loader TLS bootstrap failed\0".as_ptr())
+                        };
+                        unsafe { sys::_s_exit(1) };
+                    }
                 }
                 if !startup::capture(&parsed) {
                     unsafe { sys::_s_log(b"naos-runtime: startup snapshot failed\0".as_ptr()) };
@@ -588,10 +690,19 @@ pub unsafe extern "C" fn __naos_runtime_start(stack: *const usize, load_bias: us
             }
             match unsafe { bootstrap(stack) } {
                 Ok((parsed, bootstrap)) => {
+                    #[cfg(all(target_os = "naos", feature = "alloc"))]
+                    if !unsafe { loader::install_from_stack(&parsed) } {
+                        unsafe { sys::_s_exit(1) };
+                    }
                     #[cfg(feature = "alloc")]
                     {
                         install_context(parsed, bootstrap);
                         let status = unsafe { rust_main_entry() } as i64;
+                        #[cfg(target_os = "naos")]
+                        {
+                            thread::run_current_thread_exit_handlers();
+                            loader::thread_event(sys::loader::PROCESS_EXIT, 0);
+                        }
                         clear_context();
                         status
                     }
@@ -628,7 +739,7 @@ core::arch::global_asm!(include_str!("start.S"), options(att_syntax));
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_bootstrap, InitialStack, MAX_ARGUMENTS};
+    use super::{InitialStack, MAX_ARGUMENTS, validate_bootstrap};
     use naos_sys as sys;
 
     #[test]

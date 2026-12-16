@@ -137,7 +137,7 @@ set(CXX_X86 "-m32")
 # Keep user ELF segments page-aligned and compatible with the kernel's W^X admission.
 set(LINKER_X64 "-Wl,-melf_x86_64 -Wl,--no-relax -Wl,--build-id=none -Wl,-z,max-page-size=0x1000")
 
-set(CXX_X64 "-mcmodel=large -m64")
+set(CXX_X64 "-mcmodel=small -m64")
 set(KERNEL_CXX_X64 "-mcmodel=kernel -m64")
 
 set(CMAKE_CXX_FLAGS_DEBUG "-g ")
@@ -185,6 +185,14 @@ else()
     # set (FREE_CXX_FLAGS "${FREE_CXX_FLAGS} -flto -fno-align-jumps -fno-align-functions \
     # -fno-align-labels  -fno-align-loops -freorder-blocks-algorithm=simple -fno-prefetch-loop-arrays")
 endif ()
+
+# User executables are PIE images entered through the NaOS ELF interpreter.
+# Keep the kernel's fixed-address flags above separate from user codegen and
+# linkage: kernel targets still consume FREE_* directly.
+set(NAOS_USER_CXX_FLAGS "${FREE_CXX_FLAGS} -mcmodel=small -fPIE")
+set(NAOS_USER_C_FLAGS "${FREE_C_FLAGS} -mcmodel=small -fPIE")
+set(NAOS_USER_LINK_FLAGS
+    "${FREE_LINKER_FLAGS} -pie -Wl,--dynamic-linker=/bin/ld-naos,-z,now,--export-dynamic-symbol=_start,--export-dynamic-symbol=__naos_crt_set_initial_stack")
 
 set(NAOS_KASAN_KERNEL_INSTRUMENT_FLAGS)
 if(NAOS_KASAN_SHADOW)

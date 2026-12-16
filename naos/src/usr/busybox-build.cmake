@@ -7,7 +7,6 @@ set(BUSYBOX_CRT_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/busybox-crt.c)
 set(NAOS_MLIBC_DIR ${PROJECT_SOURCE_DIR}/naos/libc/mlibc)
 set(NAOS_MLIBC_ARCHIVE ${NAOS_MLIBC_DIR}/build/libc.a)
 set(NAOS_MLIBM_ARCHIVE ${NAOS_MLIBC_DIR}/build/libm.a)
-set(NAOS_CRT1_OBJECT ${NAOS_MLIBC_DIR}/build/sysdeps/naos/crt1.o)
 
 if(NOT EXISTS "${BUSYBOX_SOURCE_DIR}/Makefile")
     message(FATAL_ERROR "BusyBox source is missing; initialize the 1.37.0 submodule")
@@ -19,7 +18,7 @@ if(NOT BUSYBOX_MAKE_PROGRAM OR NOT BUSYBOX_HOSTCC)
     message(FATAL_ERROR "BusyBox requires a host make and C compiler")
 endif()
 
-set(BUSYBOX_CFLAGS "-DNAOS -mcmodel=large -m64 -std=gnu99 -ffreestanding -fno-stack-protector -fno-pic -fno-plt -fno-builtin -fno-asynchronous-unwind-tables -fno-common -U__linux__ -U_LINUX -I${NAOS_SYSTEM_GENERATED_INCLUDE_DIR} -I${PROJECT_SOURCE_DIR}/naos/include -I${NAOS_MLIBC_DIR}/build -I${NAOS_MLIBC_DIR}/sysdeps/naos/include -I${NAOS_MLIBC_DIR}/options/posix/include -I${NAOS_MLIBC_DIR}/options/bsd/include -I${NAOS_MLIBC_DIR}/options/ansi/include -I${NAOS_MLIBC_DIR}/options/internal/include -I${NAOS_MLIBC_DIR}/options/linux/include -I${NAOS_MLIBC_DIR}/options/glibc/include -I${NAOS_MLIBC_DIR}/subprojects/frigg/include -idirafter ${NAOS_MLIBC_DIR}/subprojects/freestnd-c-hdrs/x86_64/include -include ${BUSYBOX_COMPAT_HEADER}")
+set(BUSYBOX_CFLAGS "-DNAOS -mcmodel=small -m64 -std=gnu99 -ffreestanding -fno-stack-protector -fno-pic -fPIE -fno-plt -fno-builtin -fno-asynchronous-unwind-tables -fno-common -U__linux__ -U_LINUX -I${NAOS_SYSTEM_GENERATED_INCLUDE_DIR} -I${PROJECT_SOURCE_DIR}/naos/include -I${NAOS_MLIBC_DIR}/build -I${NAOS_MLIBC_DIR}/sysdeps/naos/include -I${NAOS_MLIBC_DIR}/options/posix/include -I${NAOS_MLIBC_DIR}/options/bsd/include -I${NAOS_MLIBC_DIR}/options/ansi/include -I${NAOS_MLIBC_DIR}/options/internal/include -I${NAOS_MLIBC_DIR}/options/linux/include -I${NAOS_MLIBC_DIR}/options/glibc/include -I${NAOS_MLIBC_DIR}/subprojects/frigg/include -idirafter ${NAOS_MLIBC_DIR}/subprojects/freestnd-c-hdrs/x86_64/include -include ${BUSYBOX_COMPAT_HEADER}")
 
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     execute_process(
@@ -55,7 +54,7 @@ else()
     message(FATAL_ERROR "BusyBox requires GCC or Clang for explicit compiler runtime handling")
 endif()
 
-set(BUSYBOX_CRT_CFLAGS "-mcmodel=large -m64 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -fno-common -fno-builtin -U__linux__ -U_LINUX")
+set(BUSYBOX_CRT_CFLAGS "-mcmodel=small -m64 -ffreestanding -fno-stack-protector -fno-pic -fPIE -fno-asynchronous-unwind-tables -fno-common -fno-builtin -U__linux__ -U_LINUX")
 separate_arguments(BUSYBOX_CRT_CFLAGS_ARGS UNIX_COMMAND "${BUSYBOX_CRT_CFLAGS}")
 
 if(CMAKE_RANLIB)
@@ -81,7 +80,7 @@ add_custom_command(
 set(BUSYBOX_ROOTFS_BINARY ${ROOT_FS_DIR}/bin/busybox)
 set(BUSYBOX_UNSTRIPPED_BINARY ${BUSYBOX_BUILD_DIR}/busybox_unstripped)
 set(BUSYBOX_DEBUG_BINARY ${DEBUG_OUTPUT_DIRECTORY}/rfsroot/bin/busybox)
-set(BUSYBOX_EXTRA_LDFLAGS "-nostdlib -nostartfiles -nodefaultlibs -static ${LINKER_X64} -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/link.ld -Wl,-u,main -L${BUSYBOX_BUILD_DIR} -L${NAOS_MLIBC_DIR}/build ${BUSYBOX_RUNTIME_LDFLAGS}")
+set(BUSYBOX_EXTRA_LDFLAGS "-nostdlib -nostartfiles -nodefaultlibs -pie -Wl,--dynamic-linker=/bin/ld-naos,-z,now,--export-dynamic-symbol=_start,--export-dynamic-symbol=__naos_crt_set_initial_stack ${LINKER_X64} -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/link.ld -Wl,-u,main -L${BUSYBOX_BUILD_DIR} -L${NAOS_MLIBC_DIR}/build ${BUSYBOX_RUNTIME_LDFLAGS}")
 set(BUSYBOX_EXTRA_LDLIBS "busyboxcrt c m ${BUSYBOX_RUNTIME_LIBS}")
 
 add_custom_command(
@@ -107,3 +106,4 @@ add_custom_command(
     VERBATIM)
 
 add_custom_target(busybox ALL DEPENDS ${BUSYBOX_ROOTFS_BINARY})
+add_dependencies(busybox naos_crt1_build)

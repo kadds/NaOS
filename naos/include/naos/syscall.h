@@ -55,6 +55,7 @@ int64_t _s_current_pid(void);
 int64_t _s_current_tid(void);
 int _s_sigsend(na_signal_target_t *target, int signum, na_signal_info_t *info);
 int _s_sigmask(int opt, na_signal_mask_t *valid, na_signal_mask_t *block, na_signal_mask_t *ignore);
+int _s_sigaction(int signum, const na_signal_action_t *action, na_signal_action_t *old_action);
 int _s_tcb_set(void *p);
 int _s_fork(void);
 int _s_clone(void *entry, void *arg, void *tcb);

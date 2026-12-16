@@ -43,6 +43,7 @@ no_sse:
 return_code_interrupt:
 	testb $3, 0xa8(%rsp)
 	je need_preempt
+    movq %rsp, %rdi
     callq userland_return
 
 	callq load_sse_context

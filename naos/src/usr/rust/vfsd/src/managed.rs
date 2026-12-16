@@ -26,16 +26,10 @@ const SYSTEM_INFO_RIGHT_PUBLISH: u64 = 1 << 41;
 #[derive(Clone)]
 pub struct BootPlan {
     pub manifest: initd_config::ValidatedManifest,
-    pub config_hash: [u8; 32],
 }
 
 pub fn parse_config(bytes: &[u8]) -> Result<BootPlan, String> {
-    let config_hash = initd_config::sha256(bytes);
-    let digest: String = config_hash
-        .iter()
-        .map(|byte| alloc::format!("{byte:02x}"))
-        .collect();
-    log::info!("boot configset bytes={} sha256={digest}", bytes.len());
+    log::info!("boot configset bytes={}", bytes.len());
     let manifest = Manifest::parse(bytes).map_err(|error| {
         alloc::format!(
             "{}: {} ({}:{})",
@@ -56,7 +50,6 @@ pub fn parse_config(bytes: &[u8]) -> Result<BootPlan, String> {
     })?;
     Ok(BootPlan {
         manifest: validated,
-        config_hash,
     })
 }
 
@@ -89,6 +82,19 @@ pub async fn precheck_required_modules(
                 }
             }
             _ => return Err(CallError::Status(sys::STATUS_INVALID_ARGUMENT)),
+        }
+    }
+    for token in &plan.manifest.manifest.boot.library_modules {
+        let uri = alloc::format!("naos://service/boot/module/{token}");
+        let publication = managed_boot::inspect(&directory, &uri, deadline).await?;
+        if publication.publication_id == 0
+            || publication.kind != 1
+            || publication.owner_pid != 0
+            || publication.owner_instance != 0
+            || publication.protocol_uuid != memory_object.uuid
+            || publication.binding != sys::BINDING_MEMORY_OBJECT as u8
+        {
+            return Err(CallError::Status(sys::STATUS_ACCESS_DENIED));
         }
     }
     Ok(())
@@ -162,6 +168,7 @@ pub async fn activate_boot_manager_view(
     let namespace = &plan.manifest.manifest.boot.namespace;
     let mut grants = Vec::new();
     add_namespace_grants(plan, namespace, &mut grants)?;
+    add_boot_module_observe_grants(plan, &mut grants)?;
     let grant_bytes = managed_boot::encode_grants(&grants)?;
     let grant_table = if grant_bytes.is_empty() {
         None
@@ -262,8 +269,7 @@ async fn prepare_early_role(
     );
     argv.extend(service.args.iter().cloned());
     let argv_env = argv_env_object(&argv, &service.env)?;
-    let argv_env = argv_env
-        .into_immutable()
+    let argv_env = servicekit::memory::into_immutable_async(argv_env)
         .await
         .map_err(|_| CallError::Status(sys::STATUS_IO_ERROR))?;
     let grants = service_grants(plan, service)?;
@@ -678,7 +684,7 @@ pub async fn commit_init_profiles(
         }
     }
     let mut profile_count = policies.len() as u32;
-    let generation = u32::from_le_bytes(plan.config_hash[..4].try_into().unwrap()).max(1);
+    const generation: u32 = 1;
     for (
         policy_id,
         profile_kind,
@@ -709,8 +715,7 @@ pub async fn commit_init_profiles(
                 }
             };
             let argv_env = argv_env_object(&argv, env)?;
-            let argv_env = argv_env
-                .into_immutable()
+            let argv_env = servicekit::memory::into_immutable_async(argv_env)
                 .await
                 .map_err(|_| CallError::Status(sys::STATUS_IO_ERROR))?;
             let grants = profile_grants(plan, name)?;
@@ -943,6 +948,7 @@ fn profile_grants(plan: &BootPlan, name: &str) -> Result<Vec<managed_boot::Grant
         if name == "@hook" {
             add_namespace_grants(plan, &session.hook_namespace, &mut grants)?;
         }
+        add_library_module_grants(plan, &mut grants)?;
     }
     Ok(grants)
 }
@@ -953,6 +959,7 @@ fn service_grants(
 ) -> Result<Vec<managed_boot::Grant>, CallError> {
     let mut grants = Vec::new();
     add_namespace_grants(plan, &service.namespace, &mut grants)?;
+    add_library_module_grants(plan, &mut grants)?;
     for publication in &service.provides {
         let operation = match publication.kind {
             initd_config::PublicationKindValue::Listener => managed_boot::GrantOperation::Listen,
@@ -1001,24 +1008,87 @@ fn add_namespace_grants(
     ] {
         for item in items {
             let grant = namespace_grant(plan, item, operation)?;
-            if let Some(existing) = grants
-                .iter_mut()
-                .find(|existing| existing.operation == grant.operation && existing.uri == grant.uri)
-            {
-                if existing.protocol_uuid != grant.protocol_uuid
-                    || existing.binding != grant.binding
-                    || existing.min_revision != grant.min_revision
-                    || existing.max_revision != grant.max_revision
-                    || existing.features != grant.features
-                {
-                    return Err(CallError::Status(sys::STATUS_INVALID_ARGUMENT));
-                }
-                existing.protocol_rights |= grant.protocol_rights;
-                existing.meta_rights |= grant.meta_rights;
-            } else {
-                grants.push(grant);
-            }
+            merge_grant(grants, grant)?;
         }
+    }
+    Ok(())
+}
+
+fn add_library_module_grants(
+    plan: &BootPlan,
+    grants: &mut Vec<managed_boot::Grant>,
+) -> Result<(), CallError> {
+    let rights = [
+        "memory_object_read".to_string(),
+        "memory_object_map".to_string(),
+        "memory_object_info".to_string(),
+    ];
+    for token in &plan.manifest.manifest.boot.library_modules {
+        let uri = alloc::format!("naos://service/boot/module/{token}");
+        let mut grant = manifest_grant(
+            plan,
+            &uri,
+            "MemoryObject",
+            managed_boot::GrantOperation::Resolve,
+            &rights,
+        )?;
+        // The loader keeps one source handle for the mapped image and a
+        // second local handle while scanning ELF metadata. DUPLICATE does not
+        // grant TRANSFER, so this cannot re-export the boot image capability.
+        grant.meta_rights |= sys::RIGHT_DUPLICATE;
+        merge_grant(grants, grant)?;
+    }
+    Ok(())
+}
+
+fn add_boot_module_observe_grants(
+    plan: &BootPlan,
+    grants: &mut Vec<managed_boot::Grant>,
+) -> Result<(), CallError> {
+    for token in plan
+        .manifest
+        .manifest
+        .boot
+        .required_modules
+        .iter()
+        .chain(&plan.manifest.manifest.boot.library_modules)
+    {
+        if token == "configset" {
+            continue;
+        }
+        let uri = alloc::format!("naos://service/boot/module/{token}");
+        let grant = manifest_grant(
+            plan,
+            &uri,
+            "MemoryObject",
+            managed_boot::GrantOperation::Observe,
+            &[],
+        )?;
+        merge_grant(grants, grant)?;
+    }
+    Ok(())
+}
+
+fn merge_grant(
+    grants: &mut Vec<managed_boot::Grant>,
+    grant: managed_boot::Grant,
+) -> Result<(), CallError> {
+    if let Some(existing) = grants
+        .iter_mut()
+        .find(|existing| existing.operation == grant.operation && existing.uri == grant.uri)
+    {
+        if existing.protocol_uuid != grant.protocol_uuid
+            || existing.binding != grant.binding
+            || existing.min_revision != grant.min_revision
+            || existing.max_revision != grant.max_revision
+            || existing.features != grant.features
+        {
+            return Err(CallError::Status(sys::STATUS_INVALID_ARGUMENT));
+        }
+        existing.protocol_rights |= grant.protocol_rights;
+        existing.meta_rights |= grant.meta_rights;
+    } else {
+        grants.push(grant);
     }
     Ok(())
 }
@@ -1817,8 +1887,7 @@ impl LauncherHandler<'_> {
             .await
             .map_err(fail_call)?;
         let launch = &self.state.launch;
-        let generation =
-            u32::from_le_bytes(self.state.plan.config_hash[..4].try_into().unwrap()).max(1);
+        const generation: u32 = 1;
         let mut resources = ResourceTransferBuilder::new();
         let initd_slot = resources
             .push_duplicate(&self.state.initd)

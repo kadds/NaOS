@@ -154,7 +154,7 @@ class vm_allocator
     /// Reserve a persistent span. A zero hint selects the first available
     /// page-aligned span; a nonzero hint must be available exactly. The
     /// globally unique token is scoped to this allocator's VMA entries.
-    bool reserve_span_persistent(u64 hint, u64 length, u64 &base_out, u64 &token_out);
+    bool reserve_span_persistent(u64 hint, u64 length, bool inherit, u64 &base_out, u64 &token_out);
     /// Returns whether a live token owns the whole page-aligned interval.
     bool reservation_contains(u64 token, u64 start, u64 end);
     /// Claim exactly [start, end) within a live RAII reservation. Returns
@@ -211,23 +211,26 @@ class info_t
     // mmap virtual address
     const vm_t *map_memory_object(u64 start, khandle backing, naos::data_plane::memory_object *object,
                                   u64 object_offset, u64 data_offset, u64 data_length, u64 map_length,
-                                  flag_t page_ext_attr, na_status_t *failure = nullptr);
+                                  flag_t page_ext_attr, na_status_t *failure = nullptr,
+                                  bool physical_write_authorized = false);
     bool map_memory_object_reserved(u64 start, khandle backing, naos::data_plane::memory_object *object,
                                     u64 object_offset, u64 data_offset, u64 data_length, u64 map_length,
-                                    flag_t page_ext_attr, const vm_allocator::span_reservation_t &reservation);
+                                    flag_t page_ext_attr, const vm_allocator::span_reservation_t &reservation,
+                                    bool physical_write_authorized = false);
     bool map_memory_object_reserved(u64 token, u64 start, khandle backing, naos::data_plane::memory_object *object,
                                     u64 object_offset, u64 data_offset, u64 data_length, u64 map_length,
-                                    flag_t page_ext_attr, na_status_t *failure = nullptr);
+                                    flag_t page_ext_attr, na_status_t *failure = nullptr,
+                                    bool physical_write_authorized = false);
     /// Unmap every segment owned by token and release its remaining gaps.
     /// On a deferred-unmap failure the token remains closed to new maps and
     /// may be retried; no address is made available prematurely.
     bool release_span_persistent(u64 token);
 
     bool unmap(u64 addr, u64 size);
-    /// Change permissions on an entire, page-aligned VMA without replacing frames.
+    /// Change permissions on a page-aligned range within one VMA without replacing frames.
     bool protect(u64 addr, u64 size, flag_t access_flags);
     /// Same protection operation, atomically scoped to the persistent token
-    /// owning this exact MemoryObject mapping.
+    /// owning the MemoryObject mapping containing this range.
     bool protect_reserved(u64 token, u64 addr, u64 size, flag_t access_flags);
     /// Release the physical pages in an anonymous VMA without removing the
     /// VMA.  The next access faults in a fresh zero page.
@@ -298,8 +301,8 @@ struct map_t
     u64 data_offset;
     u64 data_length;
     u64 mmap_length;
-    /// Persistent VM reservation that owns this mapping; zero for ordinary
-    /// mappings and mappings copied into a fork child.
+    /// Persistent VM reservation that owns this mapping. Fork preserves
+    /// the token only for reservations created with the inherit flag.
     u64 reservation_token = 0;
     bool shared;
     /// True when this mapping faults onto the object's own page frames instead

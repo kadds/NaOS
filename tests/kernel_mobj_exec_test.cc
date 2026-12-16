@@ -220,12 +220,12 @@ TEST_CASE("restricted x86-64 ET_DYN admission and bias planning", "[mobj][dynami
         header.entry = 0x3100;
         CHECK(plan_et_dyn(header, programs, 0x4000, 0x1000, 0x800000000000ULL, plan) == status::entry_not_executable);
     }
-    SECTION("interpreter is not supported")
+    SECTION("PT_INTERP does not alter the kernel load plan")
     {
-        auto invalid = programs[0];
-        invalid.type = program_type::interp;
-        CHECK(plan_et_dyn(header, &invalid, 0x4000, 0x1000, 0x800000000000ULL, plan) ==
-              status::unsupported_interpreter);
+        auto with_interpreter = header;
+        with_interpreter.phnum = 3;
+        const program_64 entries[] = {programs[0], programs[1], {program_type::interp}};
+        CHECK(plan_et_dyn(with_interpreter, entries, 0x4000, 0x1000, 0x800000000000ULL, plan) == status::ok);
     }
     SECTION("load bias honors segment alignment and address limit")
     {

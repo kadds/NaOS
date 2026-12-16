@@ -110,9 +110,9 @@ class memory_object final : public kobject
     /// Bind the object's owned bytes to page frames and make those frames the
     /// single source of truth for both the kernel view and every
     /// NA_MEMORY_MAP_SHARED mapping.  Idempotent.  Returns
-    /// NA_STATUS_NOT_SUPPORTED for immutable external views and direct-mapped
-    /// device memory, which publish their own storage instead of a page cache.
-    na_status_t publish_shared_pages();
+    /// NA_STATUS_NOT_SUPPORTED for device memory. Immutable external views
+    /// only allocate cached frames when explicitly mapped as immutable.
+    na_status_t publish_shared_pages(bool cache_immutable_view = false);
     /// Physical frame backing the page holding `object_offset`.  Null when the
     /// object is not page backed or the offset is outside the object, so a
     /// faulting mapping can fall back to a private page.

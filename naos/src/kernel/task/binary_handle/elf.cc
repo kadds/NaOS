@@ -70,8 +70,6 @@ const char *admission_status_name(elf_format::status status)
             return "no loadable segments";
         case elf_format::status::entry_not_executable:
             return "entry is not executable";
-        case elf_format::status::unsupported_interpreter:
-            return "PT_INTERP is unsupported";
         case elf_format::status::load_bias_out_of_range:
             return "load bias is out of range";
     }
@@ -81,12 +79,11 @@ const char *admission_status_name(elf_format::status status)
 } // namespace
 
 bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object, const khandle &backing,
-          memory::vm::info_t *new_mm_info, execute_info *info)
+          memory::vm::info_t *new_mm_info, execute_info *info, bool loader_stack)
 {
     auto &vma = new_mm_info->vma();
     const auto *elf = reinterpret_cast<const elf_header_64 *>(header);
 
-    constexpr u16 et_exec = 2;
     constexpr u16 et_dyn = 3;
     constexpr u16 em_x86_64 = 62;
 
@@ -95,7 +92,7 @@ bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object,
         admission = elf_format::status::bad_ident;
     else if (!elf_format::valid_entry_sizes(*elf) || elf->phnum == 0 || elf->phnum > 128)
         admission = elf_format::status::bad_entry_sizes;
-    else if (elf->type != et_exec && elf->type != et_dyn)
+    else if (elf->type != et_dyn)
         admission = elf_format::status::unsupported_type;
     else if (elf->machine != em_x86_64)
         admission = elf_format::status::unsupported_machine;
@@ -238,12 +235,16 @@ bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object,
         return false;
     }
 
-    // stack mapping, stack size 8MB
-    auto stack_vm =
-        vma.allocate_map(memory::user_stack_maximum_size,
-                         memory::vm::flags::readable | memory::vm::flags::writeable | memory::vm::flags::expand |
-                             memory::vm::flags::user_mode | memory::vm::flags::user_stack,
-                         memory::vm::page_fault_method::common, 0);
+    namespace vm = memory::vm;
+    constexpr u64 stack_flags =
+        vm::flags::readable | vm::flags::writeable | vm::flags::expand | vm::flags::user_mode | vm::flags::user_stack;
+    // The loader starts before the main program reserves its linked address.
+    // Keep its temporary stack clear of the ordinary executable range.
+    constexpr u64 loader_stack_top = memory::user_mmap_top_address - memory::page_size;
+    const auto *stack_vm =
+        loader_stack ? vma.add_map(loader_stack_top - memory::user_stack_size, loader_stack_top, stack_flags,
+                                   vm::page_fault_method::common, 0)
+                     : vma.allocate_map(memory::user_stack_maximum_size, stack_flags, vm::page_fault_method::common, 0);
 
     if (stack_vm == nullptr)
     {

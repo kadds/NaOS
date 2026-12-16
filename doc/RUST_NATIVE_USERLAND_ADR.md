@@ -24,10 +24,11 @@ NaOS 需要支持以 Rust 编写的用户态原生程序和服务，并使它们
 table 或 Linux syscall ABI。Rust 程序应直接在 NaOS 的 capability、channel、Invocation 和
 NaoIDL protocol 边界上工作；mlibc 继续仅服务于既有 C/C++、BusyBox 和 POSIX 兼容程序。
 
-第一版交付静态链接的 `#![no_std]` Rust 程序：它能作为 rootfs 中的普通 ELF 被启动，完成
-native bootstrap，调用受支持的 native syscall，写出诊断信息并安全退出。第二版增加 Rust
-`alloc`、RAII capability 封装和 NaoIDL Rust bindings。第三版正式支持静态 Rust compiler TLS
-和 native threads；它以 `#[thread_local]` 为首个可用接口，仍不等价于移植 Rust `std`。
+早期阶段先交付了 `#![no_std]` Rust 程序、`alloc`、RAII capability 封装、NaoIDL bindings、静态
+compiler TLS 和 native threads。当前 Rust 可执行文件为 `ET_DYN` PIE，由 `/bin/ld-naos` 启动；
+共享对象和动态 TLS 的边界见[动态链接器 ADR](USERSPACE_DYNAMIC_LINKER_ADR.md)与
+[DLOPEN PRD](USERSPACE_DLOPEN_PRD.md)。Rust 程序仍不链接 mlibc；NaOS `std` surface 以本文第 6 节
+和对应 smoke 为准。
 
 ## 2. 现状与问题
 
@@ -37,9 +38,9 @@ native bootstrap，调用受支持的 native syscall，写出诊断信息并安�
   自定义 linker script 构建；现有 startup 固定调用 C ABI 的 `main()`。
 - 内核将标准 ELF 初始栈和 auxv 交给进程。mlibc 在其 startup 中解析它，并在进入 C/C++ 用户
   代码前消费 native bootstrap。
-- 目前 ELF loader 仅装载 `PT_LOAD`；`PT_INTERP` 没有动态链接实现。它把 program header
-  信息经 auxv 交给进程，因此 runtime 可发现并复制 `PT_TLS` template，但 kernel 不应解析
-  Rust TLS 内容。用户态切换时，内核将线程的 `tcb` 写入 x86-64 FS base。
+- 内核要求用户态可执行映像为 `ET_DYN`，按启动策略选择 Multiboot2 中的 `ld-naos`；内核不解析
+  `PT_INTERP`。loader 校验 `/bin/ld-naos`，映射主程序并经 auxv 交付 program header 信息。主程序静态
+  TLS 和共享对象动态 TLS 使用同一个 TLS provider；内核只保存并恢复每线程 FS base。
 - `clone` 已把经校验的 TCB 传入 child，且在 child 第一条用户指令前设置 FS base；这提供了
   per-thread TLS 的必要内核基础。Rust target 已设为 `has-thread-local=true` 与
   `singlethread=false`；runtime 的固定-slot `ThreadLocal<T>` 仍只是过渡 API，不能代替真实
@@ -52,7 +53,7 @@ native bootstrap，调用受支持的 native syscall，写出诊断信息并安�
 
 ### 2.2 要解决的问题
 
-1. 使 Rust 编译器能为 NaOS 产生 ABI、code model 和 ELF layout 均正确的静态 executable，
+1. 使 Rust 编译器能为 NaOS 产生 ABI、code model 和 ELF layout 均正确的 `ET_DYN` executable，
    而不误用 `x86_64-unknown-linux-gnu` 的标准库或 Linux syscall 约定。
 2. 提供一个不经过 mlibc 的 Rust startup、bootstrap、panic、内存分配和 native ABI binding。
 3. 将 NaoIDL 的 canonical wire contract 同时提供给 C++ 和 Rust，避免 Rust 用手写 ordinal 或
@@ -64,8 +65,8 @@ native bootstrap，调用受支持的 native syscall，写出诊断信息并安�
 
 ### 3.1 目标
 
-- 新增稳定的 `x86_64-unknown-naos` custom Rust target；其产物是 x86-64 static ELF，使用
-  NaOS linker script，且没有 ELF interpreter 或 runtime dynamic dependency。
+- 新增稳定的 `x86_64-unknown-naos` custom Rust target；其产物是 x86-64 `ET_DYN` PIE，使用
+  NaOS linker script 和 `/bin/ld-naos` interpreter，不依赖 Linux libc 或默认 linker runtime。
 - 新增最小 Rust native SDK：`naos-sys`、`naos-runtime` 和 `naos-idl`。
 - `naos-runtime` 在进入应用逻辑前完成 native bootstrap；应用不需要、也不得调用 mlibc
   bootstrap 私有接口。
@@ -79,16 +80,16 @@ native bootstrap，调用受支持的 native syscall，写出诊断信息并安�
 
 ### 3.2 非目标
 
-- MVP/Phase 3 不移植 Rust `std`，不承诺 `std::fs`、`std::process`、`std::net`、`std::thread`、
-  `std::thread_local!`、`libc` crate 或任意 Linux-only crate 可用。`std::thread_local!` 依赖
-  `std` runtime；Phase 3 的可用语法是 nightly `#[thread_local]`。
+- 本项目不承诺完整 Rust `std` 或任意 Linux-only crate。当前 NaOS `std` 的 `thread` 与
+  `thread_local!` 支持限于已实现 PAL 和 smoke 覆盖范围；`std::fs`、`std::net`、`std::process`、
+  `libc` crate 等未支持接口继续返回 `Unsupported`。
 - MVP 不提供 POSIX fd、路径解析、errno、`fork()` 或 shell 兼容层；需要这些语义的既有程序
   继续使用 mlibc。
-- MVP 不支持 dynamic ELF、`dylib`、`cdylib`、plugin loading、`panic=unwind` 或 C++ exception
-  interop。
+- 固定地址 `ET_EXEC`、旧静态可执行文件、动态 Rust `std`、shared mlibc libc/libm、`panic=unwind`
+  和 C++ exception interop 不受支持。Rust `cdylib`/插件与动态 TLS 由 DLOPEN ADR/PRD 定义。
 - 本项目不替换 BusyBox、init 或现有 C/C++ 服务，也不以支持 Rust 为理由修改 native
   capability/Invocation 的基本语义。
-- Phase 4 交付 capability-native Rust `std` 的最小实现切片：锁定 Rust fork/stage1 的 source tree、
+- Phase 4 已交付 capability-native Rust `std` 的最小实现切片：锁定 Rust fork/stage1 的 source tree、
   `build-std` 编译链、argv/env snapshot、time、native thread/parking/TLS destructor、`id`/`exit` 和
   kernel-backed random/hash keys。ProcessControl/SignalReceiver、File/Directory/Stream capability 尚未
   落地；filesystem/network/Command/stdio 等 surface 明确保持 `Unsupported`，不得用 host Linux fallback
@@ -102,8 +103,8 @@ native bootstrap，调用受支持的 native syscall，写出诊断信息并安�
    `na_bootstrap`、alloc、NaoIDL、TLS/thread smoke，输出 `rust-smoke-suite: native bootstrap ready`
    诊断并正常退出。默认 rootfs
    不提供 `/etc/init.sh`，正常 init 不启动任何 test 或 smoke runner。
-2. `readelf` 显示该 binary 为 static executable，未含 `PT_INTERP` 或 `NEEDED` dynamic
-   dependency；链接 map/命令可证明没有 mlibc archive 或 crt object 输入。
+2. `readelf` 显示该 binary 为 `ET_DYN` PIE，`PT_INTERP` 为 `/bin/ld-naos`；Rust 链接命令不输入
+   mlibc archive、C/C++ CRT 或 C++ runtime。
 3. `rust-smoke-suite` 能执行分配、realloc、对齐分配、释放和 allocation failure 路径；它不
    调用 legacy `brk`/`sbrk` 作为 allocator backing。
 4. Rust NaoIDL client/server 的 canonical request/response、resource disposition、malformed
@@ -147,10 +148,11 @@ crate 对调用方返回 `Result<_, Status>`，而不把 native transport error 
 
 - `target_arch=x86_64`、little-endian、ELF、64-bit pointer，NaOS OS 名为 `naos`；MVP 不把它
   冒充为 Linux，也不因便利而宣称完整 `target_family=unix`。
-- 使用当前 x86-64 code model 和 NaOS static linker script；linker driver 可复用
-  `x86_64-pc-linux-gnu-g++`，但它只作为交叉链接驱动，绝不链接 Linux libc 或 Linux Rust std。
-- 强制 `-nostdlib`/static/无 interpreter 的等价 link policy，产物必须与当前 kernel ELF
-  loader 的 ET_EXEC 和 program-header 限制兼容。
+- 使用当前 x86-64 code model 和 NaOS linker script；linker driver 为
+  `x86_64-pc-linux-gnu-gcc`。它只负责驱动 GNU linker；`-nodefaultlibs` 禁止引入 C++ runtime，且
+  不链接 Linux libc 或 Linux Rust std。
+- 普通 Rust executable 使用 PIE 和 `/bin/ld-naos` interpreter；共享对象使用
+  `x86_64-unknown-naos-shared.json`，`ld-naos` 与 Rust `.so` 共用该配置。
 - target 已设为 `has-thread-local=true`、`singlethread=false`；它必须持续受真实 `PT_TLS` smoke
   约束。仅有 JSON 开关不构成 TLS support，任何 smoke 失败都是发布阻断项。
 - 通过 Rust fork 的本地 stage1 toolchain 与 `-Z build-std=core,compiler_builtins` 构建最小运行时；
@@ -167,11 +169,10 @@ Rust 文件。Cargo 是 Rust 依赖解析与编译的唯一来源；CMake 只以
 
 ### 5.1 启动与 bootstrap
 
-1. kernel 按现有 ELF x86-64 ABI 进入 `_start`，`rsp` 指向 argc/argv/envp/auxv 初始栈。
-2. `naos-runtime` 的汇编入口保存栈指针，进入明确不访问 TLS、heap 或 mlibc symbol 的 early
-   path。它从 auxv 找到 `PT_TLS`，以 raw native memory-map syscall 建立 main-thread TLS/TCB，
-   并以 `set_tcb` 安装 FS base。
-3. TLS ready 后，runtime 解析所需的 argv、envp 与 auxv，调用 public native `na_bootstrap`，验证版本、
+1. kernel 先按 ELF x86-64 ABI 进入 `ld-naos`，`rsp` 指向 ProcessStart 对应的初始栈。
+2. ld-naos 装载目标 ELF，从目标 `PT_TLS` 建立目标初始 TLS/TCB，并在 `image_enter` 前登记 TP。
+   kernel 在交接时安装该 TP；目标 `naos-runtime` 原位接管，不再替换它。
+3. TP ready 后，runtime 解析所需的 argv、envp 与 auxv，调用 public native `na_bootstrap`，验证版本、
    capability metadata、重复/缺失资源和 message size，再将资源封装为 owned Rust values。
 4. runtime 调用应用的稳定 Rust entry，并在返回、panic 或 bootstrap failure 时以 native exit
    syscall 终止。初版 panic handler 输出有限诊断后 abort；不进行 stack unwinding。
@@ -219,12 +220,10 @@ runtime 用相同的 immutable descriptor 为每个 child 分配、复制并初�
 恢复保存的值；它不解释 TLS bytes、DTV 或 Rust type。child trampoline 不得依赖“稍后再设 TLS”的
 窗口。
 
-mlibc CRT 和 thread path 必须使用同一个 `naos_tls_abi_v1` template/layout/TP，而不是另起
-TCB；它可在公共前缀后维护 pthread、cleanup 与 C++ `thread_local` destructor extension。当前
-mlibc provider 已通过 C++/Rust 同一 ELF 的联合 smoke 验证；纯 Rust binary 仍不链接 mlibc，但
-ABI 保持兼容。dynamic TLS、`dlopen`、多 module TLS、Rust TLS destructor 与 Rust `std` 不在本
-阶段；原固定-slot `ThreadLocal<T>` 也不得作为公开 compiler-TLS 承诺。`std::thread_local!` 与
-`std::thread` 仍由 Phase 4 的 NaOS `std` port 决定。
+mlibc CRT 和 thread path 使用同一个 `naos_tls_abi_v1` template/layout/TP，而不是另起 TCB；它可
+在公共前缀后维护 pthread、cleanup 与 C++ `thread_local` destructor extension。当前动态 TLS、
+`dlopen`、Rust `std::thread_local!`/`std::thread` 和 Rust/C++ 联合 TLS smoke 已覆盖；Rust 主程序仍
+不链接 mlibc。固定-slot `ThreadLocal<T>` 不作为公开 compiler-TLS ABI。
 
 ## 6. 实施边界与验证
 
@@ -316,8 +315,8 @@ cmake -S . -B build -DNAOS_RUST_TOOLCHAIN_ROOT=\
    `std::os::naos::io::StatusError` 保留原始 `na_status_t`；它不得把 status 改写为 Linux errno，
    也不得丢掉 NaoIDL domain error。`OUTCOME_UNKNOWN`、peer close、cancel 和 object revocation
    必须作为不同的可观测失败保留，非幂等操作绝不自动重试。
-5. `panic=abort` 继续是本阶段唯一 panic 策略。`std` 能编译不等于 `panic=unwind`、C++ exception
-   互操作、backtrace/unwinder、dynamic TLS 或 dynamic ELF 获得支持；这些仍是单独的后续项目。
+5. `panic=abort` 继续是当前 panic 策略。`std` 能编译不等于 `panic=unwind`、C++ exception
+   互操作或 backtrace/unwinder 获得支持；dynamic TLS 与动态 ELF 已由独立 DLOPEN 文档定义。
 
 #### 6.4.2 启动参数与环境（`std::env`）
 
@@ -379,7 +378,7 @@ NaOS futex PAL；后续仍按以下契约继续收紧边界：
    还须有 runtime-owned destructor registry：第一次初始化某 LocalKey 时注册一次；正常 thread exit
    以 reverse initialization order 执行析构，允许受限的再注册循环并有发布时上限。析构、`std` thread
    cleanup 和 runtime bookkeeping 全部完成后才可 unmap TLS，随后只走无 TLS reference 的 exit tail。
-   panic abort 时进程终止，不承诺 `JoinHandle::join` 观察到 payload；dynamic TLS 仍不支持。
+   panic abort 时进程终止，不承诺 `JoinHandle::join` 观察到 payload；动态模块 TLS block 由驻留 loader 管理。
 5. `available_parallelism` 只能查询 launcher 明确授予的 future `SchedulerInfo` capability 所报告的
    process allocation/quota；capability 缺失时返回 `Unsupported`，不能泄露或臆测全机 CPU 数。该
    capability 的 schema 不在本阶段落地。
@@ -464,7 +463,7 @@ kernel VFS、mlibc fd、`/dev/*`、host filesystem、host DNS 或 host socket。
 | `std::fs`、`File`、metadata、directory iteration、path cwd | Unsupported | [用户态文件系统 ADR](USERSPACE_FILESYSTEM_ADR.md) 完成 capability File/Directory、MObj exec 与 Rust `io::Error` mapping review。 |
 | `std::net`、DNS、TCP/UDP/Unix socket | Unsupported | 独立 network capability、address/DNS policy、backpressure、poll/cancel 与 credential PRD。 |
 | `std::process::Command`、`Stdio`、PATH search | Unsupported | 上述 filesystem 设计和 Stream → `Read`/`Write`/stdio lifecycle adapter。 |
-| dynamic loader、unwind/backtrace、C++ exception interop | Out of scope | 独立 loader/unwinder ABI PRD。 |
+| dynamic Rust `std`、unwind/backtrace、C++ exception interop | Out of scope | DSO loader/TLS 由 DLOPEN PRD 覆盖；Rust std 的动态链接与 unwinder 另行定义。 |
 
 #### 6.4.9 Phase 4 支持矩阵与验收设计
 
@@ -537,7 +536,7 @@ C++/Rust 源码来证明实现完成的测试。
 | 在 TLS ready 前触发 FS=0/错误 FS 访问 | 只允许 assembly/early runtime 在该窗口运行；先初始化 Variant II block 和 FS base，才允许任何可能访问 `#[thread_local]` 的 Rust 代码。 |
 | 将固定-slot `ThreadLocal<T>` 当作 compiler TLS | Phase 3 以 `PT_TLS` 与真实 `#[thread_local]` smoke 为门槛；slot API 仅是过渡实现，不进入稳定 SDK contract。 |
 | 手写 IDL bytes 漂移或 capability 泄露 | NaoIDL Rust backend 为唯一 typed API；互操作和资源事务测试作为发布门槛。 |
-| 为了 ecosystem 提前引入 std/dynamic loader | 将 full std、unwind 和 dynamic ELF 明确拆为后续项目，MVP 保持 static + abort。 |
+| std 与动态装载范围混淆 | `std` 只暴露已实现的 NaOS PAL；动态 ELF/TLS 由同进程 `ld-naos` 管理，仍不支持 unwind。 |
 | allocator 权限或地址算术错误 | 只用 bounded native map API，集中 unsafe，执行 overflow/OOM/leak 测试。 |
 | Rust source update 偷走 Unix PAL | 以锁定 Rust fork 的 `library/std` 和 dispatch inventory review 维护 `target_os=naos` 分支；禁止把 target 加入 `target_family=unix`。 |
 | 随机源不可用时继续运行 | kernel `getrandom`/未来 RandomSource failure 对 `std` 是 abort path，绝不退回时间、地址、零或旧 bytes；no_std 不受该 capability 影响。 |
@@ -550,6 +549,5 @@ C++/Rust 源码来证明实现完成的测试。
 `rust-smoke-suite` 已包含 `#[thread_local] static`，runtime 从 auxv 复制 `PT_TLS` template、
 设置 main-thread FS base，并用同一 static 验证 child 隔离值；同时覆盖基础 native、alloc、NaoIDL
 和 join/detach。`naos-smoke-suite` 进一步把 Rust compiler TLS probe 链入 mlibc/C++ ELF，验证
-公共 TCB、C++ destructor、join/detach 回收和 Rust/C++ TLS isolation。统一的 `rust-smoke-suite` 同时验证 env/time/PID、thread parking、TLS destructor
-和受控 filesystem/network/Command Unsupported；该切片仍不承诺 dynamic TLS、`dlopen`、服务化
-RandomSource、SignalReceiver 或 capability Child。
+公共 TCB、C++ destructor、join/detach 回收和 Rust/C++ TLS isolation。统一的 `rust-smoke-suite` 同时验证 env/time/PID、thread parking、TLS destructor、动态库调用
+和受控 filesystem/network/Command Unsupported；动态装载的详细边界及故障注入验收见 DLOPEN PRD。

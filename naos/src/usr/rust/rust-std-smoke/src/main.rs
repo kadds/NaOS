@@ -6,6 +6,12 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(1);
     }
     let arguments: Vec<_> = std::env::args_os().collect();
+    if arguments
+        .iter()
+        .any(|argument| argument == "--dlopen-native")
+    {
+        return dlopen_native::run(arguments.iter().any(|arg| arg == "--abort"));
+    }
     let argv0 = arguments
         .first()
         .is_some_and(|argument| argument == std::ffi::OsStr::new("/bin/sys/initd"));
@@ -88,6 +94,9 @@ extern crate alloc;
 #[cfg(target_os = "naos")]
 #[path = "native_smoke.rs"]
 mod native_smoke;
+
+#[cfg(target_os = "naos")]
+mod dlopen_native;
 
 #[cfg(target_os = "naos")]
 mod initd_prototype;

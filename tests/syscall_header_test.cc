@@ -50,11 +50,11 @@ static_assert(std::is_same_v<decltype(&_na_memory_protect), na_status_t (*)(na_m
 static_assert(std::is_same_v<decltype(&_na_memory_reserve), na_status_t (*)(na_memory_reserve_frame_t *)>);
 static_assert(std::is_same_v<decltype(&_na_memory_release_reservation),
                              na_status_t (*)(na_memory_release_reservation_frame_t *)>);
-static_assert(sizeof(na_process_start_v1_t) == 128);
-static_assert(offsetof(na_process_start_v1_t, total_size) == 8);
-static_assert(offsetof(na_process_start_v1_t, argv_offset) == 32);
-static_assert(offsetof(na_process_start_v1_t, env_offset) == 56);
-static_assert(offsetof(na_process_start_v1_t, root_directory) == 80);
+static_assert(sizeof(na_process_start_v1_t) == 136);
+static_assert(offsetof(na_process_start_v1_t, total_size) == 16);
+static_assert(offsetof(na_process_start_v1_t, argv_offset) == 40);
+static_assert(offsetof(na_process_start_v1_t, env_offset) == 64);
+static_assert(offsetof(na_process_start_v1_t, root_directory) == 88);
 static_assert(sizeof(na_process_load_result_v1_t) == 24);
 static_assert(offsetof(na_process_load_result_v1_t, loader_generation) == 8);
 static_assert(offsetof(na_process_load_result_v1_t, result_state) == 16);
@@ -76,7 +76,7 @@ static_assert(offsetof(na_memory_protect_frame_t, reserved1) == 32);
 static_assert(NA_SYSCALL_MEMORY_PROTECT == 46);
 static_assert(NA_SYSCALL_MEMORY_RESERVE == 47);
 static_assert(NA_SYSCALL_MEMORY_RELEASE_RESERVATION == 48);
-static_assert(NA_SYSCALL_COUNT == 52);
+static_assert(NA_SYSCALL_COUNT == 54);
 static_assert(NA_SYSCALL_IMAGE_ENTER == 49);
 static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET == 50);
 static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL == 51);

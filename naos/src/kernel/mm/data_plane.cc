@@ -202,7 +202,7 @@ na_status_t memory_object::attach_pager(khandle pager)
 memory_object::memory_object(byte *storage, u64 size)
     : kobject(type_of())
     , bytes_(memory::MemoryAllocatorV)
-    , flags_(NA_MEMORY_FLAG_READ_ONLY)
+    , flags_(NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_IMMUTABLE)
     , view_(storage)
     , view_size_(size)
     , pages_(memory::MemoryAllocatorV)
@@ -435,7 +435,7 @@ void memory_object::write_locked(u64 offset, const byte *source, u64 size)
     copy_bytes((view_ != nullptr ? view_ : bytes_.data()) + offset, source, size);
 }
 
-na_status_t memory_object::publish_shared_pages()
+na_status_t memory_object::publish_shared_pages(bool cache_immutable_view)
 {
     u64 size = 0;
     u64 count = 0;
@@ -445,12 +445,13 @@ na_status_t memory_object::publish_shared_pages()
             return NA_STATUS_OK;
         if (page_count() != 0)
             return NA_STATUS_OK;
-        // Immutable external views and direct-mapped device memory are
-        // published through their own storage; an empty object has nothing to
-        // publish.
-        if (view_ != nullptr || physical_.get() != nullptr || bytes_.size() == 0)
+        // Only explicit immutable maps need a shared, zero-padded cache
+        // for boot views. Other users can still read the original storage.
+        if (physical_.get() != nullptr || (view_ != nullptr && (!cache_immutable_view || !immutable())))
             return NA_STATUS_NOT_SUPPORTED;
-        size = bytes_.size();
+        size = owned_size_locked();
+        if (size == 0 || size > NA_MEMORY_OBJECT_MAX_BYTES)
+            return NA_STATUS_NOT_SUPPORTED;
         count = (size + memory::page_size - 1) / memory::page_size;
     }
 
@@ -479,7 +480,7 @@ na_status_t memory_object::publish_shared_pages()
     bool installed = false;
     {
         uctx::RawSpinLockUninterruptibleContext context(lock_);
-        if (page_count() == 0 && view_ == nullptr && physical_.get() == nullptr && bytes_.size() != 0)
+        if (page_count() == 0 && physical_.get() == nullptr && owned_size_locked() == size && !pager_backed_locked())
         {
             for (u64 done = 0; done < size;)
             {
@@ -487,7 +488,7 @@ na_status_t memory_object::publish_shared_pages()
                 const u64 in_page = done % memory::page_size;
                 const u64 available = memory::page_size - in_page;
                 const u64 chunk = available < (size - done) ? available : (size - done);
-                copy_bytes(allocated[index] + in_page, bytes_.data() + done, chunk);
+                read_locked(done, allocated[index] + in_page, chunk);
                 done += chunk;
             }
             pages_ = std::move(allocated);

@@ -1,10 +1,13 @@
 #include "kernel/task.hpp"
 #include "kernel/arch/klib.hpp"
+#include "kernel/boot_managed.hpp"
 #include "kernel/errno.hpp"
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/pipe.hpp"
+#include "kernel/signal_frame.hpp"
 #include "kernel/syscall.hpp"
+#include "kernel/task/binary_handle/elf_format.hpp"
 #include "kernel/time.hpp"
 #include "kernel/timer.hpp"
 #include "kernel/usercopy.hpp"
@@ -79,6 +82,37 @@ bool valid_exec_service_directory(task::resource_table_t &resources, na_handle_t
            entry.meta.revision == naos::system::ServiceDirectory::revision &&
            memcmp(entry.meta.protocol_uuid.bytes, naos::system::ServiceDirectory::protocol_uuid.bytes,
                   sizeof(entry.meta.protocol_uuid.bytes)) == 0;
+}
+
+na_status_t validate_dynamic_exec_header(naos::data_plane::memory_object &object, const khandle &backing,
+                                         u64 view_offset, u64 view_length)
+{
+    using bin_handle::elf_format::elf_header_64;
+    using bin_handle::elf_format::program_64;
+
+    constexpr u16 et_dyn = 3;
+    constexpr u16 em_x86_64 = 62;
+    constexpr u64 max_program_headers = 128;
+
+    if (view_length < sizeof(elf_header_64) || view_offset > object.size() || view_length > object.size() - view_offset)
+        return NA_STATUS_NOT_SUPPORTED;
+
+    elf_header_64 header{};
+    u64 actual = 0;
+    const auto read_status =
+        object.read(view_offset, reinterpret_cast<byte *>(&header), sizeof(header), actual, backing);
+    if (read_status != NA_STATUS_OK)
+        return read_status;
+    if (actual != sizeof(header) || !bin_handle::elf_format::is_valid(header) || header.type != et_dyn ||
+        header.machine != em_x86_64 || header.version != 1 || header.ehsize != sizeof(header) ||
+        header.phentsize != sizeof(program_64) || header.phnum == 0 || header.phnum > max_program_headers ||
+        header.phoff < sizeof(header))
+        return NA_STATUS_NOT_SUPPORTED;
+
+    const u64 table_bytes = static_cast<u64>(header.phnum) * header.phentsize;
+    if (header.phoff > view_length || table_bytes > view_length - header.phoff)
+        return NA_STATUS_NOT_SUPPORTED;
+    return NA_STATUS_OK;
 }
 
 capability::metadata pipe_stream_metadata()
@@ -435,63 +469,51 @@ i64 sigmask(int opt, u64 *valid_mask, u64 *block_mask, u64 *ignore_mask)
             !read_mask(ignore_mask, ignore_value))
             return EFAULT;
     }
-    auto &sigpack = task::current_process()->signal_pack;
-
-    auto &valid = sigpack.get_mask().get_valid_set();
-    auto &block = sigpack.get_mask().get_block_set();
-    auto &ignore = sigpack.get_mask().get_ignore_set();
+    auto *thread = task::current();
+    auto &sigpack = thread->process->signal_pack;
+    u64 current_valid = 0;
+    u64 current_ignore = 0;
+    sigpack.process_masks(current_valid, current_ignore);
 
     if (opt == SIGOPT_GET)
     {
         if (valid_mask)
-            valid_value = valid.get();
+            valid_value = current_valid;
         if (block_mask)
-            block_value = block.get();
+            block_value = thread->signal_block_mask.load(std::memory_order_acquire);
         if (ignore_mask)
-            ignore_value = ignore.get();
+            ignore_value = current_ignore;
         if (!write_mask(valid_mask, valid_value) || !write_mask(block_mask, block_value) ||
             !write_mask(ignore_mask, ignore_value))
             return EFAULT;
     }
     else if (opt == SIGOPT_SET)
     {
-        if (valid_mask)
-            valid.set(valid_value);
+        sigpack.update_process_masks(opt, valid_mask != nullptr, valid_value, ignore_mask != nullptr, ignore_value);
         if (block_mask)
-            block.set(block_value);
-        if (ignore_mask)
-            ignore.set(ignore_value);
+            thread->signal_block_mask.store(block_value, std::memory_order_release);
     }
     else if (opt == SIGOPT_OR)
     {
-        if (valid_mask)
-            valid.set(valid_value | valid.get());
+        sigpack.update_process_masks(opt, valid_mask != nullptr, valid_value, ignore_mask != nullptr, ignore_value);
         if (block_mask)
-            block.set(block_value | block.get());
-        if (ignore_mask)
-            ignore.set(ignore_value | ignore.get());
+            thread->signal_block_mask.fetch_or(block_value, std::memory_order_acq_rel);
     }
     else if (opt == SIGOPT_AND)
     {
-        if (valid_mask)
-            valid.set(valid_value & valid.get());
+        sigpack.update_process_masks(opt, valid_mask != nullptr, valid_value, ignore_mask != nullptr, ignore_value);
         if (block_mask)
-            block.set(block_value & block.get());
-        if (ignore_mask)
-            ignore.set(ignore_value & ignore.get());
+            thread->signal_block_mask.fetch_and(block_value, std::memory_order_acq_rel);
     }
     else if (opt == SIGOPT_XOR)
     {
-        if (valid_mask)
-            valid.set(valid_value ^ valid.get());
+        sigpack.update_process_masks(opt, valid_mask != nullptr, valid_value, ignore_mask != nullptr, ignore_value);
         if (block_mask)
-            block.set(block_value ^ block.get());
-        if (ignore_mask)
-            ignore.set(ignore_value ^ ignore.get());
+            thread->signal_block_mask.fetch_xor(block_value, std::memory_order_acq_rel);
     }
     else if (opt == SIGOPT_INVALID_ALL)
     {
-        valid.set(0);
+        sigpack.update_process_masks(opt, true, 0, false, 0);
     }
     else
     {
@@ -499,13 +521,91 @@ i64 sigmask(int opt, u64 *valid_mask, u64 *block_mask, u64 *ignore_mask)
     }
 
     // SIGKILL and SIGSTOP cannot be caught, ignored, or blocked.
-    valid -= task::signal::sigkill;
-    valid -= task::signal::sigstop;
-    block -= task::signal::sigkill;
-    block -= task::signal::sigstop;
-    ignore -= task::signal::sigkill;
-    ignore -= task::signal::sigstop;
+    thread->signal_block_mask.fetch_and(~((1ULL << task::signal::sigkill) | (1ULL << task::signal::sigstop)),
+                                        std::memory_order_acq_rel);
     return OK;
+}
+
+constexpr u32 signal_flag_info = 0x00000004;
+constexpr u32 signal_flag_nodefer = 0x40000000;
+constexpr u32 signal_flag_resethand = 0x80000000;
+
+i64 sigaction(i64 signum, const na_signal_action_t *new_action, na_signal_action_t *old_action)
+{
+    if (signum <= 0 || signum >= static_cast<i64>(task::max_signal_count) || signum == task::signal::sigkill ||
+        signum == task::signal::sigstop)
+        return EINVAL;
+    if ((new_action != nullptr && !is_user_space_range(new_action, sizeof(*new_action))) ||
+        (old_action != nullptr && !is_user_space_range(old_action, sizeof(*old_action))))
+        return EFAULT;
+
+    na_signal_action_t requested{};
+    if (new_action != nullptr &&
+        naos::usercopy::copy_from(&requested, reinterpret_cast<u64>(new_action), sizeof(requested)) != NA_STATUS_OK)
+        return EFAULT;
+    if (new_action != nullptr &&
+        (requested.reserved != 0 ||
+         (requested.handler > 1 && !is_user_space_pointer(reinterpret_cast<void *>(requested.handler))) ||
+         (requested.handler > 1 && !is_user_space_pointer(reinterpret_cast<void *>(requested.restorer)))))
+        return EINVAL;
+
+    auto &pack = task::current_process()->signal_pack;
+    na_signal_action_t previous{};
+    if (new_action == nullptr)
+    {
+        if (!pack.get_action(static_cast<task::signal_num_t>(signum), previous))
+            return EINVAL;
+        if (old_action != nullptr &&
+            naos::usercopy::copy_to(reinterpret_cast<u64>(old_action), &previous, sizeof(previous)) != NA_STATUS_OK)
+            return EFAULT;
+        return OK;
+    }
+
+    requested.mask &= ~((1ULL << task::signal::sigkill) | (1ULL << task::signal::sigstop));
+    if (!pack.set_action_and_disposition(static_cast<task::signal_num_t>(signum), requested, &previous))
+        return EINVAL;
+    if (old_action != nullptr &&
+        naos::usercopy::copy_to(reinterpret_cast<u64>(old_action), &previous, sizeof(previous)) != NA_STATUS_OK)
+        return EFAULT;
+    return OK;
+}
+
+i64 sigreturn(u64 user_frame)
+{
+    auto *thread = task::current();
+    if (thread == nullptr || thread->signal_depth == 0)
+        return EINVAL;
+    auto &state = thread->signal_restore[thread->signal_depth - 1];
+    if (state.user_frame != user_frame ||
+        !is_user_space_range(reinterpret_cast<void *>(user_frame + offsetof(task::signal_frame::frame_t, context)),
+                             sizeof(task::signal_frame::ucontext_t)))
+        return EFAULT;
+
+    task::signal_frame::ucontext_t context{};
+    if (naos::usercopy::copy_from(&context, user_frame + offsetof(task::signal_frame::frame_t, context),
+                                  sizeof(context)) != NA_STATUS_OK)
+        return EFAULT;
+    regs_t restored = state.regs;
+    if (!task::signal_frame::restore(context, restored, state.syscall_origin) ||
+        !is_user_space_pointer(reinterpret_cast<void *>(state.syscall_origin ? restored.rcx : restored.rip)) ||
+        !is_user_space_pointer(reinterpret_cast<void *>(restored.rsp)))
+        return EINVAL;
+
+    if (!state.syscall_origin)
+        restored.vector = 257;
+
+    auto *syscall_regs = reinterpret_cast<regs_t *>(reinterpret_cast<u64>(thread->kernel_stack_top) - sizeof(regs_t));
+    *syscall_regs = restored;
+    thread->signal_block_mask.store((context.signal_mask << 1) &
+                                        ~((1ULL << task::signal::sigkill) | (1ULL << task::signal::sigstop)),
+                                    std::memory_order_release);
+    if (thread->register_info != nullptr && thread->register_info->sse_context != nullptr)
+    {
+        memcpy(thread->register_info->sse_context, state.sse_state, sizeof(state.sse_state));
+        thread->register_info->sse_saved = true;
+    }
+    --thread->signal_depth;
+    return restored.rax;
 }
 
 int set_tcb(void *p)
@@ -654,17 +754,17 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
             capability::entry close_entry;
             if (!process->resource.lookup_native(handle, close_entry) || !close_entry.object)
                 return NA_STATUS_INVALID_HANDLE;
-            const bool preserved =
-                handle == values.executable || handle == values.pager || handle == values.root_directory ||
-                handle == values.current_directory || handle == values.service_directory ||
-                // The process keeps these handles as its bootstrap console
-                // independently of the new image's fd table. A CLOEXEC fd
-                // may alias one of them, but must not close the process-level
-                // console capability before the new image bootstraps.
-                handle == process->console_in_handle || handle == process->console_out_handle ||
-                handle == process->console_err_handle ||
-                std::any_of(inherited_fds.begin(), inherited_fds.end(),
-                            [&](const auto &entry) { return entry.handle == handle || entry.job_control == handle; });
+            const bool preserved = handle == values.executable || handle == values.root_directory ||
+                                   handle == values.current_directory || handle == values.service_directory ||
+                                   // The process keeps these handles as its bootstrap console
+                                   // independently of the new image's fd table. A CLOEXEC fd
+                                   // may alias one of them, but must not close the process-level
+                                   // console capability before the new image bootstraps.
+                                   handle == process->console_in_handle || handle == process->console_out_handle ||
+                                   handle == process->console_err_handle ||
+                                   std::any_of(inherited_fds.begin(), inherited_fds.end(), [&](const auto &entry) {
+                                       return entry.handle == handle || entry.job_control == handle;
+                                   });
             if (!preserved)
                 close_on_exec_handles.push_back(handle);
         }
@@ -684,37 +784,31 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
         if ((entry.meta.protocol_rights & required) != required)
             return NA_STATUS_ACCESS_DENIED;
         auto *memory_object = entry.object->get<naos::data_plane::memory_object>();
-        if (memory_object == nullptr)
-            return NA_STATUS_WRONG_BINDING;
-
-        khandle pager;
-        if (values.pager != NA_HANDLE_INVALID)
-        {
-            capability::entry pager_entry;
-            if (!process->resource.lookup_native(values.pager, pager_entry) || !pager_entry.object ||
-                pager_entry.meta.binding != NA_BINDING_CLIENT_END || pager_entry.meta.scope != NA_SCOPE_FILE ||
-                (pager_entry.meta.protocol_rights & NA_PROTOCOL_RIGHT_INVOKE) == 0 ||
-                memcmp(pager_entry.meta.protocol_uuid.bytes, naos::system::File::protocol_uuid.bytes,
-                       sizeof(pager_entry.meta.protocol_uuid.bytes)) != 0)
-                return NA_STATUS_WRONG_BINDING;
-            pager = pager_entry.object;
-        }
+        if ((entry.meta.meta_rights & NA_RIGHT_INSPECT) == 0 || memory_object == nullptr ||
+            entry.meta.view_length == 0 || entry.meta.view_offset > memory_object->size() ||
+            entry.meta.view_length > memory_object->size() - entry.meta.view_offset || !memory_object->immutable() ||
+            (entry.meta.view_offset & (memory::page_size - 1)) != 0 ||
+            ((entry.meta.view_length & (memory::page_size - 1)) != 0 &&
+             entry.meta.view_length != memory_object->size() - entry.meta.view_offset))
+            return NA_STATUS_ACCESS_DENIED;
+        const auto image_status =
+            validate_dynamic_exec_header(*memory_object, entry.object, entry.meta.view_offset, entry.meta.view_length);
+        if (image_status != NA_STATUS_OK)
+            return image_status;
 
         task::process_args_ptr arguments;
         const auto args_status = task::capture_process_args(values.path, values.argv, values.envp, arguments);
         if (args_status != NA_STATUS_OK)
             return args_status;
 
-        handle_t<naos::data_plane::memory_object> object(entry.object.get_control());
-        khandle backing = entry.object;
-        // Successful exec never unwinds this syscall frame, so the copied
-        // lookup entry would otherwise keep one MemoryObject reference alive
-        // forever. The two explicit handles above now own the references
-        // needed by ELF loading and the VMA mappings.
+        auto interpreter = boot::make_boot_interpreter_image();
+        if (!interpreter)
+            return NA_STATUS_NOT_SUPPORTED;
+        khandle interpreter_backing(interpreter.get_control());
         entry.object.reset();
         const auto result =
-            task::execve(std::move(object), std::move(backing), values.executable, std::move(arguments), admission,
-                         std::move(pager), values.pager, values.root_directory, values.current_directory,
+            task::execve(std::move(interpreter), std::move(interpreter_backing), values.executable,
+                         std::move(arguments), admission, values.root_directory, values.current_directory,
                          values.service_directory, std::move(inherited_fds), std::move(close_on_exec_handles));
         return native_status_from_errno(result);
     }
@@ -731,8 +825,7 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     if (copy_status != NA_STATUS_OK)
         return copy_status;
     if (values.struct_size != sizeof(values) ||
-        (values.flags &
-         ~(NA_PROCESS_SPAWN_DEFERRED_START | NA_PROCESS_SPAWN_KLOG_STDIO | NA_PROCESS_SPAWN_LOADER_FIRST)) != 0 ||
+        (values.flags & ~(NA_PROCESS_SPAWN_DEFERRED_START | NA_PROCESS_SPAWN_KLOG_STDIO)) != 0 ||
         values.reserved0 != 0 || values.reserved1 != 0 || values.executable == NA_HANDLE_INVALID ||
         values.bootstrap_endpoint == NA_HANDLE_INVALID || values.process == 0)
         return NA_STATUS_INVALID_ARGUMENT;
@@ -744,7 +837,6 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
         naos::usercopy::ranges_overlap(values.process, sizeof(na_handle_t), values.pid, sizeof(process_id)))
         return NA_STATUS_INVALID_ARGUMENT;
 
-    const bool loader_first = (values.flags & NA_PROCESS_SPAWN_LOADER_FIRST) != 0;
     auto *parent = task::current_process();
     // Managed services can spawn only when their admitted boot policy
     // explicitly enables it. Spawned children remain managed daemons and
@@ -773,18 +865,6 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
         if (executable_entry.object->get<naos::data_plane::memory_object>() == nullptr)
             return NA_STATUS_WRONG_BINDING;
     }
-    khandle pager;
-    if (values.pager != NA_HANDLE_INVALID)
-    {
-        capability::entry pager_entry;
-        if (!parent->resource.lookup_native(values.pager, pager_entry) || !pager_entry.object ||
-            pager_entry.meta.binding != NA_BINDING_CLIENT_END || pager_entry.meta.scope != NA_SCOPE_FILE ||
-            (pager_entry.meta.protocol_rights & NA_PROTOCOL_RIGHT_INVOKE) == 0 ||
-            memcmp(pager_entry.meta.protocol_uuid.bytes, naos::system::File::protocol_uuid.bytes,
-                   sizeof(pager_entry.meta.protocol_uuid.bytes)) != 0)
-            return NA_STATUS_WRONG_BINDING;
-        pager = pager_entry.object;
-    }
     if (endpoint_entry.meta.binding != NA_BINDING_RAW_CHANNEL_END)
         return NA_STATUS_WRONG_BINDING;
 
@@ -792,6 +872,11 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     const auto args_status = task::capture_process_args(values.path, values.argv, values.envp, arguments);
     if (args_status != NA_STATUS_OK)
         return args_status;
+
+    auto interpreter = boot::make_boot_interpreter_image();
+    if (!interpreter)
+        return NA_STATUS_NOT_SUPPORTED;
+    khandle interpreter_backing(interpreter.get_control());
 
     na_resource_disposition_t dispositions[2]{};
     dispositions[0].handle = values.executable;
@@ -808,36 +893,27 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     };
 
     auto &target = records[0].resource;
-    if (loader_first)
-    {
-        const auto &meta = target.meta();
-        const auto *image = target.object()->get<naos::data_plane::memory_object>();
-        if (image == nullptr || meta.view_length == 0 || meta.view_offset > image->size() ||
-            meta.view_length > image->size() - meta.view_offset)
-            return restore(NA_STATUS_INVALID_ARGUMENT);
-        if ((meta.meta_rights & NA_RIGHT_INSPECT) == 0 || !image->immutable())
-            return restore(NA_STATUS_ACCESS_DENIED);
-        if ((meta.view_offset & (memory::page_size - 1)) != 0 ||
-            ((meta.view_length & (memory::page_size - 1)) != 0 &&
-             meta.view_length != image->size() - meta.view_offset) ||
-            pager)
-            return restore(NA_STATUS_INVALID_ARGUMENT);
-    }
+    const auto &target_meta = target.meta();
+    const auto *target_image = target.object()->get<naos::data_plane::memory_object>();
+    if (target_image == nullptr || target_meta.view_length == 0 || target_meta.view_offset > target_image->size() ||
+        target_meta.view_length > target_image->size() - target_meta.view_offset ||
+        (target_meta.meta_rights & NA_RIGHT_INSPECT) == 0 || !target_image->immutable() ||
+        (target_meta.view_offset & (memory::page_size - 1)) != 0 ||
+        ((target_meta.view_length & (memory::page_size - 1)) != 0 &&
+         target_meta.view_length != target_image->size() - target_meta.view_offset))
+        return restore(NA_STATUS_ACCESS_DENIED);
 
     auto child_flags = task::create_process_flags::deferred_start | task::create_process_flags::no_shared_root |
                        task::create_process_flags::no_shared_work_dir | task::create_process_flags::no_shared_files |
                        task::create_process_flags::no_shared_stdin | task::create_process_flags::no_shared_stdout |
                        task::create_process_flags::no_shared_stderror;
-    if (loader_first)
-        child_flags |= task::create_process_flags::loader_first;
+    child_flags |= task::create_process_flags::interpreter_first;
 
     task::process_t *child = nullptr;
     if (memory_object_executable)
     {
-        handle_t<naos::data_plane::memory_object> object(records[0].resource.object().get_control());
-        khandle backing = records[0].resource.object();
-        child = task::create_process(std::move(object), std::move(backing), std::move(arguments), child_flags,
-                                     std::move(pager));
+        child = task::create_process(std::move(interpreter), std::move(interpreter_backing), std::move(arguments),
+                                     child_flags);
     }
 
     if (child == nullptr)
@@ -848,17 +924,14 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     child->klog_stdio = (values.flags & NA_PROCESS_SPAWN_KLOG_STDIO) != 0;
     child->managed_daemon = managed_child_spawn;
 
-    if (loader_first)
+    auto metadata = target.meta();
+    metadata.meta_rights &= NA_RIGHT_INSPECT;
+    metadata.protocol_rights &= NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_INFO;
+    child->pending_loader_target = child->resource.install_native(target.object(), metadata);
+    if (child->pending_loader_target == NA_HANDLE_INVALID)
     {
-        auto metadata = target.meta();
-        metadata.meta_rights &= NA_RIGHT_INSPECT;
-        metadata.protocol_rights &= NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_INFO;
-        child->pending_loader_target = child->resource.install_native(target.object(), metadata);
-        if (child->pending_loader_target == NA_HANDLE_INVALID)
-        {
-            task::abort_unstarted_process(child);
-            return restore(NA_STATUS_RESOURCE_EXHAUSTED);
-        }
+        task::abort_unstarted_process(child);
+        return restore(NA_STATUS_RESOURCE_EXHAUSTED);
     }
     // Keep the original transit reference until the whole spawn commits.
     // This lets a failed output copy restore the caller's channel handle.
@@ -963,6 +1036,8 @@ SYSCALL(NA_SYSCALL_CURRENT_TID, current_tid)
 SYSCALL(NA_SYSCALL_SIGSEND, sigsend)
 SYSCALL(NA_SYSCALL_SIGMASK, sigmask)
 SYSCALL(NA_SYSCALL_SET_TCB, set_tcb)
+SYSCALL(NA_SYSCALL_SIGACTION, sigaction)
+SYSCALL(NA_SYSCALL_SIGRETURN, sigreturn)
 SYSCALL(NA_SYSCALL_FORK, fork)
 SYSCALL(NA_SYSCALL_CLONE, clone)
 SYSCALL(NA_SYSCALL_YIELD, yield)

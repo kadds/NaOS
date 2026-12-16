@@ -1,21 +1,21 @@
 # ADR：独立用户态 ld-naos 与 Multiboot 共享库集合
 
-- 状态：架构方向已确定，实施中。当前验证范围见 §4。
+- 状态：架构决策已实施。实现和验证范围见 §4；不支持旧 ABI 或 `ET_EXEC`。
 - 日期：2026-11-26，2026-12-01 转为 ADR
 - 范围：NaOS x86-64、Multiboot2、进程启动 ABI、VM、Rust/C 用户态、构建部署与调试
 - 相关文档：[总体架构](ARCHITECTURE.md)、[启动 ADR](INITRAMFS_BOOT_ADR.md)、[对象 ABI](OBJECT_CALL_ADR.md)、[用户态文件系统](USERSPACE_FILESYSTEM_ADR.md)、[TLS ABI](RUST_NATIVE_TLS_ADR.md)、[MemoryObject 共享](MEMORY_OBJECT_SHARING_ADR.md)、[MemoryObject seal](MEMORY_OBJECT_SEAL_PLAN.md)
 
 ## 1. 背景
 
-内核目前仍负责早期静态服务、默认 spawn 和 exec 的目标 ELF 映射。动态依赖、符号、TLS 和 ELF 初始化函数需要由用户态语言运行时和 loader 协调。早期服务需要在磁盘系统根挂载前取得同一版本的系统库。现有启动链已经支持 Multiboot 模块和 ServiceDirectory，因此可以沿用内核的映像保存和 capability 分发机制。
+内核负责进程映像切换、线程和 VM；动态依赖、符号、TLS 和 ELF 初始化函数由用户态 loader 协调。早期服务在磁盘系统根挂载前启动，因此 loader 本身必须作为 Multiboot2 模块提供。内核从启动模块中选择唯一的 `ld-naos`，用户态依赖仍通过 ServiceDirectory 和获准文件路径访问。
 
 内核继续管理地址空间、线程和初始资源。ELF 动态装载在目标进程内完成，可直接使用该进程的 VM 和运行时状态。固定启动集合让早期服务无需磁盘库搜索，并给 libc、Rust std 和应用 allocator 一个共同的发布边界。
 
 ## 2. 决策
 
-以自包含的 `ld-naos` 作为最终统一的用户态装载入口。内核验证并映射由本次 Multiboot 启动登记的 loader，安装初始 capability 和 ProcessStart，随后由 loader 验证目标、加载依赖、重定位、建立 TLS 和入口栈。普通调用者不能选择替代 loader。早期服务、普通 spawn 和 exec 逐步迁到同一路径。旧 bootstrap 与 CRT 兼容分支随迁移退出，ABI 变更要求全量重编译。
+NaOS 只支持动态可执行文件。用户态可执行映像必须是 `ET_DYN` 并带唯一 `PT_INTERP` `/bin/ld-naos`；固定地址 `ET_EXEC` 和静态 ELF 均不受支持。内核验证目标为可执行 `ET_DYN` 并建立 ProcessStart，但不解析 `PT_INTERP`、不接受调用方提交的 interpreter handle。内核按启动策略从 Multiboot2 的 `ld-naos` 模块建立 loader 映像，作为实际初始映像启动；目标 ELF 由 ProcessStart 交给 loader，解释器路径由 loader 校验。早期 vfsd 目标同样由 Multiboot2 提供，并通过同一 loader 启动路径运行。所有组件按同树当前 ABI 重编译，不保留旧静态启动或旧 ABI 兼容分支。
 
-首版使用立即绑定和固定的启动库集合。主程序可以来自启动模块或磁盘，系统库从启动集合解析。dlopen/dlclose、动态 TLS、lazy binding、环境变量库搜索、IFUNC、text relocation、跨库 unwind、vfork 和热替换留待单独设计。servicekit 和 Tokio 可以静态链接，Rust std 优先动态化。Rust 原生 dylib 与固定工具链作为同一次发布交付。
+首版使用立即绑定和固定的启动库集合。主程序可以来自启动模块或磁盘，系统库从启动集合解析。dlopen/dlclose 和动态 TLS 的后续设计见[运行时动态装载 PRD](USERSPACE_DLOPEN_PRD.md)。lazy binding、环境变量库搜索、IFUNC、text relocation、跨库 unwind、vfork 和热替换留待单独设计。servicekit 和 Tokio 可以静态链接，Rust std 优先动态化。Rust 原生 dylib 与固定工具链作为同一次发布交付。
 
 启动库索引记录映像身份和别名，访问沿用 ServiceDirectory 权限。真实根挂载、磁盘工作器和设备授权仍按现有启动 ADR 执行。扩展应用 TLS 时，公共 TCB ABI 的变更须同步公共头、Rust fork、mlibc 和布局测试。
 
@@ -23,17 +23,16 @@
 
 ```text
 GRUB / Multiboot2
-  kernel + ld-naos + 早期服务映像 + 系统共享库 + 生成的身份清单
+  kernel + ld-naos + 早期服务目标 + boot-published modules
                    |
-内核：受限 loader 映射、进程/线程、capability、IPC、VM/MemoryObject
-  |-- 将启动映像集合发布到 ServiceDirectory
-  |-- 建立 ProcessStart 与子进程本地初始 handles
-  `-- 进入该进程中的 ld-naos
+内核：验证 ET_DYN 目标 -> 选择 ld-naos 模块 -> 建立 ProcessStart
+      建立进程/线程、capability、IPC、VM/MemoryObject
                    |
-ld-naos：自重定位 -> early TLS/私有 mimalloc -> 解析目标与依赖
-         -> 映射/重定位 -> 最终 TLS/入口栈 -> image_enter
+ld-naos：自重定位 -> loader GD TLS / 私有 mimalloc
+         -> 从 ProcessStart 取目标 -> 检查 PT_INTERP
+         -> 映射/重定位/初始化 -> image_enter
                    |
-目标程序：C/mlibc 或 Rust/std；loader 常驻以管理模块和 TLS
+目标程序：C/mlibc 或 Rust/std；驻留 loader 管理 dlopen 与动态 TLS
 ```
 
 多进程共享同一 ld-naos/共享库的只读物理页；每个进程拥有自己的 loader 可变状态。加载来源与服务启动顺序是两回事，加载库不意味着启动服务。
@@ -46,8 +45,8 @@ ld-naos：自重定位 -> early TLS/私有 mimalloc -> 解析目标与依赖
 
 #### 2.2.1 spawn/exec 输入与事务
 
-- 提交目标 MemoryObject、可选 pager、argv/env、诊断名称、namespace 与显式继承资源。
-- 内核选择本次启动登记的 ld-naos；目标路径只作诊断，不成为内核路径查找入口。
+- spawn/exec 输入包含目标 MemoryObject、argv/env、诊断名称、namespace 与显式继承资源；调用方不提交解释器对象。
+- 内核依据已验证的 `ET_DYN` 目标和启动策略选择唯一 Multiboot2 `ld-naos` 映像。内核不读取目标的 `PT_INTERP`；loader 检查目标声明为 `/bin/ld-naos`。
 - 所有用户输入在提交前有界复制；子进程的 handle 必须重新安装，不能直接复制父进程的数字。
 - capability 安装复用既有资源传递/权限衰减核心，不另写一套 transfer 状态机。
 - 地址空间、参数和资源全部准备完成前，子进程不得执行；deferred start 保持等价保证。
@@ -76,7 +75,7 @@ ProcessStart 是**本映像的启动快照**，不是当前 fd/cwd 的权威来�
 
 #### 2.2.3 loader 初始入口
 
-- x86-64：RIP 为 loader bias + e_entry，RSP 为对齐的临时栈，RDI 指向 ProcessStart，FS.base 初始为零。
+- x86-64：RIP 为 loader bias + e_entry，RSP 为对齐的临时栈，RDI 指向 ProcessStart，初始 FS.base 为零。
 - ld-naos 为 ELF64 little-endian x86-64 ET_DYN，无 PT_INTERP、无 DT_NEEDED、无 text relocation。
 - 内核只验证并映射 loader 的 PT_LOAD、零填 BSS、校验入口及完整范围、对齐和溢出；不读取目标的动态信息。
 - early entry 不使用未重定位的全局指针、TLS、allocator 或构造函数。首版自身仅接受约定的相对重定位；RELR 是否启用在构建契约中决定。
@@ -96,46 +95,27 @@ ProcessStart 是**本映像的启动快照**，不是当前 fd/cwd 的权威来�
 
 目标入口使用普通 argc/argv/envp/auxv；PHDR/PHENT/PHNUM、ENTRY、EXECFN 描述目标，BASE 描述 loader。RANDOM 使用真实随机源；安全启动策略来自内核认可的上下文，不能由 env 自报。
 
-拟新增的 NaOS auxv 扩展引用同一个 ProcessStart，并引用版本化进程内 runtime 描述：TLS provider 状态、loader API、模块注册与初始化职责。它不是另一份 bootstrap 资源领取协议。
+loader 在交给目标程序前生成只读 runtime descriptor，并通过 `AT_NAOS_RUNTIME` 放入目标 auxv。descriptor 指向当前进程的 loader API、lifecycle API、exec generation 和 runtime set；ProcessStart 与这些进程内接口不是第二套资源领取协议。
 
-loader 与语言 runtime 之间使用版本化 **C ABI 函数表**，通过启动上下文引用，不依赖普通全局符号查找碰巧得到正确实现。表具有尺寸、版本及明确的对象所有权/释放规则；不得跨边界暴露 Rust 私有类型布局。ld-naos 的私有 mimalloc 不进入应用符号 scope。
+loader 与语言 runtime 之间使用当前 **C ABI 函数表**，通过启动上下文引用，不依赖普通全局符号查找碰巧得到正确实现。表具有结构尺寸及明确的对象所有权/释放规则；组件随同一系统构建，不实现旧 ABI 协商或兼容。不得跨边界暴露 Rust 私有类型布局。ld-naos 的私有 mimalloc 不进入应用符号 scope。
 
 mlibc 与 Rust CRT 必须采用已建立的资源/TLS，不二次消费 bootstrap、不重新分配 TCB。统一顺序为：映射与重定位 → 正式 TLS → libc/native runtime 最小初始化 → 按依赖顺序执行 ELF 初始化函数 → 应用代码。最小 runtime 初始化不得依赖用户构造函数，也不能提前调用用户回调。
 
-ELF 初始化/析构调度由 loader 唯一负责；CRT 通过约定的 runtime 入口/函数表完成握手并委托，不重复遍历主程序 init/fini 数组。语言自身的清理、atexit 注册及 loader 析构调用在统一退出路径衔接；正常退出、_exit 和装载失败分别定义行为。发布 runtime 契约前确定 trampoline、函数表及退出顺序，并覆盖依赖环、恰好一次初始化和失败路径。
+ELF 初始化/析构调度由 loader 唯一负责；CRT 通过 runtime 函数表登记线程与析构，不重复遍历主程序 init/fini 数组。语言自身的清理、atexit 注册及 loader 析构调用在统一退出路径衔接；正常退出运行登记的析构，`_exit` 和异常终止由内核回收映像，不执行用户析构。
 
-目标 ELF 的 PT_INTERP 不触发第二个解释器：首版工具链统一生成声明 ld-naos 的动态程序；loader 验证允许的解释器标识，拒绝其他解释器请求。静态目标可以无 PT_INTERP。该字段不授权内核按路径打开文件。
+所有受支持的动态可执行 ELF 必须带唯一、NUL 结尾且有界的 PT_INTERP，工具链声明 `/bin/ld-naos`。内核按启动策略选择 Multiboot2 中的 `ld-naos`，不打开或解析目标 PT_INTERP；loader 在映射目标前确认该字段与 `/bin/ld-naos` 一致。解释器本身是无 PT_INTERP 的 ET_DYN shared object。静态 ELF 与 ET_EXEC 不受支持。
 
-### 2.3 BootImageStore 与封闭共享库集合
+### 2.3 启动模块、库来源与 ServiceDirectory
 
-#### 2.3.1 发布与能力边界
+内核在启动阶段把获准的 Multiboot2 modules 发布为只读 MemoryObject service，URI 为 `naos://service/boot/module/{token}`。该机制沿用 ServiceDirectory 授权和资源表，不新增 BootImageStore、专用 ProcessStart capability 或 loader 专属内核查询 ABI。`ld-naos` 是内核按启动策略选中的解释器映像；其他模块只对被授予对应 URI 的进程可见。
 
-拟通过 `naos://kernel/boot/images` 发布内核持有的只读启动映像集合；这是待定义的资源接口，不是已有 URI。通过 NaoIDL 定义 lookup 和必要的 inspect 元数据，返回当前进程获准使用的只读 MemoryObject。
+mlibc 的路径快照 callback 对 bare SONAME 查询对应的 boot module URI；含路径分隔符的名称通过当前 VFS namespace 打开并建立只读快照。每个根映像和 `DT_NEEDED` 依赖都重新执行来源授权，随后由 loader 检查 ELF、对象身份、依赖和重定位。seal 与只读 view 保证已授权内容稳定，不授予额外的路径或进程启动权限。
 
-- 第一个用户进程运行前，该资源必须已在其获准的 ServiceDirectory 中可发现。
-- loader 使用不依赖完整 libc/std、构造函数或应用 runtime 的 native IPC adapter 查询该资源；所需线程状态由自身 early path 提供，不能因 store 查询再次引入运行时启动循环。
-- 不给 ProcessStart 增加专用 boot-store capability kind；不把受限目录扩大成全局管理目录。
-- lookup 按受限逻辑 key 精确匹配，不处理路径、cwd、挂载、磁盘访问或 ELF 依赖。
-- 服务可执行映像的原有启动授权不得因库集合的可读性而扩大；能读库不等于能以某服务身份启动。
-- 缺失/重复 loader、非法模块范围、清单冲突须显式失败；无旧加载器静默回退。
-
-#### 2.3.2 构建清单与一致性
-
-构建产物至少绑定逻辑 image key、module 标识、ELF Build ID、架构、ABI/工具链集合 ID、明确别名及文件摘要。摘要用于一致性检查；在没有可信启动链时，不声称它提供抗篡改认证。
-
-host 工具解析实际产物的依赖闭包，生成 GRUB module 列表与索引；内核只验证有界清单结构与 module 对应关系，运行期 ELF 身份/依赖仍由 loader 校验。不得手工维护两份不断漂移的库列表。
-
-- DT_NEEDED 名称、SONAME、Rust 带 hash 的库名必须有确定映射。
-- 同一启动集合禁止歧义和不受控版本替换；Rust 编译器、std、runtime hooks 作为统一发布单元。
-- 系统库 lookup 只使用本次启动集合，不按 env 或磁盘同名文件回退。
-- 映像保持不可变；模块的物理页/对象引用在仍被映射或查询使用时不得回收。
-- root-ready 后主程序可来自磁盘，系统共享依赖仍来自启动集合；更新系统库需要部署一致产物并重启，首版不热替换。
-- 以“一次构建、一套集合、一次启动固定”发布。先准备并验证完整新集合，再通过明确的提交点切换所选启动配置；不能逐文件覆盖当前集合后声称更新完成。具体 staging 和切换机制待定，断电原子更新需要独立验证。
-- 对明确声明集合 ID 的程序，在执行用户代码前验证兼容性；首版系统程序绑定本次发布集合，不匹配即报错，不静默切换到其他版本或磁盘库。
+GRUB modules 与服务授权由构建配置和 ServiceDirectory manifest 一起声明。启动时缺少或重复的 `ld-naos` 必须失败；系统库只从授予该进程的模块 URI 解析，不能因 basename、SONAME 或缓存命中绕过授权。显式路径仍受 VFS 权限约束。库集合的切换与完整系统镜像发布一起完成，不允许 loader 自行回退到磁盘同名文件。
 
 ### 2.4 VM、共享与装载规则
 
-1. 根据全部 PT_LOAD 和 p_align 预留完整映像范围，再在自身预留区内精确安装段；ET_EXEC 固定地址冲突必须失败。
+1. 根据全部 PT_LOAD 和 p_align 预留完整 `ET_DYN` 映像范围，再在自身预留区内精确安装段；不支持固定地址 ET_EXEC。
 2. 保留区、段间空洞、guard pages 和失败回滚有确定语义。不能把 hint 当精确地址，也不能意外覆盖已有 VMA。
 3. Loader 通过只读 SHARED 映射解析 sealed target。加载后的整页、对齐、有完整文件 backing 且最终字节与源相同的 R/RX run 直接引用同一 MemoryObject 的物理页。不同 load bias 不影响这类共享。
 4. 可写段、含修改的重定位页和部分文件页使用私有 backing。GOT、指针和 RELRO 修改仅写入私有页。单映像 linker 仍使用重定位工作区。
@@ -150,17 +130,33 @@ host 工具解析实际产物的依赖闭包，生成 GRUB module 列表与索�
 
 #### 2.5.1 统一 TLS provider
 
-继续采用 AMD64 Variant II 和明确的公共 TCB；每进程只有一个应用 TLS 管理者，维护启动模块编号、布局、DTV、线程初始化与退出。内核只安装 TP，不解释语言对象或 ELF TLS。
+继续采用 AMD64 Variant II 和明确的公共 TCB；每线程只有一个当前 TP。用户态 TLS provider 维护主程序静态 TLS、动态模块编号、DTV、线程初始化与退出。内核只安装当前 TP，不解释语言对象或 ELF TLS。
 
-loader 自身与应用的 TLS layout 必须分别成立。现有应用 ABI 使用 local-exec，mimalloc 也有每线程 `_mi_heap_default`。loader 若在交接后仍提供 API，必须明确这些代码能访问的 TP 及 allocator。候选是保持独立的 loader TP/TCB 与应用 TP/TCB，通过汇编 trampoline 在调用边界保存、切换和恢复 TP。内核只安装不透明 FS base。该候选须验证独立 ELF 的实际 offsets、NaOS allocator、嵌套调用和回调、新线程以及 fork/exit 的生命周期。
+##### 单 TP、loader 动态 TLS（实现中）
 
-Host 原型在同一 ELF 中复制 PT_TLS 模板，切换两个 TP 并验证变量隔离。Pinned mimalloc 的非 PIC archive 曾因 `R_X86_64_32` 无法链接 ET_DYN。PIE 变体可运行 TLS 字段探针，覆盖真实 `_mi_heap_default` 的访问。该探针没有执行 allocator 或 NaOS ABI。现有 loader 自身 TLS 和私有 PIC mimalloc 已随 loader-first 在 NaOS 运行，应用 TLS 与交接后的双上下文仍待验证。
+应用主程序的 `PT_TLS` 保持静态 TLS，供现有 local-exec ABI 使用。驻留 loader 自身及其静态依赖的 TLS（包括 Rust std 的 `thread_local!` 和 loader 专用 mimalloc 的 `_mi_heap_default`）作为一个保留的内部动态 TLS 模块，由同一 provider 通过 `__tls_get_addr` 解析。loader 保持常驻时，应用调用 loader API、loader 回调应用、信号处理及析构期间都使用该线程唯一的 TP；不在调用边界切换 TLS 上下文。
 
-静态主程序也走新 CRT；新线程在第一条用户指令前拿到完整 TLS。首版只支持启动时确定的模块集合，不因此承诺 dlopen TLS。
+ld-naos 在首次堆分配前读取目标 `PT_TLS` 的大小和对齐，安装主线程唯一的 TCB，并为自身的 GD TLS 建立独立映射。目标重定位完成后原位填充主程序静态 TLS。内核在 `image_enter` 时核对当前 TP 和映射，保留 FS.base。Rust runtime 直接采用该 TCB；mlibc 在原地址初始化自己的 TCB 扩展和 DTV，不再设置第二个 TP，也不依赖 `Loader::initObjects()` 回调。初始 TLS 区前保留 64 字节，供 mlibc 的静态 TLS 余量使用。之后新线程在进入用户代码前同时获得主程序静态 TLS 和所有已登记动态模块的 TLS block。线程退出时先在当前 TP 下运行 TLS 析构，再回收模块 block。信号、loader 回调和析构不切换 TP。
+
+采用该方案后，永久存在的 `application_tcb` 第二状态、`_s_loader_tcb_set`、`allocate_secondary_tls`/`activate_secondary_tls`、主线程运行时回调和每次 loader API 调用的 TP trampoline 都不再需要。内核的线程状态只保留当前 TCB/TP；应用 local-exec 与 loader global-dynamic 通过静态主模块和动态 loader 模块共存。
+
+Rust 工具链支持该模型：[shared target](../naos/src/usr/rust/targets/x86_64-unknown-naos-shared.json) 的 `"tls-model": "global-dynamic"` 由 rustc [映射为 LLVM `GeneralDynamic`](../naos/third_party/rust-naos/compiler/rustc_codegen_llvm/src/context.rs)，`-Z build-std` 用该 target 重建 loader 所需 std。该 shared target 同时用于 `ld-naos` 和普通 `.so`；普通动态可执行文件使用独立 PIE target。loader、Rust shared objects 和 loader 私有 mimalloc archive 使用 GD；普通应用与普通应用 mimalloc 保持 local-exec。mimalloc 内部符号保持隐藏，不进入进程导出集。
+
+##### 产物与启动约束
+
+[`ld-naos` TLS manager](../naos/src/usr/rust/ld-naos/src/runtime/tls.rs) 将 loader 保留为内部模块索引 1，普通 DSO 从索引 2 开始；provider 为现有线程和新线程准备所有活动模块的 TLS block。模块索引不与 ET_DYN 映射地址混用。实现不需要内核理解 loader TLS 模块；内核只保存并安装当前 TP。
+
+不能只切换 Rust 和 mimalloc 的 TLS model：GNU ld 会把可执行文件中的 GD 引用放松成固定 TP 偏移。探针确认普通 PIE 及 `--no-relax` PIE 都不保留动态模块查询，而 shared ET_DYN 会保留 DTPMOD64/DTPOFF64。现在 `ld-naos` 以无 PT_INTERP 的 ET_DYN cdylib 构建，使用 `-shared` 保留 GD 序列，同时仍从自重定位入口启动。
+
+[`start.S` 自重定位器](../naos/src/usr/rust/ld-naos/src/start.S) 在进入 Rust 前验证并应用 RELATIVE、DTPMOD64 和 DTPOFF64：内部 DTPMOD64 GOT 项写入模块索引 1，DTPOFF64 从 `STT_TLS` 符号取得模块偏移。早期 GD 访问可回退到 bootstrap block；正式 provider 登记完成后走动态模块 block。该 ET_DYN 产物具有入口点和 PT_TLS，不含 PT_INTERP。
+
+loader 初期 TLS block 在普通 Rust 分配器可用前通过匿名映射建立。provider 完成内部模块登记后，容器分配和 loader mimalloc 均通过同一个 GD TLS provider 取得 `_mi_heap_default`；新线程的 TLS block 在进入用户代码前准备好。
+
+loader 内部 TLS、loader-owned 初始 TCB、mlibc 在同一 TP 上登记线程以及 DLOPEN QEMU smoke 已通过。Rust std 和 mlibc 目前可静态链接进 `ET_DYN` 主程序；独立 shared libc/libm 与动态 Rust std 不属于本期交付。
 
 #### 2.5.2 mimalloc
 
-- loader 静态链接私有 mimalloc，隐藏内部符号；self-relocation/最初 TP 准备不用堆，此后不强制另造 bootstrap allocator。
+- loader 静态链接 PIC 私有 mimalloc，隐藏内部符号并以 global-dynamic TLS 访问 `_mi_heap_default`；self-relocation 与 bootstrap TLS 发布发生在普通堆分配前，随后 loader allocator 使用统一 TLS provider。
 - 应用可静态使用 mimalloc，也可从启动集合动态使用；C 和 Rust 的应用分配接口应指向确定的 provider。
 - loader 与应用 allocator 允许分别存在，但禁止跨实例 free/realloc；跨边界对象用 opaque handle 与配套释放接口。
 - Rust 配额 allocator 仍是策略层，不能在换 provider 时丢失配额记账。
@@ -168,9 +164,9 @@ Host 原型在同一 ELF 中复制 PT_TLS 模板，切换两个 TP 并验证变�
 
 #### 2.5.3 mlibc 与 Rust std
 
-mlibc 生成 shared libc/libm 与新 CRT，但不再启动第二套 mlibc rtld。梳理所有私有 rtld 依赖，定义 TLS、模块查询、线程生命周期、初始化/析构及未来 dl API 的进程内契约。首版不支持的接口明确返回不支持，不输出伪成功。
+mlibc 与新 CRT 可静态链接进动态 `ET_DYN` 主程序，NaOS 的 dlfcn 和 link.h 入口转发给驻留 loader，不启动第二套 mlibc rtld。shared libc/libm 不在本期范围内。
 
-Rust 使用仓库固定的工具链 fork 构建 std dylib；prefer-dynamic 不是完成标准，必须检查实际 ELF 依赖及导出。std 所需 `__naos_runtime_*`、allocator/compiler runtime 符号有唯一提供方；初期可由应用导出静态 runtime hooks，无须强制再拆 runtime.so。禁止重复应用 runtime、日志注册或互不协调的 TLS/allocator 实例。
+Rust 使用仓库固定的工具链 fork 构建 NaOS std，目前静态链接到 `ET_DYN` 主程序。独立 std dylib 不在本期范围内。std 所需 `__naos_runtime_*`、allocator/compiler runtime 符号有唯一提供方；禁止重复应用 runtime、日志注册或互不协调的 TLS/allocator 实例。
 
 Rust 原生 dylib 的所有类型布局和编译器依赖受同一构建集合约束；跨语言使用 C ABI。servicekit 动态化为可选后续工作，不阻塞核心架构的交付。
 
@@ -213,29 +209,25 @@ spawn 成功只表示内核创建了进程，不等于目标 ELF 已准备完成
 - 构建和发布需要生成同一集合的依赖闭包、启动清单和 debug 产物。更新必须先准备并验证完整新集合，再切换启动配置。
 - 选用进程内 loader，便于以进程自己的资源和 TLS 完成交接。内核动态链接器会把依赖和语言策略带回内核。独立链接守护进程则会扩大跨进程映像操作和资源交接的范围。复用 mlibc 的完整 rtld 会增加第二套运行时装载状态。
 
-## 4. 当前实现与验收
+## 4. 当前实现与验证
 
 | 领域 | 当前实现 |
 | --- | --- |
-| Loader 与 VM | BIOS 和 ISO 包含独立 Multiboot `ld-naos`。静态 PIE 自重定位并初始化 loader 私有 TLS 和 PIC mimalloc。内核直接调用唯一的 ELF 映射器。VM 提供持 token 的地址预留、精确段映射、释放和整 VMA 收缩权限。ELF core 固定 `elf_loader = 0.19.1`，实际 NaOS 单映像路径使用自己的受限规划、SysV hash 和 Rela 处理。 |
-| 启动与交接 | 显式 `NA_PROCESS_SPAWN_LOADER_FIRST` 向子进程传入只读 ProcessStart v1 和 sealed 目标 view。旧 bootstrap 消息仍用于此阶段向内核交付初始资源。内核先安装资源，再执行 loader 的第一条用户指令。`image_enter` 校验主线程、装载代数、可执行入口及可写栈，成功只交接一次。 |
-| 目标支持 | 受限自包含 ET_DYN，支持只读共享解析、按 backing 选择 R/RX 源页以及 RW/BSS 私有映射。当前拒绝 PT_INTERP、PT_TLS、PT_GNU_RELRO、DT_NEEDED、库搜索路径、初始化/析构表和不支持的重定位。独立命令模式与内核 loader-first 入口使用同一装载核心。 |
-| 尚未接通 | 默认 spawn、exec 和早期静态服务继续走内核 ELF 目标映射。结构化装载结果已有 ABI 类型，尚无 Process 的查询/通知闭环。BootImageStore、跨对象依赖、应用 TLS 与新 CRT、动态 std/mlibc、全系统发布及双进程代码帧共享验收均待完成。 |
+| Rust target | 保留普通动态可执行文件 `x86_64-unknown-naos.json` 与共享对象 `x86_64-unknown-naos-shared.json` 两份配置。`ld-naos` 与其他 `.so` 共用后者；没有 loader 专用重复 JSON。链接驱动使用 GCC，不链接 C++ runtime。 |
+| 启动与交接 | 内核要求可执行映像为 `ET_DYN`，自动选择 Multiboot2 `ld-naos` 并将目标置于 ProcessStart。内核不解析 `PT_INTERP`；loader 要求目标 `PT_INTERP` 唯一且为 `/bin/ld-naos`。早期 vfsd 也通过 Multiboot2 目标映像和同一 loader 路径启动。 |
+| Loader 与 VM | loader 为无 interpreter 的 ET_DYN shared object，从自重定位入口启动，初始化 loader GD TLS 和 PIC mimalloc。`elf_loader = 0.19.1` 负责 DSO 解析、依赖链接、符号解析、重定位及初始化/析构调度。NaOS 适配提供授权快照、地址预留、分段映射、动态 TLS 与运行时导出；整个过程 W^X，并应用 RELRO。 |
+| 驻留 runtime | C/C++ mlibc 和 Rust Native 通过同一进程内 API 操作 loader 的单一模块表。支持立即绑定、本地作用域、有限 `DT_NEEDED` 依赖、构造析构、地址查询、PHDR 快照、TLS 析构引用、fork/exec 生命周期及失败回滚。主程序和插件均为 ET_DYN；不提供 ET_EXEC 或旧静态程序兼容。 |
+| TLS | 每线程只有一个 TP。主程序使用静态 TLS；loader 与普通 Rust `.so` 使用 GD；运行时 DSO 的 TLS 由同一 provider 分配、按线程访问和析构。loader 内部模块占索引 1，普通 DSO 从索引 2 开始。 |
+| 库来源 | Multiboot2 modules 作为只读 MemoryObject 发布到 `naos://service/boot/module/{token}`。bare SONAME 经 ServiceDirectory 精确查询，显式路径经进程 VFS 快照。缓存命中仍重新验证来源。 |
 
-### 已记录的验证
+已完成的验证：
 
-- Linux `cargo test --locked --workspace`、NaOS Debug 全量构建和 ABI/ELF 测试已通过。Host TLS 原型可用 [自重定位探针](../tests/dynamic_linker/run_self_relocate.sh) 和 [mimalloc TLS 探针](../tests/dynamic_linker/run_mimalloc_tls_context.sh) 复查。
-- BIOS 与 ISO 引导探针通过 argv/env、无效用户地址和参数超限检查。无效用户地址曾暴露 `usercopy` 恢复地址被优化到拷贝之前的问题。修复后，故障指令和恢复分支都位于同一汇编块，无效用户地址返回 `NA_STATUS_FAULT`。
-- 使用剥离符号的 loader 运行过单映像 ET_DYN，运行 ELF 和独立 debug 文件 Build ID 一致。Loader-first 探针验证了参数、相对重定位、ProcessStart auxv、源 handle 关闭和交接重放拒绝。迁到 IDL seal 后，未 seal 源继续被拒绝，sealed 样本返回 `42`，系统启动 shell。
-- QEMU `mobj-share` 验证了 seal 的权利、完整 view、可写映射冲突及旧别名写入拒绝。上述结果验证了受限 loader-first 启动，双进程的最终帧共享测量、应用 TLS 和完整发布另有验收项。
+- `cargo test --locked --workspace` 通过。
+- `cmake --build build-debug -j2` 全量构建通过；`rust_native_elf_contract_test` 检查 Rust 主程序为 `ET_DYN` 且 interpreter 为 `/bin/ld-naos`。
+- `python3 tests/dlopen_smoke.py --build-dir build-debug --timeout 45` 通过，覆盖 C/C++ 与 Rust 调用、动态 TLS、析构、信号、fork/exec 和进程退出。
+- `python3 tests/dlopen_smoke.py --build-dir build-debug --timeout 45 --check-sharing` 通过，验证跨进程只读代码/数据页共享及可写页隔离。
+- `cmake --build build-debug --target dlopen_fault_loader -j2` 与 `python3 tests/dlopen_smoke.py --build-dir build-debug --timeout 45 --inject-failures` 通过，验证装载阶段故障、回滚与释放重试。
 
-### 剩余迁移条件
+本期不提供 `ET_EXEC`、静态旧程序或旧 ABI 兼容。lazy binding、独立命名空间、`RTLD_GLOBAL`、符号版本、IFUNC、动态 Rust std 和 shared mlibc libc/libm 也不在本期范围内。BPF 探针和辅助线程的生命周期由 BPF PRD 负责；它们不能扩展 loader 的通用接口。
 
-| 顺序 | 退出条件 |
-| --- | --- |
-| 启动 ABI 与 loader | 明确 ProcessStart/继承资源、装载结果、runtime 函数表和失败语义。覆盖不同 bias、PT_LOAD 范围冲突和回滚、坏 ELF 与 W^X。静态 C/Rust、早期服务和默认 spawn/exec 统一交接后，内核可只保留 loader 映射器。 |
-| BootImageStore 与 DSO | 生成模块索引和依赖闭包。在无文件系统条件下运行含多个 DSO 的 PIE，验证缺库、重复 key、版本检查、依赖顺序、符号 scope、BSS、重定位和 RELRO。用两个进程验证只读帧共享和可写数据隔离。 |
-| TLS 与运行时 | 完成多模块 TLS、新线程首条指令 TP、对齐和 tbss、退出回收、交接后 loader allocator 及单线程 fork/exec。验证 std dylib 与应用 mimalloc 的 provider，迁移 mlibc shared libc/libm 和新 CRT，验证混合 C ABI 和单次初始化/析构。 |
-| 系统发布 | 在未挂根时装载系统库，随后完成挂根、init、终端和 shell。用实际 ELF 检查动态依赖，用 Build ID 和不同 bias 验证符号化，并记录驻留模块、共享帧和启动耗时。验证完整集合发布、版本错配拒绝、资源继承和负向启动。 |
-
-共享 Rust/协议改动先走 Linux workspace preflight，再用固定 NaOS 工具链和 QEMU 执行目标 smoke。变更 mlibc 时先执行 `ninja -C naos/libc/mlibc/build`，随后全量构建再打包。验收脚本走可选 `/etc/init.sh`，由测试 wrapper 判读 build-local 串口。每条 smoke 诊断同时走 native log 和 stdout。
+Linux 的 `LD_LIBRARY_PATH` 是进程级搜索路径覆盖项；系统默认目录则由动态链接器配置和缓存决定，环境变量本身不是系统默认目录配置。本期 NaOS resolver 用 ServiceDirectory 作为 bare SONAME 的系统库查找范围，`LD_LIBRARY_PATH` 搜索仍未实现；以后若加入，只能扩展候选路径，不能替代 VFS 权限或系统模块授权。

@@ -13,6 +13,7 @@
 #include "kernel/firmware_root.hpp"
 #include "kernel/pci/discovery_fabric.hpp"
 #include "kernel/pci/platform.hpp"
+#include "kernel/signal_frame.hpp"
 #include "kernel/task/process_start_lifecycle.hpp"
 #include "kernel/task/process_start_resources.hpp"
 
@@ -291,7 +292,7 @@ constexpr char aux_platform[] = "x86_64";
 constexpr u64 aux_random_size = 16;
 constexpr u64 aux_random_offset = (sizeof(aux_platform) + sizeof(u64) - 1) & ~(sizeof(u64) - 1);
 constexpr u64 aux_data_size = aux_random_offset + aux_random_size;
-constexpr u64 aux_vector_entries = 17;
+constexpr u64 aux_vector_entries = 18;
 
 void fill_auxiliary_vector(byte **&tail, const process_args_t &args, void *entry, const char *platform,
                            const byte *random, const char *execfn)
@@ -319,6 +320,7 @@ void fill_auxiliary_vector(byte **&tail, const process_args_t &args, void *entry
     push(aux_at_egid, 0);
     push(aux_at_clktck, 100);
     push(aux_at_secure, 0);
+    push(AT_NAOS_EXEC_GENERATION, current_process()->exec_generation.load(std::memory_order_acquire));
     push(aux_at_null, 0);
 }
 } // namespace
@@ -524,7 +526,7 @@ inline process_t *copy_process(process_t *p)
         process->parent_pid = p->pid;
         process->session_id = p->session_id;
         process->process_group_id = p->process_group_id;
-        process->signal_pack.inherit_mask_from(p->signal_pack);
+        process->signal_pack.inherit_fork_from(p->signal_pack);
         process->foreground_process_group = 0;
         thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
         thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, first_thread_id, 1);
@@ -1175,6 +1177,9 @@ thread_t *create_thread(process_t *process, thread_start_func start_func, void *
     thread_t *thd = new_thread(process);
     if (thd == nullptr)
         return nullptr;
+    if (auto *parent_thread = current(); parent_thread != nullptr && parent_thread->process == process)
+        thd->signal_block_mask.store(parent_thread->signal_block_mask.load(std::memory_order_acquire),
+                                     std::memory_order_release);
     transition_thread_state(thd, thread_state::ready);
 
     auto &vma = ((mm_info_t *)process->mm_info)->vma();
@@ -1452,9 +1457,6 @@ process_args_ptr make_boot_process_args(const char *path)
 
 namespace
 {
-// The admitted Multiboot image owns one reference for the lifetime of the kernel.
-std::atomic<handle_control *> boot_loader_image{nullptr};
-
 void describe_start_strings(const freelibcxx::vector<args_array_item_t> &strings, u64 &offset, u64 &bytes, u64 &count)
 {
     if (strings.empty())
@@ -1467,11 +1469,12 @@ void describe_start_strings(const freelibcxx::vector<args_array_item_t> &strings
 }
 
 na_status_t map_process_start(process_t &process, const process_args_t &args, const na_bootstrap_frame_t &resources,
-                              u64 generation, u64 &address)
+                              u64 generation, u32 flags, u64 &address)
 {
     na_process_start_v1_t start{};
     start.struct_size = sizeof(start);
     start.version = NA_PROCESS_START_V1_VERSION;
+    start.flags = flags;
     start.total_size = sizeof(start) + args.data.size();
     start.loader_generation = generation;
     start.target_image = process.pending_loader_target;
@@ -1515,9 +1518,28 @@ void before_run_loader(void *entry)
 
     // This is the first image generation in a new child. No user thread
     // executes until the startup handles have been installed in its table.
-    constexpr u64 generation = 1;
+    const auto generation = process.exec_generation.load(std::memory_order_acquire);
     na_bootstrap_frame_t resources{};
-    auto status = naos::syscall::take_process_start_resources(process, resources);
+    na_status_t status = NA_STATUS_NOT_SUPPORTED;
+    if (process.bootstrap_channel_handle != NA_HANDLE_INVALID)
+    {
+        status = naos::syscall::take_process_start_resources(process, resources);
+    }
+    else if (process.managed_bootstrap_pending.load(std::memory_order_acquire) ||
+             process.exec_bootstrap_pending.load(std::memory_order_acquire))
+    {
+        // Early services already own a kernel-installed bootstrap contract;
+        // serialize its current handles into ProcessStart without consuming
+        // the contract before the target runtime starts.
+        resources.struct_size = sizeof(resources);
+        resources.root_directory = process.exec_root_directory;
+        resources.current_directory = process.exec_current_directory;
+        resources.service_directory = process.exec_service_directory;
+        resources.stdin_stream = process.console_in_handle;
+        resources.stdout_stream = process.console_out_handle;
+        resources.stderr_stream = process.console_err_handle;
+        status = NA_STATUS_OK;
+    }
     process_args_ptr args(std::exchange(thread->pending_start_arguments, nullptr));
     u64 start_address = 0;
     if (status == NA_STATUS_OK)
@@ -1525,7 +1547,16 @@ void before_run_loader(void *entry)
         if (process.pending_loader_target == NA_HANDLE_INVALID)
             status = NA_STATUS_INVALID_HANDLE;
         else
-            status = map_process_start(process, *args, resources, generation, start_address);
+        {
+            u32 start_flags =
+                process.exec_bootstrap_pending.load(std::memory_order_acquire) ? NA_PROCESS_START_FLAG_EXEC : 0;
+            if ((resources.flags & NA_BOOTSTRAP_FLAG_EARLY_SERVICE) != 0)
+                start_flags |= NA_PROCESS_START_FLAG_EARLY_SERVICE;
+            if (process.managed_bootstrap_pending.load(std::memory_order_acquire) &&
+                resources.root_directory == NA_HANDLE_INVALID && resources.current_directory == NA_HANDLE_INVALID)
+                start_flags |= NA_PROCESS_START_FLAG_EARLY_SERVICE;
+            status = map_process_start(process, *args, resources, generation, start_flags, start_address);
+        }
     }
     args.reset();
     if (status != NA_STATUS_OK)
@@ -1538,20 +1569,6 @@ void before_run_loader(void *entry)
     enter_userland(thread, 0, entry, start_address, nullptr);
 }
 } // namespace
-
-bool install_boot_loader(byte *image, u64 size)
-{
-    if (image == nullptr || size == 0)
-        return false;
-    auto object = handle_t<naos::data_plane::memory_object>::make(image, size);
-    if (!object || object->size() != size)
-        return false;
-    handle_control *empty = nullptr;
-    if (!boot_loader_image.compare_exchange_strong(empty, object.get_control(), std::memory_order_release))
-        return false;
-    object.clear_control();
-    return true;
-}
 
 void copy_fd(process_t *new_proc, process_t *old_proc, flag_t flags)
 {
@@ -1584,10 +1601,7 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
 {
     if (!process_args)
         return nullptr;
-    const bool loader_first = (flags & create_process_flags::loader_first) != 0;
-    auto *const loader_image = loader_first ? boot_loader_image.load(std::memory_order_acquire) : nullptr;
-    if (loader_first && loader_image == nullptr)
-        return nullptr;
+    const bool interpreter_first = (flags & create_process_flags::interpreter_first) != 0;
     const char *path = process_args->path();
     auto process = new_process();
     if (!process)
@@ -1611,12 +1625,8 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
         abort_unstarted_process(process);
         return nullptr;
     }
-    if (loader_first)
-    {
-        object = handle_t<naos::data_plane::memory_object>(loader_image);
-        backing = khandle(loader_image);
-    }
-    // Only the loader image is inspected on the loader-first path.
+    // The caller supplies the kernel-selected loader image for an ET_DYN
+    // target. The target remains a separate immutable ProcessStart resource.
     byte *header = (byte *)memory::KernelCommonAllocatorV->allocate(128, 8);
     if (header == nullptr)
     {
@@ -1635,7 +1645,7 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
         abort_unstarted_process(process);
         return nullptr;
     }
-    loaded = bin_handle::load(header, object, backing, mm_info, &exec_info);
+    loaded = bin_handle::load(header, object, backing, mm_info, &exec_info, interpreter_first);
     if (!loaded)
     {
         memory::KernelCommonAllocatorV->deallocate(header);
@@ -1656,6 +1666,10 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     process->main_thread = thd;
     thd->attributes |= thread_attributes::main;
     transition_thread_state(thd, thread_state::ready);
+    auto *inherited_signal_thread = parent == current_process() ? current() : parent->main_thread;
+    if (inherited_signal_thread != nullptr)
+        thd->signal_block_mask.store(inherited_signal_thread->signal_block_mask.load(std::memory_order_acquire),
+                                     std::memory_order_release);
 
     freelibcxx::vector<byte> command_line(memory::KernelCommonAllocatorV);
     if (!build_process_command_line(*process_args, command_line))
@@ -1675,7 +1689,7 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     process_args->hwcap = exec_info.hwcap;
 
     thd->pending_start_arguments = process_args.release();
-    if (loader_first)
+    if (interpreter_first)
         arch::task::create_thread(thd, reinterpret_cast<void *>(before_run_loader),
                                   reinterpret_cast<u64>(exec_info.entry_start_address), 0, 0, 0);
     else
@@ -1905,6 +1919,7 @@ int fork()
     process->console_in_handle = parent->console_in_handle;
     process->console_out_handle = parent->console_out_handle;
     process->console_err_handle = parent->console_err_handle;
+    process->exec_generation.store(parent->exec_generation.load(std::memory_order_acquire), std::memory_order_release);
 
     auto mm_info = (mm_info_t *)process->mm_info;
     auto &paging = mm_info->paging();
@@ -1921,6 +1936,10 @@ int fork()
     thd->user_stack_top = current_thread->user_stack_top;
     thd->user_stack_bottom = current_thread->user_stack_bottom;
     thd->tcb = current_thread->tcb;
+    thd->signal_block_mask.store(current_thread->signal_block_mask.load(std::memory_order_acquire),
+                                 std::memory_order_release);
+    thd->signal_depth = current_thread->signal_depth;
+    memcpy(thd->signal_restore, current_thread->signal_restore, sizeof(thd->signal_restore));
 
     regs_t *regs = memory::New<regs_t>(memory::KernelCommonAllocatorV);
     arch::task::get_syscall_regs(*regs);
@@ -1948,8 +1967,8 @@ int fork()
     return thd->process->pid;
 }
 
-int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na_handle_t executable_handle,
-           process_args_ptr process_args, exec_admission_t &admission, khandle pager, na_handle_t pager_handle,
+int execve(handle_t<naos::data_plane::memory_object> interpreter, khandle interpreter_backing,
+           na_handle_t target_handle, process_args_ptr process_args, exec_admission_t &admission,
            na_handle_t root_directory, na_handle_t current_directory, na_handle_t service_directory,
            freelibcxx::vector<na_process_fd_entry_t> &&inherited_fds,
            freelibcxx::vector<na_handle_t> &&close_on_exec_handles)
@@ -1958,6 +1977,9 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
     auto process = thd->process;
     if (!process_args || !admission.owns(process))
         return EINVAL;
+    const auto generation = process->exec_generation.load(std::memory_order_acquire);
+    if (generation == std::numeric_limits<u64>::max())
+        return EOVERFLOW;
     freelibcxx::vector<byte> command_line(memory::KernelCommonAllocatorV);
     if (!build_process_command_line(*process_args, command_line))
         return ENOMEM;
@@ -1967,13 +1989,8 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
     if (new_mm_info == nullptr)
         return ENOMEM;
     new_mm_info->paging().map_kernel_space();
-    if (pager && object->attach_pager(std::move(pager)) != NA_STATUS_OK)
-    {
-        memory::Delete(mm_info_t_allocator, new_mm_info);
-        return EINVAL;
-    }
-
-    // read ELF header 128 bytes
+    // Map the kernel-selected boot loader first. The main executable stays in
+    // the process handle table and is passed to ld-naos in ProcessStart.
     byte *header = (byte *)memory::KernelCommonAllocatorV->allocate(128, 8);
     if (header == nullptr)
     {
@@ -1982,9 +1999,9 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
     }
     bin_handle::execute_info exec_info;
     u64 header_read = 0;
-    const auto header_status = object->read(0, header, 128, header_read, backing);
+    const auto header_status = interpreter->read(0, header, 128, header_read, interpreter_backing);
     if (header_status != NA_STATUS_OK || header_read != 128 ||
-        !bin_handle::load(header, object, backing, new_mm_info, &exec_info))
+        !bin_handle::load(header, interpreter, interpreter_backing, new_mm_info, &exec_info, true))
     {
         memory::KernelCommonAllocatorV->deallocate(header);
         KLOG_INFO("Can't load execute file.");
@@ -2028,6 +2045,9 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
     // image is committed and the spawn error channel can safely observe EOF.
     for (const auto handle : close_on_exec_handles)
         (void)process->resource.close_native(handle);
+    process->signal_pack.reset_for_exec();
+    thd->tcb = nullptr;
+    thd->signal_depth = 0;
     // A successful exec replaces the code running on this execution thread.
     // Revoke its thread-bound port authority and advance the generation before
     // switching address spaces so queued authorization from the old image
@@ -2037,27 +2057,22 @@ int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na
         uctx::UninterruptibleContext ctx;
         process->mm_info = new_mm_info;
         new_mm_info->paging().load();
+        process->exec_generation.store(generation + 1, std::memory_order_release);
     }
+    process->pending_loader_target = target_handle;
+    process->loader_generation.store(generation + 1, std::memory_order_release);
     memory::Delete(mm_info_t_allocator, old_mm_info);
-    // enter_userland() does not return, so C++ destructors for locals on this
-    // syscall stack are never run. Drop the temporary source references here;
-    // PT_LOAD mappings already own the backing references they require.
-    object.reset();
-    backing.reset();
-    // A successful exec never returns to process_exec(), so its caller cannot
-    // close the source capability after this point.  The new address space
-    // owns the mapping references; the source table entry is no longer part
-    // of the new image and must be released before entering userland.
-    if (executable_handle != NA_HANDLE_INVALID)
-        process->resource.close_native(executable_handle);
-    if (pager_handle != NA_HANDLE_INVALID)
-        process->resource.close_native(pager_handle);
+    // PT_LOAD mappings retain their backing; the target remains available
+    // through its ProcessStart handle until image_enter commits.
+    interpreter.reset();
+    interpreter_backing.reset();
     thd->user_stack_top = exec_info.stack_top;
     thd->user_stack_bottom = exec_info.stack_bottom;
+    thd->pending_start_arguments = process_args.release();
 
     admission.release();
 
-    before_run_process(process_args.release(), exec_info.entry_start_address);
+    before_run_loader(reinterpret_cast<void *>(exec_info.entry_start_address));
     return 0;
 }
 
@@ -2929,6 +2944,25 @@ void continue_process(process_t *process, flag_t flags)
         continue_thread(thread, 0);
 }
 
+void notify_signal_waiters(process_t *process, signal_num_t signal_number)
+{
+    if (process == nullptr || signal_number == 0 || signal_number >= max_signal_count)
+        return;
+    const u64 bit = 1ULL << signal_number;
+    uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
+    auto &threads = *(thread_list_t *)process->thread_list;
+    for (auto *thread : threads)
+    {
+        if (thread->state == thread_state::destroy || thread->exit_lifecycle.started() ||
+            (thread->signal_block_mask.load(std::memory_order_acquire) & bit) != 0)
+            continue;
+        thread->signal_wakeup_sequence.fetch_add(1, std::memory_order_release);
+        auto *queue = thread->do_wait_queue_now;
+        if (queue != nullptr)
+            queue->interrupt(thread);
+    }
+}
+
 namespace
 {
 bool process_is_live(const process_t *process)
@@ -3245,9 +3279,13 @@ i64 check_terminal_job_control(process_t *process, dev::tty::terminal_identity *
     }
 
     const auto signal_number = input ? signal::sigttin : signal::sigttou;
-    if (input && process->signal_pack.is_ignored_or_blocked(signal_number))
+    const auto *thread = current();
+    const bool signal_suppressed = process->signal_pack.is_ignored(signal_number) ||
+                                   (thread != nullptr && (thread->signal_block_mask.load(std::memory_order_acquire) &
+                                                          (1ULL << signal_number)) != 0);
+    if (input && signal_suppressed)
         return EIO;
-    if (!input && process->signal_pack.is_ignored_or_blocked(signal_number))
+    if (!input && signal_suppressed)
     {
         if (!acquire_io_lease)
             return OK;
@@ -4036,41 +4074,151 @@ ExportC void naos_record_syscall()
         cpu::current().edit_metrics().syscalls.fetch_add(1, std::memory_order_relaxed);
 }
 
-ExportC void userland_return()
+namespace
+{
+bool prepare_signal_return(task::thread_t *thread, regs_t *regs)
+{
+    if (thread == nullptr || regs == nullptr || thread->process == nullptr || regs->vector == 257)
+        return true;
+    const bool syscall_origin = regs->vector == 256;
+    if (!syscall_origin && (regs->cs & 3) != 3)
+        return true;
+
+    for (u32 attempts = 0; attempts < task::max_signal_count; ++attempts)
+    {
+        task::signal_info_t info{};
+        task::signal_action_t action{};
+        if (!thread->process->signal_pack.take_pending(thread->signal_block_mask.load(std::memory_order_acquire), info,
+                                                       action))
+            return true;
+        if (info.number <= 0 || info.number >= static_cast<i64>(task::max_signal_count))
+            continue;
+        if (action.handler == 1)
+            continue;
+        if (action.handler == 0)
+        {
+            task::default_signal_handler_for(static_cast<task::signal_num_t>(info.number))(thread->process, &info);
+            if (thread->process->attributes.load(std::memory_order_acquire) & task::process_attributes::exiting)
+                return false;
+            continue;
+        }
+
+        if (thread->signal_depth >= task::thread_t::signal_frame_capacity)
+        {
+            task::signal_info_t fault(task::signal::sigsegv, 0, 0, thread->process->pid, thread->tid, 0);
+            task::default_signal_handler_for(task::signal::sigsegv)(thread->process, &fault);
+            return false;
+        }
+
+        const u64 stack_bottom = reinterpret_cast<u64>(thread->user_stack_bottom);
+        const u64 stack_top = reinterpret_cast<u64>(thread->user_stack_top);
+        if (regs->rsp < stack_bottom + 128 + sizeof(task::signal_frame::frame_t))
+        {
+            task::signal_info_t fault(task::signal::sigsegv, 0, 0, thread->process->pid, thread->tid, 0);
+            task::default_signal_handler_for(task::signal::sigsegv)(thread->process, &fault);
+            return false;
+        }
+
+        u64 frame_address = (regs->rsp - 128 - sizeof(task::signal_frame::frame_t)) & ~0xFULL;
+        if ((frame_address & 0xFULL) != 8)
+            frame_address -= 8;
+        if (frame_address < stack_bottom || frame_address + sizeof(task::signal_frame::frame_t) > stack_top)
+        {
+            task::signal_info_t fault(task::signal::sigsegv, 0, 0, thread->process->pid, thread->tid, 0);
+            task::default_signal_handler_for(task::signal::sigsegv)(thread->process, &fault);
+            return false;
+        }
+
+        task::signal_frame::frame_t frame{};
+        frame.restorer = action.restorer;
+        frame.info.signo = static_cast<i32>(info.number);
+        frame.info.error = static_cast<i32>(info.error);
+        frame.info.code = static_cast<i32>(info.code);
+        const u64 current_signal_mask = thread->signal_block_mask.load(std::memory_order_acquire);
+        task::signal_frame::capture(frame.context, *regs, syscall_origin, current_signal_mask, stack_bottom, stack_top);
+        auto &saved = thread->signal_restore[thread->signal_depth];
+        saved.regs = *regs;
+        saved.user_frame = frame_address;
+        saved.signal_mask = current_signal_mask;
+        saved.syscall_origin = syscall_origin;
+        if (thread->register_info != nullptr && thread->register_info->sse_context != nullptr)
+        {
+            frame.context.machine.fpregs = frame_address + offsetof(task::signal_frame::frame_t, fpstate);
+            memcpy(saved.sse_state, thread->register_info->sse_context, sizeof(saved.sse_state));
+            memcpy(frame.fpstate, thread->register_info->sse_context, sizeof(frame.fpstate));
+        }
+        memcpy(frame.info.payload, &info.pid, sizeof(info.pid));
+        memcpy(frame.info.payload + sizeof(info.pid), &info.tid, sizeof(info.tid));
+        if (naos::usercopy::copy_to(frame_address, &frame, sizeof(frame)) != NA_STATUS_OK)
+        {
+            task::signal_info_t fault(task::signal::sigsegv, 0, 0, thread->process->pid, thread->tid, 0);
+            task::default_signal_handler_for(task::signal::sigsegv)(thread->process, &fault);
+            return false;
+        }
+
+        ++thread->signal_depth;
+        const u64 signal_bit = 1ULL << info.number;
+        thread->signal_block_mask.fetch_or(action.mask, std::memory_order_acq_rel);
+        if ((action.flags & 0x40000000U) == 0)
+            thread->signal_block_mask.fetch_or(signal_bit, std::memory_order_acq_rel);
+        thread->signal_block_mask.fetch_and(~((1ULL << task::signal::sigkill) | (1ULL << task::signal::sigstop)),
+                                            std::memory_order_acq_rel);
+
+        if ((action.flags & 0x80000000U) != 0)
+            thread->process->signal_pack.reset_action_and_disposition(static_cast<task::signal_num_t>(info.number));
+
+        if (syscall_origin)
+            regs->rcx = action.handler;
+        else
+            regs->rip = action.handler;
+        regs->rdi = static_cast<u64>(info.number);
+        regs->rsi = 0;
+        regs->rdx = 0;
+        if ((action.flags & 0x4U) != 0)
+        {
+            regs->rsi = frame_address + offsetof(task::signal_frame::frame_t, info);
+            regs->rdx = frame_address + offsetof(task::signal_frame::frame_t, context);
+        }
+        regs->rsp = frame_address;
+        regs->rax = 0;
+        return true;
+    }
+    return true;
+}
+} // namespace
+
+ExportC void userland_return(regs_t *regs)
 {
     // Keep the scheduler decision and the final return-path state check
     // atomic with respect to local interrupts.  Otherwise another interrupt
     // could mark this thread stopped after the check but before sysret.
     arch::idt::disable();
-    scheduler::schedule();
-
-    // A syscall must never return through sysret for a thread that has been
-    // stopped or destroyed.  Exit is normally non-returning and switches
-    // away through scheduler::remove(), but this guard also covers the case
-    // where scheduling returned without changing the current context.
-    auto thd = current();
-    if (thd != nullptr && thd->process != nullptr &&
-        (thd->process->attributes.load(std::memory_order_acquire) & process_attributes::exiting) != 0)
-        task::do_exit_thread(0);
-
-    const bool userspace =
-        thd != nullptr && thd->process != nullptr &&
-        (thd->process->attributes.load(std::memory_order_acquire) & process_attributes::userspace) != 0;
-    const bool address_space_live = !userspace || thd->process->mm_info != nullptr;
-    if (thd != nullptr && thd->state == thread_state::running &&
-        !(thd->attributes & thread_attributes::block_to_stop) && address_space_live)
+    for (;;)
     {
+        scheduler::schedule();
+        auto *thd = current();
+        if (thd == nullptr || thd->process == nullptr)
+            continue;
+        const auto attributes = thd->process->attributes.load(std::memory_order_acquire);
+        if (attributes & process_attributes::exiting)
+            task::do_exit_thread(0);
+        const bool userspace = (attributes & process_attributes::userspace) != 0;
+        if (thd->state != thread_state::running || (thd->attributes & thread_attributes::block_to_stop) ||
+            (userspace && thd->process->mm_info == nullptr))
+            continue;
+
+        // A default signal action can initiate exit or stop the current
+        // thread. Complete exit here and recheck stopped threads on resume.
+        const bool ready = prepare_signal_return(thd, regs);
+        if (thd->process->attributes.load(std::memory_order_acquire) & process_attributes::exiting)
+            task::do_exit_thread(0);
+        if (!ready || thd->state != thread_state::running || (thd->attributes & thread_attributes::block_to_stop))
+            continue;
 #if defined(NAOS_KASAN_SHADOW)
         if (userspace && !memory::kasan::reset_kernel_stack_shadow(thd->kernel_stack_top))
             KLOG_PANIC("KASAN could not reset the user kernel stack shadow");
 #endif
         return;
-    }
-
-    for (;;)
-    {
-        scheduler::schedule();
-        cpu_pause();
     }
 }
 

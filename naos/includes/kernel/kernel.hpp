@@ -43,7 +43,7 @@ struct boot_module
 } PackStruct;
 
 /// Fixed capacity of the per-boot module-range table.
-constexpr u64 max_boot_modules = 12;
+constexpr u64 max_boot_modules = 64;
 
 /// The args passed by loaders
 ///

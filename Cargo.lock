@@ -70,6 +70,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cpp_demangle"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0667304c32ea56cb4cd6d2d7c0cfe9a2f8041229db8c033af7f8d69492429def"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -111,6 +120,10 @@ dependencies = [
  "block-buffer",
  "crypto-common",
 ]
+
+[[package]]
+name = "dlopen-rust-plugin"
+version = "0.1.0"
 
 [[package]]
 name = "elf"
@@ -233,7 +246,10 @@ dependencies = [
  "log",
  "naos-elf-loader-core",
  "naos-idl",
- "servicekit",
+ "naos-memory",
+ "naos-runtime",
+ "naos-sys",
+ "object",
 ]
 
 [[package]]
@@ -314,6 +330,14 @@ name = "naos-ipc-core-sys"
 version = "0.1.0"
 
 [[package]]
+name = "naos-memory"
+version = "0.1.0"
+dependencies = [
+ "naos-idl",
+ "naos-sys",
+]
+
+[[package]]
 name = "naos-runtime"
 version = "0.1.0"
 dependencies = [
@@ -321,8 +345,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "naos-symbols"
+version = "0.1.0"
+dependencies = [
+ "cpp_demangle",
+ "object",
+ "rustc-demangle",
+]
+
+[[package]]
 name = "naos-sys"
 version = "0.1.0"
+
+[[package]]
+name = "object"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "pci_types"
@@ -418,6 +460,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-dlopen-probe"
+version = "0.1.0"
+
+[[package]]
 name = "rust-interop-fixture"
 version = "0.1.0"
 dependencies = [
@@ -439,6 +485,12 @@ dependencies = [
 [[package]]
 name = "rust-tls-probe"
 version = "0.1.0"
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "scopeguard"
@@ -493,6 +545,7 @@ dependencies = [
  "log",
  "naos-idl",
  "naos-ipc-core-sys",
+ "naos-memory",
  "naos-runtime",
  "naos-sys",
  "tokio",

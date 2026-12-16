@@ -58,6 +58,10 @@ enum NodeKind {
 
 struct NodeBody {
     nlink: u64,
+    /// Changes whenever regular-file contents or length changes. Materialized
+    /// snapshots carry this value so consumers can distinguish in-place
+    /// updates without hashing file bytes.
+    content_generation: u64,
     /// Number of open descriptions retaining this inode after its directory
     /// entries are removed.  An unlinked inode remains usable until this
     /// reaches zero, matching POSIX open-after-unlink semantics.
@@ -128,6 +132,7 @@ impl RamFs {
             generation: 0,
             node: Some(NodeBody {
                 nlink: 2,
+                content_generation: 0,
                 open_refs: 0,
                 kind: NodeKind::Directory(BTreeMap::new()),
             }),
@@ -180,6 +185,10 @@ impl RamFs {
     }
 
     fn alloc_slot(&mut self, nlink: u64, kind: NodeKind) -> NodeId {
+        let content_generation = match &kind {
+            NodeKind::Regular(data) if !data.is_empty() => 1,
+            _ => 0,
+        };
         if let Some(slot_index) = self.free_slots.pop() {
             // The generation bump happens BEFORE the ID is reused, so an ID
             // handed out earlier can never alias the new node.
@@ -187,6 +196,7 @@ impl RamFs {
             slot.generation = slot.generation.wrapping_add(1);
             slot.node = Some(NodeBody {
                 nlink,
+                content_generation,
                 open_refs: 0,
                 kind,
             });
@@ -197,6 +207,7 @@ impl RamFs {
                 generation: 0,
                 node: Some(NodeBody {
                     nlink,
+                    content_generation,
                     open_refs: 0,
                     kind,
                 }),
@@ -471,6 +482,12 @@ impl RamFs {
                 return Err(Errno::EExist);
             }
             let current_len = self.node_kind(existing)?.byte_len();
+            let current_generation = self.node(existing)?.content_generation;
+            let next_generation = if current_len != 0 || !initial_data.is_empty() {
+                current_generation.checked_add(1).ok_or(Errno::EOverflow)?
+            } else {
+                current_generation
+            };
             self.charge_bytes(current_len, initial_data.len() as u64)?;
             match &mut self.node_mut(existing)?.kind {
                 NodeKind::Regular(stored) => {
@@ -479,6 +496,7 @@ impl RamFs {
                 }
                 _ => unreachable!("checked above"),
             }
+            self.node_mut(existing)?.content_generation = next_generation;
             return self.metadata_of(existing);
         }
         self.charge_bytes(0, initial_data.len() as u64)?;
@@ -883,6 +901,12 @@ impl RamFs {
         }
         let target_len = self.storage_len(size)?;
         let current_len = self.node_kind(id)?.byte_len();
+        let current_generation = self.node(id)?.content_generation;
+        let next_generation = if current_len != size {
+            current_generation.checked_add(1).ok_or(Errno::EOverflow)?
+        } else {
+            current_generation
+        };
         self.check_charge(current_len, size)?;
         match &mut self.node_mut(id)?.kind {
             NodeKind::Regular(stored) => {
@@ -896,6 +920,7 @@ impl RamFs {
             _ => unreachable!("checked above"),
         }
         self.charge_bytes(current_len, size)?;
+        self.node_mut(id)?.content_generation = next_generation;
         Ok(())
     }
 
@@ -987,6 +1012,12 @@ impl RamFs {
         let offset = self.desc_offset(fd)?;
         let end = offset.checked_add(data.len() as u64).ok_or(Errno::EFbig)?;
         let current = self.node_kind(node)?.byte_len();
+        let current_generation = self.node(node)?.content_generation;
+        let next_generation = if end > current || !data.is_empty() {
+            current_generation.checked_add(1).ok_or(Errno::EOverflow)?
+        } else {
+            current_generation
+        };
         let target_len = self.storage_len(end)?;
         let growing = end > current;
         if growing {
@@ -1011,6 +1042,7 @@ impl RamFs {
         if growing {
             self.charge_bytes(current, end)?;
         }
+        self.node_mut(node)?.content_generation = next_generation;
         self.desc_set_offset(fd, end);
         Ok(data.len())
     }
@@ -1289,6 +1321,12 @@ impl RamFs {
         }
         let end = offset.checked_add(data.len() as u64).ok_or(Errno::EFbig)?;
         let current_len = self.node_kind(node)?.byte_len();
+        let current_generation = self.node(node)?.content_generation;
+        let next_generation = if end > current_len || !data.is_empty() {
+            current_generation.checked_add(1).ok_or(Errno::EOverflow)?
+        } else {
+            current_generation
+        };
         let target_len = self.storage_len(end)?;
         let growing = end > current_len;
         if growing {
@@ -1313,15 +1351,23 @@ impl RamFs {
         if growing {
             self.charge_bytes(current_len, end)?;
         }
+        self.node_mut(node)?.content_generation = next_generation;
         Ok(data.len())
     }
 
     /// Immutable byte snapshot of the file behind an open description
     /// (`File.materialize` admission semantics, ADR §5.4).
     pub fn snapshot(&self, fd: u64) -> Result<Vec<u8>, Errno> {
+        self.snapshot_with_generation(fd).map(|(bytes, _)| bytes)
+    }
+
+    /// Immutable file bytes and the content generation captured atomically
+    /// from the same inode state.
+    pub fn snapshot_with_generation(&self, fd: u64) -> Result<(Vec<u8>, u64), Errno> {
         let node = self.desc_node(fd)?;
-        match self.node_kind(node)? {
-            NodeKind::Regular(data) => Ok(data.clone()),
+        let body = self.node(node)?;
+        match &body.kind {
+            NodeKind::Regular(data) => Ok((data.clone(), body.content_generation)),
             NodeKind::Directory(_) => Err(Errno::EIsDir),
             NodeKind::Symlink(_) => Err(Errno::EInval),
         }
@@ -1487,6 +1533,26 @@ mod tests {
         assert_eq!(&buffer, b"ll");
         assert_eq!(f.read(second, &mut buffer).unwrap(), 2);
         assert_eq!(&buffer, b"ll");
+    }
+
+    #[test]
+    fn snapshot_generation_tracks_in_place_same_length_updates() {
+        let mut f = fs();
+        create(&mut f, b"/module.so", b"old!");
+        let fd = f.open(f.root(), b"/module.so", true).unwrap();
+
+        let (first_bytes, first_generation) = f.snapshot_with_generation(fd).unwrap();
+        let (repeat_bytes, repeat_generation) = f.snapshot_with_generation(fd).unwrap();
+        assert_eq!(first_bytes, b"old!");
+        assert_eq!(repeat_bytes, first_bytes);
+        assert_eq!(repeat_generation, first_generation);
+
+        assert_eq!(f.pwrite(fd, 0, b"new!").unwrap(), 4);
+        let (updated_bytes, updated_generation) = f.snapshot_with_generation(fd).unwrap();
+        assert_eq!(updated_bytes, b"new!");
+        assert_ne!(updated_generation, first_generation);
+        // The first materialized snapshot remains an immutable byte copy.
+        assert_eq!(first_bytes, b"old!");
     }
 
     #[test]

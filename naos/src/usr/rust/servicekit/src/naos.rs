@@ -600,6 +600,22 @@ pub fn resolve_resource(
     resolve_resource_with_meta_rights(service_directory, uri, sys::RIGHT_WAIT | sys::RIGHT_INSPECT)
 }
 
+/// Resolve an immutable image capability for an ELF loader.
+///
+/// The loader needs to duplicate the image handle while scanning metadata and
+/// mapping it. TRANSFER remains attenuated so the resolved image cannot be
+/// re-exported by the caller.
+pub fn resolve_resource_for_loader(
+    service_directory: sys::Handle,
+    uri: &str,
+) -> Result<OwnedHandle, CallError> {
+    resolve_resource_with_meta_rights(
+        service_directory,
+        uri,
+        sys::RIGHT_WAIT | sys::RIGHT_INSPECT | sys::RIGHT_DUPLICATE,
+    )
+}
+
 /// Resolve a resource that the kernel must consume as a child-process image.
 /// It retains TRANSFER (but not DUPLICATE) so process_spawn can take ownership.
 pub(crate) fn resolve_resource_for_process_spawn(
@@ -702,8 +718,7 @@ fn resolve_resource_once(
 
 /// ServiceDirectory resolution is a capability handoff, not a new authority
 /// root. The transport disposition needs TRANSFER while the response is in
-/// flight, but the resolved process-local handle must not retain the ability
-/// to duplicate or re-export a scoped kernel service.
+/// flight; callers retain only the requested local rights.
 fn attenuate_resolved_resource(
     service: OwnedHandle,
     meta_rights: u64,

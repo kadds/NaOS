@@ -2,7 +2,7 @@ file(GLOB_RECURSE DIR_SRCS *.cc *.cpp *.CC *.CPP)
 
 SET(DIR_ALL ${DIR_SRCS})
 
-set_source_files_properties(${DIR_SRCS} PROPERTIES COMPILE_FLAGS "${CXX_X64} ${FREE_CXX_FLAGS}")
+set_source_files_properties(${DIR_SRCS} PROPERTIES COMPILE_FLAGS "${CXX_X64} ${NAOS_USER_CXX_FLAGS}")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rfsroot/bin/sys)
 
 add_executable(ttyd ${DIR_ALL})
@@ -18,7 +18,7 @@ if(CMAKE_COMPILER_IS_GNUCXX)
 endif()
 
 set_target_properties(ttyd PROPERTIES LINK_FLAGS
-    "${CXX_X64} ${FREE_CXX_FLAGS} ${LINKER_X64} ${FREE_LINKER_FLAGS} ${EXTEND_LDS}")
+    "${CXX_X64} ${NAOS_USER_CXX_FLAGS} ${LINKER_X64} ${NAOS_USER_LINK_FLAGS} ${EXTEND_LDS}")
 target_link_libraries(ttyd mlibc crt1)
 
 set(Target ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ttyd)

@@ -29,5 +29,5 @@ struct execute_info
 };
 /// Map an ELF executable from its MemoryObject into an unpublished address space.
 bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object, const khandle &backing,
-          memory::vm::info_t *new_mm_info, execute_info *info);
+          memory::vm::info_t *new_mm_info, execute_info *info, bool loader_stack = false);
 } // namespace bin_handle

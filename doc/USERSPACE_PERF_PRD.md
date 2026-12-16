@@ -8,6 +8,8 @@
 
 交付按需运行的 `/bin/perf`。操作者可以在授权范围内对**已经启动的进程**开启定时 CPU 采样，组合指定线程、CPU 和执行模式，导出可以直接生成火焰图的调用链。一次授权对应一个确定的进程对象，采样会话由 CLI 持有。
 
+**perf 完全独立于 bpf。** 采样和展开无需 Agent、rbpf、JIT、调试断点、目标内辅助线程或模块装载授权。两个工具仅复用[进程镜像、授权与用户态符号契约](PROCESS_OBSERVATION_PRD.md)。符号库在分析工具自身进程中使用。
+
 内核负责授权、定时采样、跨 syscall 捕获上下文及有界事件交付。`perf` 在用户态用 `framehop` 展开用户栈，用 ELF 符号表及配套调试文件还原 Rust、C 和 C++ 函数名。内核栈首期显示带 `[kernel]` 标记的十六进制地址，TID、CPU 和执行模式的交集由采样器直接判断。该路径可独立完成从采样到 folded 输出。[framehop](https://docs.rs/framehop/latest/framehop/)
 
 ## 2. 命令与输出
@@ -38,8 +40,8 @@ app::main;Worker::run();[syscall];[kernel] 0xffffffff80201340 37
 
 用现有的 `Process` capability 作为调用对象，新增独立的 `process_profile` 权限。采集内核模式再校验独立的 `process_profile_kernel` 权限。PID/TID 只作定位键。调用端从已授权的启动器、调试环境或管理策略取得目标 capability。首期由显式启用 profiling 的启动策略向操作者委派特定进程的 capability，允许目标运行一段时间后再附加。现有 `SystemStatus.list_processes` 发出的 inspect-only handle 只能读取状态。会话记录当前镜像代次，进程退出、`exec`、授权撤销、会话关闭、计时到期时停止，`fork` 子进程独立授权。[进程枚举](../idl/system/system_status.naidl#L16) · [Process 协议](../idl/system/process.naidl#L108)
 
-- `open_profile` 对目标存活状态、TID 归属、CPU 集合、请求速率和记录预算一次性校验，再分配缓冲区并启用采样。V1 每个目标至多一个活动会话。IPC 失败或会话 capability 交付失败时回收尚未交付的会话。
-- 用户态通过现有 epoll 等待会话可读与结束。可读时进行有界批量读取，主动停止、超时、目标退出或 `exec` 后，原会话仍可排空结束前提交的记录。`stop` 幂等。撤销立即禁止新的读取，同时关闭生产端，待在途生产者离开后丢弃剩余数据并回收缓冲区。
+- 由授权方签发受限 Process view，包含 `process_profile` 和 `process_image_inspect`。采样前调用 `Process.snapshot_images()`，保存快照及实例身份。用同一 Process view 提交快照代次。`open_profile` 在启用时核验租约、进程实例、两项代次、TID 归属、CPU 集合、频率和记录预算。代次过期时重新取得并解析快照。V1 每个目标至多一个活动会话，交付失败回收未交付会话。
+- 用户态通过现有 epoll 等待会话可读与结束。主动停止、采集时长届满、目标退出、映射变化或 `exec` 后，在租约仍有效时可排空旧记录。`stop` 幂等。授权方主动撤销或租约到期时立即停止生产，禁止新的读取提交，丢弃剩余数据。终态与队列分开保存，仍能查询结束原因。关闭普通 Process handle 不触发递归撤销。
 - 寄存器、用户栈字节和内核地址属于受权采样数据。`read_batch` 仅向会话拥有者提供数据，输出文件采用拥有者可读写的权限。公开的 folded 或 SVG 只含解析后的帧标签和计数。
 
 ### 3.1 参数草案
@@ -49,6 +51,8 @@ app::main;Worker::run();[syscall];[kernel] 0xffffffff80201340 37
 ```text
 Process.open_profile @rights(process_profile)
   request
+    u64 exec_generation
+    u64 mapping_generation
     u32 sample_hz
     u64 duration_ns
     vector<u64, 64> tids       // 空列表选择该进程的所有线程
@@ -59,6 +63,7 @@ Process.open_profile @rights(process_profile)
   response
     handle<profile_session> session
     u64 exec_generation
+    u64 mapping_generation
     u32 effective_sample_hz
 
 ProfileSession.read_batch
@@ -77,6 +82,11 @@ ProfileSession.read_batch
 ProfileSession.stop
   response
     u8 stop_reason
+
+ProfileSession.status
+  response
+    u8 state
+    u8 stop_reason
 ```
 
 会话 handle 默认绑定持有者。请求包含 KERNEL 时，内核在接纳阶段检查额外权限。读取只写完整记录，缓冲区放不下下一条时返回其大小。读侧按照已提交的记录推进游标，错误返回时保留有待读取的记录。记录格式按版本区分会话头、映射、样本和结束统计，均携带可验证的长度。带栈快照的样本声明栈起始虚拟地址、已复制长度和截断原因。版本、记录大小和导入总量的校验在分配内存之前执行。
@@ -93,6 +103,8 @@ ProfileSession.stop
 - **内核态命中。** 在目标线程的有效内核栈范围内做有界 frame-pointer 回溯。对于活跃 syscall，另取该线程的有效 syscall 入口上下文作用户态锚点，用 `[syscall]` 拼接。IRQ、异常和失效的 syscall 上下文按实际来源标记，避免把无关的 CPU 中断算作目标线程的 syscall。首期保留内核帧地址和运行镜像身份以供后续解析。[内核 frame-pointer 构建](../naos/src/kernel/CMakeLists.txt#L23) · [syscall 入口寄存器](../naos/src/kernel/arch/task.cc#L145)
 
 ### 4.2 用户态映射与符号
+
+以[公共快照和符号库](PROCESS_OBSERVATION_PRD.md)为准，`.naosperf` 会话头和映射表记录 `instance_id`、`exec_generation`、`mapping_generation`，每条映射带 `mapping_id`。离线分析只读记录与本地授权的符号文件，禁止按当前 PID 查询替换历史映射。`perf script` 调用 `libnaos_symbols.so` 的 `lookup_pc` 做用户态符号化，`framehop` 在 perf 内负责栈展开。
 
 采集开始前，在同一镜像代次取得授权进程的可执行映射快照。记录真实虚拟地址范围、文件偏移、装载偏移和原始镜像身份。首期覆盖内核装载的静态 `ET_EXEC` 主镜像，并验证地址换算可以表示非零 load bias。接入现有 `ET_DYN` / PIE 装载路径时，通过 `ld-naos` 的映射提交记录保留原始 ELF 身份，避免将其私有 MemoryObject 误当作原文件。首期在 `exec` 或可执行映射集合发生变化时结束会话并保留旧样本。需要采集动态加载和卸载全过程时，再记录有序的映射代次事件。[内核 ELF 映射](../naos/src/kernel/task/binary_handle/elf.cc#L133) · [ld-naos 映射后端](../naos/src/usr/rust/naos-elf-loader-core/src/naos_image_mapping.rs#L106)
 
@@ -114,6 +126,8 @@ BusyBox 是首个用户态真实负载。现有构建已经生成 `debug/rfsroot
 
 | 里程碑 | 通过条件 |
 | --- | --- |
+| 独立交付 | 不安装 bpf、Agent 或 rbpf，只授权映射查询与用户采样，完成 BusyBox 的 record、script 和 folded 导出。目标不新增线程，采样不申请 JIT 权限 |
+| 映射与租约 | 快照与启动之间发生 exec 或映射变化时拒绝旧代次。运行中映射变化结束会话，旧样本可离线还原。撤销和读取并发时无越权提交，队列满仍可查询终态 |
 | 进程授权与 IP 采样 | 目标先启动，之后按已授予的 capability 开启采样。inspect-only 权限被拒绝，内核模式需要额外权限。验证退出、exec、撤销、超时和取消。队列压力下目标继续运行，丢样可观察。 |
 | 用户映射与符号 | 对已经运行的 BusyBox 采样，采样地址映射回同一次构建的 `busybox.dbg`，报告能显示已知 applet 函数名。覆盖错误符号文件、镜像代次变化、非零装载偏移换算和地址无法解析时的回退。 |
 | 混合调用栈 | 用带 CFI 的 Rust 和 C++ 夹具触发 syscall，在同一条链中看到 Rust 和 C++ 名称、`[syscall]` 和十六进制内核帧。覆盖栈截断、无 CFI 时的部分链和符号剥离场景。 |

@@ -4,6 +4,7 @@
 #include "kernel/mm/vm.hpp"
 #include "kernel/task.hpp"
 #include "kernel/ucontext.hpp"
+#include "naos/abi.h"
 
 namespace task
 {
@@ -37,13 +38,20 @@ na_status_t image_enter(const na_image_enter_frame_t &frame)
         frame.stack_size > memory::user_stack_maximum_size ||
         ((frame.stack_base | frame.stack_size) & (memory::page_size - 1)) != 0 ||
         !is_user_space_range(frame.stack_base, frame.stack_size) || (frame.stack_pointer & 15) != 0)
+    {
         return NA_STATUS_INVALID_ARGUMENT;
+    }
 
     const u64 stack_end = frame.stack_base + frame.stack_size;
     if (frame.stack_pointer <= frame.stack_base || frame.stack_pointer >= stack_end)
+    {
         return NA_STATUS_INVALID_ARGUMENT;
-    if (frame.thread_pointer != 0)
-        return NA_STATUS_NOT_SUPPORTED;
+    }
+    if (frame.thread_pointer == 0 || (frame.thread_pointer & 15) != 0 ||
+        !is_user_space_range(frame.thread_pointer, sizeof(naos_tls_abi_v1_t)))
+    {
+        return NA_STATUS_INVALID_ARGUMENT;
+    }
 
     auto *thread = current();
     if (thread == nullptr || thread->process == nullptr)
@@ -51,6 +59,8 @@ na_status_t image_enter(const na_image_enter_frame_t &frame)
     auto *process = thread->process;
 
     khandle sealed_image;
+    u64 loader_stack_base = 0;
+    u64 loader_stack_size = 0;
     {
         uctx::RawSpinLockUninterruptibleContext threads_guard(process->thread_list_lock);
         const auto attributes = process->attributes.load(std::memory_order_acquire);
@@ -64,10 +74,20 @@ na_status_t image_enter(const na_image_enter_frame_t &frame)
         uctx::RawReadLockUninterruptibleContext vma_guard(vma.get_lock());
         auto &vmas = vma.get_list();
         namespace vf = memory::vm::flags;
-        if (!vma_covers(vmas, frame.entry, frame.entry + 1, vf::user_mode | vf::executeable, vf::writeable) ||
-            !vma_covers(vmas, frame.stack_base, stack_end, vf::user_mode | vf::readable | vf::writeable,
-                        vf::executeable))
+        const bool entry_mapped =
+            vma_covers(vmas, frame.entry, frame.entry + 1, vf::user_mode | vf::executeable, vf::writeable);
+        const bool stack_mapped = vma_covers(vmas, frame.stack_base, stack_end,
+                                             vf::user_mode | vf::readable | vf::writeable, vf::executeable);
+        if (!entry_mapped || !stack_mapped)
+        {
             return NA_STATUS_INVALID_ARGUMENT;
+        }
+        if (frame.thread_pointer != reinterpret_cast<u64>(thread->tcb) ||
+            !vma_covers(vmas, frame.thread_pointer, frame.thread_pointer + sizeof(naos_tls_abi_v1_t),
+                        vf::user_mode | vf::readable | vf::writeable, vf::executeable))
+        {
+            return NA_STATUS_INVALID_ARGUMENT;
+        }
         if (process->managed_main_image)
         {
             auto expected_image_handle = process->managed_main_image.as<naos::data_plane::memory_object>();
@@ -82,15 +102,19 @@ na_status_t image_enter(const na_image_enter_frame_t &frame)
         if (!process->loader_generation.compare_exchange_strong(generation, 0, std::memory_order_acq_rel))
             return NA_STATUS_ACCESS_DENIED;
         sealed_image = std::move(process->managed_main_image);
+        loader_stack_base = reinterpret_cast<u64>(thread->user_stack_bottom);
+        loader_stack_size = reinterpret_cast<u64>(thread->user_stack_top) - loader_stack_base;
         thread->user_stack_bottom = reinterpret_cast<void *>(frame.stack_base);
         thread->user_stack_top = reinterpret_cast<void *>(stack_end);
-        thread->tcb = nullptr;
     }
     sealed_image = {};
+    if (loader_stack_size != 0)
+        static_cast<memory::vm::info_t *>(process->mm_info)->unmap(loader_stack_base, loader_stack_size);
 
-    // The arch entry installs the new FS base and does not return to the
+    // The arch entry preserves the installed FS base and does not return to the
     // syscall frame, so all guards must have left their scopes.
-    task::enter_userland(thread, stack_end - frame.stack_pointer, reinterpret_cast<void *>(frame.entry), 0);
+    task::enter_userland(thread, stack_end - frame.stack_pointer, reinterpret_cast<void *>(frame.entry),
+                         frame.stack_pointer, nullptr);
     __builtin_unreachable();
 }
 } // namespace task

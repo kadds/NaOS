@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import re
 import shlex
 import shutil
@@ -44,7 +45,7 @@ BOOT_MODULE_SOURCES = (
 # Only the production root-disk driver is part of the normal boot profile.
 # Test-only drivers such as edud are launched by opt-in smoke configurations.
 OPTIONAL_BOOT_MODULE_TOKENS = frozenset()
-MAX_BOOT_MODULES = 12
+MAX_BOOT_MODULES = 64
 PCI_DRIVER_BOOT_MODULES = (("pdrv-vblk", "virtioblkd"),)
 EDU_BOOT_MODULE = ("pdrv-edud", "edud")
 Q35_TEST_ROOT_LAYOUTS = {
@@ -58,6 +59,8 @@ Q35_TEST_ROOT_LAYOUTS = {
 OPTIONAL_ROOTFS_FILES = (
     "/bin/naos-smoke-suite",
     "/bin/rust-smoke-suite",
+    "/bin/dlopen-smoke-plugin.so",
+    "/bin/dlopen-rust-plugin.so",
     "/bin/virtio-block-smoke",
     "/bin/nanobox",
     "/bin/nsh",
@@ -95,7 +98,9 @@ LEGACY_BOOT_PATHS = (
 )
 
 
-def boot_module_sources(include_edu: bool = False) -> tuple[tuple[str, str], ...]:
+def boot_module_sources(
+    include_edu: bool = False, system_dir: Path | None = None
+) -> tuple[tuple[str, str], ...]:
     """Return fixed boot modules plus explicitly configured PCI driver images.
 
     A configured image named ``pdrv-<name>`` is both the GRUB module token and
@@ -103,7 +108,24 @@ def boot_module_sources(include_edu: bool = False) -> tuple[tuple[str, str], ...
     prevents stale files in a reused build directory from becoming boot modules.
     """
     drivers = PCI_DRIVER_BOOT_MODULES + ((EDU_BOOT_MODULE,) if include_edu else ())
-    modules = BOOT_MODULE_SOURCES + drivers
+    libraries: tuple[tuple[str, str], ...] = ()
+    if system_dir is not None:
+        discovered = []
+        library_dir = system_dir / "lib"
+        if library_dir.is_dir():
+            for library in sorted(library_dir.glob("*.so")):
+                token = library.name[:-3]
+                if (
+                    not token
+                    or len(token) > 15
+                    or re.fullmatch(r"[a-z0-9_-]+", token, flags=re.ASCII) is None
+                ):
+                    raise RunError(
+                        f"shared library name cannot become a boot token: {library.name!r}"
+                    )
+                discovered.append((token, f"lib/{library.name}"))
+        libraries = tuple(discovered)
+    modules = BOOT_MODULE_SOURCES + drivers + libraries
     tokens = [token for token, _ in modules]
     if len(tokens) != len(set(tokens)):
         raise RunError("duplicate Multiboot module token")
@@ -144,6 +166,20 @@ def _append_pci_driver_modules(config: str, modules: tuple[tuple[str, str], ...]
         if f"    module2 {root_prefix}{module_guest_path(source)} {token}\n" not in config
     )
     return config.replace(anchor, anchor + lines)
+
+
+def _append_system_library_modules(
+    config: str, modules: tuple[tuple[str, str], ...], root: str = ""
+) -> str:
+    libraries = [(token, source) for token, source in modules if source.startswith("lib/")]
+    if not libraries:
+        return config
+    root_prefix = root.rstrip("/")
+    lines = "".join(
+        f"    module2 {root_prefix}{module_guest_path(source)} {token}\n"
+        for token, source in libraries
+    )
+    return config.replace("    boot\n", lines + "    boot\n")
 
 
 def _remove_missing_module_entries(
@@ -353,7 +389,7 @@ def require_boot_artifacts(
         for path in [paths.system_dir / "kernel"]
         + [
             paths.system_dir / source
-            for token, source in boot_module_sources(include_edu)
+            for token, source in boot_module_sources(include_edu, paths.system_dir)
             if token not in OPTIONAL_BOOT_MODULE_TOKENS and not _is_allowed_missing(token, source, allowed)
         ]
         if not path.is_file()
@@ -365,15 +401,51 @@ def require_boot_artifacts(
 
 def validate_configset(paths: BuildPaths, modules: tuple[tuple[str, str], ...]) -> None:
     validator = paths.build_dir / "bin" / "host" / "initd-config-host"
+    manifest = _boot_manifest_path(paths, modules)
     command = [
         str(validator),
-        "--manifest", str(paths.system_dir / "services.toml"),
+        "--manifest", str(manifest),
         "--system-root", str(paths.rootfs_dir),
     ]
     for token, source_name in modules:
         command.extend(("--module", f"{token}={paths.system_dir / source_name}"))
     if subprocess.run(command, check=False).returncode != 0:
         raise RunError("invalid boot configset")
+
+
+def _boot_manifest_path(
+    paths: BuildPaths, modules: tuple[tuple[str, str], ...]
+) -> Path:
+    """Create the boot manifest with the exact shared-library module allowlist."""
+    source = paths.system_dir / "services.toml"
+    content = source.read_text(encoding="utf-8")
+    boot_header = re.search(r"(?m)^\[boot\]\s*$", content)
+    if boot_header is None:
+        raise RunError("services.toml is missing its [boot] table")
+    next_table = re.search(r"(?m)^\[", content[boot_header.end():])
+    boot_end = boot_header.end() + next_table.start() if next_table else len(content)
+    boot_block = content[boot_header.end():boot_end]
+    tokens = [token for token, source_name in modules if source_name.startswith("lib/")]
+    setting = f"library_modules = {json.dumps(tokens)}"
+    if re.search(r"(?m)^library_modules\s*=.*$", boot_block):
+        boot_block = re.sub(r"(?m)^library_modules\s*=.*$", setting, boot_block, count=1)
+    else:
+        boot_block = f"\n{setting}" + boot_block
+    content = content[:boot_header.end()] + boot_block + content[boot_end:]
+    generated = paths.build_dir / "boot-config" / "services.toml"
+    generated.parent.mkdir(parents=True, exist_ok=True)
+    generated.write_text(content, encoding="utf-8")
+    return generated
+
+
+def _stage_boot_manifest(
+    paths: BuildPaths, target_root: Path, modules: tuple[tuple[str, str], ...]
+) -> None:
+    source = _boot_manifest_path(paths, modules)
+    destination = target_root / module_guest_path("services.toml").lstrip("/")
+    _reject_symlink_path_components(target_root, destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
 
 
 def _reject_symlink_path_components(root: Path, path: Path) -> None:
@@ -439,8 +511,9 @@ def prepare_iso(
         paths.iso_dir / "boot",
         dirs_exist_ok=True,
     )
-    modules = boot_module_sources(include_edu)
+    modules = boot_module_sources(include_edu, paths.system_dir)
     staged_modules = _stage_system_files(paths, paths.iso_dir, allow_missing, modules)
+    _stage_boot_manifest(paths, paths.iso_dir, modules)
 
     grub_config = paths.iso_dir / "boot" / "grub" / "grub.cfg"
     _reject_symlink_path_components(paths.iso_dir, grub_config)
@@ -449,6 +522,7 @@ def prepare_iso(
         content, modules, paths.system_dir, allow_missing
     )
     content = _append_pci_driver_modules(content, staged_modules)
+    content = _append_system_library_modules(content, staged_modules)
     grub_config.write_text(content, encoding="utf-8")
 
     subprocess.run(
@@ -496,8 +570,10 @@ def prepare_disk_image(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -
     disk.mount(paths.disk_image)
     for guest_path in LEGACY_BOOT_PATHS:
         disk.remove_file(paths.disk_image, guest_path)
+    if not (paths.system_dir / "lib/libdlopendep.so").is_file():
+        disk.remove_file(paths.disk_image, "/bin/sys/lib/libdlopendep.so")
     _stage_rootfs_on_disk(paths)
-    modules = boot_module_sources()
+    modules = boot_module_sources(system_dir=paths.system_dir)
     staged_modules = tuple(
         (token, source_name)
         for token, source_name in modules
@@ -520,10 +596,19 @@ def prepare_disk_image(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -
         guest = module_guest_path(source_name)
         disk.ensure_directory(paths.disk_image, str(Path(guest).parent))
         disk.add_file(paths.disk_image, source, guest, replace=True)
+    generated_manifest = _boot_manifest_path(paths, modules)
+    disk.ensure_directory(paths.disk_image, "/etc/service")
+    disk.add_file(
+        paths.disk_image,
+        generated_manifest,
+        module_guest_path("services.toml"),
+        replace=True,
+    )
     disk.ensure_directory(paths.disk_image, "/boot/grub")
     config = (REPOSITORY_ROOT / "run/iso/boot/grub/grub.cfg").read_text(encoding="utf-8")
     config = _remove_missing_module_entries(config, modules, paths.system_dir, allow_missing)
     config = _append_pci_driver_modules(config, staged_modules)
+    config = _append_system_library_modules(config, staged_modules)
     disk.install_bios_grub(paths.disk_image, config.encode("utf-8"))
     disk.umount(paths.disk_image)
 
@@ -849,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.emulator_name == "q":
             allowed_missing = tuple(args.allow_missing_artifact)
-            modules = boot_module_sources(args.boot_edu_driver)
+            modules = boot_module_sources(args.boot_edu_driver, paths.system_dir)
             known_modules = {name for token, name in modules} | {
                 token for token, _ in modules
             }

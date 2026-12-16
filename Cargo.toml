@@ -4,10 +4,13 @@ members = [
     "naos/src/usr/rust/naos-sys",
     "naos/src/usr/rust/naos-ipc-core-sys",
     "naos/src/usr/rust/naos-runtime",
+    "naos/src/usr/rust/naos-memory",
     "naos/src/usr/rust/naos-elf-loader-core",
+    "naos/src/usr/rust/naos-symbols",
     "naos/src/usr/rust/ld-naos",
     "naos/src/usr/rust/naos-idl",
     "naos/src/usr/rust/rust-tls-probe",
+    "naos/src/usr/rust/rust-dlopen-probe",
     "naos/src/usr/rust/rust-std-smoke",
     "naos/src/usr/rust/vfsd",
     "naos/src/usr/rust/ramdiskd",
@@ -19,6 +22,7 @@ members = [
     "naos/src/usr/rust/initd-config",
     "naos/src/usr/rust/initd",
     "tests/host-smoke",
+    "tests/dynamic_linker/rust-plugin",
     "tests/rust-interop-fixture",
 ]
 exclude = [

@@ -59,7 +59,7 @@ bool valid_boot_loader(const boot_module &module)
            elf::status::ok;
 }
 
-task::process_t *create_early_module(const boot_module &module, const char *path)
+task::process_t *create_early_module(const boot_module &module, const boot_module &interpreter_module, const char *path)
 {
     // kernel_start_args is packed: copy fields before binding them.
     const u64 image_addr = module.start;
@@ -73,15 +73,35 @@ task::process_t *create_early_module(const boot_module &module, const char *path
     auto image_object = handle_t<naos::data_plane::memory_object>::make(image, image_size);
     if (!image_object || image_object->size() != image_size)
         KLOG_PANIC("Can't create exec image for boot module {}", path);
-    khandle image_backing(image_object.get_control());
+    auto *interpreter_bytes = memory::pa2va<byte *>(phy_addr_t::from(interpreter_module.start));
+    auto interpreter_object =
+        handle_t<naos::data_plane::memory_object>::make(interpreter_bytes, interpreter_module.size);
+    if (interpreter_bytes == nullptr || !interpreter_object || interpreter_object->size() != interpreter_module.size)
+        KLOG_PANIC("Can't create interpreter image for boot module {}", path);
+    khandle interpreter_backing(interpreter_object.get_control());
 
     const auto flags = create_process_flags::deferred_start | create_process_flags::no_shared_files |
                        create_process_flags::no_shared_stdin | create_process_flags::no_shared_stdout |
-                       create_process_flags::no_shared_stderror;
-    auto *process = task::create_process(std::move(image_object), std::move(image_backing),
+                       create_process_flags::no_shared_stderror | create_process_flags::interpreter_first;
+    auto *process = task::create_process(std::move(interpreter_object), std::move(interpreter_backing),
                                          task::make_boot_process_args(path), flags);
     if (process == nullptr)
-        KLOG_PANIC("Can't load ELF of boot module {}", path);
+        KLOG_PANIC("Can't load interpreter for boot module {}", path);
+    capability::metadata metadata;
+    metadata.binding = NA_BINDING_MEMORY_OBJECT;
+    metadata.protocol_uuid = naos::system::MemoryObject::protocol_uuid;
+    metadata.scope = NA_SCOPE_MEMORY_OBJECT;
+    metadata.revision = naos::system::MemoryObject::revision;
+    metadata.protocol_rights = NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_INFO;
+    metadata.meta_rights = NA_RIGHT_INSPECT;
+    metadata.view_length = image_size;
+    process->pending_loader_target = process->resource.install_native(khandle(image_object.get_control()), metadata);
+    if (process->pending_loader_target == NA_HANDLE_INVALID)
+    {
+        task::abort_unstarted_process(process);
+        KLOG_PANIC("Can't install target image for boot module {}", path);
+    }
+    process->managed_main_image = khandle(image_object.get_control());
     return process;
 }
 
@@ -105,7 +125,10 @@ void publish_boot_module(const boot_module &module, const char *uri, u64 uri_siz
     metadata.protocol_uuid = naos::system::MemoryObject::protocol_uuid;
     metadata.scope = NA_SCOPE_MEMORY_OBJECT;
     metadata.revision = naos::system::MemoryObject::revision;
-    metadata.meta_rights = NA_RIGHT_TRANSFER | NA_RIGHT_INSPECT | NA_RIGHT_WAIT;
+    // A scoped loader grant may need a second local handle while parsing ELF
+    // metadata. Consumers still receive DUPLICATE only when their typed
+    // ServiceDirectory grant explicitly allows it.
+    metadata.meta_rights = NA_RIGHT_TRANSFER | NA_RIGHT_DUPLICATE | NA_RIGHT_INSPECT | NA_RIGHT_WAIT;
     metadata.protocol_rights = NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_INFO;
     metadata.view_offset = 0;
     metadata.view_length = image_size;
@@ -178,9 +201,9 @@ void start_early_module(task::process_t *process)
 /// (USERSPACE_FILESYSTEM_ADR §5.1.1-§5.1.4). The kernel neither opens
 /// disk system executables nor resolves filesystem data; any module failure stops the boot
 /// instead of falling back to kernel VFS.
-task::process_t *launch_vfsd(const boot_module &module)
+task::process_t *launch_vfsd(const boot_module &module, const boot_module &interpreter_module)
 {
-    auto *vfsd_process = create_early_module(module, "/bin/sys/vfsd");
+    auto *vfsd_process = create_early_module(module, interpreter_module, "/bin/sys/vfsd");
     auto parent = service::directory::make_boot_manager_view(service::get_global_service_directory());
     freelibcxx::vector<service::directory::typed_grant> grants(memory::MemoryAllocatorV);
     if (!parent || !grants.ensure(2) || grants.capacity() < 2)
@@ -265,14 +288,11 @@ void main(void *arg)
         const boot_module *loader_module = find_unique_boot_module(boot_args, "ld-naos");
         if (loader_module == nullptr || !valid_boot_loader(*loader_module))
             KLOG_PANIC("ld-naos boot module missing or invalid");
-        auto *loader_bytes = memory::pa2va<byte *>(phy_addr_t::from(loader_module->start));
-        if (!task::install_boot_loader(loader_bytes, loader_module->size))
-            KLOG_PANIC("ld-naos boot image backing unavailable");
         KLOG_INFO("ld-naos boot module admitted");
 
         publish_boot_modules(boot_args);
         KLOG_INFO("starting vfsd early module");
-        auto *vfsd_process = launch_vfsd(*vfsd_module);
+        auto *vfsd_process = launch_vfsd(*vfsd_module, *loader_module);
         if (!boot::publish_launch_control(vfsd_process))
             KLOG_PANIC("unable to publish BootLaunchControl for vfsd");
         // vfsd is the trusted userland boot manager in both modes.  It owns

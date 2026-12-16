@@ -47,6 +47,11 @@ typedef uint64_t na_handle_t;
 #define NA_PROCESS_START_MAX_ENVC ((uint64_t)256)
 #define NA_PROCESS_START_MAX_PAYLOAD_BYTES ((uint64_t)(1ULL << 20))
 #define NA_AUXV_PROCESS_START ((uint64_t)0x60000001)
+enum
+{
+    NA_PROCESS_START_FLAG_EXEC = ((uint32_t)1 << 0),
+    NA_PROCESS_START_FLAG_EARLY_SERVICE = ((uint32_t)1 << 1),
+};
 
 /* Load results are reported separately from immutable ProcessStart snapshots.
  * Consumers correlate a result with the loader_generation in the snapshot. */
@@ -66,10 +71,15 @@ typedef struct na_process_load_result_v1
     uint32_t reserved0;
 } na_process_load_result_v1_t;
 
+#define AT_NAOS_PROCESS_START 0x60000001u
+#define AT_NAOS_EXEC_GENERATION 0x60000003u
+
 typedef struct na_process_start_v1
 {
     uint32_t struct_size;
     uint32_t version;
+    uint32_t flags;
+    uint32_t reserved0;
     uint64_t total_size;
     uint64_t loader_generation;
     na_handle_t target_image;
@@ -88,7 +98,8 @@ typedef struct na_process_start_v1
 } na_process_start_v1_t;
 
 /* Complete the current loader generation. Success enters the target and
- * never returns. A zero thread pointer is required for TLS-free images. */
+ * never returns. The loader supplies the target's initial TCB when it has
+ * TLS; the kernel installs the pointer as FS.base without interpreting it. */
 typedef struct na_image_enter_frame
 {
     uint32_t struct_size;
@@ -173,6 +184,22 @@ enum
     NA_SIGNAL_COMPLETED = ((na_signal_t)1 << 4),
     NA_SIGNAL_CANCEL_REQUESTED = ((na_signal_t)1 << 5),
 };
+
+/* Native POSIX signal action registered by the user runtime. Signal numbers
+ * and mask bits use the NaOS syscall numbering: bit N represents signal N. */
+typedef struct na_signal_action
+{
+    uint64_t handler;
+    uint64_t restorer;
+    uint64_t mask;
+    uint32_t flags;
+    uint32_t reserved;
+} na_signal_action_t;
+
+#define NA_SIGNAL_ACTION_SA_SIGINFO ((uint32_t)0x00000004)
+#define NA_SIGNAL_ACTION_SA_RESTORER ((uint32_t)0x04000000)
+#define NA_SIGNAL_ACTION_SA_NODEFER ((uint32_t)0x40000000)
+#define NA_SIGNAL_ACTION_SA_RESETHAND ((uint32_t)0x80000000)
 
 /* Capability epoll operations and readiness bits.  epoll_wait is a kernel
  * event queue operation; it does not expose a user-provided wait set. */
@@ -275,9 +302,6 @@ enum
     NA_PROCESS_SPAWN_DEFERRED_START = ((uint32_t)1 << 0),
     /* Replace child stdout/stderr with the kernel klog stream on bootstrap. */
     NA_PROCESS_SPAWN_KLOG_STDIO = ((uint32_t)1 << 1),
-    /* Map the boot loader and give it an immutable, shared-mappable
-     * ProcessStart target image view. The pager argument must be invalid. */
-    NA_PROCESS_SPAWN_LOADER_FIRST = ((uint32_t)1 << 2),
 };
 
 enum
@@ -341,6 +365,8 @@ enum
     NA_MEMORY_FLAG_SEALABLE = ((uint32_t)1 << 3),
     /* Object state, reported by get_info. Cannot be set at creation. */
     NA_MEMORY_FLAG_IMMUTABLE = ((uint32_t)1 << 4),
+    /* Authorize this process-owned sealable RAM as a library source. */
+    NA_MEMORY_FLAG_LOADER_IMAGE = ((uint32_t)1 << 5),
 };
 
 enum
@@ -350,6 +376,8 @@ enum
     NA_MEMORY_RIGHT_MAP = ((uint64_t)1 << 2),
     NA_MEMORY_RIGHT_INFO = ((uint64_t)1 << 3),
     NA_MEMORY_RIGHT_SEAL = ((uint64_t)1 << 4),
+    /* Authorizes the sealed bytes as a local runtime-loader source. */
+    NA_MEMORY_RIGHT_LOAD_IMAGE = ((uint64_t)1 << 5),
 };
 
 /* Canonical File/Stream request flags.  POSIX O_NONBLOCK is translated by
@@ -630,8 +658,6 @@ typedef struct na_process_exec_frame
     uint32_t struct_size;
     uint32_t flags;
     na_handle_t executable;
-    /* Optional File client used as the executable's lazy pager. */
-    na_handle_t pager;
     uint64_t path;
     uint64_t argv;
     uint64_t envp;
@@ -661,8 +687,6 @@ typedef struct na_process_spawn_frame
     uint32_t struct_size;
     uint32_t flags;
     na_handle_t executable;
-    /* Optional File client used as the executable's lazy pager. */
-    na_handle_t pager;
     na_handle_t bootstrap_endpoint;
     uint64_t path;
     uint64_t argv;
@@ -742,6 +766,12 @@ enum
     NA_MEMORY_MAP_RESERVED = ((uint32_t)1 << 5),
     /* Require immutable object storage and a direct shared mapping. */
     NA_MEMORY_MAP_IMMUTABLE = ((uint32_t)1 << 6),
+};
+
+enum
+{
+    /* Copy this address-space-local reservation into a fork child. */
+    NA_MEMORY_RESERVE_INHERIT = ((uint32_t)1 << 0),
 };
 
 /* Reserve an address span for a multi-segment user-space image mapping.
@@ -892,7 +922,9 @@ enum
     NA_SYSCALL_IMAGE_ENTER = 49,
     NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET = 50,
     NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL = 51,
-    NA_SYSCALL_COUNT = 52,
+    NA_SYSCALL_SIGACTION = 52,
+    NA_SYSCALL_SIGRETURN = 53,
+    NA_SYSCALL_COUNT = 54,
 };
 
 #ifdef __cplusplus

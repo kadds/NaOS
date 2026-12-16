@@ -212,7 +212,6 @@ i64 launch_control::copy_committed_profile(u32 generation, u32 policy_id, task::
     copy.stdout_source = source->stdout_source;
     copy.stderr_source = source->stderr_source;
     copy.has_observe_grant = source->has_observe_grant;
-    copy.loader_first = source->loader_first;
     memcpy(copy.image_path, source->image_path, sizeof(copy.image_path));
     copy.elf = source->elf;
     copy.elf_meta = source->elf_meta;

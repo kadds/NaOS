@@ -192,6 +192,8 @@ struct process_t
     /// Exact sealed main image authorized for a managed loader-first handoff.
     khandle managed_main_image;
     std::atomic_bool bootstrap_consumed{false};
+    /// Identifies the current image even after the one-shot loader handoff.
+    std::atomic_uint64_t exec_generation{1};
     /// The nonzero generation authorizes one image_enter by the main thread.
     std::atomic_uint64_t loader_generation{0};
     na_handle_t pending_loader_target = NA_HANDLE_INVALID;
@@ -381,6 +383,16 @@ struct cpu_mask_t
 /// The thread struct
 struct thread_t
 {
+    static constexpr u32 signal_frame_capacity = 8;
+    struct signal_restore_state
+    {
+        regs_t regs{};
+        u64 user_frame = 0;
+        u64 signal_mask = 0;
+        bool syscall_origin = false;
+        u8 sse_state[576]{};
+    };
+
     static constexpr u32 direct_io_lease_capacity = 16;
     struct direct_io_range
     {
@@ -448,6 +460,12 @@ struct thread_t
     // across waits without sharing storage between concurrent waiters.
     freelibcxx::vector<na_epoll_event_t> epoll_wait_events;
     u64 error_code = 0;
+    /// Signal masks are per-thread; dispositions and pending events are
+    /// shared by the process.
+    std::atomic_uint64_t signal_block_mask{0};
+    std::atomic_uint64_t signal_wakeup_sequence{0};
+    signal_restore_state signal_restore[signal_frame_capacity]{};
+    u32 signal_depth = 0;
     wait_queue_t *do_wait_queue_now = nullptr;
     wait_context_t async_wait_context;
     std::atomic_uint32_t wait_queue_wake_refs{0};
@@ -518,7 +536,7 @@ enum create_process_flags : flag_t
     binary_file = 1UL << 1,
     real_time_rr = 1UL << 2,
     deferred_start = 1UL << 3,
-    loader_first = 1UL << 4,
+    interpreter_first = 1UL << 4,
 
     no_shared_root = 1UL << 20,
     no_shared_work_dir = 1UL << 21,
@@ -579,7 +597,6 @@ NoReturn void enter_userland_start(thread_start_info_t *info);
 
 na_status_t capture_process_args(u64 path, u64 argv, u64 envp, process_args_ptr &result);
 process_args_ptr make_boot_process_args(const char *path);
-bool install_boot_loader(byte *image, u64 size);
 na_status_t image_enter(const na_image_enter_frame_t &frame);
 
 process_t *create_process(handle_t<naos::data_plane::memory_object> object, khandle backing,
@@ -596,8 +613,8 @@ process_t *create_kernel_process(const char *name, thread_start_func start_func,
 
 int fork();
 
-int execve(handle_t<naos::data_plane::memory_object> object, khandle backing, na_handle_t executable_handle,
-           process_args_ptr process_args, exec_admission_t &admission, khandle pager, na_handle_t pager_handle,
+int execve(handle_t<naos::data_plane::memory_object> interpreter, khandle interpreter_backing,
+           na_handle_t target_handle, process_args_ptr process_args, exec_admission_t &admission,
            na_handle_t root_directory, na_handle_t current_directory, na_handle_t service_directory,
            freelibcxx::vector<na_process_fd_entry_t> &&inherited_fds,
            freelibcxx::vector<na_handle_t> &&close_on_exec_handles);
@@ -637,6 +654,9 @@ void stop_thread(thread_t *thread, flag_t flags);
 void continue_thread(thread_t *thread, flag_t flags);
 void stop_process(process_t *process, flag_t flags = 0);
 void continue_process(process_t *process, flag_t flags = 0);
+
+/// Wake waiters in this process whose thread mask allows the queued signal.
+void notify_signal_waiters(process_t *process, signal_num_t signal);
 
 process_t *find_pid(process_id pid);
 /// Open a bounded, PID-ordered snapshot of process capabilities. The returned

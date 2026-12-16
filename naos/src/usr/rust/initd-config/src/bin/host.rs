@@ -68,6 +68,12 @@ fn run() -> Result<(), String> {
             .ok_or_else(|| format!("missing module mapping for token `{module}`"))?;
         require_file(path, &format!("required module `{module}`"))?;
     }
+    for module in &validated.manifest.boot.library_modules {
+        let path = modules
+            .get(module)
+            .ok_or_else(|| format!("missing module mapping for library token `{module}`"))?;
+        require_file(path, &format!("boot library `{module}`"))?;
+    }
     for service in &validated.manifest.services {
         if let Some(module) = &service.image.module {
             let path = modules

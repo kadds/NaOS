@@ -1,14 +1,14 @@
 # ADR：Rust Native Userland Compiler TLS ABI
 
-- 状态：Accepted；Rust-only 与 C++/mlibc 联合 Phase 3 smoke 已实现并通过本地验收；dynamic TLS 与 Rust `std` 仍不在本阶段
+- 状态：Accepted；主程序静态 TLS、loader/DSO 动态 TLS 与 C++/mlibc 联合 smoke 已实现；Rust `std` 的完整线程局部接口仍受其独立支持范围约束
 - 日期：2026-08-18
 - 决策者：NaOS kernel / Rust native runtime 维护者
 - 关联：[Rust Native Userland ADR](RUST_NATIVE_USERLAND_ADR.md)、[总体架构](ARCHITECTURE.md)
 
 ## 1. 背景
 
-NaOS Rust userland 是静态、无 dynamic loader、无 mlibc 依赖的 x86-64 ELF。内核 ELF loader
-装载 `PT_LOAD` 并把 program header 位置传入 auxv；它不建立 TLS block。内核调度路径保存每个
+NaOS 的 Rust 原生程序可独立于 mlibc 运行。内核先启动 `ld-naos`，由它装载主程序、
+建立初始 TLS 并在 auxv 中传递程序头位置。内核调度路径保存每个
 线程的 `tcb`，在 user entry 和 context switch 时把它写入 FS base；native `clone(entry, arg,
 tcb)` 已在 child 执行第一条用户指令前安装传入的 TCB。
 
@@ -16,8 +16,9 @@ tcb)` 已在 child 执行第一条用户指令前安装传入的 TCB。
 compiler TLS。当前 Rust-only vertical slice 已通过真实 `#[thread_local]`、唯一 `PT_TLS`、`.tdata`
 复制、child isolation 和 QEMU cold boot 验收；fixed-slot API 仍只作为迁移期 smoke helper 保留。
 
-现在决定支持真正的静态 compiler TLS。第一期接口是 nightly `#[thread_local]`；`std::thread_local!`
-属于 Rust `std`，不因本 ADR 自动可用。
+主程序使用真正的静态 compiler TLS；驻留 loader 和共享对象的动态 TLS 由同一 provider 管理。
+nightly `#[thread_local]` 可用于受支持的 TLS 模型；`std::thread_local!` 的完整 API 仍取决于 NaOS
+Rust `std` 的支持范围。
 
 这不表示 C++/mlibc 不能支持 `thread_local`。mlibc 的 x86-64 `get_current_tcb()` 同样从
 `%fs:0` 读取 `Tcb *`，且其 `Tcb` 已对 self pointer、DTV pointer、stack canary（`fs:0x28`）和
@@ -26,7 +27,8 @@ cancel bits 固定了偏移。若 Rust 与 mlibc 分别定义 TCB，任一方都
 
 ## 2. 决策
 
-NaOS 使用 **System V AMD64 TLS Variant II**，只支持静态 executable 中唯一的 `PT_TLS` module：
+NaOS 使用 **System V AMD64 TLS Variant II**。主程序最多有一个静态 `PT_TLS` 模块。
+加载器及共享库的动态 TLS 由 [动态链接器](USERSPACE_DYNAMIC_LINKER_ADR.md) 管理。
 
 ```text
 low address
@@ -56,7 +58,7 @@ mlibc 初始化、保持并用 C++/Rust `static_assert`/layout test 锁定：
 | 相对 `%fs` 偏移 | 字段 | 规则 |
 | --- | --- | --- |
 | `0x00` | `self_pointer` | 必须等于 TP；Rust 与 mlibc 都通过它取得当前 TCB。 |
-| `0x08` / `0x10` | `dtv_size` / `dtv_pointer` | v1 static-only 模式使用确定的单 module 表示；不得为 Rust 与 mlibc 各建一份 DTV。 |
+| `0x08` / `0x10` | `dtv_size` / `dtv_pointer` | 由唯一 TLS provider 管理静态主模块及动态模块的 DTV；不得为 Rust 与 mlibc 各建一份。 |
 | `0x18` / `0x1c` | `tid` / `did_exit` | 供 native/compat thread lifecycle 共享；不作为 capability identity。 |
 | `0x28` | `stack_canary` | 保留 mlibc/GCC x86-64 的固定 ABI offset。 |
 | `0x30` | `cancel_bits` | 保留 mlibc thread/cancellation 使用的固定 ABI offset。 |
@@ -70,22 +72,20 @@ mlibc 的 `Tcb` 可以在此前缀后追加其 pthread、cleanup 和 `__cxa_thre
 
 ### 3.1 初始线程
 
-`_start` 到 runtime 的 early path 只能由汇编和经审计、没有 TLS reference 的 Rust 代码组成：
+主线程从首次使用 mimalloc 到目标程序入口始终使用同一个 TP。
 
-1. 从 initial stack 的 auxv 取得 `AT_PHDR`、`AT_PHENT`、`AT_PHNUM`，遍历 program headers。
-2. 接受零或一个 `PT_TLS`；拒绝多个 template、`filesz > memsz`、非 power-of-two alignment、
-   template 不在 user `PT_LOAD`、整数溢出或超过 TLS size/alignment hard limit 的 binary。
-3. 通过 raw native `memory_map` 分配 TLS image + `naos_tls_abi_v1` TCB。此路径不得使用
-   `GlobalAlloc`。
-4. 按 Variant II layout 复制 `.tdata`、清零 `.tbss`、写入 TCB self pointer 与 runtime allocation
-   metadata，然后调用 native `set_tcb(TP)`。
-5. 只有 `set_tcb` 成功后，才可运行 bootstrap、allocator 或应用中可能访问 TLS 的 Rust 代码。
+1. ld-naos 在堆分配前读取目标 ELF 的程序头，按唯一的 `PT_TLS` 计算大小和对齐。
+2. 按 Variant II 分配清零的静态 TLS 和 TCB，写入 self pointer 并安装 FS.base。
+   loader 的 GD TLS 直接映射到最终地址，首次堆分配和后续模块查询使用同一块存储。
+3. 目标映像重定位后复核 TLS 布局，复制 `.tdata`，保留清零的 `.tbss`。
+   `image_enter` 校验 TP 与当前线程一致，保留 FS.base。
+4. Rust runtime 校验并采用现有 TCB；mlibc 在同一地址初始化自己的 DTV、pthread 和析构扩展。
+   两者都不得调用 `set_tcb` 替换目标 TP。
 
-无 `PT_TLS` 的 static executable 仍获得最小 TCB，使 runtime 的 thread bookkeeping 一致；它不
-因此获得 dynamic TLS 或 `std` 支持。
+无 `PT_TLS` 的主程序仍获得 TCB，供线程管理和动态 TLS 查询使用。
 
-mlibc CRT 采用相同的 discovery、copy/zero、alignment 和 `set_tcb` 顺序；它只能在公共前缀
-ready 后初始化 mlibc extension 和 C++ 运行时。C++ `thread_local` 的 destructor 注册、执行顺序
+mlibc CRT 使用 loader 准备的 discovery、copy/zero 和 alignment 结果；它只能在公共前缀
+ready 后原位初始化 mlibc extension 和 C++ 运行时。C++ `thread_local` 的 destructor 注册、执行顺序
 及 `__cxa_thread_atexit` 由 mlibc extension 管理，但不能改变 TP 或 static TLS image 的位置。
 
 ### 3.2 子线程
@@ -106,8 +106,8 @@ block 中，故 joiner 不会保留指向 child TLS 的引用。
 
 | 支持 | 不支持 |
 | --- | --- |
-| static executable 的 nightly `#[thread_local]`、C++/mlibc `thread_local`、static local-exec TLS、native `spawn` 线程隔离 | `std::thread_local!`、`std::thread`、dynamic TLS、`dlopen`/`dylib`、多 module TLS |
-| Rust `Copy` 或无 destructor 的 TLS 值；mlibc 管理 C++ TLS destructor | Rust TLS destructor、panic unwind、两个独立 TLS allocator/TCB layout |
+| `ET_DYN` 主程序的 nightly `#[thread_local]`、C++/mlibc `thread_local`、主程序 local-exec TLS、native `spawn` 线程隔离、loader/DSO 的 global-dynamic TLS 与多 module DTV；Rust `std` 的 `thread_local!`/`thread` smoke 范围 | 固定地址 `ET_EXEC`、旧静态可执行文件接入、未由 NaOS 支持范围覆盖的标准库接口 |
+| mlibc 管理 C++ TLS destructor；Rust runtime 管理其 TLS key 析构；TLS block 由唯一 provider 创建与回收 | panic unwind、两个独立 TLS allocator/TCB layout |
 
 `ThreadLocal<T>` fixed-slot API 只在迁移期保留给现有 smoke；它不是 stable compiler-TLS SDK contract，
 后续应删除或降为不暴露 TLS layout 的内部测试工具。
@@ -118,7 +118,7 @@ block 中，故 joiner 不会保留指向 child TLS 的引用。
 
 - Rust 编译器可生成真实 TLS relocation，应用不再被 16-byte/32-slot runtime helper 限制。
 - kernel 保持 language-neutral：它只处理 address-space ownership 和 FS-base context switch。
-- 单 executable、单 static TLS module 避开 DTV 与 dynamic loader，适合当前 NaOS boot/runtime 模型。
+- 主程序使用固定的 TP 相对偏移，访问静态 TLS 时无需查询动态模块表。
 
 ### 代价与限制
 
@@ -128,22 +128,21 @@ block 中，故 joiner 不会保留指向 child TLS 的引用。
   明确 hard limit。
 - mlibc 必须改为遵守 `naos_tls_abi_v1`；这会把它现有 x86-64 TCB prefix 变成受版本管理的公共
   契约。Rust-only 与 mlibc-only 程序可各自拥有 extension；混合 executable 必须接入共同 provider。
-- 这不是 Rust `std` port；依赖 `std::thread_local!` 的 crate 仍不可直接使用。
+- 这不是完整 Rust `std` port；`std::thread_local!` 及相关线程 API 只在 NaOS 已实现并验证的范围内可用。
 
 ## 5. 验收与回滚门槛
 
 在 target JSON 已启用 compiler TLS 后必须持续通过：
 
-1. Rust TLS smoke 使用 `#![feature(thread_local)]` 与至少一个 `#[thread_local] static`；最终 ELF
-   有唯一 `PT_TLS`、无 `PT_INTERP`/`NEEDED`，且没有 mlibc/crt link input。
+1. Rust 主程序使用 `#![feature(thread_local)]` 与至少一个 `#[thread_local] static`；最终主程序为
+   `ET_DYN` 并带 `/bin/ld-naos` interpreter。共享对象的动态 TLS relocation 由 loader 处理。
 2. 主线程写入值 A、child 写入值 B；join 后主线程仍读到 A。重复 spawn/join 不能复用旧 TLS bytes。
 3. 负向测试覆盖 multiple `PT_TLS`、坏 `p_align`、`filesz > memsz`、overflow、size-limit、map failure、
    `set_tcb` failure、clone failure、child early exit 与 join/drop race。
 4. QEMU cold boot 连续运行 TLS smoke；serial log 无 kernel fault，thread exit 后无残留 wait state
    或 user mapping leak。
-5. C++/mlibc TLS smoke 与 Rust TLS smoke 分别和联合运行；当前联合 ELF 由 mlibc 提供 TCB，
-   链入 Rust `#[thread_local]` probe，验证公共 TCB prefix offset、主/child isolation、C++
-   destructor、join/detach 回收与 Rust 无 destructor 的退出顺序。
+5. C++/mlibc TLS smoke 与 Rust TLS smoke 分别和联合运行；验证公共 TCB prefix offset、主/child
+   isolation、DSO 动态 TLS、C++ destructor、join/detach 回收与 Rust 无 destructor 的退出顺序。
 6. 通过 C++ kernel tests 和 Rust tests 验证行为；不得用 Python 源码扫描代替 ABI/TLS 测试。
 
 任何一项失败都是发布阻断项：必须修复 implementation，或将 target 回退为

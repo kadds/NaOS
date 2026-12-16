@@ -1,7 +1,5 @@
 //! x86-64 System V initial-image control transfer for NaOS.
 
-use crate::LoadedImage;
-
 /// Transfer to a loaded image with its caller-built initial stack.
 ///
 /// This is the final low-level handoff primitive, not a process loader: callers
@@ -21,13 +19,13 @@ use crate::LoadedImage;
 /// caller must install the target's thread pointer when its TLS contract needs
 /// one. This function never returns and cannot report a failed handoff.
 #[cfg(all(target_arch = "x86_64", target_os = "naos"))]
-pub unsafe fn enter_loaded_sysv_image<R, S>(
-    image: LoadedImage<R>,
+pub unsafe fn enter_sysv_image<I, S>(
+    image_owner: I,
+    entry: u64,
     stack_owner: S,
     initial_rsp: u64,
 ) -> ! {
-    let entry = image.entry;
-    core::mem::forget((image, stack_owner));
+    core::mem::forget((image_owner, stack_owner));
 
     // SAFETY: upheld by the caller's image, stack, and ABI preconditions above.
     unsafe {
@@ -35,7 +33,7 @@ pub unsafe fn enter_loaded_sysv_image<R, S>(
             "mov rsp, {stack_pointer}",
             "jmp {entry}",
             stack_pointer = in(reg) initial_rsp,
-            entry = in(reg) entry,
+            entry = in(reg) entry as usize,
             options(noreturn),
         )
     }

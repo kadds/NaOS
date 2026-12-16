@@ -61,6 +61,7 @@ struct wait_context_t
     const void *key_address = nullptr;
     std::atomic_uint64_t *wake_sequence = nullptr;
     bool wake_requested = false;
+    std::atomic_bool interrupt_requested{false};
     bool queued = false;
     bool pending_wake = false;
     wait_context_t *prev = nullptr;
@@ -125,6 +126,11 @@ struct wait_queue_t
     /// \param queue the queue to wake up
     /// \param count maximum number of tasks to wake up
     u64 do_wake_up(u64 count = 0xFFFFFFFFFFFFFFFFUL);
+
+    /// Interrupt a specific waiter even when its normal predicate is false.
+    /// Used for application signals so a blocked syscall can return to the
+    /// user return path and construct the signal frame.
+    bool interrupt(thread_t *thread);
 
     /// Wake at most `count` waiters registered for one exact key. This keeps
     /// a hashed futex bucket from letting an unrelated waiter consume a

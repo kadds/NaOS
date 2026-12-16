@@ -29,7 +29,12 @@ SECTIONS
     .rodata : { *(.rodata .rodata.*) } :rodata
     .gnu.hash : { *(.gnu.hash) } :rodata
     .hash : { *(.hash) } :rodata
-    .dynsym : { *(.dynsym) } :rodata
+    .dynsym :
+    {
+        HIDDEN(__naos_dynsym_start = .);
+        *(.dynsym)
+        HIDDEN(__naos_dynsym_end = .);
+    } :rodata
     .dynstr : { *(.dynstr) } :rodata
     .rela.dyn :
     {
@@ -70,3 +75,4 @@ SECTIONS
 
 ASSERT(__naos_loader_base == 0, "ld-naos ELF header must have virtual address zero")
 ASSERT((__naos_rela_end - __naos_rela_start) % 24 == 0, "invalid ld-naos Rela table size")
+ASSERT((__naos_dynsym_end - __naos_dynsym_start) % 24 == 0, "invalid ld-naos dynamic symbol table size")

@@ -21,13 +21,20 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
     auto *thd = current();
     if (process_exit_requested(thd))
         return wait_result::process_exit;
-    if (interrupted && interrupted())
+    const u64 signal_sequence = thd == nullptr ? 0 : thd->signal_wakeup_sequence.load(std::memory_order_acquire);
+    const auto signal_pending = [thd, signal_sequence]() {
+        return thd != nullptr && (thd->signal_wakeup_sequence.load(std::memory_order_acquire) != signal_sequence ||
+                                  thd->process->signal_pack.has_unblocked_pending(
+                                      thd->signal_block_mask.load(std::memory_order_acquire)));
+    };
+    const auto was_interrupted = [&]() { return signal_pending() || (interrupted && interrupted()); };
+    if (was_interrupted())
         return wait_result::interrupted;
     if (!register_before_check && condition())
     {
         if (process_exit_requested(thd))
             return wait_result::process_exit;
-        if (interrupted && interrupted())
+        if (was_interrupted())
             return wait_result::interrupted;
         return wait_result::condition_met;
     }
@@ -76,14 +83,14 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
     {
         if (process_exit_requested(thd))
             return wait_result::process_exit;
-        if (interrupted && interrupted())
+        if (was_interrupted())
             return wait_result::interrupted;
         return wait_result::condition_met;
     }
 
     const bool ready = condition();
     terminate = process_exit_requested(thd);
-    const bool cancel = !terminate && interrupted && interrupted();
+    const bool cancel = !terminate && was_interrupted();
     if (ready || terminate || cancel)
     {
         scheduler::update_state(thd, thread_state::ready);
@@ -105,7 +112,7 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
         scheduler::schedule();
         if (process_exit_requested(thd))
             break;
-        if (interrupted && interrupted())
+        if (context.interrupt_requested.load(std::memory_order_acquire) || was_interrupted())
         {
             interrupted_after_wakeup = true;
             break;
@@ -138,7 +145,7 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
         {
             if (process_exit_requested(thd))
                 return wait_result::process_exit;
-            if (interrupted && interrupted())
+            if (context.interrupt_requested.load(std::memory_order_acquire) || was_interrupted())
                 return wait_result::interrupted;
             return condition() ? wait_result::condition_met : wait_result::interrupted;
         }
@@ -152,7 +159,7 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
 
     if (process_exit_requested(thd))
         return wait_result::process_exit;
-    if (interrupted_after_wakeup || (interrupted && interrupted()))
+    if (interrupted_after_wakeup || context.interrupt_requested.load(std::memory_order_acquire) || was_interrupted())
         return wait_result::interrupted;
 
     return condition() ? wait_result::condition_met : wait_result::interrupted;
@@ -250,6 +257,45 @@ u64 wait_queue_t::do_wake_up(u64 count)
         woken++;
     }
     return woken;
+}
+
+bool wait_queue_t::interrupt(thread_t *thread)
+{
+    if (thread == nullptr)
+        return false;
+    bool found = false;
+    {
+        uctx::RawSpinLockUninterruptibleContext ctx(lock);
+        for (auto *context = head; context != nullptr; context = context->next)
+        {
+            if (context->thd != thread)
+                continue;
+            context->interrupt_requested.store(true, std::memory_order_release);
+            found = true;
+            if (!context->wake_requested)
+            {
+                context->wake_requested = true;
+                thread->wait_queue_wake_refs.fetch_add(1, std::memory_order_relaxed);
+                queue_pending_locked(context);
+            }
+            break;
+        }
+    }
+    if (!found)
+        return false;
+
+    for (;;)
+    {
+        thread_t *wake = nullptr;
+        {
+            uctx::RawSpinLockUninterruptibleContext ctx(lock);
+            wake = pop_pending_locked();
+        }
+        if (wake == nullptr)
+            break;
+        scheduler::update_state_async(wake, thread_state::ready, &wake->wait_queue_wake_refs);
+    }
+    return true;
 }
 
 u64 wait_queue_t::do_wake_up_matching(const void *key_domain, const void *key_address, u64 count)

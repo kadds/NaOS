@@ -26,7 +26,6 @@ struct staged_profile
     u8 stdout_source = 0;
     u8 stderr_source = 0;
     bool has_observe_grant = false;
-    bool loader_first = false;
     bool preparing = false;
     bool consumed = false;
     process_id active_pid = 0;

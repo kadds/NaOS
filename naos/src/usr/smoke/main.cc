@@ -52,6 +52,11 @@ int naos_native_spawn_stdio_deferred(pid_t *pid, na_handle_t *process, const cha
 int naos_native_start_process(na_handle_t process);
 }
 
+int dlopen_smoke();
+int dlopen_child_smoke();
+int dlopen_after_exec_smoke();
+int dlopen_symbols_smoke(char **args);
+
 void smoke_log(const char *message)
 {
     _s_log(message);
@@ -4363,10 +4368,20 @@ int run_smoke_suite()
 
 } // namespace
 
+int64_t dlopen_smoke_seal(na_handle_t handle) { return seal_memory_object(handle); }
+
 extern "C" int main(int argc, char **argv)
 {
     // A smoke reports a verdict and nothing else: the /etc/init.sh that invoked
     // it owns machine teardown, so returning here never ends the boot.
+    if (argc == 2 && strcmp(argv[1], "--dlopen") == 0)
+        return dlopen_smoke();
+    if (argc == 2 && strcmp(argv[1], "--dlopen-child") == 0)
+        return dlopen_child_smoke();
+    if (argc == 2 && strcmp(argv[1], "--dlopen-after-exec") == 0)
+        return dlopen_after_exec_smoke();
+    if (argc == 9 && strcmp(argv[1], "--dlopen-symbols") == 0)
+        return dlopen_symbols_smoke(argv + 2);
     if (argc == 2 && strcmp(argv[1], "--vfs-data") == 0)
         return vfs_data_plane_smoke();
     if (argc == 2 && strcmp(argv[1], "--service-directory-scope") == 0)

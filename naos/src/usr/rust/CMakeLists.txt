@@ -35,10 +35,9 @@ set(NAOS_VIRTIOBLKD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/v
 set(NAOS_VIRTIO_BLOCK_SMOKE_BINARY
     ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/virtio-block-smoke)
 set(NAOS_LD_NAOS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/loader-cargo-target)
-set(NAOS_LD_NAOS_TARGET_JSON ${NAOS_RUST_ROOT}/targets/x86_64-unknown-naos-loader.json)
+set(NAOS_SHARED_TARGET_JSON ${NAOS_RUST_ROOT}/targets/x86_64-unknown-naos-shared.json)
 set(NAOS_LD_NAOS_LINK_SCRIPT ${NAOS_RUST_ROOT}/ld-naos/link.ld)
-set(NAOS_LD_NAOS_BINARY
-    ${NAOS_LD_NAOS_TARGET_DIR}/x86_64-unknown-naos-loader/release/ld-naos)
+set(NAOS_RUST_DLOPEN_PROBE_LIB ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/librust_dlopen_probe.a)
 set(NAOS_RUST_TLS_PROBE_LIB ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/librust_tls_probe.a)
 set(NAOS_RUST_MAP ${CMAKE_CURRENT_BINARY_DIR}/rust-smoke.map)
 set(NAOS_RUST_BUILD_STAMP ${CMAKE_CURRENT_BINARY_DIR}/rust-build.stamp)
@@ -60,6 +59,10 @@ set(NAOS_VIRTIO_BLOCK_SMOKE_INSTALL ${ROOT_FS_DIR}/bin/virtio-block-smoke)
 set(NAOS_LD_NAOS_INSTALL ${ROOT_FS_DIR}/bin/ld-naos)
 set(NAOS_LD_NAOS_SYSTEM_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/ld-naos)
 set(NAOS_LD_NAOS_DEBUG ${DEBUG_OUTPUT_DIRECTORY}/rfsroot/bin/ld-naos.dbg)
+set(NAOS_SYMBOLS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/symbols-cargo-target)
+set(NAOS_SYMBOLS_BINARY
+    ${NAOS_SYMBOLS_TARGET_DIR}/x86_64-unknown-naos-shared/release/libnaos_symbols.so)
+set(NAOS_SYMBOLS_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/lib/libnaos_symbols.so)
 set(NAOS_PCIED_CARGO_FEATURE_ARGS)
 if(NAOS_PCIED_MSI_ROUTE_SMOKE)
     list(APPEND NAOS_PCIED_CARGO_FEATURE_ARGS --features pcied/pci-msi-route-smoke)
@@ -84,7 +87,7 @@ endif()
 # dependency to rebuild and restage binaries when a build tree is reconfigured.
 set(NAOS_RUST_SMOKE_PACKAGE_ARGS)
 if(NAOS_PACKAGE_SMOKE_ENABLED)
-    list(APPEND NAOS_RUST_SMOKE_PACKAGE_ARGS --package rust-smoke-suite --package rust-tls-probe)
+    list(APPEND NAOS_RUST_SMOKE_PACKAGE_ARGS --package rust-smoke-suite --package rust-tls-probe --package rust-dlopen-probe)
 endif()
 set(NAOS_RUST_BUILD_CONFIG ${CMAKE_CURRENT_BINARY_DIR}/rust-build-config.txt)
 configure_file(rust-build-config.in ${NAOS_RUST_BUILD_CONFIG} @ONLY)
@@ -118,7 +121,7 @@ file(GLOB_RECURSE NAOS_MIMALLOC_HEADERS CONFIGURE_DEPENDS
     ${NAOS_MIMALLOC_DIR}/include/*
     ${NAOS_RUST_ROOT}/mimalloc_compat/include/*)
 
-function(add_naos_mimalloc target relocation_option)
+function(add_naos_mimalloc target relocation_option tls_model)
     add_library(${target} STATIC ${NAOS_MIMALLOC_SOURCES} ${NAOS_MIMALLOC_HEADERS})
     target_include_directories(${target} BEFORE PRIVATE
         ${NAOS_RUST_ROOT}/mimalloc_compat/include
@@ -145,13 +148,13 @@ function(add_naos_mimalloc target relocation_option)
         -fno-asynchronous-unwind-tables
         -fno-unwind-tables
         -fvisibility=hidden
-        -ftls-model=local-exec
+        -ftls-model=${tls_model}
         -U__linux__
         -U_LINUX)
     set_target_properties(${target} PROPERTIES ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_ARCHIVE_OUTPUT_DIRECTORY})
 endfunction()
-add_naos_mimalloc(naos_mimalloc -fno-pic)
-add_naos_mimalloc(naos_loader_mimalloc -fPIE)
+add_naos_mimalloc(naos_mimalloc -fPIC local-exec)
+add_naos_mimalloc(naos_loader_mimalloc -fPIC global-dynamic)
 file(GLOB_RECURSE NAOS_RUST_FORK_LIBRARY_SOURCES CONFIGURE_DEPENDS
     ${NAOS_RUST_FORK_DIR}/library/alloc/*
     ${NAOS_RUST_FORK_DIR}/library/backtrace/*
@@ -234,7 +237,7 @@ set(NAOS_RUST_BYPRODUCTS
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY}
     ${NAOS_RUST_MAP})
 if(NAOS_PACKAGE_SMOKE_ENABLED)
-    list(APPEND NAOS_RUST_BYPRODUCTS ${NAOS_RUST_BINARY} ${NAOS_RUST_TLS_PROBE_LIB})
+    list(APPEND NAOS_RUST_BYPRODUCTS ${NAOS_RUST_BINARY} ${NAOS_RUST_TLS_PROBE_LIB} ${NAOS_RUST_DLOPEN_PROBE_LIB})
 endif()
 if(NAOS_PCIED_MSI_ROUTE_SMOKE)
     list(APPEND NAOS_RUST_BYPRODUCTS ${NAOS_EDUD_BINARY} ${NAOS_VIRTIO_BLOCK_SMOKE_BINARY})
@@ -299,45 +302,120 @@ add_custom_command(
 add_custom_target(naos_rust_build DEPENDS ${NAOS_RUST_BUILD_STAMP})
 
 add_custom_command(
-    OUTPUT ${NAOS_LD_NAOS_SYSTEM_INSTALL} ${NAOS_LD_NAOS_DEBUG}
-    BYPRODUCTS ${NAOS_LD_NAOS_BINARY}
+    OUTPUT ${NAOS_SYMBOLS_INSTALL}
+    BYPRODUCTS ${NAOS_SYMBOLS_BINARY}
     COMMAND ${CMAKE_COMMAND} -E env
             "RUSTC=${NAOS_RUSTC_EXECUTABLE}"
             "RUSTC_BOOTSTRAP=1"
-            "RUSTFLAGS=-C link-arg=-Wl,-T,${NAOS_LD_NAOS_LINK_SCRIPT} -C link-arg=$<TARGET_FILE:naos_loader_mimalloc>"
-            "NAOS_IDL_COMPILER=${NAOS_IDL_COMPILER}"
-            "NAOS_PYTHON=${Python3_EXECUTABLE}"
+            "RUSTFLAGS=-C link-arg=-Wl,--hash-style=gnu -C link-arg=-Wl,-soname,libnaos_symbols.so"
             ${Python3_EXECUTABLE} ${NAOS_RUST_BUILD_HELPER}
             --workspace ${PROJECT_SOURCE_DIR}
-            --target-dir ${NAOS_LD_NAOS_TARGET_DIR}
-            --fingerprint-file ${NAOS_LD_NAOS_TARGET_DIR}/.naos-rust-input.sha256
-            --input-root $<TARGET_FILE:naos_loader_mimalloc>
-            --input-root ${NAOS_RUST_ROOT}
-            --input-root ${PROJECT_SOURCE_DIR}/idl
-            --input-root ${PROJECT_SOURCE_DIR}/doc/examples
+            --target-dir ${NAOS_SYMBOLS_TARGET_DIR}
+            --fingerprint-file ${NAOS_SYMBOLS_TARGET_DIR}/.naos-rust-input.sha256
+            --input-root ${NAOS_RUST_ROOT}/naos-symbols
+            --input-root ${NAOS_SHARED_TARGET_JSON}
             --input-root ${NAOS_RUST_FORK_DIR}/library
-            --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/mio
-            --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/tokio
             -- ${NAOS_CARGO_EXECUTABLE} build
             --manifest-path ${PROJECT_SOURCE_DIR}/Cargo.toml
-            --locked
-            --release
-            --package ld-naos
-            --config profile.release.strip=false
-            --config profile.release.debug=2
-            --target ${NAOS_LD_NAOS_TARGET_JSON}
-            --target-dir ${NAOS_LD_NAOS_TARGET_DIR}
-            -Z build-std=std,panic_abort,proc_macro
-            -Z json-target-spec
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system
-            ${DEBUG_OUTPUT_DIRECTORY}/rfsroot/bin
-    COMMAND ${CMAKE_OBJCOPY} --only-keep-debug ${NAOS_LD_NAOS_BINARY} ${NAOS_LD_NAOS_DEBUG}
-    COMMAND ${CMAKE_OBJCOPY} --strip-all --add-gnu-debuglink=${NAOS_LD_NAOS_DEBUG}
-            ${NAOS_LD_NAOS_BINARY} ${NAOS_LD_NAOS_SYSTEM_INSTALL}
-    DEPENDS ${NAOS_RUST_SOURCES} ${NAOS_LD_NAOS_TARGET_JSON} ${NAOS_LD_NAOS_LINK_SCRIPT}
-            naos_loader_mimalloc
+            --locked --release --package naos-symbols
+            --target ${NAOS_SHARED_TARGET_JSON}
+            --target-dir ${NAOS_SYMBOLS_TARGET_DIR}
+            -Z build-std=std,panic_abort,proc_macro -Z json-target-spec
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/lib
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_SYMBOLS_BINARY} ${NAOS_SYMBOLS_INSTALL}
+    DEPENDS ${NAOS_RUST_SOURCES} ${NAOS_SHARED_TARGET_JSON}
     WORKING_DIRECTORY ${NAOS_RUST_ROOT}
     VERBATIM)
+add_custom_target(naos_symbols ALL DEPENDS ${NAOS_SYMBOLS_INSTALL})
+
+# perf and bpf use the symbol service as an ELF startup dependency so the
+# loader maps and relocates it before either command enters user code.
+foreach(command IN ITEMS perf bpf)
+    if(TARGET ${command})
+        add_dependencies(${command} naos_symbols)
+    endif()
+endforeach()
+
+set(DLOPEN_RUST_PLUGIN_ROOT ${PROJECT_SOURCE_DIR}/tests/dynamic_linker/rust-plugin)
+set(DLOPEN_RUST_PLUGIN_DIR ${CMAKE_CURRENT_BINARY_DIR}/dlopen-plugin-target)
+set(DLOPEN_RUST_PLUGIN ${PROJECT_BINARY_DIR}/test-only/dlopen/dlopen-rust-plugin.so)
+add_custom_command(
+    OUTPUT ${DLOPEN_RUST_PLUGIN}
+    COMMAND ${CMAKE_COMMAND} -E env
+            "RUSTC=${NAOS_RUSTC_EXECUTABLE}"
+            "RUSTC_BOOTSTRAP=1"
+            ${Python3_EXECUTABLE} ${NAOS_RUST_BUILD_HELPER}
+            --workspace ${PROJECT_SOURCE_DIR}
+            --target-dir ${DLOPEN_RUST_PLUGIN_DIR}
+            --fingerprint-file ${DLOPEN_RUST_PLUGIN_DIR}/.naos-rust-input.sha256
+            --input-root ${DLOPEN_RUST_PLUGIN_ROOT}
+            --input-root ${NAOS_SHARED_TARGET_JSON}
+            --input-root ${NAOS_RUST_FORK_DIR}/library
+            -- ${NAOS_CARGO_EXECUTABLE} build
+            --manifest-path ${DLOPEN_RUST_PLUGIN_ROOT}/Cargo.toml
+            --locked --release --target ${NAOS_SHARED_TARGET_JSON}
+            --target-dir ${DLOPEN_RUST_PLUGIN_DIR}
+            -Z build-std=core,compiler_builtins -Z json-target-spec
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${PROJECT_BINARY_DIR}/test-only/dlopen
+    COMMAND ${CMAKE_COMMAND} -E copy
+            ${DLOPEN_RUST_PLUGIN_DIR}/x86_64-unknown-naos-shared/release/libdlopen_rust_plugin.so
+            ${DLOPEN_RUST_PLUGIN}
+    DEPENDS ${NAOS_RUST_SOURCES} ${NAOS_SHARED_TARGET_JSON}
+            ${DLOPEN_RUST_PLUGIN_ROOT}/Cargo.toml ${DLOPEN_RUST_PLUGIN_ROOT}/src/lib.rs
+    WORKING_DIRECTORY ${NAOS_RUST_ROOT}
+    VERBATIM)
+add_custom_target(dlopen_rust_plugin DEPENDS ${DLOPEN_RUST_PLUGIN})
+
+function(build_naos_loader target_dir output debug_file)
+    set(binary ${target_dir}/x86_64-unknown-naos-shared/release/libld_naos.so)
+    get_filename_component(output_dir ${output} DIRECTORY)
+    get_filename_component(debug_dir ${debug_file} DIRECTORY)
+    add_custom_command(
+        OUTPUT ${output} ${debug_file}
+        BYPRODUCTS ${binary}
+        COMMAND ${CMAKE_COMMAND} -E env
+                "RUSTC=${NAOS_RUSTC_EXECUTABLE}"
+                "RUSTC_BOOTSTRAP=1"
+                "RUSTFLAGS=-C link-arg=-Wl,-T,${NAOS_LD_NAOS_LINK_SCRIPT} -C link-arg=$<TARGET_FILE:naos_loader_mimalloc> -C link-arg=-Wl,-Bsymbolic -C link-arg=-Wl,--no-undefined -C link-arg=-Wl,-z,now"
+                "NAOS_IDL_COMPILER=${NAOS_IDL_COMPILER}"
+                "NAOS_PYTHON=${Python3_EXECUTABLE}"
+                ${Python3_EXECUTABLE} ${NAOS_RUST_BUILD_HELPER}
+                --workspace ${PROJECT_SOURCE_DIR}
+                --target-dir ${target_dir}
+                --fingerprint-file ${target_dir}/.naos-rust-input.sha256
+                --input-root $<TARGET_FILE:naos_loader_mimalloc>
+                --input-root ${NAOS_RUST_ROOT}
+                --input-root ${PROJECT_SOURCE_DIR}/idl
+                --input-root ${PROJECT_SOURCE_DIR}/doc/examples
+                --input-root ${NAOS_RUST_FORK_DIR}/library
+                --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/mio
+                --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/tokio
+                -- ${NAOS_CARGO_EXECUTABLE} build
+                --manifest-path ${PROJECT_SOURCE_DIR}/Cargo.toml
+                --locked
+                --release
+                --package ld-naos ${ARGN}
+                --config profile.release.strip=false
+                --config profile.release.debug=2
+                --target ${NAOS_SHARED_TARGET_JSON}
+                --target-dir ${target_dir}
+                -Z build-std=std,panic_abort,proc_macro
+                -Z json-target-spec
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${output_dir} ${debug_dir}
+        COMMAND ${CMAKE_OBJCOPY} --only-keep-debug ${binary} ${debug_file}
+        COMMAND ${CMAKE_OBJCOPY} --strip-all --add-gnu-debuglink=${debug_file} ${binary} ${output}
+        DEPENDS ${NAOS_RUST_SOURCES} ${NAOS_SHARED_TARGET_JSON} ${NAOS_LD_NAOS_LINK_SCRIPT}
+                naos_loader_mimalloc
+        WORKING_DIRECTORY ${NAOS_RUST_ROOT}
+        VERBATIM)
+endfunction()
+
+build_naos_loader(${NAOS_LD_NAOS_TARGET_DIR} ${NAOS_LD_NAOS_SYSTEM_INSTALL} ${NAOS_LD_NAOS_DEBUG})
+# The fault injector is opt-in and never staged to the normal boot tree.
+set(DLOPEN_FAULT_LOADER ${PROJECT_BINARY_DIR}/test-only/dlopen/ld-naos)
+build_naos_loader(${CMAKE_CURRENT_BINARY_DIR}/fault-loader-cargo-target
+                  ${DLOPEN_FAULT_LOADER} ${DLOPEN_FAULT_LOADER}.dbg --features smoke-faults)
+add_custom_target(dlopen_fault_loader DEPENDS ${DLOPEN_FAULT_LOADER})
 add_custom_command(
     OUTPUT ${NAOS_LD_NAOS_INSTALL}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin
@@ -478,6 +556,10 @@ if(NAOS_PACKAGE_SMOKE_ENABLED)
     add_library(naos_rust_tls_probe STATIC IMPORTED GLOBAL)
     set_target_properties(naos_rust_tls_probe PROPERTIES IMPORTED_LOCATION ${NAOS_RUST_TLS_PROBE_LIB})
     add_dependencies(naos_rust_tls_probe naos_rust_build)
+
+    add_library(naos_rust_dlopen_probe STATIC IMPORTED GLOBAL)
+    set_target_properties(naos_rust_dlopen_probe PROPERTIES IMPORTED_LOCATION ${NAOS_RUST_DLOPEN_PROBE_LIB})
+    add_dependencies(naos_rust_dlopen_probe naos_rust_build)
 
     add_test(
         NAME rust_native_elf_contract_test

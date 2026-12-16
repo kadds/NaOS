@@ -1,0 +1,38 @@
+#include <naos/loader.h>
+
+static_assert(NAOS_LOADER_ABI_MAJOR == 1);
+static_assert(NAOS_LOADER_ABI_MINOR == 0);
+static_assert(NAOS_LOADER_NOW == 2);
+static_assert(NAOS_LOADER_INVALID_HANDLE == 10);
+static_assert(NAOS_LOADER_STAGE_RELEASE == 14);
+static_assert(sizeof(naos_loader_result_t) == 16);
+static_assert(sizeof(naos_runtime_table_header_t) == 8);
+static_assert(sizeof(naos_runtime_lifecycle_v1_t) == 48);
+static_assert(offsetof(naos_runtime_lifecycle_v1_t, thread_event) == 16);
+static_assert(sizeof(naos_loader_image_t) == 32);
+static_assert(sizeof(naos_loader_address_t) == 40);
+static_assert(sizeof(naos_loader_phdr_t) == 64);
+static_assert(sizeof(naos_loader_module_info_t) == 96);
+static_assert(sizeof(naos_loader_stats_t) == 48);
+static_assert(sizeof(naos_loader_api_v1_t) == 120);
+static_assert(offsetof(naos_loader_api_v1_t, diagnostics) == 112);
+static_assert(sizeof(naos_runtime_descriptor_v1_t) == 120);
+static_assert(sizeof(naos_loader_source_identity_t) == 32);
+static_assert(NAOS_LOADER_IMAGE_ID_SIZE == 48);
+static_assert(offsetof(naos_loader_source_identity_t, device) == 8);
+static_assert(offsetof(naos_loader_source_identity_t, inode) == 16);
+static_assert(offsetof(naos_loader_source_identity_t, generation) == 24);
+static_assert(alignof(naos_loader_api_v1_t) == 8);
+static_assert(alignof(naos_runtime_descriptor_v1_t) == 8);
+static_assert(offsetof(naos_loader_image_t, view) == 8);
+static_assert(offsetof(naos_loader_image_t, offset) == 16);
+static_assert(offsetof(naos_loader_image_t, length) == 24);
+static_assert(offsetof(naos_loader_address_t, image_name) == 8);
+static_assert(offsetof(naos_loader_phdr_t, tls_address) == 56);
+static_assert(offsetof(naos_loader_api_v1_t, context) == 16);
+static_assert(offsetof(naos_loader_api_v1_t, open_name) == 24);
+static_assert(offsetof(naos_loader_api_v1_t, take_error) == 80);
+static_assert(offsetof(naos_loader_api_v1_t, tls_get_addr) == 88);
+static_assert(offsetof(naos_runtime_descriptor_v1_t, exec_generation) == 24);
+static_assert(offsetof(naos_runtime_descriptor_v1_t, loader_api) == 40);
+static_assert(offsetof(naos_runtime_descriptor_v1_t, main_image_id) == 72);

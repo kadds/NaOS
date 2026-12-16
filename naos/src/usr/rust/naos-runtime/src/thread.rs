@@ -1,4 +1,6 @@
 use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{
@@ -8,6 +10,12 @@ use core::sync::atomic::{
 use naos_sys as sys;
 
 const PAGE_SIZE: usize = 4096;
+const INITIAL_STATIC_TLS_RESERVE: usize = 64;
+// Keep the shared prefix followed by mlibc's native x86_64 TCB fields. The
+// C runtime asserts this boundary against mlibc's Tcb definition.
+const MLIBC_TCB_SIZE: usize = 0x98;
+const MLIBC_TCB_EXTENSION_WORDS: usize =
+    (MLIBC_TCB_SIZE - size_of::<TlsTcbPrefix>()) / size_of::<usize>();
 const TLS_SLOT_COUNT: usize = 32;
 const TLS_SLOT_SIZE: usize = 16;
 const TLS_AREA_SIZE: usize = TLS_SLOT_COUNT * TLS_SLOT_SIZE;
@@ -37,6 +45,24 @@ pub struct TlsTemplate {
     align: usize,
 }
 
+impl TlsTemplate {
+    pub fn image(&self) -> *const u8 {
+        self.image
+    }
+
+    pub fn file_size(&self) -> usize {
+        self.filesz
+    }
+
+    pub fn memory_size(&self) -> usize {
+        self.memsz
+    }
+
+    pub fn alignment(&self) -> usize {
+        self.align
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TlsTcbPrefix {
@@ -54,6 +80,7 @@ pub struct TlsTcbPrefix {
 #[repr(C, align(16))]
 struct ThreadControlBlock {
     prefix: TlsTcbPrefix,
+    mlibc_extension: [usize; MLIBC_TCB_EXTENSION_WORDS],
     allocation_base: *mut u8,
     allocation_size: usize,
     tls_start: *mut u8,
@@ -63,6 +90,15 @@ struct ThreadControlBlock {
     child_state: *mut JoinState,
     child_entry: Option<extern "C" fn(*mut u8) -> i64>,
     child_argument: *mut u8,
+    thread_exit_handlers: Vec<ThreadExitHandler>,
+}
+
+#[derive(Clone, Copy)]
+struct ThreadExitHandler {
+    function: unsafe extern "C" fn(*mut c_void),
+    argument: *mut c_void,
+    loader_cookie: u64,
+    code_cookie: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,20 +270,145 @@ pub unsafe fn discover_static_tls_with_bias(
     Ok(Some(template))
 }
 
-pub fn initialize_main_tls(template: Option<TlsTemplate>) -> Result<(), TlsError> {
+/// Install the final thread pointer before the loader uses its allocator.
+/// The executable's TLS initializer is copied only after relocation.
+pub fn install_initial_tcb(memsz: usize, align: usize) -> Result<usize, TlsError> {
     if !MAIN_TCB.load(Ordering::Acquire).is_null() {
-        return Ok(());
+        return Err(TlsError::InvalidLayout);
     }
-    publish_template(template);
-    let tcb = allocate_tcb(template)?;
+    let layout = TlsTemplate {
+        image: ptr::null(),
+        filesz: 0,
+        memsz,
+        align,
+    };
+    let tcb = allocate_tcb_with_reserve(Some(layout), INITIAL_STATIC_TLS_RESERVE)?;
     set_thread_metadata(tcb);
-    let status = unsafe { sys::_s_tcb_set(tcb as *mut u8) };
+    let status = unsafe { sys::_s_tcb_set(tcb.cast()) };
     if status != 0 {
         unsafe { free_tcb(tcb) };
         return Err(TlsError::SetFailed(status));
     }
     MAIN_TCB.store(tcb, Ordering::Release);
+    Ok(tcb as usize)
+}
+
+/// # Safety
+/// Called once before application entry with the relocated executable's PT_TLS.
+pub unsafe fn populate_initial_tls(template: Option<TlsTemplate>) -> Result<(), TlsError> {
+    let tcb = MAIN_TCB.load(Ordering::Acquire);
+    if tcb.is_null() || current_tcb() != Some(tcb) {
+        return Err(TlsError::InvalidLayout);
+    }
+    let (start, size) = unsafe { ((*tcb).tls_start, (*tcb).tls_size) };
+    let Some(template) = template else {
+        return if size == 0 {
+            Ok(())
+        } else {
+            Err(TlsError::InvalidLayout)
+        };
+    };
+    if size != template.memsz
+        || round_up(size, template.align) != (tcb as usize).checked_sub(start as usize)
+        || !(tcb as usize).is_multiple_of(template.align)
+    {
+        return Err(TlsError::InvalidLayout);
+    }
+    if template.filesz != 0 {
+        unsafe { ptr::copy_nonoverlapping(template.image, start, template.filesz) };
+    }
     Ok(())
+}
+
+/// Adopt the initial TCB prepared by ld-naos before `image_enter`.
+pub fn adopt_main_tls(template: Option<TlsTemplate>) -> Result<(), TlsError> {
+    if !MAIN_TCB.load(Ordering::Acquire).is_null() {
+        return Ok(());
+    }
+    publish_template(template);
+    let current = current_tcb().ok_or(TlsError::InvalidLayout)?;
+    if unsafe { (*current).prefix.self_pointer } != current.cast() {
+        return Err(TlsError::InvalidLayout);
+    }
+    set_thread_metadata(current);
+    MAIN_TCB.store(current, Ordering::Release);
+    Ok(())
+}
+
+/// Register a C++-ABI thread-local destructor in the current native thread.
+///
+/// The loader reference is acquired before the callback becomes visible to
+/// thread exit and is released only after the callback returns.
+#[cfg(target_os = "naos")]
+pub unsafe extern "C" fn register_thread_exit_handler(
+    function: Option<unsafe extern "C" fn(*mut c_void)>,
+    argument: *mut c_void,
+    dso: *mut c_void,
+) -> i32 {
+    let Some(function) = function else {
+        return -1;
+    };
+    let Some(tcb) = current_tcb() else {
+        return -1;
+    };
+    let loader = match crate::loader::Loader::current() {
+        Ok(loader) => loader,
+        Err(_) => return -1,
+    };
+    let code_cookie = match loader.retain_dso(function as usize) {
+        Ok(cookie) => cookie,
+        Err(_) => return -1,
+    };
+    let cookie = if dso.is_null() {
+        0
+    } else {
+        match loader.retain_dso(dso as usize) {
+            Ok(cookie) => cookie,
+            Err(_) => {
+                let _ = loader.release_dso(code_cookie);
+                return -1;
+            }
+        }
+    };
+    let handlers = unsafe { &mut (*tcb).thread_exit_handlers };
+    if handlers.try_reserve(1).is_err() {
+        let _ = loader.release_dso(cookie);
+        let _ = loader.release_dso(code_cookie);
+        return -1;
+    }
+    handlers.push(ThreadExitHandler {
+        function,
+        argument,
+        loader_cookie: cookie,
+        code_cookie,
+    });
+    0
+}
+
+#[cfg(target_os = "naos")]
+fn run_thread_exit_handlers(tcb: *mut ThreadControlBlock) {
+    if tcb.is_null() {
+        return;
+    }
+    loop {
+        let handler = unsafe { (*tcb).thread_exit_handlers.pop() };
+        let Some(handler) = handler else {
+            break;
+        };
+        let loader = crate::loader::Loader::current();
+        unsafe { (handler.function)(handler.argument) };
+        if let Ok(loader) = loader {
+            let _ = loader.release_dso(handler.loader_cookie);
+            let _ = loader.release_dso(handler.code_cookie);
+        }
+    }
+}
+
+#[cfg(target_os = "naos")]
+pub(crate) fn run_current_thread_exit_handlers() {
+    if let Some(tcb) = current_tcb() {
+        run_thread_exit_handlers(tcb);
+    }
 }
 
 pub struct JoinHandle {
@@ -302,6 +463,11 @@ pub fn spawn(
     argument: *mut u8,
 ) -> Result<JoinHandle, ThreadError> {
     let tcb = allocate_tcb(load_template()).map_err(ThreadError::Tls)?;
+    #[cfg(target_os = "naos")]
+    if !crate::loader::thread_event(sys::loader::THREAD_PREPARE, tcb as usize) {
+        unsafe { free_tcb(tcb) };
+        return Err(ThreadError::AllocationFailed);
+    }
     let state = Box::into_raw(Box::new(JoinState::new()));
     unsafe {
         (*tcb).child_state = state;
@@ -310,6 +476,8 @@ pub fn spawn(
     }
     let result = unsafe { sys::_s_clone(thread_entry as *mut u8, tcb as *mut u8, tcb as *mut u8) };
     if result < 0 {
+        #[cfg(target_os = "naos")]
+        crate::loader::thread_event(sys::loader::THREAD_CANCEL, tcb as usize);
         unsafe {
             free_tcb(tcb);
             release_state(state);
@@ -392,11 +560,20 @@ unsafe extern "C" fn thread_entry(raw: *mut u8) -> ! {
         };
         (tcb_ref.child_state, entry, tcb_ref.child_argument)
     };
-    let result = if current_tcb() == Some(tcb) {
+    #[cfg(target_os = "naos")]
+    let registered = crate::loader::thread_event(sys::loader::THREAD_START, tcb as usize);
+    #[cfg(not(target_os = "naos"))]
+    let registered = true;
+    let result = if registered && current_tcb() == Some(tcb) {
         entry(argument)
     } else {
         -1
     };
+    #[cfg(target_os = "naos")]
+    if registered {
+        run_thread_exit_handlers(tcb);
+        crate::loader::thread_event(sys::loader::THREAD_EXIT, tcb as usize);
+    }
     let state_ref = unsafe { &*state };
     unsafe {
         (&*((&(*tcb).prefix.did_exit) as *const u32 as *const AtomicU32))
@@ -414,6 +591,7 @@ unsafe extern "C" fn thread_entry(raw: *mut u8) -> ! {
     };
     let (allocation_base, allocation_size) = unsafe { tcb_allocation(tcb) };
     unsafe { release_state(state) };
+    unsafe { drop_thread_exit_handlers(tcb) };
     unsafe {
         crate::mimalloc::thread_done();
         if !allocation_base.is_null() && allocation_size != 0 {
@@ -487,6 +665,13 @@ fn load_template() -> Option<TlsTemplate> {
 }
 
 fn allocate_tcb(template: Option<TlsTemplate>) -> Result<*mut ThreadControlBlock, TlsError> {
+    allocate_tcb_with_reserve(template, 0)
+}
+
+fn allocate_tcb_with_reserve(
+    template: Option<TlsTemplate>,
+    tls_reserve: usize,
+) -> Result<*mut ThreadControlBlock, TlsError> {
     let template = template.unwrap_or(TlsTemplate {
         image: ptr::null(),
         filesz: 0,
@@ -505,9 +690,12 @@ fn allocate_tcb(template: Option<TlsTemplate>) -> Result<*mut ThreadControlBlock
     let image_alignment = template.align;
     let tcb_alignment = image_alignment.max(core::mem::align_of::<ThreadControlBlock>());
     let tls_size = round_up(template.memsz, image_alignment).ok_or(TlsError::InvalidLayout)?;
+    let tls_area_size = tls_size
+        .checked_add(tls_reserve)
+        .ok_or(TlsError::InvalidLayout)?;
     let total = tcb_alignment
         .checked_sub(1)
-        .and_then(|padding| tls_size.checked_add(size_of::<ThreadControlBlock>() + padding))
+        .and_then(|padding| tls_area_size.checked_add(size_of::<ThreadControlBlock>() + padding))
         .ok_or(TlsError::InvalidLayout)?;
     let map_len = round_up(total, PAGE_SIZE).ok_or(TlsError::InvalidLayout)?;
     if map_len as u64 > sys::MEMORY_MAP_MAX_BYTES {
@@ -525,8 +713,12 @@ fn allocate_tcb(template: Option<TlsTemplate>) -> Result<*mut ThreadControlBlock
         return Err(TlsError::AllocationFailed);
     }
     let base = frame.address as usize;
-    let Some((tcb_address, image_start)) = tcb_layout(base, tls_size, map_len, tcb_alignment)
+    let Some((tcb_address, area_start)) = tcb_layout(base, tls_area_size, map_len, tcb_alignment)
     else {
+        unsafe { unmap(frame.address as *mut u8, map_len) };
+        return Err(TlsError::InvalidLayout);
+    };
+    let Some(image_start) = area_start.checked_add(tls_reserve) else {
         unsafe { unmap(frame.address as *mut u8, map_len) };
         return Err(TlsError::InvalidLayout);
     };
@@ -556,6 +748,7 @@ fn allocate_tcb(template: Option<TlsTemplate>) -> Result<*mut ThreadControlBlock
                     cancel_bits: 0,
                     reserved1: 0,
                 },
+                mlibc_extension: [0; MLIBC_TCB_EXTENSION_WORDS],
                 allocation_base: frame.address as *mut u8,
                 allocation_size: map_len,
                 tls_start: image_start as *mut u8,
@@ -565,6 +758,7 @@ fn allocate_tcb(template: Option<TlsTemplate>) -> Result<*mut ThreadControlBlock
                 child_state: ptr::null_mut(),
                 child_entry: None,
                 child_argument: ptr::null_mut(),
+                thread_exit_handlers: Vec::new(),
             },
         );
     }
@@ -575,11 +769,16 @@ unsafe fn free_tcb(tcb: *mut ThreadControlBlock) {
     if tcb.is_null() {
         return;
     }
+    unsafe { drop_thread_exit_handlers(tcb) };
     let base = unsafe { (*tcb).allocation_base };
     let size = unsafe { (*tcb).allocation_size };
     if !base.is_null() && size != 0 {
         unsafe { unmap(base, size) };
     }
+}
+
+unsafe fn drop_thread_exit_handlers(tcb: *mut ThreadControlBlock) {
+    unsafe { ptr::drop_in_place(&mut (*tcb).thread_exit_handlers) };
 }
 
 unsafe fn tcb_allocation(tcb: *mut ThreadControlBlock) -> (*mut u8, usize) {
@@ -635,7 +834,7 @@ unsafe fn release_state(state: *mut JoinState) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Elf64ProgramHeader, JoinState, TLS_AREA_SIZE, TLS_SLOT_COUNT, TLS_SLOT_SIZE,
+        Elf64ProgramHeader, JoinState, MLIBC_TCB_SIZE, TLS_AREA_SIZE, TLS_SLOT_COUNT, TLS_SLOT_SIZE,
         ThreadControlBlock, TlsError, TlsTcbPrefix, discover_static_tls, release_state,
         slot_address, tcb_layout,
     };
@@ -695,6 +894,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(TlsTcbPrefix, stack_canary), 0x28);
         assert_eq!(core::mem::offset_of!(TlsTcbPrefix, cancel_bits), 0x30);
         assert_eq!(core::mem::offset_of!(ThreadControlBlock, prefix), 0x00);
+        assert_eq!(core::mem::offset_of!(ThreadControlBlock, allocation_base), MLIBC_TCB_SIZE);
         assert_eq!(super::sys::TLS_ABI_VERSION, 1);
         let first = slot_address(tcb, 0, 8, 8).unwrap();
         let last = slot_address(tcb, TLS_SLOT_COUNT - 1, 16, 16).unwrap();

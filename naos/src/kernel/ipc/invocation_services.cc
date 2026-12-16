@@ -769,8 +769,8 @@ struct system_status_kernel_handler
             const auto sample = snapshot_cpu_status(index, shared_clock_domain);
             u64 written = 0;
             const auto offset = region_offset + index * sizeof(sample);
-            const auto write_status = region->write(offset, reinterpret_cast<const byte *>(&sample), sizeof(sample),
-                                                    written);
+            const auto write_status =
+                region->write(offset, reinterpret_cast<const byte *>(&sample), sizeof(sample), written);
             if (write_status != NA_STATUS_OK || written != sizeof(sample))
             {
                 return kernel_dispatch::method_result::error(EINVAL);
@@ -1621,8 +1621,7 @@ struct boot_launch_handler
         if (elf_object == nullptr || argument_object == nullptr || elf_object->size() == 0 ||
             elf_object->size() > 64 * 1024 * 1024 || argument_object->size() > 65536)
             return fail_stage(EACCES);
-        bool loader_first = false;
-        const auto elf_status = boot::validate_sealed_elf(elf, loader_first);
+        const auto elf_status = boot::validate_sealed_elf(elf);
         if (elf_status != NA_STATUS_OK)
             return fail_stage(elf_status == NA_STATUS_RESOURCE_EXHAUSTED ? ENOMEM
                               : elf_status == NA_STATUS_IO_ERROR         ? EIO
@@ -1635,7 +1634,6 @@ struct boot_launch_handler
         profile.stdin_source = request.stdin_source;
         profile.stdout_source = request.stdout_source;
         profile.stderr_source = request.stderr_source;
-        profile.loader_first = loader_first;
         memcpy(profile.image_path, request.image_path.data, request.image_path.size);
         profile.image_path[request.image_path.size] = '\0';
         profile.elf = elf.object();
@@ -1823,14 +1821,18 @@ struct boot_launch_handler
                      task::create_process_flags::no_shared_work_dir | task::create_process_flags::no_shared_files |
                      task::create_process_flags::no_shared_stdin | task::create_process_flags::no_shared_stdout |
                      task::create_process_flags::no_shared_stderror;
-        if (profile.loader_first)
-            flags |= task::create_process_flags::loader_first;
         result = authority.claim_profile_slot(request.generation, request.policy_id, initd);
         if (result != 0)
             return kernel_dispatch::method_result::error(result);
-        handle_t<naos::data_plane::memory_object> image(profile.elf.get_control());
-        task::process_t *child =
-            task::create_process(std::move(image), profile.elf, std::move(arguments), flags, {}, initd);
+        auto loader = boot::make_boot_interpreter_image();
+        if (!loader)
+        {
+            authority.cancel_profile_claim(request.policy_id);
+            return kernel_dispatch::method_result::error(ENOEXEC);
+        }
+        khandle loader_backing(loader.get_control());
+        auto *child = task::create_process(std::move(loader), std::move(loader_backing), std::move(arguments),
+                                           flags | task::create_process_flags::interpreter_first, {}, initd);
         if (child == nullptr)
         {
             authority.cancel_profile_claim(request.policy_id);
@@ -1839,7 +1841,6 @@ struct boot_launch_handler
         child->managed_slot_release = &boot::launch_control::process_slot_release_callback;
         child->managed_slot_context = &authority;
         child->managed_policy_id = request.policy_id;
-        if (profile.loader_first)
         {
             child->managed_main_image = profile.elf;
             auto target_meta = profile.elf_meta;

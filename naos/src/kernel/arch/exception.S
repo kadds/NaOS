@@ -42,6 +42,7 @@ call_code:
 return_code:
 	testb $3, 0xa8(%rsp)
 	je need_preempt
+    movq %rsp, %rdi
     callq userland_return
 	jmp endjmp
  need_preempt:

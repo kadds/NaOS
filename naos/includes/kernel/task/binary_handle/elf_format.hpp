@@ -110,7 +110,6 @@ enum class status
     writable_executable_segment,
     no_load_segments,
     entry_not_executable,
-    unsupported_interpreter,
     load_bias_out_of_range,
 };
 
@@ -346,8 +345,6 @@ inline status plan_et_dyn(const elf_header_64 &header, const program_64 *program
     for (uint16_t index = 0; index < header.phnum; ++index)
     {
         const program_64 &segment = programs[index];
-        if (segment.type == program_type::interp)
-            return status::unsupported_interpreter;
         if (segment.type != program_type::load)
             continue;
 

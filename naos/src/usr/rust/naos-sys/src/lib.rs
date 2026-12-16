@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod loader;
 pub mod process_start;
 
 pub type Handle = u64;
@@ -83,6 +84,7 @@ pub const MEMORY_PROTECT_EXEC: u32 = 1 << 2;
 pub const MEMORY_PROTECT_RESERVED: u32 = 1 << 3;
 pub const SYSCALL_MEMORY_PROTECT: u64 = 46;
 pub const SYSCALL_MEMORY_RESERVE: u64 = 47;
+pub const MEMORY_RESERVE_INHERIT: u32 = 1;
 pub const SYSCALL_MEMORY_RELEASE_RESERVATION: u64 = 48;
 pub const SYSCALL_IMAGE_ENTER: u64 = 49;
 pub const SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET: u64 = 50;
@@ -97,6 +99,9 @@ pub const MEMORY_FLAG_READ_ONLY: u32 = 1 << 0;
 pub const MEMORY_FLAG_SEALABLE: u32 = 1 << 3;
 pub const MEMORY_FLAG_IMMUTABLE: u32 = 1 << 4;
 pub const MEMORY_RIGHT_SEAL: u64 = 1 << 4;
+pub const MEMORY_FLAG_LOADER_IMAGE: u32 = 1 << 5;
+pub const MEMORY_RIGHT_LOAD_IMAGE: u64 = 1 << 5;
+pub const SCOPE_MEMORY_OBJECT: u64 = 7;
 /// IDL-defined protocol rights used by the system boot manifest.
 pub const VFS_RIGHT_MOUNT: u64 = 1 << 19;
 pub const VFS_RIGHT_INSPECT: u64 = 1 << 20;
@@ -123,11 +128,13 @@ pub const BOOTSTRAP_FLAG_EARLY_SERVICE: u32 = 2;
 pub const BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT: u32 = 4;
 pub const PROCESS_SPAWN_DEFERRED_START: u32 = 1 << 0;
 pub const PROCESS_SPAWN_KLOG_STDIO: u32 = 1 << 1;
-pub const PROCESS_SPAWN_LOADER_FIRST: u32 = 1 << 2;
 pub const PROCESS_WAIT_FLAG_NOHANG: u64 = 1;
 
 /// Auxv pointer to the immutable ProcessStart snapshot.
 pub const AT_NAOS_PROCESS_START: u64 = 0x6000_0001;
+/// Load bias of the ET_DYN executable selected by ld-naos.
+pub const AT_NAOS_EXEC_BASE: u64 = 0x6000_0004;
+pub const AT_NAOS_EXEC_GENERATION: u64 = 0x6000_0003;
 pub const BOOTSTRAP_RESOURCE_NONE: u32 = u32::MAX;
 pub const BOOTSTRAP_EARLY_MIN_RESOURCE_COUNT: u32 = 4;
 pub const SIGNAL_TARGET_PROCESS: i64 = 1;
@@ -206,7 +213,6 @@ pub struct ProcessSpawnFrame {
     pub struct_size: u32,
     pub flags: u32,
     pub executable: Handle,
-    pub pager: Handle,
     pub bootstrap_endpoint: Handle,
     pub path: u64,
     pub argv: u64,

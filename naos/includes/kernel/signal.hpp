@@ -5,6 +5,8 @@
 #include "freelibcxx/vector.hpp"
 #include "kernel/common.hpp"
 #include "kernel/log.hpp"
+#include "lock.hpp"
+#include "naos/abi.h"
 #include "types.hpp"
 #include "wait.hpp"
 namespace task
@@ -203,9 +205,12 @@ struct signal_info_t
     }
 };
 
+using signal_action_t = na_signal_action_t;
+
 typedef void (*signal_func_t)(process_t *, signal_info_t *info);
 
 extern signal_func_t default_signal_handler[];
+signal_func_t default_signal_handler_for(signal_num_t num);
 
 namespace sig_action_flag_t
 {
@@ -221,6 +226,8 @@ struct signal_pack_t
 {
   private:
     signal_mask_t masks;
+    lock::spinlock_t lock;
+    signal_action_t actions[max_signal_count]{};
 
     /// 32 - 63
     freelibcxx::linked_list<signal_info_t> events;
@@ -235,11 +242,23 @@ struct signal_pack_t
 
     void send(process_t *to, signal_num_t num, i64 error, i64 code, i64 status);
 
-    signal_mask_t &get_mask() { return masks; }
+    bool get_action(signal_num_t num, signal_action_t &action);
+    void set_action(signal_num_t num, const signal_action_t &action);
+    bool set_action_and_disposition(signal_num_t num, const signal_action_t &action,
+                                    signal_action_t *previous = nullptr);
+    bool take_pending(u64 blocked_mask, signal_info_t &info, signal_action_t &action);
+    void reset_action(signal_num_t num);
+    void reset_action_and_disposition(signal_num_t num);
+    void process_masks(u64 &valid, u64 &ignore);
+    void update_process_masks(int operation, bool update_valid, u64 valid, bool update_ignore, u64 ignore);
+    bool has_unblocked_pending(u64 blocked_mask);
+    void reset_for_exec();
+    void inherit_fork_from(signal_pack_t &other);
 
-    void inherit_mask_from(const signal_pack_t &other) { masks = other.masks; }
+    void inherit_mask_from(signal_pack_t &other);
 
-    bool is_ignored_or_blocked(signal_num_t num) { return masks.is_ignored_or_blocked(num); }
+    bool is_ignored_or_blocked(signal_num_t num);
+    bool is_ignored(signal_num_t num);
 
     freelibcxx::linked_list<signal_info_t> &get_events() { return events; }
 
