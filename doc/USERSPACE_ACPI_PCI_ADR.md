@@ -1,12 +1,14 @@
-# PRD：用户态 ACPI、AML 与 PCI 平台服务
+# ADR：用户态 ACPI、AML 与 PCI 平台服务
 
 - 状态：In Progress
 - 日期：2026-09-19
 - 适用范围：NaOS x86-64 kernel、native capability ABI、Rust 系统服务、Rust ACPI/AML/PCI crate 集成与 PCI 驱动模型
 - 相关文档：[总体架构](ARCHITECTURE.md)、[Capability Handle 与异步 Invocation IPC](OBJECT_CALL_ADR.md)
 
-本 PRD 的正式 QEMU 验收启动参数使用 512 MiB guest RAM；较早的 2048 MiB 跑测记录保留为历史事实，不能视为 512 MiB 配置下的复验结果。
+本文的正式 QEMU 验收启动参数使用 512 MiB guest RAM；较早的 2048 MiB 跑测记录保留为历史事实，不能视为 512 MiB 配置下的复验结果。
 通用 `util/run.py` 只转交调用者指定的内存参数，不替正式验收策略拒绝其他值。
+
+文档类型于 2026-12-17 从 PRD 调整为 ADR；下方按日期记录的复核条目保留当时使用的术语。
 
 ## 1. 决策摘要
 
@@ -68,7 +70,7 @@ per-requester：PCI MSI route 更新对应 DTE，使用 xAPIC interrupt address 
 IVRS 授权的 unmapped pass-through DTE，或保持 source masked。公共 route lifecycle 在 retire 前后 drain 目标 vector。AMD IOAPIC
 controller callback 与 requester-scoped router 测试现已执行；AMD controller/event parser、router、DMA source 和物理资源相关单测
 均通过。512 MiB AMD-Vi EDU smoke 已验证 default-deny、authorized DMA、MSI remap、memory IOPF fault delivery、BME disable 与 owner teardown；
-正向 fault gate 使用按 AMD 48882 修正事件编码的 QEMU 11.1.1 测试夹具。真实 AMD-Vi 硬件未测试，且不是本 PRD 的验收前置条件。
+正向 fault gate 使用按 AMD 48882 修正事件编码的 QEMU 11.1.1 测试夹具。真实 AMD-Vi 硬件未测试，且不是本文的验收前置条件。
 PCI MSI/IOAPIC route resolution、install、retire 和 interrupt-remapping activation 已经过 provider router，使用 provider 返回的编码与 opaque token；
 Intel VT-d 注册 unit-global interrupt provider，AMD 注册 per-requester PCI MSI/IOAPIC provider；router 不会把 AMD DTE/IRTE 操作伪装成 global IRE。
 DMA source resolution/create 经同一 router dispatch；Intel 与 AMD 均接入 DMA domain 操作及 PCI MSI/IOAPIC route 生命周期，fault/event 硬件操作由
@@ -136,12 +138,12 @@ SystemMemory 与 PCI config OSL 尚未成为受控用户态接口。若直接给
 PCI BDF 访问权，则任何崩溃或被攻陷的服务都可以读取 RAM、改写内核/设备状态，或充当其他服务的权限代理。
 
 AML 是固件提供的可执行输入。把它放到用户态可缩小内核攻击面和恢复范围，但不能神奇地把恶意固件变为安全：
-一个能够合法操作平台电源、EC 或 chipset MMIO 的 AML 域本身仍有高硬件权限。本 PRD 的安全目标是将该域
+一个能够合法操作平台电源、EC 或 chipset MMIO 的 AML 域本身仍有高硬件权限。本文的安全目标是将该域
 限制到 `platformd` 的 ACPI backend，阻止其获得一般 RAM/内核内存，并防止其把该权限转交给 `pcied`、驱动或普通进程。
 
 ### 2.1 迁移前内核依赖审计（历史基线）
 
-下表记录用户态 ACPI 迁移前的依赖基线，不描述当前 kernel 是否仍链接或调用 ACPICA；当前实现状态以本 PRD 后续进度记录为准。
+下表记录用户态 ACPI 迁移前的依赖基线，不描述当前 kernel 是否仍链接或调用 ACPICA；当前实现状态以本文后续进度记录为准。
 
 当前 kernel 的 `arch::ACPI` 通过 ACPICA `AcpiGetTable()` 读取少数结构化表；它没有调用 DSDT/SSDT 中的 AML
 方法来完成下列启动功能。直接调用点的结论如下：
@@ -264,7 +266,7 @@ security-boundary fork，而不是 fork 一个新 interpreter：
 
 1. table mapper 只把 DSDT/SSDT/FADT 指针解析为 kernel `FirmwareRoot` 已收录的已验证 snapshot；未知 firmware address
    一律失败，绝不成为 physical mapping authority；
-2. OperationRegion adapter 在定义/首次使用时请求受限 `IoPortLease`、`MmioRegion` 或 `PciConfigSpace`，随后走本 PRD 的
+2. OperationRegion adapter 在定义/首次使用时请求受限 `IoPortLease`、`MmioRegion` 或 `PciConfigSpace`，随后走本文的
    TSS/PTE 直接数据面；`SystemIO` 使用带 generation、device 与 execution-thread binding 的 TSS port lease，CPU 对该
    port range 同时允许 `in/out`，解释器 access token 继续执行当前只读 profile；
 3. adapter 把 table/mapping/region 失败转换为可恢复的 Rust error 与 `platformd` domain error，不因 malformed firmware 在
@@ -494,12 +496,12 @@ status，不执行 AML，符合 [ACPI 6.6 §4.8.1](https://uefi.org/specs/ACPI/6
 2026-10-24 历史验证：`q35_acpi_sci_gpe_hotplug_boot` 在 2048 MiB headless Q35、`maxcpus=3` 下通过，日志含 GPE.2 sequence、PM1 timer
 status clear、`_E02` dispatch 与 `ack state=0`；C++ fixed-hardware 回归 247 assertions/25 cases、platformd host tests 58/58、Rust workspace
 和 pinned NaOS Release 构建通过。2026-10-25 按正式 512 MiB 配置重跑同一 GPE gate 通过，serial 确认 handler dispatch 与
-`ack sequence=1 state=0`。该 event fixture 不提供设备 Notify consumer，因此不改变 PRD 对 ACPI hotplug 未实现的判断。
+`ack sequence=1 state=0`。该 event fixture 不提供设备 Notify consumer，因此不改变本文对 ACPI hotplug 未实现的判断。
 
 FirmwareRoot 的 `list_objects` 每次最多 64 条只是分页大小；platformd 的完整 catalog/order validator 按 kernel 的 1024 表上限
 接受 SSDT ordinal，不把单页大小误当成 SSDT 总数限制。
 
-本 PRD 不试图验证 BIOS/UEFI firmware 的善意、签名或电气安全，也不让 AML 可访问 normal RAM、kernel text/data、
+本文不试图验证 BIOS/UEFI firmware 的善意、签名或电气安全，也不让 AML 可访问 normal RAM、kernel text/data、
 任意 MemoryObject 或用户进程地址空间。
 
 ## 4. 组件、信任域与启动顺序
@@ -716,7 +718,7 @@ byte range、parent device 和 direct mapping/port lease。interpreter 在每次
 offset/width 交给 handler；handler 按 token 检查 offset/width/overflow。底层裸 Handler 只作为 token 已建立后的实现细节，不能自己从裸地址
 申请权限。每次 token authorization、native region access 和 method invocation 都向 AML fuel 计数。
 
-PRD 合入前必须锁定 `rust-acpi-naos` commit，并证明它替换了 upstream 对 `SystemMemory`、`SystemIO`、`PciConfig` 三种
+ADR 合入前必须锁定 `rust-acpi-naos` commit，并证明它替换了 upstream 对 `SystemMemory`、`SystemIO`、`PciConfig` 三种
 built-in region 的全部 native read/write dispatch；任何 dispatch 不得 fallback 到 raw `Handler`。token cache 的 key 至少包含
 space、base、length、parent device、namespace generation、access mode 与 resource generation；dynamic region、alias、`_REG`
 activate/deactivate、lease revoke 和 read-only PCI discovery phase 均会失效/重建 token。
@@ -1130,7 +1132,7 @@ quarantine。随后由 QEMU Intel VT-d 与 AMD-Vi fixtures 验证 firmware inven
 
 ## 9. 性能与资源上限
 
-本 PRD 所有正式 QEMU 验收启动都显式使用 `-m 512`；历史记录中使用更大 guest 的结果不代替 512 MiB 配置下的回归。
+本文所有正式 QEMU 验收启动都显式使用 `-m 512`；历史记录中使用更大 guest 的结果不代替 512 MiB 配置下的回归。
 
 直接映射的 MMIO/ECAM 与 thread-bound SystemIO port lease 都避免每次 scalar access 的 IPC。TSS bitmap 无法区分 `in/out`，
 因此内核直接租出完整 port range；当前只读 profile 在解释器 token 层限制 AML 写操作。各数据面规则如下：
@@ -1241,7 +1243,7 @@ FADT Reset GAS、`/bin/reboot` 和 `-no-reboot`，已验证 typed reset 调用�
 任何阶段都不得以“临时兼容”为由加入全局 `read_phys`、全 I/O port capability、服务专属 bootstrap hardware handle，或
 允许普通 client 调用任意 AML path。
 
-## 13. PRD 合入前不可豁免的设计门槛
+## 13. ADR 合入前不可豁免的设计门槛
 
 | ID | 门槛 | 合入所需的规范性证据 |
 | --- | --- | --- |

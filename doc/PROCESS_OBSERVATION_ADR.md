@@ -1,6 +1,9 @@
-# PRD · 进程镜像、观测授权与用户态符号
+# ADR · 进程镜像、观测授权与用户态符号
 
-设计稿，2026-12-12。适用于 [perf](USERSPACE_PERF_PRD.md) 和 [bpf](USERSPACE_EBPF_PRD.md)。两者是独立消费者，可分别构建和运行。本文定义共用契约，接口为评审草案，尚未分配正式 NaoIDL 标识。
+- 状态：Proposed
+- 日期：2026-12-12
+
+适用于 [perf](USERSPACE_PERF_ADR.md) 和 [bpf](USERSPACE_EBPF_ADR.md)。两者是独立消费者，可分别构建和运行。本文定义共用契约，接口为评审草案，尚未分配正式 NaoIDL 标识。
 
 ## 1. 可撤销的进程授权
 

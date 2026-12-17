@@ -74,7 +74,7 @@ cargo test --locked -p servicekit --lib jit_agent
 ```
 
 [Agent 核心](../naos/src/usr/rust/naos-bpf-agent/src/jit.rs) 在 Linux x86-64
-使用 PRD 指定的 rbpf 提交。它直接借用通过校验的 ELF 节，编译一次，在每次
+使用 ADR 指定的 rbpf 提交。它直接借用通过校验的 ELF 节，编译一次，在每次
 调用时只交给程序一份 64 字节事件副本。解释器只用于测试对照。对象授权和
 封存由上层负责。NaOS 已接入消息协议和原生 Channel 测试，目标进程内的
 受管线程、JIT 发布授权及在线附加仍待接入。

@@ -1,8 +1,10 @@
-# PRD · NaOS 用户态 bpf 与动态附加
+# ADR · NaOS 用户态 bpf 与动态附加
 
-设计稿，2026-12-12。首期面向 NaOS x86-64。按进程授权、镜像快照和符号查询遵循[进程观测公共契约](PROCESS_OBSERVATION_PRD.md)。[perf](USERSPACE_PERF_PRD.md) 自行完成 CPU 采样、展开和出图，可在未安装 bpf 的系统上运行。
+- 状态：Proposed
+- 日期：2026-12-12
+- 首期面向 NaOS x86-64。按进程授权、镜像快照和符号查询遵循[进程观测公共契约](PROCESS_OBSERVATION_ADR.md)。[perf](USERSPACE_PERF_ADR.md) 自行完成 CPU 采样、展开和出图，可在未安装 bpf 的系统上运行。
 
-## 1. 产品与执行模型
+## 1. 执行模型决策
 
 交付 `/bin/bpf` 和系统登记的 `libnaos_bpf_agent.so`。对已启动、允许调试且未链接 BPF runtime 的原生程序，按函数入口附加一个观察程序。首期只有**目标进程内的 Agent 辅助线程异步执行 rbpf/JIT** 这一种模式。禁止回退到目标外执行。无需额外 worker 进程或常驻 `ebpfd`。
 
@@ -56,7 +58,7 @@ EventReader.read_events(buffer, offset, capacity_bytes)
 - **权属。** 会话只允许取一次 reader。该读端只能 MOVE 给同租约授权的目标，交付时去掉 TRANSFER 并绑定辅助线程。Agent 只有等待与批量读取权。CLI 保留管理权和终态查询权。输入缓冲区沿用可写、可映射、有 TRANSFER 权限的 MemoryObject 参数，检查有效 view 和容量。交付完整记录才推进游标。读端关闭或线程退出使生产停止。
 - **断点。** 内核检查当前快照代次、映射身份、可执行范围和文件偏移。tid 为 0 时匹配所有现有和新建业务线程，指定 TID 时绑定线程实例。始终排除本会话辅助线程，防止自触发。x86-64 使用有限的硬件执行断点，切换和迁移时更新状态。成功回执覆盖已在其他 CPU 运行的线程，槽位不足整体失败，目标原代码页不变。
 - **命中。** 只消费属于本会话的执行断点。预分配队列记录版本、长度、单调时间、CPU、TID、探针 ID、镜像代次、入口地址和序号。队列满时丢弃本次记录并计数，随后继续原指令。其他调试异常保留 [SIGTRAP 语义](../naos/src/kernel/arch/exception.cc#L133)。命中路径禁止分配、每次打印日志、等待消费者或执行 BPF。
-- **结束。** epoll 通知可读或终态。终态与计数独立于数据队列。移除操作完成相关 CPU 的断点清理后返回。detach 幂等，正常停止可有界排空，撤销按[租约规则](PROCESS_OBSERVATION_PRD.md#L5)立即封闭读取。关闭与故障收尾见 §5.4。
+- **结束。** epoll 通知可读或终态。终态与计数独立于数据队列。移除操作完成相关 CPU 的断点清理后返回。detach 幂等，正常停止可有界排空，撤销按[租约规则](PROCESS_OBSERVATION_ADR.md#L5)立即封闭读取。关闭与故障收尾见 §5.4。
 
 后续 debugger 可另行定义 `interrupt_thread`、一次性 `StopToken`、`get_regset` 和 `resume`。受控暂停需要独立授权，保留原有作业控制暂停。首期不依赖这组接口。
 
@@ -111,7 +113,7 @@ Agent 通过只读映射解析封存的 `ET_REL / EM_BPF` 文件。首期限制�
 
 ### 5.3 动态装载与通信
 
-装载依赖 [ld-naos 运行时动态装载 PRD](USERSPACE_DLOPEN_PRD.md) 的受管线程、封存镜像、动态 TLS 和安全卸载契约。Agent 为自包含 x86-64 PIC ET_DYN，使用 `RTLD_NOW | RTLD_LOCAL`。版本化导出初始化失败时，先清理 Agent 资源，再释放模块引用。通用 loader 的错误独立于 Agent 返回的错误。
+装载依赖 [ld-naos 运行时动态装载 ADR](USERSPACE_DLOPEN_ADR.md) 的受管线程、封存镜像、动态 TLS 和安全卸载契约。Agent 为自包含 x86-64 PIC ET_DYN，使用 `RTLD_NOW | RTLD_LOCAL`。版本化导出初始化失败时，先清理 Agent 资源，再释放模块引用。通用 loader 的错误独立于 Agent 返回的错误。
 
 一份有界启动参数含版本、尺寸、section、对象长度和资源索引。启动资源为批准的 .so、承载 .o 的封存 MemoryObject、事件读端及一个双向 Channel endpoint。与 CLI 之间只用一对现有 Channel。私有消息头含版本、类型和长度，消息为 READY、ERROR、RESULT_BATCH、STOP 和 DONE。结果批次含序号和累计统计。无需原始事件中转、共享 ring 或第二个进程。
 
@@ -121,7 +123,7 @@ Agent 用 epoll 同时处理事件、控制和 peer-close，按有界批次工�
 
 主动解绑先停探针并等待各 CPU 清理断点，再通知 Agent 有界排空、返回 DONE。停止接收新事件后清理 JIT，回到 loader，待模块引用、回调和在途执行归零才允许卸载。驻留 loader 及其他调用者的模块引用保持有效。禁止在仍有线程执行时解除其代码映射。
 
-DONE 只表示事件处理结束。Agent 返回前撤销本次注册的回调和后台工作，运行时在仍持有模块引用时完成辅助线程的模块 TLS 析构，再释放模块引用和线程上下文。CLI 通过 DebugSession 确认断点已撤，通过 Thread.status 取得终态和通用线程退出值。引导线程用退出值区分本次资源已释放、仍被引用、释放失败。缺少完整退出结果时只报告清理未确认。退出值属于用户态约定，内核不解释模块状态，CLI 无权直接读取目标模块表。详细规则见 [ld-naos 回调与卸载契约](USERSPACE_DLOPEN_PRD.md#L218)。
+DONE 只表示事件处理结束。Agent 返回前撤销本次注册的回调和后台工作，运行时在仍持有模块引用时完成辅助线程的模块 TLS 析构，再释放模块引用和线程上下文。CLI 通过 DebugSession 确认断点已撤，通过 Thread.status 取得终态和通用线程退出值。引导线程用退出值区分本次资源已释放、仍被引用、释放失败。缺少完整退出结果时只报告清理未确认。退出值属于用户态约定，内核不解释模块状态，CLI 无权直接读取目标模块表。详细规则见 [ld-naos 回调与卸载契约](USERSPACE_DLOPEN_ADR.md#L218)。
 
 CLI 异常退出、控制通道关闭或租约失效由内核停止事件生产并唤醒等待者。Agent 不依赖 STOP 才能退出。超时报告清理中并禁止重新附加，禁止强杀持有应用锁的线程或提前释放映射。目标退出由地址空间销毁兜底，不能为了等待 CLI 或用户态析构而阻塞退出。首版同一目标同时只允许一个活动附加。
 

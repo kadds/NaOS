@@ -1,14 +1,15 @@
-# PRD · NaOS perf 进程采样
+# ADR · NaOS perf 进程采样
 
-- 状态为设计稿，日期为 2026-12-12。
+- 状态：Proposed
+- 日期：2026-12-12
 - 首期面向 NaOS x86-64。Linux 用于验证解析、栈展开、过滤和火焰图工具兼容性。
-- 相关架构见 [NaOS 用户态边界](ARCHITECTURE.md)、[Rust 用户态](RUST_NATIVE_USERLAND_ADR.md) 和 [MemoryObject](MEMORY_OBJECT_SHARING_ADR.md)。动态函数附加与用户态 JIT 见 [NaOS bpf](USERSPACE_EBPF_PRD.md)。
+- 相关架构见 [NaOS 用户态边界](ARCHITECTURE.md)、[Rust 用户态](RUST_NATIVE_USERLAND_ADR.md) 和 [MemoryObject](MEMORY_OBJECT_SHARING_ADR.md)。动态函数附加与用户态 JIT 见 [NaOS bpf](USERSPACE_EBPF_ADR.md)。
 
 ## 1. 首期交付
 
 交付按需运行的 `/bin/perf`。操作者可以在授权范围内对**已经启动的进程**开启定时 CPU 采样，组合指定线程、CPU 和执行模式，导出可以直接生成火焰图的调用链。一次授权对应一个确定的进程对象，采样会话由 CLI 持有。
 
-**perf 完全独立于 bpf。** 采样和展开无需 Agent、rbpf、JIT、调试断点、目标内辅助线程或模块装载授权。两个工具仅复用[进程镜像、授权与用户态符号契约](PROCESS_OBSERVATION_PRD.md)。符号库在分析工具自身进程中使用。
+**perf 完全独立于 bpf。** 采样和展开无需 Agent、rbpf、JIT、调试断点、目标内辅助线程或模块装载授权。两个工具仅复用[进程镜像、授权与用户态符号契约](PROCESS_OBSERVATION_ADR.md)。符号库在分析工具自身进程中使用。
 
 内核负责授权、定时采样、跨 syscall 捕获上下文及有界事件交付。`perf` 在用户态用 `framehop` 展开用户栈，用 ELF 符号表及配套调试文件还原 Rust、C 和 C++ 函数名。内核栈首期显示带 `[kernel]` 标记的十六进制地址，TID、CPU 和执行模式的交集由采样器直接判断。该路径可独立完成从采样到 folded 输出。[framehop](https://docs.rs/framehop/latest/framehop/)
 
@@ -104,7 +105,7 @@ ProfileSession.status
 
 ### 4.2 用户态映射与符号
 
-以[公共快照和符号库](PROCESS_OBSERVATION_PRD.md)为准，`.naosperf` 会话头和映射表记录 `instance_id`、`exec_generation`、`mapping_generation`，每条映射带 `mapping_id`。离线分析只读记录与本地授权的符号文件，禁止按当前 PID 查询替换历史映射。`perf script` 调用 `libnaos_symbols.so` 的 `lookup_pc` 做用户态符号化，`framehop` 在 perf 内负责栈展开。
+以[公共快照和符号库](PROCESS_OBSERVATION_ADR.md)为准，`.naosperf` 会话头和映射表记录 `instance_id`、`exec_generation`、`mapping_generation`，每条映射带 `mapping_id`。离线分析只读记录与本地授权的符号文件，禁止按当前 PID 查询替换历史映射。`perf script` 调用 `libnaos_symbols.so` 的 `lookup_pc` 做用户态符号化，`framehop` 在 perf 内负责栈展开。
 
 采集开始前，在同一镜像代次取得授权进程的可执行映射快照。记录真实虚拟地址范围、文件偏移、装载偏移和原始镜像身份。首期覆盖内核装载的静态 `ET_EXEC` 主镜像，并验证地址换算可以表示非零 load bias。接入现有 `ET_DYN` / PIE 装载路径时，通过 `ld-naos` 的映射提交记录保留原始 ELF 身份，避免将其私有 MemoryObject 误当作原文件。首期在 `exec` 或可执行映射集合发生变化时结束会话并保留旧样本。需要采集动态加载和卸载全过程时，再记录有序的映射代次事件。[内核 ELF 映射](../naos/src/kernel/task/binary_handle/elf.cc#L133) · [ld-naos 映射后端](../naos/src/usr/rust/naos-elf-loader-core/src/naos_image_mapping.rs#L106)
 

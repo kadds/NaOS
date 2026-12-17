@@ -1,8 +1,8 @@
-# PRD · ld-naos 运行时动态装载
+# ADR · ld-naos 运行时动态装载
 
 - 实施基线，面向 NaOS x86-64。本文描述当前实现及其验收边界。
 - 本文补充[动态链接器 ADR](USERSPACE_DYNAMIC_LINKER_ADR.md) 留出的运行时装载范围。沿用其启动镜像集合、模块身份、VM 映射和运行时所有权约定。线程布局遵循 [TLS ABI](RUST_NATIVE_TLS_ADR.md#L50)。
-- 消费方包括普通 C/C++ 程序、Rust Native 程序和[用户态符号库](PROCESS_OBSERVATION_PRD.md#L50)。BPF 对象、探针和线程生命周期由 [BPF PRD](USERSPACE_EBPF_PRD.md) 定义；它只通过普通 loader API 使用共享对象。
+- 消费方包括普通 C/C++ 程序、Rust Native 程序和[用户态符号库](PROCESS_OBSERVATION_ADR.md#L50)。BPF 对象、探针和线程生命周期由 [BPF ADR](USERSPACE_EBPF_ADR.md) 定义；它只通过普通 loader API 使用共享对象。
 
 ## 1. 交付目标
 
@@ -44,7 +44,7 @@
 
 ### 3.3 线程与 TLS 生命周期
 
-线程创建、启动、取消和退出通过 runtime lifecycle API 通知驻留 loader。线程在第一条用户指令前取得同一 TLS provider 管理的线程块；退出时先运行该线程已登记的 TLS 析构，再移除其动态 TLS。BPF 对象、探针与业务线程事务由各自 PRD 定义。
+线程创建、启动、取消和退出通过 runtime lifecycle API 通知驻留 loader。线程在第一条用户指令前取得同一 TLS provider 管理的线程块；退出时先运行该线程已登记的 TLS 析构，再移除其动态 TLS。BPF 对象、探针与业务线程事务由各自 ADR 定义。
 
 ### 3.4 固定的进程内 ABI
 
@@ -140,7 +140,7 @@ NaOS 首期不把环境变量加入 bare SONAME 查找：系统库仍须来自�
 
 1. 检查 ELF64、小端、x86-64 PIC ET_DYN、程序头、动态表、范围、对齐和整数溢出。普通插件禁止 PT_INTERP、可执行栈和文本重定位。预留完整地址范围，禁止覆盖已有 VMA。只读整页按条件共享 sealed backing。可变页、重定位页、段尾及 BSS 使用私有存储并正确补零。
 2. 使用有界 RELA 表，普通重定位覆盖 `R_X86_64_RELATIVE`、`64`、`GLOB_DAT`、`JUMP_SLOT`，动态 TLS 见 §6。预检全部写入目标、符号归属和算术结果后再修改私有页。拒绝 COPY、IRELATIVE、RELR 及无法解释的必需项。PLT 立即完成绑定。
-3. 在装载计划中先按页划分 RELRO 和不同权限的 VMA，再按[当前整段权限收紧规则](../naos/src/kernel/mm/vm.cc#L1481)完成保护。不能安全分页的布局应拒绝。全程 W^X，无需 JIT 授权。对执行页的实际 VM 变化遵循[映射代次规则](PROCESS_OBSERVATION_PRD.md#L22)，装载回滚也不倒退代次。
+3. 在装载计划中先按页划分 RELRO 和不同权限的 VMA，再按[当前整段权限收紧规则](../naos/src/kernel/mm/vm.cc#L1481)完成保护。不能安全分页的布局应拒绝。全程 W^X，无需 JIT 授权。对执行页的实际 VM 变化遵循[映射代次规则](PROCESS_OBSERVATION_ADR.md#L22)，装载回滚也不倒退代次。
 4. 先完成 TLS 登记及全部可失败的内部准备，再按依赖在先顺序运行 DT_INIT、正序 INIT_ARRAY。拒绝共享库的 PREINIT_ARRAY。析构按实际构造的逆序执行，每个库内先倒序 FINI_ARRAY，再 DT_FINI。与 mlibc 协调按 DSO 登记的 C++ 析构，禁止同一回调执行两遍。
 5. 初始化完成后再对其他调用者发布模块并返回句柄。ELF 构造器没有通用的可恢复错误返回值。插件如需报告业务初始化错误，应使用独立的版本化入口并自行清理后 close。构造器崩溃、进程终止或越界写不具备事务回滚保证。
 
@@ -233,7 +233,7 @@ C 调用方必须保证使用 dlsym 地址的所有执行、后台任务和回�
 - **fork。** 首期遵守[单业务线程 fork 边界](USERSPACE_DYNAMIC_LINKER_ADR.md#L177)。准备时与模块变更和线程登记协调，避免复制无人继续的事务。子进程保留普通模块、有效句柄、已完成的构造状态及调用线程的 TLS，重建运行时锁和线程登记。不得在子进程重跑构造器。
 - **exec。** 准备失败保留原模块表。成功切换时撤销旧运行时描述，旧映射、句柄及 TLS 随地址空间退出，不执行旧进程的用户析构器。所有旧地址空间线程退出后才能切换映像。新映像获得新 exec_generation。
 - **退出。** 正常退出阻止新装载，协调用户线程退出、TLS 析构、atexit 和模块析构，按运行时约定恰好执行一次。仍在使用的模块不得提前解除映射。`_exit` 或异常终止由内核回收地址空间，不依赖用户回调。
-- **观测。** dladdr 和 dl_iterate_phdr 只查询本进程已发布的模块。跨进程查询走[授权快照](PROCESS_OBSERVATION_PRD.md#L34)。可执行映射关联原始镜像身份、load bias 和有效文件偏移，禁止把私有重定位 backing 当作原始 ELF。模块表发布计数与 VM 的 mapping_generation 分开维护。即使装载未成功，对执行范围的实际更改仍可能使采样会话结束。
+- **观测。** dladdr 和 dl_iterate_phdr 只查询本进程已发布的模块。跨进程查询走[授权快照](PROCESS_OBSERVATION_ADR.md#L34)。可执行映射关联原始镜像身份、load bias 和有效文件偏移，禁止把私有重定位 backing 当作原始 ELF。模块表发布计数与 VM 的 mapping_generation 分开维护。即使装载未成功，对执行范围的实际更改仍可能使采样会话结束。
 
 ## 9. 交付顺序与验收
 

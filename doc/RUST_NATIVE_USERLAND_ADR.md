@@ -27,7 +27,7 @@ NaoIDL protocol 边界上工作；mlibc 继续仅服务于既有 C/C++、BusyBox
 早期阶段先交付了 `#![no_std]` Rust 程序、`alloc`、RAII capability 封装、NaoIDL bindings、静态
 compiler TLS 和 native threads。当前 Rust 可执行文件为 `ET_DYN` PIE，由 `/bin/ld-naos` 启动；
 共享对象和动态 TLS 的边界见[动态链接器 ADR](USERSPACE_DYNAMIC_LINKER_ADR.md)与
-[DLOPEN PRD](USERSPACE_DLOPEN_PRD.md)。Rust 程序仍不链接 mlibc；NaOS `std` surface 以本文第 6 节
+[DLOPEN ADR](USERSPACE_DLOPEN_ADR.md)。Rust 程序仍不链接 mlibc；NaOS `std` surface 以本文第 6 节
 和对应 smoke 为准。
 
 ## 2. 现状与问题
@@ -86,7 +86,7 @@ compiler TLS 和 native threads。当前 Rust 可执行文件为 `ET_DYN` PIE，
 - MVP 不提供 POSIX fd、路径解析、errno、`fork()` 或 shell 兼容层；需要这些语义的既有程序
   继续使用 mlibc。
 - 固定地址 `ET_EXEC`、旧静态可执行文件、动态 Rust `std`、shared mlibc libc/libm、`panic=unwind`
-  和 C++ exception interop 不受支持。Rust `cdylib`/插件与动态 TLS 由 DLOPEN ADR/PRD 定义。
+  和 C++ exception interop 不受支持。Rust `cdylib`/插件与动态 TLS 由 DLOPEN ADR 定义。
 - 本项目不替换 BusyBox、init 或现有 C/C++ 服务，也不以支持 Rust 为理由修改 native
   capability/Invocation 的基本语义。
 - Phase 4 已交付 capability-native Rust `std` 的最小实现切片：锁定 Rust fork/stage1 的 source tree、
@@ -463,7 +463,7 @@ kernel VFS、mlibc fd、`/dev/*`、host filesystem、host DNS 或 host socket。
 | `std::fs`、`File`、metadata、directory iteration、path cwd | Unsupported | [用户态文件系统 ADR](USERSPACE_FILESYSTEM_ADR.md) 完成 capability File/Directory、MObj exec 与 Rust `io::Error` mapping review。 |
 | `std::net`、DNS、TCP/UDP/Unix socket | Unsupported | 独立 network capability、address/DNS policy、backpressure、poll/cancel 与 credential PRD。 |
 | `std::process::Command`、`Stdio`、PATH search | Unsupported | 上述 filesystem 设计和 Stream → `Read`/`Write`/stdio lifecycle adapter。 |
-| dynamic Rust `std`、unwind/backtrace、C++ exception interop | Out of scope | DSO loader/TLS 由 DLOPEN PRD 覆盖；Rust std 的动态链接与 unwinder 另行定义。 |
+| dynamic Rust `std`、unwind/backtrace、C++ exception interop | Out of scope | DSO loader/TLS 由 DLOPEN ADR 覆盖；Rust std 的动态链接与 unwinder 另行定义。 |
 
 #### 6.4.9 Phase 4 支持矩阵与验收设计
 
@@ -550,4 +550,4 @@ C++/Rust 源码来证明实现完成的测试。
 设置 main-thread FS base，并用同一 static 验证 child 隔离值；同时覆盖基础 native、alloc、NaoIDL
 和 join/detach。`naos-smoke-suite` 进一步把 Rust compiler TLS probe 链入 mlibc/C++ ELF，验证
 公共 TCB、C++ destructor、join/detach 回收和 Rust/C++ TLS isolation。统一的 `rust-smoke-suite` 同时验证 env/time/PID、thread parking、TLS destructor、动态库调用
-和受控 filesystem/network/Command Unsupported；动态装载的详细边界及故障注入验收见 DLOPEN PRD。
+和受控 filesystem/network/Command Unsupported；动态装载的详细边界及故障注入验收见 DLOPEN ADR。

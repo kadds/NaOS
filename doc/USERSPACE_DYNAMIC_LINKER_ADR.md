@@ -15,7 +15,7 @@
 
 NaOS 只支持动态可执行文件。用户态可执行映像必须是 `ET_DYN` 并带唯一 `PT_INTERP` `/bin/ld-naos`；固定地址 `ET_EXEC` 和静态 ELF 均不受支持。内核验证目标为可执行 `ET_DYN` 并建立 ProcessStart，但不解析 `PT_INTERP`、不接受调用方提交的 interpreter handle。内核按启动策略从 Multiboot2 的 `ld-naos` 模块建立 loader 映像，作为实际初始映像启动；目标 ELF 由 ProcessStart 交给 loader，解释器路径由 loader 校验。早期 vfsd 目标同样由 Multiboot2 提供，并通过同一 loader 启动路径运行。所有组件按同树当前 ABI 重编译，不保留旧静态启动或旧 ABI 兼容分支。
 
-首版使用立即绑定和固定的启动库集合。主程序可以来自启动模块或磁盘，系统库从启动集合解析。dlopen/dlclose 和动态 TLS 的后续设计见[运行时动态装载 PRD](USERSPACE_DLOPEN_PRD.md)。lazy binding、环境变量库搜索、IFUNC、text relocation、跨库 unwind、vfork 和热替换留待单独设计。servicekit 和 Tokio 可以静态链接，Rust std 优先动态化。Rust 原生 dylib 与固定工具链作为同一次发布交付。
+首版使用立即绑定和固定的启动库集合。主程序可以来自启动模块或磁盘，系统库从启动集合解析。dlopen/dlclose 和动态 TLS 的后续设计见[运行时动态装载 ADR](USERSPACE_DLOPEN_ADR.md)。lazy binding、环境变量库搜索、IFUNC、text relocation、跨库 unwind、vfork 和热替换留待单独设计。servicekit 和 Tokio 可以静态链接，Rust std 优先动态化。Rust 原生 dylib 与固定工具链作为同一次发布交付。
 
 启动库索引记录映像身份和别名，访问沿用 ServiceDirectory 权限。真实根挂载、磁盘工作器和设备授权仍按现有启动 ADR 执行。扩展应用 TLS 时，公共 TCB ABI 的变更须同步公共头、Rust fork、mlibc 和布局测试。
 
@@ -228,6 +228,6 @@ spawn 成功只表示内核创建了进程，不等于目标 ELF 已准备完成
 - `python3 tests/dlopen_smoke.py --build-dir build-debug --timeout 45 --check-sharing` 通过，验证跨进程只读代码/数据页共享及可写页隔离。
 - `cmake --build build-debug --target dlopen_fault_loader -j2` 与 `python3 tests/dlopen_smoke.py --build-dir build-debug --timeout 45 --inject-failures` 通过，验证装载阶段故障、回滚与释放重试。
 
-本期不提供 `ET_EXEC`、静态旧程序或旧 ABI 兼容。lazy binding、独立命名空间、`RTLD_GLOBAL`、符号版本、IFUNC、动态 Rust std 和 shared mlibc libc/libm 也不在本期范围内。BPF 探针和辅助线程的生命周期由 BPF PRD 负责；它们不能扩展 loader 的通用接口。
+本期不提供 `ET_EXEC`、静态旧程序或旧 ABI 兼容。lazy binding、独立命名空间、`RTLD_GLOBAL`、符号版本、IFUNC、动态 Rust std 和 shared mlibc libc/libm 也不在本期范围内。BPF 探针和辅助线程的生命周期由 BPF ADR 负责；它们不能扩展 loader 的通用接口。
 
 Linux 的 `LD_LIBRARY_PATH` 是进程级搜索路径覆盖项；系统默认目录则由动态链接器配置和缓存决定，环境变量本身不是系统默认目录配置。本期 NaOS resolver 用 ServiceDirectory 作为 bare SONAME 的系统库查找范围，`LD_LIBRARY_PATH` 搜索仍未实现；以后若加入，只能扩展候选路径，不能替代 VFS 权限或系统模块授权。
