@@ -516,6 +516,11 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::system_status::PROTOCOL_REVISION,
                 naos_idl::system_status::PROTOCOL_FEATURES,
             ),
+            "ProcessObservation" => (
+                naos_idl::process_observation::PROTOCOL_UUID,
+                naos_idl::process_observation::PROTOCOL_REVISION,
+                naos_idl::process_observation::PROTOCOL_FEATURES,
+            ),
             "SystemInfo" => (
                 naos_idl::system_info::PROTOCOL_UUID,
                 naos_idl::system_info::PROTOCOL_REVISION,

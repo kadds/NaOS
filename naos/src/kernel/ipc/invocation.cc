@@ -54,6 +54,7 @@ struct kernel_dispatch_request
     handle_t<task::process_object> caller;
     thread_id caller_tid = 0;
     u64 caller_io_lease_generation = 0;
+    u64 caller_exec_generation = 0;
     u64 method_id;
     freelibcxx::vector<byte> bytes;
     capability::transfer_record_list resources;
@@ -74,6 +75,7 @@ struct kernel_dispatch_request
         , caller(std::move(caller))
         , caller_tid(caller_tid)
         , caller_io_lease_generation(caller_io_lease_generation)
+        , caller_exec_generation(this->caller->process()->exec_generation.load())
         , method_id(method_id)
         , bytes(memory::MemoryAllocatorV)
         , resources(memory::KernelCommonAllocatorV)
@@ -376,6 +378,7 @@ na_status_t dispatch_kernel_view(capability::entry &target, invocation_state &st
         caller,
         caller_tid,
         caller_io_lease_generation,
+        dispatch_request.caller_exec_generation,
         &dispatch_request,
         [](void *opaque, task::wait_queue_t &queue) {
             return defer_process_wait(*static_cast<kernel_dispatch_request *>(opaque), queue);
@@ -384,7 +387,7 @@ na_status_t dispatch_kernel_view(capability::entry &target, invocation_state &st
     const kernel_dispatch::kernel_view_route_table routes[] = {
         io_kernel_view_routes(),      process_kernel_view_routes(),       boot_launch_control_kernel_view_routes(),
         service_kernel_view_routes(), firmware_root_kernel_view_routes(), acpi_kernel_view_routes(),
-        pci_kernel_view_routes(),
+        pci_kernel_view_routes(),     observation_kernel_view_routes(),
     };
     return kernel_dispatch::dispatch_kernel_view(context, routes);
 }
@@ -1887,6 +1890,15 @@ na_status_t invocation_take_result(task::resource_table_t &resources, na_handle_
 
     freelibcxx::vector<na_handle_t> reserved(memory::KernelCommonAllocatorV);
     status = resources.reserve_native(reserved, records.size());
+    // The authorization check orders delivery against revocation immediately
+    // before the first user-visible byte. Failed copies must pass it again.
+    if (status == NA_STATUS_OK && values.execution_outcome == NA_EXECUTION_NONE && !values.protocol_error &&
+        !invocation->state()->may_deliver(*task::current_process()))
+    {
+        resources.rollback_native(reserved);
+        invocation->state()->commit_result();
+        return NA_STATUS_OBJECT_REVOKED;
+    }
     if (status == NA_STATUS_OK)
     {
         status = naos::usercopy::copy_to(values.bytes, bytes.data(), bytes.size());

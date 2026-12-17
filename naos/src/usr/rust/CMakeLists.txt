@@ -63,6 +63,10 @@ set(NAOS_SYMBOLS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/symbols-cargo-target)
 set(NAOS_SYMBOLS_BINARY
     ${NAOS_SYMBOLS_TARGET_DIR}/x86_64-unknown-naos-shared/release/libnaos_symbols.so)
 set(NAOS_SYMBOLS_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/lib/libnaos_symbols.so)
+set(NAOS_BPF_AGENT_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/bpf-agent-cargo-target)
+set(NAOS_BPF_AGENT_BINARY
+    ${NAOS_BPF_AGENT_TARGET_DIR}/x86_64-unknown-naos-shared/release/libnaos_bpf_agent.so)
+set(NAOS_BPF_AGENT_INSTALL ${ROOT_FS_DIR}/lib/libnaos_bpf_agent.so)
 set(NAOS_PCIED_CARGO_FEATURE_ARGS)
 if(NAOS_PCIED_MSI_ROUTE_SMOKE)
     list(APPEND NAOS_PCIED_CARGO_FEATURE_ARGS --features pcied/pci-msi-route-smoke)
@@ -327,6 +331,41 @@ add_custom_command(
     WORKING_DIRECTORY ${NAOS_RUST_ROOT}
     VERBATIM)
 add_custom_target(naos_symbols ALL DEPENDS ${NAOS_SYMBOLS_INSTALL})
+
+add_custom_command(
+    OUTPUT ${NAOS_BPF_AGENT_INSTALL}
+    BYPRODUCTS ${NAOS_BPF_AGENT_BINARY}
+    COMMAND ${CMAKE_COMMAND} -E env
+            "RUSTC=${NAOS_RUSTC_EXECUTABLE}"
+            "RUSTC_BOOTSTRAP=1"
+            "RUSTFLAGS=-C link-arg=-Wl,--hash-style=gnu -C link-arg=-Wl,-soname,libnaos_bpf_agent.so"
+            "NAOS_IDL_COMPILER=${NAOS_IDL_COMPILER}"
+            "NAOS_PYTHON=${Python3_EXECUTABLE}"
+            ${Python3_EXECUTABLE} ${NAOS_RUST_BUILD_HELPER}
+            --workspace ${PROJECT_SOURCE_DIR}
+            --target-dir ${NAOS_BPF_AGENT_TARGET_DIR}
+            --fingerprint-file ${NAOS_BPF_AGENT_TARGET_DIR}/.naos-rust-input.sha256
+            --input-root ${NAOS_RUST_ROOT}/naos-bpf-agent
+            --input-root ${PROJECT_SOURCE_DIR}/naos/src/usr/bin/bpf_program.cc
+            --input-root ${PROJECT_SOURCE_DIR}/naos/src/usr/bin/bpf_program.h
+            --input-root ${PROJECT_SOURCE_DIR}/naos/src/usr/bin/bpf_event.h
+            --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/rbpf
+            --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/libc
+            --input-root ${PROJECT_SOURCE_DIR}/idl
+            --input-root ${NAOS_SHARED_TARGET_JSON}
+            --input-root ${NAOS_RUST_FORK_DIR}/library
+            -- ${NAOS_CARGO_EXECUTABLE} build
+            --manifest-path ${PROJECT_SOURCE_DIR}/Cargo.toml
+            --locked --release --package naos-bpf-agent --features naos-cdylib
+            --target ${NAOS_SHARED_TARGET_JSON}
+            --target-dir ${NAOS_BPF_AGENT_TARGET_DIR}
+            -Z build-std=std,panic_abort,proc_macro -Z json-target-spec
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/lib
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_BPF_AGENT_BINARY} ${NAOS_BPF_AGENT_INSTALL}
+    DEPENDS ${NAOS_RUST_SOURCES} ${NAOS_SHARED_TARGET_JSON}
+    WORKING_DIRECTORY ${NAOS_RUST_ROOT}
+    VERBATIM)
+add_custom_target(naos_bpf_agent ALL DEPENDS ${NAOS_BPF_AGENT_INSTALL})
 
 # perf and bpf use the symbol service as an ELF startup dependency so the
 # loader maps and relocates it before either command enters user code.

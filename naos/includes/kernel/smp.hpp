@@ -10,6 +10,9 @@ void init();
 /// tlb shutdown
 void flush_all_tlb();
 
+/// Synchronize x86-64 hardware debug registers (DR0-DR3/DR7) on all CPUs.
+void sync_all_debug_registers();
+
 void reschedule_cpu(u32 cpuid);
 
 /// call per cpu function

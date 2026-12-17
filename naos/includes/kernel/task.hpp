@@ -7,6 +7,9 @@
 #include "kernel/common.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mutex.hpp"
+#include "kernel/task/debug_session.hpp"
+#include "kernel/task/image_lease.hpp"
+#include "kernel/task/profile_session.hpp"
 #include "kernel/task/process_start_lifecycle.hpp"
 #include "kernel/task/thread_lifecycle.hpp"
 #include "kernel/time.hpp"
@@ -194,6 +197,10 @@ struct process_t
     std::atomic_bool bootstrap_consumed{false};
     /// Identifies the current image even after the one-shot loader handoff.
     std::atomic_uint64_t exec_generation{1};
+    handle_t<image_lease> observation;
+    handle_t<debug_session_state> debug_session;
+    handle_t<profile_session_state> profile_session;
+    std::atomic<profile_session_state *> profile_session_irq{nullptr};
     /// The nonzero generation authorizes one image_enter by the main thread.
     std::atomic_uint64_t loader_generation{0};
     na_handle_t pending_loader_target = NA_HANDLE_INVALID;
@@ -276,6 +283,7 @@ class process_object final : public kobject
 {
   public:
     explicit process_object(process_t *process);
+    handle_t<image_lease> image_access;
     ~process_object() override;
 
     static constexpr type_e type_of() { return type_e::process; }
@@ -289,6 +297,12 @@ class process_object final : public kobject
     const kobject &readiness_source() const noexcept override;
     process_t *process_;
 };
+
+// Kernel-only pin for lease validation. Never install this unfiltered into a resource table.
+handle_t<process_object> pin_observation_process(u64 instance, const process_t *grantor = nullptr);
+bool process_has_business_thread_locked(const process_t &process, thread_id tid);
+thread_t *create_managed_thread(process_t *target, handle_t<image_lease> lease, handle_t<managed_thread_state> state,
+                                void *entry, void *stack_top, void *tcb, u64 start_arg);
 
 struct process_snapshot_entry
 {
@@ -415,6 +429,10 @@ struct thread_t
     void *user_stack_bottom;
     thread_lifecycle exit_lifecycle;
     std::atomic_bool join_requested{false};
+    /// Non-null only for a managed auxiliary thread bound to an observation lease.
+    handle_t<image_lease> managed_lease;
+    handle_t<managed_thread_state> managed_state;
+    std::atomic_bool in_syscall{false};
 
     /// Direct I/O leases are kernel-owned and never represented as user
     /// handles. They are populated only after scoped capability admission

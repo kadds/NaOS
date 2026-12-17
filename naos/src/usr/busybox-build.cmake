@@ -80,7 +80,7 @@ add_custom_command(
 set(BUSYBOX_ROOTFS_BINARY ${ROOT_FS_DIR}/bin/busybox)
 set(BUSYBOX_UNSTRIPPED_BINARY ${BUSYBOX_BUILD_DIR}/busybox_unstripped)
 set(BUSYBOX_DEBUG_BINARY ${DEBUG_OUTPUT_DIRECTORY}/rfsroot/bin/busybox)
-set(BUSYBOX_EXTRA_LDFLAGS "-nostdlib -nostartfiles -nodefaultlibs -pie -Wl,--dynamic-linker=/bin/ld-naos,-z,now,--export-dynamic-symbol=_start,--export-dynamic-symbol=__naos_crt_set_initial_stack ${LINKER_X64} -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/link.ld -Wl,-u,main -L${BUSYBOX_BUILD_DIR} -L${NAOS_MLIBC_DIR}/build ${BUSYBOX_RUNTIME_LDFLAGS}")
+set(BUSYBOX_EXTRA_LDFLAGS "-nostdlib -nostartfiles -nodefaultlibs -pie -Wl,--dynamic-linker=/bin/ld-naos,-z,now,--export-dynamic-symbol=_start,--export-dynamic-symbol=__naos_crt_set_initial_stack ${LINKER_X64} -Wl,--build-id=sha1 -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/link.ld -Wl,-u,main -L${BUSYBOX_BUILD_DIR} -L${NAOS_MLIBC_DIR}/build ${BUSYBOX_RUNTIME_LDFLAGS}")
 set(BUSYBOX_EXTRA_LDLIBS "busyboxcrt c m ${BUSYBOX_RUNTIME_LIBS}")
 
 add_custom_command(
@@ -99,7 +99,7 @@ add_custom_command(
     COMMAND ${UTIL_STRIP} ${BUSYBOX_UNSTRIPPED_BINARY} ${BUSYBOX_DEBUG_BINARY}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin
     COMMAND ${CMAKE_COMMAND} -E copy ${BUSYBOX_UNSTRIPPED_BINARY} ${BUSYBOX_ROOTFS_BINARY}
-    DEPENDS ${BUSYBOX_CONFIG} ${BUSYBOX_COMPAT_HEADER} ${BUSYBOX_CRT_ARCHIVE}
+    DEPENDS ${CMAKE_CURRENT_LIST_FILE} ${BUSYBOX_CONFIG} ${BUSYBOX_COMPAT_HEADER} ${BUSYBOX_CRT_ARCHIVE}
         ${UTIL_BUSYBOX_CONFIG} ${UTIL_STRIP} ${CMAKE_CURRENT_SOURCE_DIR}/link.ld
         ${NAOS_MLIBC_ARCHIVE} ${NAOS_MLIBM_ARCHIVE}
         ${BUSYBOX_SOURCE_DIR}/Makefile

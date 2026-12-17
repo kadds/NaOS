@@ -74,8 +74,7 @@ na_status_t image_enter(const na_image_enter_frame_t &frame)
         uctx::RawReadLockUninterruptibleContext vma_guard(vma.get_lock());
         auto &vmas = vma.get_list();
         namespace vf = memory::vm::flags;
-        const bool entry_mapped =
-            vma_covers(vmas, frame.entry, frame.entry + 1, vf::user_mode | vf::executeable, vf::writeable);
+        const bool entry_mapped = vma.executable_at_locked(frame.entry) != nullptr;
         const bool stack_mapped = vma_covers(vmas, frame.stack_base, stack_end,
                                              vf::user_mode | vf::readable | vf::writeable, vf::executeable);
         if (!entry_mapped || !stack_mapped)

@@ -11,6 +11,7 @@ test = false
 bench = false
 
 [dependencies]
+naos-bpf-agent = { path = "../naos-bpf-agent" }
 byteorder = "1.5"
 naos-idl = { path = "../naos-idl" }
 naos-sys = { path = "../naos-sys" }

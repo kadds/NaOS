@@ -6,6 +6,9 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(1);
     }
     let arguments: Vec<_> = std::env::args_os().collect();
+    if arguments.iter().any(|arg| arg == "--bpf-channel") {
+        return bpf_channel::run();
+    }
     if arguments
         .iter()
         .any(|argument| argument == "--dlopen-native")
@@ -95,6 +98,8 @@ extern crate alloc;
 #[path = "native_smoke.rs"]
 mod native_smoke;
 
+#[cfg(target_os = "naos")]
+mod bpf_channel;
 #[cfg(target_os = "naos")]
 mod dlopen_native;
 

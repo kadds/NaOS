@@ -88,6 +88,14 @@ class kobject
         pci_dma_fault_source,
         boot_launch_control,
         pipe_stream,
+        process_observation,
+        image_snapshot,
+        debug_session,
+        event_reader,
+        address_space,
+        address_region,
+        managed_thread,
+        profile_session,
     };
 
     explicit kobject(type_e ty);

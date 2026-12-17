@@ -98,6 +98,8 @@ ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void do_irq(c
 {
     irq::irq_context_guard irq_depth_guard;
     ::task::disable_preempt();
+    if (regs->vector == irq::hard_vector::local_apic_timer)
+        ::task::sample_profile_on_timer_irq(regs);
     if (regs->vector == irq::hard_vector::interrupt_drain)
     {
         // This reserved vector has a dedicated path: EOI first, then inspect

@@ -618,3 +618,93 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn jit_agent_reports_results_and_loss_on_a_single_slot_channel() {
+    use naos_bpf_agent::{Event, MAX_FRAME, Message, Progress, SendError, Session, Stage, Stats};
+    let output = std::process::Command::new("clang")
+        .args([
+            "--target=bpfel",
+            "-O2",
+            "-I",
+            "../../bin",
+            "-c",
+            "../../../../../doc/examples/filter.bpf.c",
+            "-o",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (agent, cli) = ChannelEndpoint::pair(1, MAX_FRAME, 1).unwrap();
+    let send = |message: &Message| {
+        agent
+            .send(&message.encode().unwrap(), &[])
+            .map_err(|status| match status {
+                raw::STATUS_WOULD_BLOCK => SendError::Full,
+                raw::STATUS_PEER_CLOSED => SendError::Closed,
+                _ => SendError::Transport(status),
+            })
+    };
+    let receive = || Message::decode(&cli.receive().unwrap().bytes).unwrap();
+
+    let mut rejected = Session::prepare(&output.stdout, c"missing");
+    assert_eq!(rejected.flush(send), Ok(Progress::Finished));
+    assert!(matches!(
+        receive(),
+        Message::Error {
+            stage: Stage::Object,
+            ..
+        }
+    ));
+
+    let mut session = Session::prepare(&output.stdout, c".text");
+    assert_eq!(session.events(&[], 0, send), Err(SendError::InvalidBatch));
+    assert_eq!(session.flush(send), Ok(Progress::ReadEvents));
+    assert!(matches!(receive(), Message::Ready { .. }));
+    let keep = Event {
+        cpu: 2,
+        tid: 42,
+        sequence: 11,
+        ..Default::default()
+    };
+    let reject = Event { cpu: 1, ..keep };
+    session.events(&[keep, reject], 1, send).unwrap();
+    session.events(&[keep, keep], 2, send).unwrap();
+    // STOP travels in the opposite direction even with a full output queue.
+    cli.send(&Message::Stop.encode().unwrap(), &[]).unwrap();
+    session.control(&agent.receive().unwrap().bytes).unwrap();
+    assert_eq!(session.flush(send), Ok(Progress::WaitWritable));
+    assert_eq!(
+        session.events(&[keep], 2, send),
+        Err(SendError::InvalidBatch)
+    );
+    let Message::Results {
+        sequence,
+        kept,
+        stats,
+    } = receive()
+    else {
+        panic!()
+    };
+    assert_eq!(sequence, 1);
+    assert_eq!(kept, [(keep, 53)]);
+    assert_eq!(stats.filtered, 1);
+    assert_eq!(session.flush(send), Ok(Progress::Finished));
+    assert_eq!(
+        receive(),
+        Message::Done(Stats {
+            kernel_dropped: 2,
+            filtered: 1,
+            output_dropped: 2,
+            delivered: 1,
+        })
+    );
+    let mut revoked = Session::prepare(&output.stdout, c".text");
+    revoked.revoke();
+    assert_eq!(
+        revoked.flush(|_| panic!("output after revoke")),
+        Ok(Progress::Finished)
+    );
+}

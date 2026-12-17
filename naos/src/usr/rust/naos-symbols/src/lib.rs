@@ -1,5 +1,8 @@
 //! Bounded ELF symbol indexing shared by NaOS process tools.
 
+mod unwind;
+pub use unwind::UnwindRegs;
+
 use core::fmt::{self, Write};
 use core::mem::{align_of, size_of};
 use core::ptr;
@@ -27,6 +30,22 @@ pub unsafe extern "C" fn memcpy(destination: *mut u8, source: *const u8, count: 
         );
     }
     result
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memmove(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
+    let d = destination as usize;
+    let s = source as usize;
+    if d < s || d >= s.saturating_add(count) {
+        unsafe { memcpy(destination, source, count) }
+    } else {
+        for i in (0..count).rev() {
+            unsafe {
+                destination.add(i).write(source.add(i).read());
+            }
+        }
+        destination
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -210,6 +229,7 @@ struct Index {
     build_id: Vec<u8>,
     executable_segments: Vec<LoadSegment>,
     symbols: Vec<Symbol>,
+    unwind: unwind::UnwindData,
 }
 
 struct Slot {
@@ -242,6 +262,55 @@ pub extern "C" fn naos_symbols_get_api_v1() -> *const ApiV1 {
         function_candidate: naos_symbols_function_candidate_v1,
     };
     ptr::addr_of!(API)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn naos_symbols_unwind_dwarf_v1(
+    index_handle: u64,
+    load_bias: u64,
+    regs: *const UnwindRegs,
+    stack_addr: u64,
+    stack_bytes: *const u8,
+    stack_len: u64,
+    out_pcs: *mut u64,
+    max_pcs: u64,
+    out_count: *mut u64,
+    out_truncated: *mut u32,
+) -> u32 {
+    if regs.is_null()
+        || !regs.is_aligned()
+        || out_pcs.is_null()
+        || !out_pcs.is_aligned()
+        || out_count.is_null()
+        || !out_count.is_aligned()
+        || out_truncated.is_null()
+        || !out_truncated.is_aligned()
+        || max_pcs == 0
+        || (stack_len > 0 && stack_bytes.is_null())
+        || stack_len > 65536
+    {
+        return Error::InvalidArgument as u32;
+    }
+    let Ok(mut indexes) = INDEXES.lock() else {
+        return Error::InvalidHandle as u32;
+    };
+    let Some(index) = get_slot_mut(&mut *indexes, index_handle).and_then(|slot| slot.index.as_ref()) else {
+        return Error::InvalidHandle as u32;
+    };
+    let regs_val = unsafe { *regs };
+    let stack = if stack_len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(stack_bytes, stack_len as usize) }
+    };
+    let cap = (max_pcs as usize).min(64);
+    let pcs = unsafe { core::slice::from_raw_parts_mut(out_pcs, cap) };
+    let (count, truncated) = unwind::unwind_x86_64(&index.unwind, load_bias, regs_val, stack_addr, stack, pcs);
+    unsafe {
+        *out_count = count as u64;
+        *out_truncated = u32::from(truncated);
+    }
+    Error::Ok as u32
 }
 
 /// Build an index from caller-owned immutable ELF views.
@@ -576,10 +645,12 @@ fn build_index(image: &[u8], debug_image: &[u8], expected_build_id: &[u8]) -> Re
         .try_reserve_exact(expected_build_id.len())
         .map_err(|_| Error::OutOfMemory)?;
     build_id.extend_from_slice(expected_build_id);
+    let unwind = unwind::extract_unwind_data(symbol_file, &file);
     Ok(Index {
         build_id,
         executable_segments,
         symbols,
+        unwind,
     })
 }
 

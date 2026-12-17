@@ -155,7 +155,22 @@ class invocation_state
     void restore_result(freelibcxx::vector<byte> &&bytes, capability::transfer_record_list &&resources);
     na_status_t commit_result();
 
+    // Set by the sole kernel dispatcher before publishing a successful reply.
+    // A delayed take (including a retry after EFAULT) must revalidate access.
+    using delivery_check = bool (*)(const kobject &, const task::process_t &);
+    void require_delivery_check(khandle owner, delivery_check check)
+    {
+        delivery_owner_ = std::move(owner);
+        delivery_check_ = check;
+    }
+    bool may_deliver(const task::process_t &caller) const
+    {
+        return !delivery_check_ || delivery_check_(*delivery_owner_, caller);
+    }
+
   private:
+    khandle delivery_owner_;
+    delivery_check delivery_check_ = nullptr;
     void record_final_metrics(bool reply, bool timed_out, u64 bytes, u64 capabilities);
     mutable lock::spinlock_t lock_;
     task::wait_queue_t wait_queue_;

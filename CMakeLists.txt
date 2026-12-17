@@ -192,7 +192,7 @@ endif ()
 set(NAOS_USER_CXX_FLAGS "${FREE_CXX_FLAGS} -mcmodel=small -fPIE")
 set(NAOS_USER_C_FLAGS "${FREE_C_FLAGS} -mcmodel=small -fPIE")
 set(NAOS_USER_LINK_FLAGS
-    "${FREE_LINKER_FLAGS} -pie -Wl,--dynamic-linker=/bin/ld-naos,-z,now,--export-dynamic-symbol=_start,--export-dynamic-symbol=__naos_crt_set_initial_stack")
+    "${FREE_LINKER_FLAGS} -pie -Wl,--build-id=sha1 -Wl,--dynamic-linker=/bin/ld-naos,-z,now,--export-dynamic-symbol=_start,--export-dynamic-symbol=__naos_crt_set_initial_stack")
 
 set(NAOS_KASAN_KERNEL_INSTRUMENT_FLAGS)
 if(NAOS_KASAN_SHADOW)

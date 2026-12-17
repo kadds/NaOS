@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  pull_request: {}
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.after }}
+  cancel-in-progress: true
+
+jobs:
+  build_and_test:
+    name: Build and test package
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, beta, nightly]
+        features: [--all-features]
+        include:
+          - toolchain: nightly
+            features: --no-default-features
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install toolchain (${{ matrix.toolchain }})
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+          COMPONENTS: clippy
+        # Set TOOLCHAIN and COMPONENTS in the step's environment before calling
+        run: &install_toolchain |
+          rustup toolchain install "$TOOLCHAIN" \
+              --profile minimal --component "$COMPONENTS"
+          rustup override set "$TOOLCHAIN"
+
+      - name: Build with ${{ matrix.toolchain }}, ${{ matrix.features }}
+        run: |
+          cargo +${{ matrix.toolchain }} build \
+              --release ${{ matrix.features }} --all-targets
+
+      - name: Test with ${{ matrix.toolchain }}, ${{ matrix.features }}
+        run: |
+          if [[ "${{ matrix.toolchain }}" == 'nightly' ]]; then
+              export RUSTDOCFLAGS='-Zsanitizer=address'
+              export RUSTFLAGS='-Zsanitizer=address'
+              export ASAN_OPTIONS='detect_leaks=1'
+          fi
+          cargo +${{ matrix.toolchain }} test \
+              --target=x86_64-unknown-linux-gnu \
+              ${{ matrix.features }}
+
+      - name: Lint with ${{ matrix.toolchain }}, ${{ matrix.features }}
+        run: |
+          cargo +${{ matrix.toolchain }} clippy ${{ matrix.features }}
+
+  miri:
+    name: Check interpreter with Miri
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Integer-to-pointer casts (eBPF registers hold addresses as integers)
+        # require permissive provenance.
+        miriflags:
+          - -Zmiri-permissive-provenance
+          - -Zmiri-permissive-provenance -Zmiri-tree-borrows
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install toolchain (nightly)
+        env:
+          TOOLCHAIN: nightly
+          # Miri builds its own sysroot, which requires the standard library sources.
+          COMPONENTS: miri,rust-src
+        run: *install_toolchain
+
+      - name: Run interpreter tests with Miri (${{ matrix.miriflags }})
+        env:
+          MIRIFLAGS: ${{ matrix.miriflags }}
+        run: |
+          # JIT-compiled programs cannot run under Miri, skip JIT and Cranelift tests.
+          cargo +nightly miri test \
+              --test ubpf_vm --test misc --test xadd \
+              -- --skip jit --skip cranelift
+
+  conformance_and_coverage:
+    name: Check eBPF conformance and code coverage
+    runs-on: ubuntu-latest
+    env:
+      # Exclude features not supported by rbpf yet.
+      # atomic operations - https://github.com/qmonnet/rbpf/issues/47
+      # mem-len - Tests assume r2 contains the length of the memory.
+      KNOWN_FAILURES: "(lock|mem-len)"
+      CONFORMANCE_IMAGE: "ghcr.io/alan-jowett/bpf_conformance@sha256:547765717557e0f222de71fbf26f4bd9621c0149911aa03296024b469dd4598b"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install toolchain (nightly)
+        env:
+          TOOLCHAIN: nightly
+          # cargo-llvm-cov requires llvm-tools-preview.
+          COMPONENTS: llvm-tools-preview
+        run: *install_toolchain
+
+      - name: Build plug-in
+        run: |
+          cargo build --all-features --release --example rbpf_plugin
+
+      - name: Run BPF conformance tests - Interpreter
+        run: |
+          docker run -v ${{github.workspace}}:/rbpf --rm \
+          "${{ env.CONFORMANCE_IMAGE }}" \
+          bin/bpf_conformance_runner --test_file_directory tests \
+          --plugin_path /rbpf/target/release/examples/rbpf_plugin \
+          --exclude_regex "${{ env.KNOWN_FAILURES }}"
+
+      # JIT tests results are ignored due to https://github.com/qmonnet/rbpf/issues/60
+      - name: Run BPF conformance tests - JIT
+        run: |
+          docker run -v ${{github.workspace}}:/rbpf --rm \
+          "${{ env.CONFORMANCE_IMAGE }}" \
+          bin/bpf_conformance_runner --test_file_directory tests \
+          --plugin_path /rbpf/target/release/examples/rbpf_plugin \
+          --exclude_regex "${{ env.KNOWN_FAILURES }}"  \
+          --plugin_options "--jit" || true
+
+      - name: Run BPF conformance tests - Cranelift
+        run: |
+          docker run -v ${{github.workspace}}:/rbpf --rm \
+          "${{ env.CONFORMANCE_IMAGE }}" \
+          bin/bpf_conformance_runner --test_file_directory tests \
+          --plugin_path /rbpf/target/release/examples/rbpf_plugin \
+          --exclude_regex "${{ env.KNOWN_FAILURES }}"  \
+          --plugin_options "--cranelift"
+
+      - name: Install development tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Generate coverage report
+        run: |
+          cargo llvm-cov --lcov --all --all-features --all-targets > lcov.info
+
+      - name: Upload coverage to coveralls
+        uses: coverallsapp/github-action@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          file: lcov.info

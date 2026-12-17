@@ -52,6 +52,7 @@ int naos_native_spawn_stdio_deferred(pid_t *pid, na_handle_t *process, const cha
 int naos_native_start_process(na_handle_t process);
 }
 
+int image_snapshot_smoke();
 int dlopen_smoke();
 int dlopen_child_smoke();
 int dlopen_after_exec_smoke();
@@ -4374,6 +4375,8 @@ extern "C" int main(int argc, char **argv)
 {
     // A smoke reports a verdict and nothing else: the /etc/init.sh that invoked
     // it owns machine teardown, so returning here never ends the boot.
+    if (argc == 2 && strcmp(argv[1], "--images") == 0)
+        return image_snapshot_smoke();
     if (argc == 2 && strcmp(argv[1], "--dlopen") == 0)
         return dlopen_smoke();
     if (argc == 2 && strcmp(argv[1], "--dlopen-child") == 0)

@@ -1,4 +1,5 @@
 #include "invocation_handlers.hpp"
+#include "invocation_observation.hpp"
 #include "invocation_region_support.hpp"
 #include "kernel/arch/klib.hpp"
 #include "kernel/cpu.hpp"
@@ -131,6 +132,7 @@ i64 ensure_process_started(task::process_t *process)
 struct process_kernel_handler
 {
     invocation_state &state;
+    task::process_object &view;
     task::process_t *target;
     task::process_t *caller;
     void *dispatch_context;
@@ -138,6 +140,16 @@ struct process_kernel_handler
     void (*cancel_process_wait)(void *);
 
     na_status_t invalid_request() { return NA_STATUS_INVALID_MESSAGE; }
+
+    kernel_dispatch::method_result snapshot_images(const system::Process::snapshot_images_request &,
+                                                   system::Process::snapshot_images_response &response,
+                                                   const capability::transfer_record_list &,
+                                                   capability::transfer_record_list &resources)
+    {
+        if (!view.image_access || !caller)
+            return kernel_dispatch::method_result::error(EACCES);
+        return capture_images(state, view, *caller, response, resources);
+    }
 
     template <typename Response>
     static void fill_wait_response(Response &response, i64 status, process_id pid, const task::statistics_t &statistics)
@@ -490,6 +502,46 @@ struct process_kernel_handler
         const auto error = ensure_process_started(target);
         return error == 0 ? kernel_dispatch::method_result::success() : kernel_dispatch::method_result::error(error);
     }
+
+    kernel_dispatch::method_result open_debug(const naos::system::Process::open_debug_request &request,
+                                              naos::system::Process::open_debug_response &response,
+                                              const capability::transfer_record_list &,
+                                              capability::transfer_record_list &out_resources)
+    {
+        if (caller == nullptr)
+            return kernel_dispatch::method_result::error(EACCES);
+        return open_debug_session(state, view, *caller, request, response, out_resources);
+    }
+
+    kernel_dispatch::method_result open_address_space(const naos::system::Process::open_address_space_request &request,
+                                                      naos::system::Process::open_address_space_response &response,
+                                                      const capability::transfer_record_list &,
+                                                      capability::transfer_record_list &out_resources)
+    {
+        if (caller == nullptr)
+            return kernel_dispatch::method_result::error(EACCES);
+        return open_target_address_space(state, view, *caller, request, response, out_resources);
+    }
+
+    kernel_dispatch::method_result prepare_thread(const naos::system::Process::prepare_thread_request &request,
+                                                  naos::system::Process::prepare_thread_response &response,
+                                                  const capability::transfer_record_list &in_resources,
+                                                  capability::transfer_record_list &out_resources)
+    {
+        if (caller == nullptr)
+            return kernel_dispatch::method_result::error(EACCES);
+        return prepare_managed_thread(state, view, *caller, request, response, in_resources, out_resources);
+    }
+
+    kernel_dispatch::method_result open_profile(const naos::system::Process::open_profile_request &request,
+                                                naos::system::Process::open_profile_response &response,
+                                                const capability::transfer_record_list &,
+                                                capability::transfer_record_list &out_resources)
+    {
+        if (caller == nullptr)
+            return kernel_dispatch::method_result::error(EACCES);
+        return open_profile_session(state, view, *caller, request, response, out_resources);
+    }
 };
 
 na_status_t publish_process_call(invocation_state &state, task::process_object &process, u64 method_id,
@@ -501,7 +553,14 @@ na_status_t publish_process_call(invocation_state &state, task::process_object &
     auto *target = process.process();
     if (target == nullptr)
         return NA_STATUS_OBJECT_REVOKED;
-    process_kernel_handler handler{state, target, caller, dispatch_context, defer_process_wait, cancel_process_wait};
+    // INVOKE aliases the historical Process WAIT bit. A leased image view
+    // must never dispatch wait, job control, or ordinary inspection methods.
+    if (process.image_access && method_id != system::Process::method_snapshot_images &&
+        method_id != system::Process::method_open_debug && method_id != system::Process::method_open_address_space &&
+        method_id != system::Process::method_prepare_thread && method_id != system::Process::method_open_profile)
+        return state.complete_reply(empty_bytes(), empty_resources(), EACCES) ? NA_STATUS_OK : NA_STATUS_PEER_CLOSED;
+    process_kernel_handler handler{
+        state, process, target, caller, dispatch_context, defer_process_wait, cancel_process_wait};
     return naos::system::Process::ProcessKernelDispatcher::dispatch(handler, state, method_id, request, resources);
 }
 

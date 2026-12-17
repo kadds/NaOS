@@ -199,6 +199,8 @@ bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object,
         // Each mapping retains its own backing reference. Writable segments
         // use private pages, while eligible read-only ranges can share frames.
         auto flags = paging_flags_of(item.p_flags);
+        if ((flags & memory::vm::flags::executeable) && object->immutable())
+            flags |= memory::vm::flags::image_source;
         if ((flags & memory::vm::flags::writeable) == 0)
             flags |= memory::vm::flags::shared;
         const bool mapped =

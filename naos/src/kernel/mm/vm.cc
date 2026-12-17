@@ -457,6 +457,12 @@ bool slice_mapping(const map_t &source, info_t *vm_info, u64 offset, u64 length,
     return true;
 }
 
+bool vm_allocator::publish_locked(vm_t &mapping)
+{
+    constexpr u64 text = flags::user_mode | flags::executeable;
+    return (mapping.flags & text) != text || executable_.publish(mapping.mapping_id);
+}
+
 const vm_t *vm_allocator::allocate_map(u64 size, u64 flags, page_fault_method method, u64 user_data, u64 alignment)
 {
     if ((flags & (flags::writeable | flags::executeable)) == (flags::writeable | flags::executeable))
@@ -488,6 +494,10 @@ const vm_t *vm_allocator::allocate_map(u64 size, u64 flags, page_fault_method me
         }
     }
 
+    auto insert = [&](u64 start) -> const vm_t * {
+        vm_t mapping(start, start + size, flags, method, user_data);
+        return publish_locked(mapping) ? &list.insert(mapping) : nullptr;
+    };
     u64 low_bound = range_bottom;
 
     if (!list.empty())
@@ -499,8 +509,7 @@ const vm_t *vm_allocator::allocate_map(u64 size, u64 flags, page_fault_method me
             u64 start = 0;
             if (fit(low_bound, vm->start, start))
             {
-                auto inserted = list.insert(vm_t(start, start + size, flags, method, user_data));
-                return &inserted;
+                return insert(start);
             }
             low_bound = vm->end;
         }
@@ -510,14 +519,16 @@ const vm_t *vm_allocator::allocate_map(u64 size, u64 flags, page_fault_method me
     {
         return nullptr;
     }
-    auto inserted = list.insert(vm_t(start, start + size, flags, method, user_data));
-    return &inserted;
+    return insert(start);
 }
 
 void vm_allocator::deallocate_map(const vm_t *vm)
 {
     uctx::RawWriteLockUninterruptibleContext ctx(list_lock);
-    list.remove(*vm);
+    // Raw deallocation is only for kernel allocator metadata. User text
+    // must go through info_t::unmap and the deferred TLB shootdown.
+    if (vm->mapping_id == 0)
+        list.remove(*vm);
 }
 
 bool vm_allocator::deallocate_map(u64 p)
@@ -527,7 +538,7 @@ bool vm_allocator::deallocate_map(u64 p)
     auto it = list.upper_find(vm);
     if (it != list.end())
     {
-        if (it->start == p)
+        if (it->start == p && it->mapping_id == 0)
         {
             list.remove(it);
             return true;
@@ -684,12 +695,15 @@ bool vm_allocator::claim_persistent(u64 token, u64 start, u64 end, u64 map_flags
             continue;
 
         const vm_t original = *it;
+        vm_t mapping(start, end, map_flags | (original.flags & reservation_inherit_flag), method, user_data);
+        if (!publish_locked(mapping))
+            return false;
         list.remove(it);
         if (original.start < start)
-            list.insert(vm_t(original.start, start, original.flags, original.method, original.user_data));
-        list.insert(vm_t(start, end, map_flags | (original.flags & reservation_inherit_flag), method, user_data));
+            list.insert(original.fragment(original.start, start));
+        list.insert(mapping);
         if (end < original.end)
-            list.insert(vm_t(end, original.end, original.flags, original.method, original.user_data));
+            list.insert(original.fragment(end, original.end));
         return true;
     }
     return false;
@@ -783,12 +797,15 @@ bool vm_allocator::claim_reserved(const span_reservation_t &reservation, u64 sta
             continue;
 
         const vm_t original = *it;
+        vm_t mapping(start, end, map_flags, method, user_data);
+        if (!publish_locked(mapping))
+            return false;
         list.remove(it);
         if (original.start < start)
-            list.insert(vm_t(original.start, start, original.flags, original.method, original.user_data));
-        list.insert(vm_t(start, end, map_flags, method, user_data));
+            list.insert(original.fragment(original.start, start));
+        list.insert(mapping);
         if (end < original.end)
-            list.insert(vm_t(end, original.end, original.flags, original.method, original.user_data));
+            list.insert(original.fragment(end, original.end));
         return true;
     }
     return false;
@@ -842,7 +859,19 @@ const vm_t *vm_allocator::add_map(u64 start, u64 end, u64 flags, page_fault_meth
             return nullptr;
     }
 
-    return &list.insert(vm_t(start, end, flags, func, user_data));
+    vm_t mapping(start, end, flags, func, user_data);
+    return publish_locked(mapping) ? &list.insert(mapping) : nullptr;
+}
+
+const vm_t *vm_allocator::executable_at_locked(u64 address)
+{
+    const auto it = list.upper_find(vm_t(address, address, 0));
+    constexpr u64 required = flags::executeable | flags::user_mode;
+    constexpr u64 forbidden = flags::writeable | reservation_releasing_flag | reservation_closing_flag;
+    if (it == list.end() || it->start > address || it->end <= address || !it->mapping_id ||
+        it->method == page_fault_method::unmapping || (it->flags & required) != required || (it->flags & forbidden))
+        return nullptr;
+    return &it;
 }
 
 vm_t *vm_allocator::get_vm_area(u64 p)
@@ -873,6 +902,7 @@ bool vm_allocator::clone(info_t *info, vm_allocator &to, flag_t flag)
         if ((item.flags & (reservation_closing_flag | reservation_releasing_flag)) != 0)
             return false;
     }
+    to.executable_ = executable_.fork_child();
     to.range_bottom = this->range_bottom;
     to.range_top = this->range_top;
     const auto rollback = [&]() {
@@ -898,6 +928,8 @@ bool vm_allocator::clone(info_t *info, vm_allocator &to, flag_t flag)
             rollback();
             return false;
         }
+        if ((item.flags & flags::dont_fork) != 0)
+            continue;
         auto new_item = item;
         new_item.flags |= flag;
         if ((item.flags & persistent_reservation_flag) != 0)
@@ -1562,25 +1594,96 @@ bool info_t::release_span_persistent(u64 token)
     return false;
 }
 
-bool info_t::protect(u64 addr, u64 size, flag_t access_flags) { return protect_impl(0, addr, size, access_flags); }
+bool info_t::protect(u64 addr, u64 size, flag_t access_flags, bool jit_authorized, na_status_t *failure)
+{
+    return protect_impl(0, addr, size, access_flags, jit_authorized, failure);
+}
 
 bool info_t::protect_reserved(u64 token, u64 addr, u64 size, flag_t access_flags)
 {
     if (token == 0)
         return false;
-    return protect_impl(token, addr, size, access_flags);
+    return protect_impl(token, addr, size, access_flags, false, nullptr);
 }
 
-bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags)
+bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags, bool jit_authorized, na_status_t *failure)
 {
+    const auto fail = [&](na_status_t status) {
+        if (failure != nullptr)
+            *failure = status;
+        return false;
+    };
     constexpr flag_t permission_mask = flags::readable | flags::writeable | flags::executeable;
     if (size == 0 || (addr & (memory::page_size - 1)) != 0 || (size & (memory::page_size - 1)) != 0 ||
         (access_flags & ~permission_mask) != 0 || access_flags == 0 ||
         (access_flags & (flags::writeable | flags::executeable)) == (flags::writeable | flags::executeable))
-        return false;
+        return fail(NA_STATUS_INVALID_ARGUMENT);
     if (addr > std::numeric_limits<u64>::max() - size)
-        return false;
+        return fail(NA_STATUS_INVALID_ARGUMENT);
     const u64 end = addr + size;
+    bool jit_publish_phase = false;
+    {
+        uctx::RawWriteLockUninterruptibleContext vma_guard(vma_.get_lock());
+        auto &list = vma_.get_list();
+        vm_t lookup(addr, addr, 0);
+        auto vm = list.upper_find(lookup);
+        if (vm != list.end() && vm->start <= addr && vm->end >= end && (vm->flags & flags::jit) != 0 &&
+            (access_flags & flags::executeable) != 0)
+        {
+            if (token != 0 || vm->method != page_fault_method::common || vm->start != addr || vm->end != end ||
+                access_flags != (flags::readable | flags::executeable) ||
+                (vm->flags & (flags::jit_published | flags::jit_publishing)) != 0 ||
+                (vm->flags & permission_mask) != (flags::readable | flags::writeable))
+                return fail(NA_STATUS_INVALID_ARGUMENT);
+            if (!jit_authorized)
+                return fail(NA_STATUS_ACCESS_DENIED);
+            // Phase 1: strip write permission while keeping NX, then flush all
+            // CPUs' TLBs outside the uninterruptible locks before granting X.
+            paging_lock_guard paging_guard(paging_spin_);
+            if (!paging_.protect_range(reinterpret_cast<void *>(addr), size / memory::page_size,
+                                       to_paging_flags((vm->flags & ~permission_mask) | flags::readable)))
+                return fail(NA_STATUS_INVALID_ARGUMENT);
+            vm->flags = (vm->flags & ~permission_mask) | flags::readable | flags::jit_publishing;
+            jit_publish_phase = true;
+        }
+    }
+    if (jit_publish_phase)
+    {
+        SMP::flush_all_tlb();
+        bool published = false;
+        {
+            uctx::RawWriteLockUninterruptibleContext vma_guard(vma_.get_lock());
+            auto &list = vma_.get_list();
+            vm_t lookup(addr, addr, 0);
+            auto vm = list.upper_find(lookup);
+            if (vm == list.end() || vm->start != addr || vm->end != end || (vm->flags & flags::jit) == 0 ||
+                (vm->flags & flags::jit_publishing) == 0 || (vm->flags & flags::jit_published) != 0)
+                return fail(NA_STATUS_INVALID_ARGUMENT);
+            if (!jit_authorized)
+            {
+                vm->flags &= ~flags::jit_publishing;
+                return fail(NA_STATUS_ACCESS_DENIED);
+            }
+            const u64 published_flags = (vm->flags & ~(permission_mask | flags::jit_publishing)) | access_flags |
+                                        flags::jit_published;
+            paging_lock_guard paging_guard(paging_spin_);
+            if (!paging_.protect_range(reinterpret_cast<void *>(addr), size / memory::page_size,
+                                       to_paging_flags(published_flags)))
+            {
+                vm->flags &= ~flags::jit_publishing;
+                return fail(NA_STATUS_INVALID_ARGUMENT);
+            }
+            vm->flags = published_flags;
+            published = true;
+        }
+        if (published)
+        {
+            arch::paging::page_table_t::flush_tlb();
+            invalidate_status_cache();
+        }
+        return published;
+    }
+
     bool protected_range = false;
     map_t *left_mapping = nullptr;
     map_t *right_mapping = nullptr;
@@ -1591,22 +1694,26 @@ bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags)
         auto vm = list.upper_find(lookup);
         if (vm == list.end() || vm->start > addr || vm->end < end ||
             (vm->method != page_fault_method::common && vm->method != page_fault_method::memory_object))
-            return false;
+            return fail(NA_STATUS_INVALID_ARGUMENT);
+        if ((vm->flags & flags::jit_publishing) != 0)
+            return fail(NA_STATUS_INVALID_ARGUMENT);
         if (token != 0 && (vm->method != page_fault_method::memory_object || !has_persistent_token(*vm, token) ||
                            (vm->flags & reservation_releasing_flag) != 0))
-            return false;
+            return fail(NA_STATUS_INVALID_ARGUMENT);
 
         // The initial mapping permissions are the authorization ceiling until
         // each mapping carries an explicit maximum-permissions record. This
         // permits sealing (notably RELRO) without allowing capability-free
         // permission escalation.
         if ((access_flags & ~vm->flags) != 0)
-            return false;
+            return fail(NA_STATUS_INVALID_ARGUMENT);
         if ((vm->flags & permission_mask) == access_flags)
             return true;
 
         const vm_t original = *vm;
         const bool split = original.start != addr || original.end != end;
+        if (original.mapping_id && !vma_.executable_.can_change())
+            return false;
         auto *mapping =
             (original.flags & flags::memory_object) != 0 ? reinterpret_cast<map_t *>(original.user_data) : nullptr;
         if ((original.flags & flags::memory_object) != 0 && mapping == nullptr)
@@ -1657,9 +1764,13 @@ bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags)
         }
 
         const u64 protected_flags = (original.flags & ~permission_mask) | access_flags;
+        if (original.mapping_id)
+            vma_.executable_.invalidate();
+        const u64 protected_id = (access_flags & flags::executeable) ? original.mapping_id : 0;
         if (!split)
         {
             vm->flags = protected_flags;
+            vm->mapping_id = protected_id;
         }
         else
         {
@@ -1673,17 +1784,20 @@ bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags)
                 vm_t left(original.start, addr, original.flags, original.method,
                           left_mapping == nullptr ? original.user_data : reinterpret_cast<u64>(left_mapping));
                 left.alloc_times = original.alloc_times;
+                left.mapping_id = original.mapping_id;
                 list.insert(left);
                 left_mapping = nullptr;
             }
             vm_t middle(addr, end, protected_flags, original.method, original.user_data);
             middle.alloc_times = original.alloc_times;
+            middle.mapping_id = protected_id;
             list.insert(middle);
             if (end < original.end)
             {
                 vm_t right(end, original.end, original.flags, original.method,
                            right_mapping == nullptr ? original.user_data : reinterpret_cast<u64>(right_mapping));
                 right.alloc_times = original.alloc_times;
+                right.mapping_id = original.mapping_id;
                 list.insert(right);
                 right_mapping = nullptr;
             }
@@ -1735,6 +1849,9 @@ bool info_t::unmap(u64 addr, u64 size)
             (vm->end - vm->start) % memory::page_size != 0)
             return false;
 
+        bool removes_text = vm->mapping_id != 0;
+        if (removes_text && !vma_.executable_.can_change())
+            return false;
         if (addr != vm->start || end != vm->end)
         {
             if ((vm->flags & flags::memory_object) != 0 && vm->method == page_fault_method::memory_object)
@@ -1777,6 +1894,7 @@ bool info_t::unmap(u64 addr, u64 size)
                     vm_t left(original.start, addr, original.flags, original.method,
                               reinterpret_cast<u64>(left_mapping));
                     left.alloc_times = original.alloc_times;
+                    left.mapping_id = original.mapping_id;
                     vma_list.insert(left);
                     left_mapping = nullptr;
                 }
@@ -1785,6 +1903,7 @@ bool info_t::unmap(u64 addr, u64 size)
                     vm_t right(end, original.end, original.flags, original.method,
                                reinterpret_cast<u64>(right_mapping));
                     right.alloc_times = original.alloc_times;
+                    right.mapping_id = original.mapping_id;
                     vma_list.insert(right);
                     right_mapping = nullptr;
                 }
@@ -1812,10 +1931,11 @@ bool info_t::unmap(u64 addr, u64 size)
                     if (item.end <= addr || item.start >= end)
                         continue;
                     found = true;
+                    removes_text |= item.mapping_id != 0;
                     if ((item.flags & flags::memory_object) != 0 || item.method != page_fault_method::common)
                         return false;
                 }
-                if (!found)
+                if (!found || (removes_text && !vma_.executable_.can_change()))
                     return false;
 
                 paging_.unmap_deferred_reclaim(reinterpret_cast<void *>(addr), size / page_size);
@@ -1835,10 +1955,9 @@ bool info_t::unmap(u64 addr, u64 size)
                     const vm_t original = *overlap;
                     vma_list.remove(*overlap);
                     if (original.start < addr)
-                        vma_list.insert(
-                            vm_t(original.start, addr, original.flags, original.method, original.user_data));
+                        vma_list.insert(original.fragment(original.start, addr));
                     if (end < original.end)
-                        vma_list.insert(vm_t(end, original.end, original.flags, original.method, original.user_data));
+                        vma_list.insert(original.fragment(end, original.end));
                 }
                 vma_list.insert(vm_t(addr, end, flags::lock, page_fault_method::unmapping, 0));
                 deferred_unmap_count_.fetch_add(1, std::memory_order_release);
@@ -1870,8 +1989,11 @@ bool info_t::unmap(u64 addr, u64 size)
             // remote TLB invalidation completes. Alias admission must continue
             // to see these backing frames during that window.
             vm->method = page_fault_method::unmapping;
+            vm->mapping_id = 0;
             deferred_unmap_count_.fetch_add(1, std::memory_order_release);
         }
+        if (removes_text)
+            vma_.executable_.invalidate();
     }
 
     arch::paging::page_table_t::flush_tlb();
@@ -1925,16 +2047,18 @@ bool info_t::decommit(u64 addr, u64 size)
             return false;
 
         original = *item;
+        if (original.mapping_id && !vma_.executable_.invalidate())
+            return false;
         {
             paging_lock_guard paging_context(paging_spin_);
             paging_.unmap_deferred_reclaim(reinterpret_cast<void *>(addr), size / memory::page_size);
         }
         vma_list.remove(*item);
         if (original.start < addr)
-            vma_list.insert(vm_t(original.start, addr, original.flags, original.method, original.user_data));
+            vma_list.insert(original.fragment(original.start, addr));
         vma_list.insert(vm_t(addr, end, flags::lock, page_fault_method::unmapping, 0));
         if (end < original.end)
-            vma_list.insert(vm_t(end, original.end, original.flags, original.method, original.user_data));
+            vma_list.insert(original.fragment(end, original.end));
         deferred_unmap_count_.fetch_add(1, std::memory_order_release);
     }
 
@@ -1951,7 +2075,7 @@ bool info_t::decommit(u64 addr, u64 size)
             tombstone->method != page_fault_method::unmapping)
             KLOG_PANIC("deferred VM decommit lost its VMA reservation");
         vma_list.remove(*tombstone);
-        vma_list.insert(vm_t(addr, end, original.flags, original.method, original.user_data));
+        vma_list.insert(original.fragment(addr, end));
     }
     deferred_unmap_count_.fetch_sub(1, std::memory_order_release);
     invalidate_status_cache();
@@ -1998,6 +2122,23 @@ bool info_t::share_to(process_id from_id, process_id to_id, info_t *info)
     // writable and out of COW before either process can fault on it.
     restore_shared_memory_mappings();
     info->restore_shared_memory_mappings();
+    {
+        uctx::RawReadLockUninterruptibleContext vma_guard(vma_.get_lock());
+        paging_lock_guard child_paging(info->paging_spin_);
+        for (const auto &item : vma_.get_list())
+        {
+            if ((item.flags & flags::dont_fork) == 0)
+                continue;
+            bool release_frames = true;
+            if ((item.flags & flags::memory_object) != 0 && item.user_data != 0)
+            {
+                const auto *mapping = reinterpret_cast<const map_t *>(item.user_data);
+                release_frames = !mapping->pages_shared && mapping->memory_object->physical().get() == nullptr;
+            }
+            const u64 pages = (item.end - item.start) / page_size;
+            info->paging_.unmap(reinterpret_cast<void *>(item.start), pages, release_frames);
+        }
+    }
     info->remove_fork_disallowed_mappings();
     invalidate_status_cache();
     info->invalidate_status_cache();
@@ -2025,6 +2166,10 @@ void info_t::revoke_physical_mappings()
                 const u64 pages = (iter->end - iter->start) / page_size;
                 paging_.unmap(reinterpret_cast<void *>(iter->start), pages, false);
                 mapping = candidate;
+                // Exit teardown cannot fail. No new observation may be
+                // admitted once the address space is exiting.
+                if (iter->mapping_id)
+                    vma_.executable_.invalidate();
                 list.remove(iter);
                 break;
             }

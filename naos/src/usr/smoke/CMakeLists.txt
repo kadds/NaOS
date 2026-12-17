@@ -1,8 +1,8 @@
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/rfsroot/bin)
 
-add_executable(naos-smoke-suite main.cc mlibc_tls.cc dlopen_smoke.cc
+add_executable(naos-smoke-suite main.cc mlibc_tls.cc dlopen_smoke.cc image_snapshot.cc
     ${PROJECT_SOURCE_DIR}/tests/dynamic_linker/loader_abi.cc)
-set_source_files_properties(main.cc mlibc_tls.cc dlopen_smoke.cc
+set_source_files_properties(main.cc mlibc_tls.cc dlopen_smoke.cc image_snapshot.cc
     ${PROJECT_SOURCE_DIR}/tests/dynamic_linker/loader_abi.cc
     PROPERTIES COMPILE_FLAGS "${CXX_X64} ${NAOS_USER_CXX_FLAGS}")
 target_include_directories(naos-smoke-suite PRIVATE
@@ -14,6 +14,7 @@ if(NAOS_TEST_RAW_CHANNEL_ORPHANS)
 endif()
 set_target_properties(naos-smoke-suite PROPERTIES
     LINK_FLAGS "${CXX_X64} ${NAOS_USER_CXX_FLAGS} ${LINKER_X64} ${NAOS_USER_LINK_FLAGS} -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/../link.ld")
+target_link_options(naos-smoke-suite PRIVATE -Wl,--export-dynamic-symbol=observation_fixture)
 target_link_libraries(naos-smoke-suite naos_rust_tls_probe naos_rust_dlopen_probe mlibc crt1)
 
 add_custom_target(naos_smoke_suite ALL DEPENDS
@@ -78,8 +79,13 @@ add_dependencies(naos_smoke_suite dlopen_smoke_plugin)
 # binary is installed in the normal system tree.
 foreach(command IN ITEMS perf bpf)
     set(target dlopen-${command})
-    add_executable(${target} ../bin/symbol_command.cc symbol_frames.cc)
-    set_source_files_properties(../bin/symbol_command.cc symbol_frames.cc
+    if(command STREQUAL "perf")
+        set(offline_source ../bin/perf_script.cc ../bin/perf_record.cc)
+    else()
+        set(offline_source ../bin/bpf_verify.cc ../bin/bpf_program.cc ../bin/bpf_resolve.cc ../bin/bpf_attach_naos.cc)
+    endif()
+    add_executable(${target} ../bin/symbol_command.cc ../bin/symbol_image.cc symbol_frames.cc ${offline_source})
+    set_source_files_properties(../bin/symbol_command.cc ../bin/symbol_image.cc symbol_frames.cc ${offline_source}
         PROPERTIES COMPILE_FLAGS "${CXX_X64} ${NAOS_USER_CXX_FLAGS}")
     target_include_directories(${target} PRIVATE
         ${NAOS_SYSTEM_GENERATED_INCLUDE_DIR}

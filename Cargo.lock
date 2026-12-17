@@ -70,6 +70,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "combine"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
+dependencies = [
+ "bytes",
+ "memchr",
+]
+
+[[package]]
 name = "cpp_demangle"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -188,6 +198,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "gimli"
+version = "0.32.3"
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -198,6 +218,9 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "foldhash",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -255,8 +278,6 @@ dependencies = [
 [[package]]
 name = "libc"
 version = "0.2.189"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "lock_api"
@@ -297,6 +318,15 @@ dependencies = [
  "naos-sys",
  "wasi",
  "windows-sys",
+]
+
+[[package]]
+name = "naos-bpf-agent"
+version = "0.1.0"
+dependencies = [
+ "naos-idl",
+ "naos-sys",
+ "rbpf",
 ]
 
 [[package]]
@@ -349,6 +379,7 @@ name = "naos-symbols"
 version = "0.1.0"
 dependencies = [
  "cpp_demangle",
+ "gimli",
  "object",
  "rustc-demangle",
 ]
@@ -449,6 +480,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbpf"
+version = "0.4.3"
+dependencies = [
+ "byteorder",
+ "combine",
+ "hashbrown 0.17.2",
+ "libc",
+ "log",
+ "thiserror",
+]
+
+[[package]]
 name = "rust-acpi-naos"
 version = "0.1.0"
 dependencies = [
@@ -475,6 +518,7 @@ name = "rust-smoke-suite"
 version = "0.1.0"
 dependencies = [
  "byteorder",
+ "naos-bpf-agent",
  "naos-idl",
  "naos-sys",
  "rust-acpi-naos",
@@ -543,6 +587,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "log",
+ "naos-bpf-agent",
  "naos-idl",
  "naos-ipc-core-sys",
  "naos-memory",
@@ -614,6 +659,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

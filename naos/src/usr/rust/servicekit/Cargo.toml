@@ -40,3 +40,6 @@ tokio = { version = "1.47", default-features = false, features = [
     "sync",
     "time",
 ] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+naos-bpf-agent = { path = "../naos-bpf-agent" }

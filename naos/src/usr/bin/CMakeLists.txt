@@ -34,9 +34,9 @@ add_naos_command(free free.cc)
 add_naos_command(ps ps.cc)
 add_naos_command(poweroff poweroff.cc power_transition_command.cc)
 add_naos_command(reboot reboot_main.cc power_transition_command.cc)
-add_naos_command(perf symbol_command.cc)
+add_naos_command(perf symbol_command.cc symbol_image.cc perf_script.cc perf_record.cc)
 target_compile_definitions(perf PRIVATE NAOS_PERF=1)
-add_naos_command(bpf symbol_command.cc)
+add_naos_command(bpf symbol_command.cc symbol_image.cc bpf_verify.cc bpf_program.cc bpf_resolve.cc bpf_attach_naos.cc)
 # Link the installed Rust symbol service as an ELF startup dependency. Its
 # producing target is declared in the later Rust subdirectory.
 foreach(target IN ITEMS perf bpf)

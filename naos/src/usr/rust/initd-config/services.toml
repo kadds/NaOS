@@ -8,6 +8,7 @@ externals = [
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", kind = "listener", phase = "early" },
   { uri = "naos://service/fs/vfs", protocol = "Directory", kind = "listener", phase = "system" },
   { uri = "naos://service/system/status", protocol = "SystemStatus", kind = "resource", phase = "early" },
+  { uri = "naos://service/system/observation", protocol = "ProcessObservation", kind = "resource", phase = "early" },
   { uri = "naos://service/system/info", protocol = "SystemInfo", kind = "resource", phase = "early" },
   { uri = "naos://service/terminal/driver", protocol = "TerminalDriverFactory", kind = "resource", phase = "early" },
   { uri = "naos://service/input", protocol = "InputEventSource", kind = "resource", phase = "early" },
@@ -51,6 +52,7 @@ observe = [
   { uri = "naos://system/console", protocol = "ConsoleFrontend" },
   { uri = "naos://service/fs/vfs", protocol = "Directory" },
   { uri = "naos://service/system/status", protocol = "SystemStatus" },
+  { uri = "naos://service/system/observation", protocol = "ProcessObservation" },
   { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl" },
 ]
 listen = [
@@ -84,6 +86,7 @@ connect = [
 ]
 resolve = [
   { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list"] },
+  { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
   { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
 ]
 

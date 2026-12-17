@@ -12,6 +12,8 @@
 #include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
+#include "kernel/task.hpp"
+#include "kernel/task/debug_session.hpp"
 #include "kernel/types.hpp"
 #include "kernel/ucontext.hpp"
 #include <atomic>
@@ -31,6 +33,8 @@ constexpr u32 max_msi_drain_polls = 1'000'000;
 constexpr u32 cache_line_size = 64;
 std::atomic<u64> requested_tlb_flush_generation{0};
 std::atomic<u64> acknowledged_tlb_flush_generation[arch::cpu::max_cpu_support]{};
+std::atomic<u64> requested_debug_sync_generation{0};
+std::atomic<u64> acknowledged_debug_sync_generation[arch::cpu::max_cpu_support]{};
 std::atomic_bool panic_stop_ready{false};
 std::atomic_bool panic_stop_requested_flag{false};
 static_assert(std::atomic_bool::is_always_lock_free);
@@ -106,9 +110,16 @@ NoReturn NAOS_KASAN_NOSAN __attribute__((noinline)) void stop_cpu_for_fatal_ipi(
 
 irq::request_result flush_tlb_irq(const irq::interrupt_info *, u64) noexcept
 {
+    const u32 id = cpu::current().id();
     const auto generation = requested_tlb_flush_generation.load(std::memory_order_acquire);
     arch::paging::page_table_t::reload();
-    acknowledged_tlb_flush_generation[cpu::current().id()].store(generation, std::memory_order_release);
+    acknowledged_tlb_flush_generation[id].store(generation, std::memory_order_release);
+    const auto debug_gen = requested_debug_sync_generation.load(std::memory_order_acquire);
+    if (acknowledged_debug_sync_generation[id].load(std::memory_order_relaxed) < debug_gen)
+    {
+        task::sync_debug_registers_for_thread(task::current());
+        acknowledged_debug_sync_generation[id].store(debug_gen, std::memory_order_release);
+    }
     return irq::request_result::ok;
 }
 
@@ -190,6 +201,27 @@ void flush_all_tlb()
         if (id == current_id)
             continue;
         while (acknowledged_tlb_flush_generation[id].load(std::memory_order_acquire) < generation)
+            cpu_pause();
+    }
+}
+
+void sync_all_debug_registers()
+{
+    const u32 current_id = cpu::current().id();
+    {
+        uctx::UninterruptibleContext guard;
+        task::sync_debug_registers_for_thread(task::current());
+    }
+    const u64 generation = requested_debug_sync_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    acknowledged_debug_sync_generation[current_id].store(generation, std::memory_order_release);
+    if (cpu::count() <= 1)
+        return;
+    arch::APIC::local_post_IPI_all_notself(irq::hard_vector::IPI_tlb);
+    for (u32 id = 0; id < cpu::count(); ++id)
+    {
+        if (id == current_id)
+            continue;
+        while (acknowledged_debug_sync_generation[id].load(std::memory_order_acquire) < generation)
             cpu_pause();
     }
 }

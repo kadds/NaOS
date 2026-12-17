@@ -7,6 +7,7 @@
 #include "kernel/common.hpp"
 #include "kernel/handle.hpp"
 #include "kernel/kobject.hpp"
+#include "kernel/mm/executable_map.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/types.hpp"
 #include "list_node_cache.hpp"
@@ -42,6 +43,16 @@ enum flags : u64
     shared = 1ul << 19,
     memory_object = 1ul << 20,
     user_stack = 1ul << 21,
+    /// The mapper held read access to the complete immutable backing at map time.
+    image_source = 1ul << 22,
+    /// Private anonymous JIT buffer: starts RW, may publish once to RX across full VMA.
+    jit = 1ul << 23,
+    /// JIT buffer has already been published RX; no further permission escalation allowed.
+    jit_published = 1ul << 24,
+    /// Temporary marker during two-phase W^X JIT publish.
+    jit_publishing = 1ul << 25,
+    /// Excluded from child address space on fork().
+    dont_fork = 1ul << 26,
 };
 } // namespace flags
 
@@ -130,6 +141,8 @@ class vm_allocator
     lock::rw_lock_t list_lock;
     u64 range_top, range_bottom;
     u64 next_reservation_id = 1;
+    executable_map executable_;
+    bool publish_locked(vm_t &mapping);
 
   public:
     vm_allocator(u64 top, u64 bottom);
@@ -167,6 +180,9 @@ class vm_allocator
 
     vm_t *get_vm_area(u64 p);
 
+    /// Callers inspecting a snapshot must hold get_lock() for the whole read.
+    u64 mapping_generation_locked() const { return executable_.generation(); }
+    const vm_t *executable_at_locked(u64 address);
     list_t &get_list() { return list; }
     lock::rw_lock_t &get_lock() { return list_lock; }
     bool clone(info_t *info, vm_allocator &to, flag_t flag);
@@ -228,7 +244,8 @@ class info_t
 
     bool unmap(u64 addr, u64 size);
     /// Change permissions on a page-aligned range within one VMA without replacing frames.
-    bool protect(u64 addr, u64 size, flag_t access_flags);
+    bool protect(u64 addr, u64 size, flag_t access_flags, bool jit_authorized = false,
+                 na_status_t *failure = nullptr);
     /// Same protection operation, atomically scoped to the persistent token
     /// owning the MemoryObject mapping containing this range.
     bool protect_reserved(u64 token, u64 addr, u64 size, flag_t access_flags);
@@ -271,7 +288,8 @@ class info_t
     bool expand_vm(u64 alignment_page, u64 access_address, vm_t *item);
     bool expand_bss(u64 alignment_page, u64 access_address, vm_t *item);
     bool expand_memory_object(u64 alignment_page, u64 access_address, vm_t *item);
-    bool protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags);
+    bool protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags, bool jit_authorized = false,
+                      na_status_t *failure = nullptr);
     void restore_fork_disallowed_mappings();
 
   private:
@@ -339,6 +357,16 @@ struct vm_t
     page_fault_method method;
     u64 user_data;
     u64 alloc_times = 0;
+    u64 mapping_id = 0;
+
+    vm_t fragment(u64 begin, u64 limit) const
+    {
+        auto part = *this;
+        part.start = begin;
+        part.end = limit;
+        return part;
+    }
+
     bool operator==(const vm_t &rhs) const { return rhs.end == end; }
     bool operator<(const vm_t &rhs) const { return end < rhs.end; }
     bool operator<=(const vm_t &rhs) const { return end <= rhs.end; }

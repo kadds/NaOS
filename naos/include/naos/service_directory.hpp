@@ -24,6 +24,7 @@ extern "C" {
 #define NAOS_SERVICE_BOOT_CONFIGSET "naos://service/boot/module/configset"
 #define NAOS_SERVICE_BOOT_LAUNCH_CONTROL "naos://service/boot/launch-control"
 #define NAOS_SERVICE_BOOT_ROOT_IMAGE "naos://service/boot/root-image"
+#define NAOS_SERVICE_PROCESS_OBSERVATION "naos://service/system/observation"
 #define NAOS_SERVICE_SYSTEM_STATUS "naos://service/system/status"
 #define NAOS_SERVICE_SYSTEM_INFO "naos://service/system/info"
 #define NAOS_SERVICE_FIRMWARE_ROOT "naos://kernel/firmware/root"

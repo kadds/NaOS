@@ -1,0 +1,18 @@
+[package]
+name = "naos-bpf-agent"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(all(any(target_os = "linux", target_os = "naos"), target_arch = "x86_64"))'.dependencies]
+rbpf = { git = "https://github.com/qmonnet/rbpf", rev = "9d20f94cda158fb15232776e5213ed178d184090", features = ["std"] }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-idl = { path = "../naos-idl", features = ["alloc"] }
+naos-sys = { path = "../naos-sys" }
+
+[features]
+naos-cdylib = []
+
+[lib]
+crate-type = ["cdylib", "rlib"]

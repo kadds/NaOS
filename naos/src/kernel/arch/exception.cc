@@ -120,6 +120,8 @@ void _ctx_interrupt_ dispatch_exception(regs_t *regs)
         ::task::thread_t *task = ::task::current();
         if (likely((regs->cs & 0x3) != 0)) // user space : DPL 3
         {
+            if (regs->vector == 1 && ::task::handle_debug_exception(regs))
+                return;
             task->register_info->trap_vector = regs->vector;
             auto &pack = task->process->signal_pack;
             auto p = task->process;

@@ -25,6 +25,10 @@ const LOADER_TLS_MODULE: u64 = TLS_MODULE_PREFIX | (1 << 62);
 const MAIN_TLS_MODULE: u64 = TLS_MODULE_PREFIX | 1;
 static NEXT_TLS_MODULE: AtomicUsize = AtomicUsize::new(LOADER_TLS_INDEX as usize + 1);
 static BOOTSTRAP_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static LOADER_TLS_IMAGE: AtomicUsize = AtomicUsize::new(0);
+static LOADER_TLS_FILESZ: AtomicUsize = AtomicUsize::new(0);
+static LOADER_TLS_MEMSZ: AtomicUsize = AtomicUsize::new(0);
+static LOADER_TLS_ALIGN: AtomicUsize = AtomicUsize::new(1);
 
 struct LoaderTlsSlot {
     tp: AtomicUsize,
@@ -174,6 +178,10 @@ pub(crate) fn bootstrap_loader_tls(
         BOOTSTRAP_DONE.store(false, Ordering::Release);
         return Err(error);
     }
+    LOADER_TLS_IMAGE.store(image, Ordering::Relaxed);
+    LOADER_TLS_FILESZ.store(file_size, Ordering::Relaxed);
+    LOADER_TLS_MEMSZ.store(memory_size, Ordering::Relaxed);
+    LOADER_TLS_ALIGN.store(alignment, Ordering::Release);
 
     let mut initializer = Vec::new();
     if initializer.try_reserve_exact(file_size).is_err() {
@@ -194,6 +202,33 @@ pub(crate) fn bootstrap_loader_tls(
         return Err(error);
     }
     Ok(())
+}
+
+/// Allocate and register a loader TLS block for an externally created managed
+/// auxiliary thread before any heap allocation runs on that thread.
+pub(super) fn bootstrap_attach_thread(tp: usize) -> Result<TlsBlock, Outcome> {
+    if tp == 0 || !BOOTSTRAP_DONE.load(Ordering::Acquire) {
+        return Err(UNSUPPORTED);
+    }
+    let align = LOADER_TLS_ALIGN.load(Ordering::Acquire);
+    let memsz = LOADER_TLS_MEMSZ.load(Ordering::Relaxed);
+    let filesz = LOADER_TLS_FILESZ.load(Ordering::Relaxed);
+    let image = LOADER_TLS_IMAGE.load(Ordering::Relaxed);
+    let bytes = if filesz == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(image as *const u8, filesz) }
+    };
+    let block = TlsBlock::from_image(tp, bytes, memsz, align)?;
+    if let Err(error) = register_loader_tls(tp, block.address, memsz) {
+        return Err(error);
+    }
+    Ok(block)
+}
+
+pub(super) fn release_attach_thread_loader_tls(tp: usize, block: TlsBlock) {
+    unregister_loader_tls(tp);
+    drop(block);
 }
 
 impl TlsResolver<NativeArch> for NaosTlsResolver {
@@ -368,9 +403,13 @@ fn prepare_thread_blocks(tp: usize) -> Result<(), Outcome> {
     for _ in 0..RETRIES {
         templates.clear();
         blocks.clear();
+        let skip_loader_tls = loader_tls_address(tp, 0).is_some();
         let generation = STATE.with(|table| {
             for (index, module) in table.tls.iter().enumerate() {
                 if let Some(module) = module.as_ref().filter(|m| m.accepting) {
+                    if skip_loader_tls && module.template.module == LOADER_TLS_MODULE {
+                        continue;
+                    }
                     templates.push((index, module.template.clone()));
                 }
             }

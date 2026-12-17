@@ -1,32 +1,43 @@
-#include <dlfcn.h>
+#include "observation.hpp"
 #include <errno.h>
-#include <fcntl.h>
 #include <naos/loader.h>
-#include <naos/symbols.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef NAOS
 [[gnu::weak]] void *__dso_handle;
 extern char __executable_start[];
 [[gnu::weak]] void *__ehdr_start = __executable_start;
 extern "C" int naos_native_spawn(pid_t *, const char *, char *const[], char *const[]);
 extern char **environ;
+#endif
 
 namespace
 {
 #ifdef NAOS_PERF
 constexpr bool perf = true;
 constexpr const char *command = "/bin/perf";
-constexpr const char *usage = "perf symbolize ELF BUILD_ID PC MAP_START MAP_END FILE_OFFSET LOAD_BIAS";
+constexpr const char *usage =
+    "perf symbolize ELF BUILD_ID PC MAP_START MAP_END FILE_OFFSET LOAD_BIAS [--debug-file PATH]\n"
+    "       perf script -i FILE [--format folded] [--debug-file PATH]"
+#ifdef NAOS
+    "\n       perf record -p PID [-t TID] [--filter-cpu C[,C...]] [-e cpu-clock:u|k|uk] [-F HZ] [-g|--call-graph dwarf] [--duration Ns] [-o FILE] [--elf PATH] [--debug-file PATH] [--comm NAME]"
+#endif
+    ;
 #else
 constexpr bool perf = false;
 constexpr const char *command = "/bin/bpf";
-constexpr const char *usage = "bpf lookup ELF BUILD_ID FUNCTION";
+constexpr const char *usage = "bpf lookup ELF BUILD_ID FUNCTION [--debug-file PATH]\n"
+                              "       bpf verify --program FILE --section NAME"
+#ifdef NAOS
+                              "\n       bpf resolve --pid PID --symbol ELF!FUNCTION [--debug-file PATH]"
+                              "\n       bpf attach --pid PID --symbol ELF!FUNCTION --program FILE [--section NAME] [--duration Ns] [--debug-file PATH] [--agent PATH]"
+#endif
+    ;
 #endif
 
 bool number(const char *value, uint64_t &result)
@@ -50,96 +61,25 @@ int digit(char c)
     return -1;
 }
 
-struct symbol_image
+bool parse_id(symbol_image &image, const char *id)
 {
-    naos_symbols_open_request_t request{};
-    uint8_t identity[64]{};
-    void *module = nullptr;
-    const naos_symbols_api_v1_t *api = nullptr;
-    uint64_t index = 0;
-
-    ~symbol_image()
-    {
-        if (index)
-            api->close(index);
-        if (module)
-            dlclose(module);
-        free(const_cast<uint8_t *>(request.image));
-    }
-
-    bool load(const char *path, const char *id)
-    {
-        const size_t length = strlen(id);
-        if (!length || length % 2 || length > 2 * sizeof(identity))
-            return false;
-        for (size_t i = 0; i < length; i += 2)
-        {
-            int high = digit(id[i]), low = digit(id[i + 1]);
-            if (high < 0 || low < 0)
-                return false;
-            identity[i / 2] = high * 16 + low;
-        }
-        request.struct_size = sizeof(request);
-        request.expected_build_id = identity;
-        request.expected_build_id_len = length / 2;
-        const int fd = open(path, O_RDONLY);
-        if (fd < 0)
-            return false;
-        struct stat st{};
-        if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (128 << 20))
-        {
-            close(fd);
-            return false;
-        }
-        request.image_len = st.st_size;
-        auto *bytes = static_cast<uint8_t *>(malloc(request.image_len));
-        request.image = bytes;
-        size_t offset = 0;
-        while (bytes && offset < request.image_len)
-        {
-            const auto size = read(fd, bytes + offset, request.image_len - offset);
-            if (size < 0 && errno == EINTR)
-                continue;
-            if (size <= 0)
-                break;
-            offset += size;
-        }
-        close(fd);
-        return offset == request.image_len;
-    }
-
-    bool open_index()
-    {
-        module = dlopen("libnaos_symbols.so", RTLD_NOW | RTLD_LOCAL);
-        auto entry =
-            module ? reinterpret_cast<decltype(&naos_symbols_get_api_v1)>(dlsym(module, "naos_symbols_get_api_v1"))
-                   : nullptr;
-        if (!entry)
-        {
-            const auto error = dlerror();
-            fprintf(stderr, "%s: libnaos_symbols.so: %s\n", command, error ? error : "missing API");
-            return false;
-        }
-        api = entry();
-        const auto needed = NAOS_SYMBOLS_FEATURE_BUILD_ID |
-                            (perf ? NAOS_SYMBOLS_FEATURE_LOOKUP_PC : NAOS_SYMBOLS_FEATURE_LOOKUP_FUNCTION);
-        if (!api || api->struct_size < sizeof(*api) || (api->features & needed) != needed || !api->open ||
-            !api->close || (perf ? !api->lookup_pc : !api->function_count || !api->function_candidate))
-        {
-            fprintf(stderr, "%s: incomplete symbol API\n", command);
-            return false;
-        }
-        const auto result = api->open(&request, &index);
-        if (result.error == NAOS_SYMBOLS_OK)
-            return true;
-        if (result.error == NAOS_SYMBOLS_IDENTITY_MISMATCH)
-            fprintf(stderr, "%s: ELF Build ID mismatch\n", command);
-        else
-            fprintf(stderr, "%s: cannot index ELF (error %u)\n", command, result.error);
+    const size_t length = strlen(id);
+    if (!length || length % 2 || length > 2 * sizeof(image.identity))
         return false;
+    for (size_t i = 0; i < length; i += 2)
+    {
+        int high = digit(id[i]), low = digit(id[i + 1]);
+        if (high < 0 || low < 0)
+            return false;
+        image.identity[i / 2] = high * 16 + low;
     }
-};
+    image.identity_size = length / 2;
+    return true;
+}
+} // namespace
 
+namespace
+{
 template <typename Lookup> int print_symbol(Lookup lookup)
 {
     naos_symbols_symbol_info_t info{};
@@ -180,7 +120,7 @@ int query(symbol_image &image, char **args)
         naos_symbols_mapping_t map{};
         map.struct_size = sizeof(map);
         map.image_build_id = image.identity;
-        map.image_build_id_len = image.request.expected_build_id_len;
+        map.image_build_id_len = image.identity_size;
         if (!number(args[4], pc) || !number(args[5], map.runtime_start) || !number(args[6], map.runtime_end) ||
             !number(args[7], map.file_offset) || !number(args[8], map.load_bias))
             return NAOS_SYMBOLS_INVALID_ARGUMENT;
@@ -215,11 +155,27 @@ int query(symbol_image &image, char **args)
 
 int main(int argc, char **argv)
 {
-    if (argc != (perf ? 9 : 5) || strcmp(argv[1], perf ? "symbolize" : "lookup"))
+    const int expected = perf ? 9 : 5;
+    const bool offline = argc > 1 && !strcmp(argv[1], perf ? "script" : "verify");
+    const bool with_debug = argc == expected + 2 && !strcmp(argv[expected], "--debug-file");
+    bool live = false;
+    bool attach = false;
+    bool record = false;
+#if defined(NAOS) && !defined(NAOS_PERF)
+    live = (argc == 6 || (argc == 8 && !strcmp(argv[6], "--debug-file"))) && !strcmp(argv[1], "resolve") &&
+           !strcmp(argv[2], "--pid") && !strcmp(argv[4], "--symbol");
+    attach = argc > 1 && !strcmp(argv[1], "attach");
+#endif
+#if defined(NAOS) && defined(NAOS_PERF)
+    record = argc > 1 && !strcmp(argv[1], "record");
+#endif
+    if (!live && !attach && !record && !offline &&
+        ((argc != expected && !with_debug) || strcmp(argv[1], perf ? "symbolize" : "lookup")))
     {
         fprintf(stderr, "usage: %s\n", usage);
         return argc == 2 && !strcmp(argv[1], "--help") ? 0 : 2;
     }
+#ifdef NAOS
     if (!getauxval(AT_NAOS_RUNTIME))
     {
         pid_t pid = -1;
@@ -232,13 +188,83 @@ int main(int argc, char **argv)
         }
         return WEXITSTATUS(status);
     }
-    symbol_image image;
-    if (!image.load(argv[2], argv[3]))
+#endif
+#if defined(NAOS) && !defined(NAOS_PERF)
+    if (live)
     {
-        fprintf(stderr, "%s: cannot read ELF or invalid hexadecimal Build ID\n", command);
+        uint64_t instance = 0;
+        if (!number(argv[3], instance))
+            return 2;
+        return bpf_resolve(instance, argv[5], argc == 8 ? argv[7] : nullptr);
+    }
+    if (attach)
+    {
+        uint64_t pid = 0;
+        const char *sym = nullptr;
+        const char *prog = nullptr;
+        const char *sect = ".text";
+        const char *dbg = nullptr;
+        const char *agent = nullptr;
+        uint64_t duration_ms = 2000;
+        for (int i = 2; i < argc; ++i)
+        {
+            if (!strcmp(argv[i], "--pid") && i + 1 < argc)
+            {
+                if (!number(argv[++i], pid))
+                    return 2;
+            }
+            else if (!strcmp(argv[i], "--symbol") && i + 1 < argc)
+                sym = argv[++i];
+            else if (!strcmp(argv[i], "--program") && i + 1 < argc)
+                prog = argv[++i];
+            else if (!strcmp(argv[i], "--section") && i + 1 < argc)
+                sect = argv[++i];
+            else if (!strcmp(argv[i], "--debug-file") && i + 1 < argc)
+                dbg = argv[++i];
+            else if (!strcmp(argv[i], "--agent") && i + 1 < argc)
+                agent = argv[++i];
+            else if (!strcmp(argv[i], "--duration") && i + 1 < argc)
+            {
+                const char *v = argv[++i];
+                char *end = nullptr;
+                unsigned long long n = strtoull(v, &end, 10);
+                if (!end || end == v)
+                    return 2;
+                if (!strcmp(end, "ms"))
+                    duration_ms = n;
+                else if (!strcmp(end, "s") || !*end)
+                    duration_ms = n * 1000ULL;
+                else
+                    return 2;
+            }
+            else
+            {
+                fprintf(stderr, "usage: %s\n", usage);
+                return 2;
+            }
+        }
+        return bpf_attach_naos(pid, sym, prog, sect, duration_ms, dbg, agent);
+    }
+#endif
+#if defined(NAOS) && defined(NAOS_PERF)
+    if (record)
+        return perf_record(argc, argv);
+#endif
+    if (offline)
+    {
+#ifdef NAOS_PERF
+        return perf_script(argc, argv);
+#else
+        return bpf_verify(argc, argv);
+#endif
+    }
+    symbol_image image;
+    if (!parse_id(image, argv[3]))
+    {
+        fprintf(stderr, "%s: invalid hexadecimal Build ID\n", command);
         return 1;
     }
-    if (!image.open_index())
+    if (!image.open_index(argv[2], with_debug ? argv[expected + 1] : nullptr, perf))
         return 1;
     const auto error = query(image, argv);
     if (error)

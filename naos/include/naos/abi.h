@@ -294,6 +294,11 @@ enum
     NA_PROCESS_RIGHT_START = ((uint64_t)1 << 3),
     /* Terminate only the child represented by this Process capability. */
     NA_PROCESS_RIGHT_TERMINATE = ((uint64_t)1 << 4),
+    NA_PROCESS_RIGHT_IMAGE_INSPECT = ((uint64_t)1 << 5),
+    NA_PROCESS_RIGHT_DEBUG_OBSERVE = ((uint64_t)1 << 6),
+    NA_PROCESS_RIGHT_LOAD_MODULE = ((uint64_t)1 << 7),
+    NA_PROCESS_RIGHT_PROFILE = ((uint64_t)1 << 8),
+    NA_PROCESS_RIGHT_PROFILE_KERNEL = ((uint64_t)1 << 9),
 };
 
 enum
@@ -766,6 +771,8 @@ enum
     NA_MEMORY_MAP_RESERVED = ((uint32_t)1 << 5),
     /* Require immutable object storage and a direct shared mapping. */
     NA_MEMORY_MAP_IMMUTABLE = ((uint32_t)1 << 6),
+    /* Private anonymous JIT buffer (RW initially; one-shot RX publish when authorized). */
+    NA_MEMORY_MAP_JIT = ((uint32_t)1 << 7),
 };
 
 enum

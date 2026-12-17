@@ -557,6 +557,8 @@ inline process_t *copy_process(process_t *p)
 
 void revoke_process_physical_mappings(process_t *p)
 {
+    stop_process_debug_session(*p, debug_state::target_exited, 0);
+    stop_process_profile_session(*p, NA_PERF_STATE_STOPPED, NA_PERF_STOP_EXIT, false);
     if (p->mm_info != nullptr && p->mm_info != memory::kernel_vm_info)
         reinterpret_cast<mm_info_t *>(p->mm_info)->revoke_physical_mappings();
 
@@ -1032,6 +1034,7 @@ void init()
             KLOG_INFO("framebuffer unavailable; omitting framebuffer service");
         }
 
+        publish_process_observation();
         auto system_status_handle = handle_t<system_status_service::object>::make();
         kassert(system_status_handle, "unable to create system status service");
         capability::metadata system_status_meta;
@@ -1832,7 +1835,7 @@ exec_admission_t::exec_admission_t(process_t *process)
         return;
     for (auto *candidate : *(thread_list_t *)process->thread_list)
     {
-        if (candidate != thread && candidate->state != thread_state::destroy)
+        if (candidate != thread && candidate->state != thread_state::destroy && !candidate->managed_lease)
             return;
     }
     process->attributes.fetch_or(process_attributes::exec_in_progress, std::memory_order_release);
@@ -1919,7 +1922,8 @@ int fork()
     process->console_in_handle = parent->console_in_handle;
     process->console_out_handle = parent->console_out_handle;
     process->console_err_handle = parent->console_err_handle;
-    process->exec_generation.store(parent->exec_generation.load(std::memory_order_acquire), std::memory_order_release);
+    // A forked instance starts its own image history at generation one.
+    process->exec_generation.store(1, std::memory_order_release);
 
     auto mm_info = (mm_info_t *)process->mm_info;
     auto &paging = mm_info->paging();
@@ -2010,6 +2014,45 @@ int execve(handle_t<naos::data_plane::memory_object> interpreter, khandle interp
     }
     memory::KernelCommonAllocatorV->deallocate(header);
 
+    // Stop any active observation/debug session and wait boundedly for managed
+    // auxiliary threads to leave the old address space before committing exec.
+    {
+        handle_t<image_lease> obs;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
+            obs = process->observation;
+        }
+        if (obs)
+            obs->revoked.store(true, std::memory_order_release);
+        stop_process_debug_session(*process, debug_state::revoked, 0);
+        stop_process_profile_session(*process, NA_PERF_STATE_STOPPED, NA_PERF_STOP_EXEC, false);
+
+        const u64 deadline = timer::get_high_resolution_time_ns() + 500'000'000ULL;
+        for (;;)
+        {
+            bool has_managed = false;
+            {
+                uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
+                for (auto *candidate : *(thread_list_t *)process->thread_list)
+                {
+                    if (candidate != thd && candidate->managed_lease && candidate->state != thread_state::destroy)
+                    {
+                        has_managed = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_managed)
+                break;
+            if (timer::get_high_resolution_time_ns() >= deadline)
+            {
+                memory::Delete(mm_info_t_allocator, new_mm_info);
+                return EBUSY;
+            }
+            scheduler::schedule();
+        }
+    }
+
     const bool has_exec_namespace = root_directory != NA_HANDLE_INVALID || current_directory != NA_HANDLE_INVALID ||
                                     service_directory != NA_HANDLE_INVALID;
     if (has_exec_namespace || !inherited_fds.empty())
@@ -2054,13 +2097,13 @@ int execve(handle_t<naos::data_plane::memory_object> interpreter, khandle interp
     // cannot reinstall the bitmap.
     revoke_direct_io_lease(thd);
     {
-        uctx::UninterruptibleContext ctx;
+        uctx::RawSpinLockUninterruptibleContext threads_guard(process->thread_list_lock);
+        process->loader_generation.store(generation + 1, std::memory_order_release);
         process->mm_info = new_mm_info;
         new_mm_info->paging().load();
         process->exec_generation.store(generation + 1, std::memory_order_release);
     }
     process->pending_loader_target = target_handle;
-    process->loader_generation.store(generation + 1, std::memory_order_release);
     memory::Delete(mm_info_t_allocator, old_mm_info);
     // PT_LOAD mappings retain their backing; the target remains available
     // through its ProcessStart handle until image_enter commits.
@@ -2549,6 +2592,80 @@ i64 wait_process_handle(process_t *parent, process_t *target, flag_t flags, i64 
     return static_cast<i64>(reap_waited_child(reserved, ret, waited_pid, statistics));
 }
 
+bool process_has_business_thread_locked(const process_t &process, thread_id tid)
+{
+    auto *tlist = static_cast<thread_list_t *>(process.thread_list);
+    if (tlist == nullptr)
+        return false;
+    for (auto *thd : *tlist)
+    {
+        if (thd != nullptr && thd->tid == tid && !thd->managed_lease && thd->state != thread_state::destroy)
+            return true;
+    }
+    return false;
+}
+
+thread_t *create_managed_thread(process_t *target, handle_t<image_lease> lease, handle_t<managed_thread_state> state,
+                                void *entry, void *stack_top, void *tcb, u64 start_arg)
+{
+    if (target == nullptr || !lease || !state || entry == nullptr || stack_top == nullptr || tcb == nullptr)
+        return nullptr;
+    thread_t *thd = new_thread(target);
+    if (thd == nullptr)
+        return nullptr;
+    thd->attributes |= thread_attributes::detached;
+    thd->managed_lease = std::move(lease);
+    thd->managed_state = std::move(state);
+    thd->user_stack_top = stack_top;
+    thd->user_stack_bottom = nullptr;
+    transition_thread_state(thd, thread_state::ready);
+
+    auto *info = memory::New<thread_start_info_t>(memory::KernelCommonAllocatorV);
+    if (info == nullptr)
+    {
+        transition_thread_state(thd, thread_state::destroy);
+        if (!thd->exit_lifecycle.discard_unstarted())
+            KLOG_PANIC("invalid unpublished managed thread discard");
+        retain_process_internal(target);
+        delete_thread(thd);
+        release_process_internal(target);
+        return nullptr;
+    }
+    info->args = reinterpret_cast<void *>(start_arg);
+    info->userland_entry = entry;
+    info->userland_stack_offset = sizeof(void *);
+    info->tcb = tcb;
+    arch::task::create_thread(thd, reinterpret_cast<void *>(enter_userland_start), reinterpret_cast<u64>(info), 0, 0,
+                              0);
+    if (target->debug_session)
+        target->debug_session->excluded_tid.store(thd->tid, std::memory_order_release);
+    scheduler::add(thd, scheduler::scheduler_class::cfs);
+    return thd;
+}
+
+handle_t<process_object> pin_observation_process(u64 instance, const process_t *grantor)
+{
+    if (instance == 0 || instance > max_process_id || global_process_map == nullptr)
+        return {};
+    process_t *target = nullptr;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(process_list_lock);
+        target = global_process_map->get(static_cast<process_id>(instance)).value_or(nullptr);
+        if (!target || target->reaped() || !(target->attributes.load() & process_attributes::userspace))
+            return {};
+        // A launcher can bind its own deferred child before Process.start.
+        // No unstarted third-party process may be pinned or claimed.
+        const auto start = target->start_state.load();
+        if (start != process_start_state::started &&
+            !(start == process_start_state::unstarted && grantor && target->parent_pid == grantor->pid))
+            return {};
+        retain_process_internal(target);
+    }
+    auto pin = handle_t<process_object>::make(target);
+    release_process_internal(target);
+    return pin;
+}
+
 i64 open_process_handle(process_t *caller, i64 requested_pid, khandle &object)
 {
     object.reset();
@@ -2731,6 +2848,8 @@ void exit_thread(thread_t *thd, i64 ret)
             dt->thd->user_stack_top = (void *)dt->ret;
             dt->thd->scheduler->remove(dt->thd);
             transition_thread_state(dt->thd, thread_state::destroy);
+            if (dt->thd->managed_state)
+                dt->thd->managed_state->notify_exit(dt->ret);
             const bool process_exiting =
                 (process->attributes.load(std::memory_order_acquire) & process_attributes::exiting) != 0;
             const bool detached = (dt->thd->attributes & thread_attributes::detached) != 0;
@@ -3884,6 +4003,7 @@ void switch_thread(thread_t *old, thread_t *new_task)
     }
 
     arch::task::update_fs(new_task);
+    sync_debug_registers_for_thread(new_task);
     _switch_task(old->register_info, new_task->register_info);
 #if defined(NAOS_KASAN_SHADOW)
     memory::kasan::set_thread_switch_stack_top(nullptr);
@@ -4069,7 +4189,10 @@ ExportC void kernel_return() { yield_preempt(); }
 ExportC void naos_record_syscall()
 {
     if (auto *thread = current(); thread != nullptr)
+    {
+        thread->in_syscall.store(true, std::memory_order_release);
         thread->syscalls.fetch_add(1, std::memory_order_relaxed);
+    }
     if (cpu::current_is_initialized())
         cpu::current().edit_metrics().syscalls.fetch_add(1, std::memory_order_relaxed);
 }
@@ -4218,6 +4341,8 @@ ExportC void userland_return(regs_t *regs)
         if (userspace && !memory::kasan::reset_kernel_stack_shadow(thd->kernel_stack_top))
             KLOG_PANIC("KASAN could not reset the user kernel stack shadow");
 #endif
+        if (regs != nullptr && regs->vector == 256)
+            thd->in_syscall.store(false, std::memory_order_release);
         return;
     }
 }

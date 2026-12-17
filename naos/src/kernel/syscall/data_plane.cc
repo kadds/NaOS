@@ -33,9 +33,10 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         return status;
     constexpr u32 normal_flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC | NA_MEMORY_MAP_SHARED;
     constexpr u32 supported_flags =
-        normal_flags | NA_MEMORY_MAP_COMMIT | NA_MEMORY_MAP_RESERVED | NA_MEMORY_MAP_IMMUTABLE;
+        normal_flags | NA_MEMORY_MAP_COMMIT | NA_MEMORY_MAP_RESERVED | NA_MEMORY_MAP_IMMUTABLE | NA_MEMORY_MAP_JIT;
     const bool reserved_map = (values.flags & NA_MEMORY_MAP_RESERVED) != 0;
     const bool immutable_map = (values.flags & NA_MEMORY_MAP_IMMUTABLE) != 0;
+    const bool jit_map = (values.flags & NA_MEMORY_MAP_JIT) != 0;
     if (values.struct_size != sizeof(values) || values.flags & ~supported_flags ||
         (values.flags & (NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC)) == (NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC) ||
         (values.object == NA_HANDLE_INVALID && values.offset != 0) || values.length == 0 || values.address != 0 ||
@@ -47,6 +48,14 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
     if (immutable_map && (values.object == NA_HANDLE_INVALID || values.pager != NA_HANDLE_INVALID ||
                           (values.flags & (NA_MEMORY_MAP_SHARED | NA_MEMORY_MAP_WRITE)) != NA_MEMORY_MAP_SHARED))
         return NA_STATUS_INVALID_ARGUMENT;
+    if (jit_map)
+    {
+        if (values.flags != (NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_JIT) ||
+            values.object != NA_HANDLE_INVALID || values.pager != NA_HANDLE_INVALID || values.offset != 0)
+            return NA_STATUS_INVALID_ARGUMENT;
+        if (!task::current_thread_jit_authorized())
+            return NA_STATUS_ACCESS_DENIED;
+    }
 
     const bool commit = (values.flags & NA_MEMORY_MAP_COMMIT) != 0;
     if (reserved_map && (commit || values.object == NA_HANDLE_INVALID))
@@ -130,6 +139,8 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         vm_flags |= memory::vm::flags::executeable;
     if ((values.flags & NA_MEMORY_MAP_SHARED) != 0)
         vm_flags |= memory::vm::flags::shared;
+    if (jit_map)
+        vm_flags |= memory::vm::flags::jit | memory::vm::flags::dont_fork;
     auto *vm_info = reinterpret_cast<memory::vm::info_t *>(task::current_process()->mm_info);
     u64 object_offset = values.offset;
     u64 data_offset = 0;
@@ -159,6 +170,13 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         data_offset = delta;
         object_offset = aligned_offset;
     }
+    // Never inspect ELF notes outside the authority that installed this VMA.
+    // Sealing an object after a private mapping faulted must not retroactively
+    // ascribe the sealed file's identity to those older pages.
+    if (memory_object && (vm_flags & memory::vm::flags::executeable) && memory_object->immutable() &&
+        (object_meta.protocol_rights & NA_MEMORY_RIGHT_READ) && object_meta.view_offset == 0 &&
+        object_meta.view_length == memory_object->size())
+        vm_flags |= memory::vm::flags::image_source;
     const memory::vm::vm_t *vm = nullptr;
     na_status_t map_failure = reserved_map ? NA_STATUS_INVALID_ARGUMENT : NA_STATUS_RESOURCE_EXHAUSTED;
     if (reserved_map)
@@ -290,10 +308,12 @@ na_status_t memory_protect(na_memory_protect_frame_t *frame)
     if ((values.flags & NA_MEMORY_PROTECT_EXEC) != 0)
         access |= memory::vm::flags::executeable;
     auto *vm_info = reinterpret_cast<memory::vm::info_t *>(task::current_process()->mm_info);
-    const bool protected_range = reserved_protect
-                                     ? vm_info->protect_reserved(values.reserved0, values.address, rounded, access)
-                                     : vm_info->protect(values.address, rounded, access);
-    return protected_range ? NA_STATUS_OK : NA_STATUS_INVALID_ARGUMENT;
+    na_status_t failure = NA_STATUS_INVALID_ARGUMENT;
+    const bool protected_range =
+        reserved_protect
+            ? vm_info->protect_reserved(values.reserved0, values.address, rounded, access)
+            : vm_info->protect(values.address, rounded, access, task::current_thread_jit_authorized(), &failure);
+    return protected_range ? NA_STATUS_OK : failure;
 }
 
 na_status_t memory_create(u64 size, u64 flags, na_handle_t *result)

@@ -2070,3 +2070,155 @@ fn error_text(outcome: Outcome) -> &'static [u8] {
 }
 
 const _: () = assert!(size_of::<RuntimePublication>() <= ELF_PAGE_SIZE as usize);
+
+/// Startup record placed in a target-writable AddressRegion for a managed
+/// auxiliary attach thread. The first 4 u64 fields are populated atomically by
+/// the kernel in ManagedThread.start() with target-local capability handles.
+#[repr(C)]
+pub struct AttachStartV1 {
+    pub agent_module: u64,
+    pub bpf_object: u64,
+    pub event_reader: u64,
+    pub result_channel: u64,
+    pub version: u32,
+    pub size: u32,
+    pub agent_size: u64,
+    pub bpf_size: u64,
+    pub section_len: u32,
+    pub flags: u32,
+    pub section: [u8; 64],
+}
+
+type AgentEntryFn = unsafe extern "C" fn(*const AttachStartV1) -> i32;
+
+/// Exported entry point for a managed auxiliary attach thread.
+/// Kernel installs TP (FS_BASE) and aligns the auxiliary stack before entering here.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __naos_loader_attach_entry(args: *const AttachStartV1) -> ! {
+    let rc = unsafe { run_attach_impl(args) };
+    unsafe { naos_sys::_s_exit_thread(rc) }
+}
+
+unsafe fn run_attach_impl(args: *const AttachStartV1) -> i64 {
+    if args.is_null() || !args.is_aligned() {
+        return -1;
+    }
+    let start = unsafe { &*args };
+    if start.version != 1
+        || start.size as usize != size_of::<AttachStartV1>()
+        || start.agent_module == naos_sys::HANDLE_INVALID
+        || start.bpf_object == naos_sys::HANDLE_INVALID
+        || start.event_reader == naos_sys::HANDLE_INVALID
+        || start.result_channel == naos_sys::HANDLE_INVALID
+        || start.agent_size == 0
+    {
+        return -1;
+    }
+
+    let tid = unsafe { naos_sys::_s_current_tid() };
+    let tp = current_thread_pointer();
+    if tp == 0 {
+        return -2;
+    }
+    let Ok(loader_tls_block) = tls::bootstrap_attach_thread(tp) else {
+        return -2;
+    };
+    let (module, entry_addr) = {
+        if tls::prepare_thread(tp).is_err() {
+            tls::release_attach_thread_loader_tls(tp, loader_tls_block);
+            return -3;
+        }
+        if STATE.with(|table| table.threads.start(tid, tp)).is_err() {
+            let retired = STATE.with(|table| {
+                let _ = table.threads.cancel(tp);
+                table.remove_thread_tls(tp)
+            });
+            drop(retired);
+            tls::release_attach_thread_loader_tls(tp, loader_tls_block);
+            return -4;
+        }
+        retry_release();
+        let image = abi::Image {
+            struct_size: size_of::<abi::Image>() as u32,
+            reserved: 0,
+            view: start.agent_module,
+            offset: 0,
+            length: start.agent_size,
+        };
+        let opened = VerifiedImage::new(&image)
+            .and_then(|source| open_verified(source, tid, b"libnaos_bpf_agent.so"));
+        let Ok(token) = opened else {
+            let retired = STATE.with(|table| {
+                let _ = table.threads.leave(tid);
+                table.remove_thread_tls(tp)
+            });
+            drop(retired);
+            tls::release_attach_thread_loader_tls(tp, loader_tls_block);
+            return -5;
+        };
+        let mut symbol_addr = 0usize;
+        if let Ok((instances, elf_handles)) = pin_dependency_scope([Reference::Handle(token)]) {
+            for module_ref in elf_handles.iter().flatten() {
+                if let Ok(Some(symbol)) =
+                    unsafe { module_ref.get::<u8>(b"naos_bpf_agent_run_naos_v1") }
+                {
+                    symbol_addr = symbol.into_raw() as usize;
+                    break;
+                }
+            }
+            unpin_instances(instances, tid);
+        }
+        if symbol_addr == 0 {
+            if let Ok(Some(instance)) = STATE.with(|table| table.modules.close(token)) {
+                retire(instance, tid);
+            }
+            let retired = STATE.with(|table| {
+                let _ = table.threads.leave(tid);
+                table.remove_thread_tls(tp)
+            });
+            drop(retired);
+            tls::release_attach_thread_loader_tls(tp, loader_tls_block);
+            return -6;
+        }
+        (token, symbol_addr)
+    };
+
+    // Execute the agent on this auxiliary thread's own TP/TLS (outside LoaderThreadGuard).
+    let agent_fn: AgentEntryFn = unsafe { core::mem::transmute(entry_addr) };
+    let status = unsafe { agent_fn(args) };
+
+    // Close the module reference first while loader TLS is still active, then
+    // detach this auxiliary thread from the loader thread/TLS tables.
+    let mut still_referenced = false;
+    retry_release();
+    if let Ok(closed) = STATE.with(|table| table.modules.close(module)) {
+        if let Some(instance) = closed {
+            retire(instance, tid);
+        } else {
+            still_referenced = true;
+        }
+    }
+    let retired = STATE.with(|table| {
+        let _ = table.threads.leave(tid);
+        table.remove_thread_tls(tp)
+    });
+    drop(retired);
+
+    // Close the 4 target-local handles transferred to this managed thread.
+    unsafe {
+        let _ = naos_sys::_na_handle_close(start.result_channel);
+        let _ = naos_sys::_na_handle_close(start.event_reader);
+        let _ = naos_sys::_na_handle_close(start.bpf_object);
+        let _ = naos_sys::_na_handle_close(start.agent_module);
+    }
+
+    tls::release_attach_thread_loader_tls(tp, loader_tls_block);
+
+    if status != 0 {
+        status as i64
+    } else if still_referenced {
+        1
+    } else {
+        0
+    }
+}

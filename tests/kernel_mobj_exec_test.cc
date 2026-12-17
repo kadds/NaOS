@@ -3,6 +3,7 @@
 #include "kernel/mm/vm.hpp"
 #undef Section // Avoid colliding with Catch2's SECTION macro.
 #include "kernel/task/binary_handle/elf_format.hpp"
+#include "kernel/task/binary_handle/image_identity.hpp"
 #include <cstring>
 #include <malloc.h>
 #include <naos/abi.h>
@@ -366,4 +367,81 @@ TEST_CASE("user VM mappings default to non-executable", "[mobj]")
     const u64 user_read_execute = to_paging_flags(flags::user_mode | flags::readable | flags::executeable);
     CHECK((user_read_execute & arch::paging::flags::writable) == 0);
     CHECK((user_read_execute & arch::paging::flags::no_execute) == 0);
+}
+
+TEST_CASE("executable mapping generations survive split and reject same address reuse", "[mobj][observation]")
+{
+    using namespace memory::vm;
+    executable_map mappings;
+    vm_t original(0x4000, 0x8000, flags::executeable | flags::user_mode);
+    REQUIRE(mappings.generation() == 1);
+    REQUIRE(mappings.publish(original.mapping_id));
+    const auto first = original.mapping_id;
+    REQUIRE(first != 0);
+    REQUIRE(mappings.invalidate());
+    auto left = original.fragment(0x4000, 0x5000);
+    auto right = original.fragment(0x6000, 0x8000);
+    CHECK(left.mapping_id == first);
+    CHECK(right.mapping_id == first);
+    CHECK(mappings.generation() == 3);
+    auto child = mappings.fork_child();
+    CHECK(child.generation() == 1);
+    uint64_t new_id = 0;
+    REQUIRE(child.publish(new_id));
+    CHECK(new_id != first);
+    CHECK(mappings.generation() == 3);
+    REQUIRE(mappings.invalidate());
+    REQUIRE(mappings.publish(original.mapping_id));
+    CHECK(original.mapping_id != first);
+    CHECK(mappings.generation() == 5);
+}
+
+TEST_CASE("ELF observation uses the real file bytes of one immutable executable extent", "[mobj]")
+{
+    using namespace bin_handle::elf_format;
+    unsigned char bytes[0x4000]{};
+    auto header = make_dyn_header(2);
+    auto load = make_load(0x3100, 0x1100, 0x1100, 0x2000, kRx);
+    program_64 note{};
+    note.type = program_type::note;
+    note.offset = 0x200;
+    uint32_t words[]{4, 4, 3, 0x00554e47, 0x12345678};
+    note.file_size = sizeof(words);
+    auto identify = [&](image_extent &extent) {
+        memcpy(bytes, &header, sizeof(header));
+        memcpy(bytes + header.phoff, &load, sizeof(load));
+        memcpy(bytes + header.phoff + sizeof(load), &note, sizeof(note));
+        memcpy(bytes + note.offset, words, sizeof(words));
+        return identify_extent(sizeof(bytes), extent, [&](uint64_t offset, void *data, uint64_t length) {
+            if (offset > sizeof(bytes) || length > sizeof(bytes) - offset)
+                return false;
+            memcpy(data, bytes + offset, length);
+            return true;
+        });
+    };
+    image_extent first{0x103000, 0x1000, 0x1000};
+    REQUIRE(identify(first));
+    CHECK(first.id_size == 4);
+    CHECK(first.id[0] == 0x78);
+    CHECK(first.bias == 0x100000);
+    CHECK(first.start == 0x103100);
+    CHECK(first.offset == 0x1100);
+    CHECK(first.length == 0xf00);
+    image_extent last{0x104000, 0x2000, 0x1000};
+    REQUIRE(identify(last));
+    CHECK(last.length == 0x200);
+    CHECK(last.bias == first.bias);
+    image_extent bss{0x104200, 0x2200, 0x100};
+    CHECK_FALSE(identify(bss));
+    words[1] = UINT32_MAX;
+    CHECK_FALSE(identify(first));
+    words[1] = 4;
+    words[3] = 0;
+    CHECK_FALSE(identify(first));
+    words[3] = 0x00554e47;
+    load.flags |= kW;
+    CHECK_FALSE(identify(first));
+    load.flags = kRx;
+    load.file_size = UINT64_MAX;
+    CHECK_FALSE(identify(first));
 }

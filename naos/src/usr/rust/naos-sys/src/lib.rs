@@ -108,6 +108,7 @@ pub const VFS_RIGHT_INSPECT: u64 = 1 << 20;
 pub const PCI_BLOCK_CATALOG_RIGHT_LIST: u64 = 1 << 38;
 pub const PCI_BLOCK_CATALOG_RIGHT_OPEN: u64 = 1 << 39;
 pub const MEMORY_MAP_IMMUTABLE: u32 = 1 << 6;
+pub const MEMORY_MAP_JIT: u32 = 1 << 7;
 /// `na_handle_restriction_t.flags`: attenuate protocol rights and MemoryObject
 /// view ranges.
 pub const RESTRICTION_META_RIGHTS: u32 = 1 << 3;
