@@ -7,7 +7,8 @@ mod topology;
 #[cfg(target_os = "naos")]
 pub mod virtio_dma;
 pub mod virtio_pci;
-pub mod virtio_queue;
+#[cfg(target_os = "naos")]
+mod virtio_session;
 #[cfg(target_os = "naos")]
 mod virtio_transport;
 
@@ -30,3 +31,14 @@ pub async fn run_virtio_blk_driver(context: servicekit::Context) -> i64 {
 pub async fn run_driver(context: servicekit::Context) -> i64 {
     service::run_driver(context).await
 }
+
+mod virtio_console;
+mod virtio_input;
+#[cfg(target_os = "naos")]
+mod virtio_io;
+#[cfg(target_os = "naos")]
+mod virtio_net;
+#[cfg(target_os = "naos")]
+pub use virtio_io::run as run_virtio_io_driver;
+#[cfg(any(test, target_os = "naos"))]
+mod virtio_pool;

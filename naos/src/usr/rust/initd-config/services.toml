@@ -5,6 +5,7 @@ externals = [
   { uri = "naos://kernel/hw/acpi-fixed", protocol = "AcpiFixedHardware", kind = "resource", phase = "early" },
   { uri = "naos://kernel/hw/acpi-resource-authority", protocol = "AcpiResourceAuthority", kind = "resource", phase = "early" },
   { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric", kind = "resource", phase = "early" },
+  { uri = "naos://kernel/log/stream", protocol = "Stream", kind = "resource", phase = "early" },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", kind = "listener", phase = "early" },
   { uri = "naos://service/fs/vfs", protocol = "Directory", kind = "listener", phase = "system" },
   { uri = "naos://service/system/status", protocol = "SystemStatus", kind = "resource", phase = "early" },
@@ -16,6 +17,7 @@ externals = [
   { uri = "naos://service/boot/module/configset", protocol = "MemoryObject", kind = "resource", phase = "early" },
   { uri = "naos://service/boot/launch-control", protocol = "BootLaunchControl", kind = "resource", phase = "early" },
   { uri = "naos://service/boot/module/pdrv-vblk", protocol = "MemoryObject", kind = "resource", phase = "early" },
+  { uri = "naos://service/boot/module/pdrv-vio", protocol = "MemoryObject", kind = "resource", phase = "early" },
   { uri = "naos://service/fs/vfs/managed-launch", protocol = "ManagedServiceLauncher", kind = "listener", phase = "system" },
 ]
 
@@ -42,6 +44,7 @@ observe = [
   { uri = "naos://service/system/info", protocol = "SystemInfo" },
   { uri = "naos://system/platform/pci-topology", protocol = "PlatformPciTopology" },
   { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric" },
+  { uri = "naos://kernel/log/stream", protocol = "Stream" },
   { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog" },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs" },
   { uri = "naos://service/fs/exfat", protocol = "Directory" },
@@ -126,6 +129,10 @@ image = { module = "pcied" }
 allow_process_spawn = true
 requires = ["naos://system/platform/pci-topology", "naos://kernel/hw/pci-discovery"]
 provides = [
+  { uri = "naos://system/pci/rng", protocol = "VirtioDeviceAccess" },
+  { uri = "naos://system/pci/net", protocol = "VirtioDeviceAccess" },
+  { uri = "naos://system/pci/console", protocol = "VirtioDeviceAccess" },
+  { uri = "naos://system/pci/input", protocol = "VirtioDeviceAccess" },
   { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog" },
 ]
 ready = { uris = ["naos://system/pci/block-device-catalog"] }
@@ -134,10 +141,13 @@ ready = { uris = ["naos://system/pci/block-device-catalog"] }
 derive_views = true
 resolve = [
   { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric", rights = ["invoke"] },
+  { uri = "naos://kernel/log/stream", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer"] },
   { uri = "naos://service/boot/module/pdrv-vblk", protocol = "MemoryObject", rights = ["memory_object_read", "memory_object_map", "memory_object_info"] },
+  { uri = "naos://service/boot/module/pdrv-vio", protocol = "MemoryObject", rights = ["memory_object_read", "memory_object_map", "memory_object_info"] },
 ]
 connect = [
   { uri = "naos://system/platform/pci-topology", protocol = "PlatformPciTopology", rights = ["invoke"] },
+  { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"], meta_rights = ["transfer"] },
 ]
 
 [[services]]
@@ -194,4 +204,5 @@ resolve = [
 ]
 connect = [
   { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke", "terminal_console_master"] },
+  { uri = "naos://system/pci/input", protocol = "VirtioDeviceAccess", rights = ["invoke"] },
 ]

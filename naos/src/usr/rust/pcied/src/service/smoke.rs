@@ -889,10 +889,6 @@ pub(super) async fn exercise_qemu_edu_route(
     let plan = plan_driver_bindings_for_functions(&identifiers, &catalog)
         .map_err(|error| format!("PCI driver catalog preflight rejected its policy: {error:?}"))?;
     if plan.is_empty() {
-        smoke_log!(
-            log::Level::Info,
-            "QEMU EDU driver smoke skipped: no compatible test function on this PCI fabric"
-        );
         return Ok(());
     }
     smoke_log!(
@@ -996,10 +992,6 @@ pub(super) async fn exercise_qemu_rocker_msix_route(
             })
             .map(|function| (root, function))
     }) else {
-        smoke_log!(
-            log::Level::Info,
-            "QEMU Rocker MSI-X smoke skipped: no Rocker test function on this PCI fabric"
-        );
         return Ok(());
     };
     let function_capability = super::open_bound_function(topology_endpoint, root, function).await?;

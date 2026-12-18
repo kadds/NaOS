@@ -170,9 +170,13 @@ def main() -> int:
     parser.add_argument("--read-only-system-disk", action="store_true")
     parser.add_argument("--qemu-device", action="append", default=[])
     parser.add_argument("--qemu-drive", action="append", default=[])
+    parser.add_argument("--qemu-netdev", action="append", default=[])
+    parser.add_argument("--qemu-chardev", action="append", default=[])
+    parser.add_argument("--monitor")
     parser.add_argument("--qemu-trace-event", action="append", default=[])
     parser.add_argument("--acpi-ssdt", type=Path, action="append", default=[])
     parser.add_argument("--init-script", type=Path)
+    parser.add_argument("--init-manifest", type=Path)
     parser.add_argument("--expect-qemu-exit", action="store_true")
     parser.add_argument("--check-boot", action="store_true")
     parser.add_argument("--measure-startup", action="store_true", help="measure QEMU start to shell-ready time")
@@ -243,12 +247,20 @@ def main() -> int:
         command.extend(["--qemu-device", device])
     for drive in args.qemu_drive:
         command.extend(["--qemu-drive", drive])
+    for netdev in args.qemu_netdev:
+        command.extend(["--qemu-netdev", netdev])
+    for chardev in args.qemu_chardev:
+        command.extend(["--qemu-chardev", chardev])
+    if args.monitor is not None:
+        command.extend(["--monitor", args.monitor])
     for event in args.qemu_trace_event:
         command.extend(["--qemu-trace-event", event])
     for ssdt in args.acpi_ssdt:
         command.extend(["--acpi-ssdt", str(ssdt)])
     if args.require_absent:
         command.extend(["--allow-missing-artifact", args.require_absent])
+    if args.init_manifest is not None:
+        command.extend(["--init-manifest", str(args.init_manifest)])
     if args.init_script is not None:
         command.extend(["--init-script", str(args.init_script)])
     launcher_tail = [args.emulator_name, *args.qemu_args]

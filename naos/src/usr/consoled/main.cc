@@ -26,6 +26,8 @@
 #include <naos/generated/system/TerminalManager_client.hpp>
 #include <naos/generated/system/TerminalMaster.hpp>
 #include <naos/generated/system/TerminalMaster_client.hpp>
+#include <naos/generated/system/VirtioDeviceAccess.hpp>
+#include <naos/generated/system/VirtioDeviceAccess_client.hpp>
 #include <naos/libnao.hpp>
 #include <naos/outcome.hpp>
 #include <naos/service_directory.hpp>
@@ -58,7 +60,7 @@ std::uint64_t monotonic_millis() { return monotonic_micros() / 1'000; }
 na_handle_t input_event_source = NA_HANDLE_INVALID;
 
 constexpr std::uint64_t max_frontend_clients = 16;
-constexpr std::uint64_t max_wait_handles = 21;
+constexpr std::uint64_t max_wait_handles = 24;
 constexpr const char *console_frontend_uri = "naos://system/console";
 na_handle_t frontend_listener = NA_HANDLE_INVALID;
 na_handle_t frontend_clients[max_frontend_clients]{};
@@ -685,17 +687,10 @@ int master_set_winsize(na_handle_t master, int rows, int cols, std::uint32_t wid
     return invocation_error(result);
 }
 
-int subscribe_input(na_handle_t &receiver)
+int subscribe_input_source(na_handle_t source, na_handle_t &receiver)
 {
-    if (input_event_source == NA_HANDLE_INVALID)
-    {
-        const int error = naos_resolve_input_event_source(&input_event_source);
-        if (error != 0)
-            return error;
-    }
-
     auto transport = make_transport();
-    auto client = naos::system::InputEventSource::InputEventSourceClient(transport.async(), input_event_source);
+    auto client = naos::system::InputEventSource::InputEventSourceClient(transport.async(), source);
     std::uint8_t wire[NA_CHANNEL_MAX_MESSAGE_BYTES]{};
     naos::system::InputEventSource::subscribe_request request{};
     request.max_events = 64;
@@ -731,6 +726,78 @@ int subscribe_input(na_handle_t &receiver)
     receiver = resources[response.receiver.value];
     resources[response.receiver.value] = NA_HANDLE_INVALID;
     return 0;
+}
+
+int subscribe_input(na_handle_t &receiver)
+{
+    if (input_event_source == NA_HANDLE_INVALID)
+    {
+        const int error = naos_resolve_input_event_source(&input_event_source);
+        if (error != 0)
+            return error;
+    }
+    return subscribe_input_source(input_event_source, receiver);
+}
+
+int subscribe_virtio_input(na_handle_t &source, na_handle_t &receiver)
+{
+    if (source == NA_HANDLE_INVALID)
+    {
+        na_handle_t broker = NA_HANDLE_INVALID;
+        const int connect_error = naos_service_connect_versioned(
+            "naos://system/pci/input", &naos::system::VirtioDeviceAccess::protocol_uuid, NA_PROTOCOL_RIGHT_INVOKE,
+            naos::system::VirtioDeviceAccess::revision, naos::system::VirtioDeviceAccess::features, &broker);
+        if (connect_error != 0)
+            return connect_error;
+
+        auto transport = make_transport();
+        auto client = naos::system::VirtioDeviceAccess::VirtioDeviceAccessClient(transport.async(), broker);
+        std::uint8_t wire[NA_CHANNEL_MAX_MESSAGE_BYTES]{};
+        naos::system::VirtioDeviceAccess::open_request request{};
+        request.index = 0;
+        na_handle_t invocation = NA_HANDLE_INVALID;
+        auto status = client.submit_open(request, nullptr, 0, &invocation, wire, sizeof(wire));
+        if (status != NA_STATUS_OK)
+        {
+            (void)naos_handle_close(broker);
+            return static_cast<int>(status);
+        }
+        const int wait_error = wait_invocation(invocation);
+        if (wait_error != 0)
+        {
+            (void)_na_invocation_cancel(invocation);
+            (void)naos_handle_close(invocation);
+            (void)naos_handle_close(broker);
+            return wait_error;
+        }
+        naos::system::VirtioDeviceAccess::open_response response{};
+        na_handle_t resources[NA_CHANNEL_MAX_RESOURCES]{};
+        na_result_frame_t result{};
+        status =
+            client.take_open(invocation, response, wire, sizeof(wire), resources, NA_CHANNEL_MAX_RESOURCES, result);
+        (void)naos_handle_close(invocation);
+        (void)naos_handle_close(broker);
+        if (status != NA_STATUS_OK)
+        {
+            close_result_resources(resources, result.actual_resources);
+            return static_cast<int>(status);
+        }
+        if (invocation_error(result) != 0 || result.actual_resources != 1 ||
+            response.endpoint.value >= result.actual_resources)
+        {
+            close_result_resources(resources, result.actual_resources);
+            return EIO;
+        }
+        source = resources[response.endpoint.value];
+        resources[response.endpoint.value] = NA_HANDLE_INVALID;
+    }
+    const int sub_error = subscribe_input_source(source, receiver);
+    if (sub_error != 0)
+    {
+        (void)naos_handle_close(source);
+        source = NA_HANDLE_INVALID;
+    }
+    return sub_error;
 }
 
 using consoled::console_key;
@@ -1187,9 +1254,13 @@ int main(int argc, char **argv)
         (void)master_set_winsize(master, rows, cols, info.width, info.height);
 
     na_handle_t input_receiver = NA_HANDLE_INVALID;
+    na_handle_t virtio_input_source = NA_HANDLE_INVALID;
+    na_handle_t virtio_input_receiver = NA_HANDLE_INVALID;
     std::uint64_t input_retry_after = 0;
     std::uint64_t input_retry_delay = 100;
     std::uint32_t input_retry_failures = 0;
+    std::uint64_t virtio_input_retry_after = 0;
+    std::uint32_t virtio_input_attempts = 0;
     int shutdown_status = 1;
     const int input_error = subscribe_input(input_receiver);
     if (input_error != 0)
@@ -1203,6 +1274,10 @@ int main(int argc, char **argv)
     {
         log_to_stdout("consoled: input subscribed\n");
     }
+    if (subscribe_virtio_input(virtio_input_source, virtio_input_receiver) == 0)
+        log_to_stdout("consoled: virtio input subscribed\n");
+    else
+        virtio_input_retry_after = monotonic_millis() + 500;
     const int frontend_error = publish_frontend_listener();
     if (frontend_error != 0)
     {
@@ -1319,6 +1394,21 @@ int main(int argc, char **argv)
                 input_retry_delay = input_retry_delay < 5000 ? input_retry_delay * 2 : 5000;
             }
         }
+        if (virtio_input_receiver == NA_HANDLE_INVALID && virtio_input_attempts < 10 &&
+            retry_now >= virtio_input_retry_after)
+        {
+            virtio_input_attempts++;
+            if (subscribe_virtio_input(virtio_input_source, virtio_input_receiver) == 0)
+            {
+                virtio_input_attempts = 0;
+                virtio_input_retry_after = 0;
+                log_to_stdout("consoled: virtio input subscribed\n");
+            }
+            else
+            {
+                virtio_input_retry_after = retry_now + 500;
+            }
+        }
         if (master_fd < 0)
         {
             if (master_read_request.kind == master_async_kind::none &&
@@ -1394,6 +1484,10 @@ int main(int argc, char **argv)
         const uint64_t input_wait_index = input_receiver != NA_HANDLE_INVALID ? wait_count : invalid_wait_index;
         if (input_receiver != NA_HANDLE_INVALID)
             (void)append_wait(input_receiver, NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP);
+        const uint64_t virtio_input_wait_index =
+            virtio_input_receiver != NA_HANDLE_INVALID ? wait_count : invalid_wait_index;
+        if (virtio_input_receiver != NA_HANDLE_INVALID)
+            (void)append_wait(virtio_input_receiver, NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP);
         if (wait_count == 0)
         {
             log_to_stdout("consoled: no wait handles\n");
@@ -1650,6 +1744,109 @@ int main(int argc, char **argv)
             }
         }
 
+        auto drain_input_receiver = [&](na_handle_t receiver) -> bool {
+            for (;;)
+            {
+                na_channel_receive_frame_t frame{};
+                frame.struct_size = sizeof(frame);
+                frame.byte_capacity = sizeof(buffer);
+                frame.resource_capacity = 0;
+                frame.bytes = reinterpret_cast<std::uint64_t>(buffer);
+                const auto receive_status = _na_channel_receive(receiver, &frame);
+                if (receive_status != NA_STATUS_OK)
+                    return true;
+
+                naos::canonical::reader reader(buffer, frame.actual_bytes);
+                naos::system::InputEventSource::KeyEvent event{};
+                naos::system::InputEventSource::KeyEvent_decode(reader, event);
+                if (!reader.good())
+                    continue;
+                if (event.kind == NA_INPUT_EVENT_KIND_FRAMEBUFFER_DISABLE)
+                {
+                    disable_framebuffer();
+                    continue;
+                }
+                if (event.kind == NA_INPUT_EVENT_KIND_FRAMEBUFFER_ENABLE)
+                {
+                    (void)enable_framebuffer();
+                    continue;
+                }
+                if (event.kind == NA_INPUT_EVENT_KIND_OVERRUN)
+                {
+                    console_capslock = false;
+                    console_numlock = false;
+                    console_scrolllock = false;
+                    console_compose_pending = false;
+                    console_modifier_state = 0;
+                    std::memset(console_pressed, 0, sizeof(console_pressed));
+                    log_to_stdout("consoled: input overrun; keyboard state reset\n");
+                    continue;
+                }
+                const unsigned key_index = static_cast<unsigned>(event.key_code) & 0xff;
+                const auto key = static_cast<console_key>(event.key_code);
+                if (event.kind == NA_INPUT_EVENT_KIND_RELEASE)
+                {
+                    console_pressed[key_index] = false;
+                    std::uint8_t modifier = 0;
+                    if (is_modifier_key(key, modifier))
+                        console_modifier_state = static_cast<std::uint8_t>(console_modifier_state & ~modifier);
+                    continue;
+                }
+                const bool repeat = event.kind == NA_INPUT_EVENT_KIND_REPEAT;
+                if (event.kind != NA_INPUT_EVENT_KIND_PRESS && !repeat)
+                    continue;
+                if (!repeat)
+                {
+                    console_pressed[key_index] = true;
+                    std::uint8_t modifier = 0;
+                    if (is_modifier_key(key, modifier))
+                        console_modifier_state = static_cast<std::uint8_t>(console_modifier_state | modifier);
+                }
+                else if (!console_pressed[key_index])
+                    continue;
+                emit_key_event(vt, event);
+                std::uint8_t mapped[128]{};
+                const std::size_t mapped_size = vterm_output_read(vt, reinterpret_cast<char *>(mapped), sizeof(mapped));
+                if (mapped_size != 0)
+                {
+                    if (master_fd >= 0)
+                        (void)write(master_fd, mapped, mapped_size);
+                    else
+                    {
+                        if (mapped_size > sizeof(pending_master_output) - pending_master_output_size)
+                        {
+                            log_to_stdout("consoled: master output queue full\n");
+                            return false;
+                        }
+                        std::memcpy(pending_master_output + pending_master_output_size, mapped, mapped_size);
+                        pending_master_output_size += mapped_size;
+                    }
+                }
+            }
+        };
+
+        if (virtio_input_wait_index != invalid_wait_index &&
+            (observed[virtio_input_wait_index] & (NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP)) != 0)
+        {
+            if ((observed[virtio_input_wait_index] & NA_EPOLL_EVENT_HANGUP) != 0)
+            {
+                (void)naos_handle_close(virtio_input_receiver);
+                virtio_input_receiver = NA_HANDLE_INVALID;
+                if (virtio_input_source != NA_HANDLE_INVALID)
+                {
+                    (void)naos_handle_close(virtio_input_source);
+                    virtio_input_source = NA_HANDLE_INVALID;
+                }
+                virtio_input_attempts = 0;
+                virtio_input_retry_after = monotonic_millis() + 500;
+                log_to_stdout("consoled: virtio input receiver closed\n");
+            }
+            else if (!drain_input_receiver(virtio_input_receiver))
+            {
+                goto shutdown;
+            }
+        }
+
         if (input_wait_index == invalid_wait_index ||
             (observed[input_wait_index] & (NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP)) == 0)
             continue;
@@ -1666,85 +1863,8 @@ int main(int argc, char **argv)
             log_to_stdout("consoled: input receiver closed\n");
             continue;
         }
-
-        for (;;)
-        {
-            na_channel_receive_frame_t frame{};
-            frame.struct_size = sizeof(frame);
-            frame.byte_capacity = sizeof(buffer);
-            frame.resource_capacity = 0;
-            frame.bytes = reinterpret_cast<std::uint64_t>(buffer);
-            const auto receive_status = _na_channel_receive(input_receiver, &frame);
-            if (receive_status != NA_STATUS_OK)
-                break;
-
-            naos::canonical::reader reader(buffer, frame.actual_bytes);
-            naos::system::InputEventSource::KeyEvent event{};
-            naos::system::InputEventSource::KeyEvent_decode(reader, event);
-            if (!reader.good())
-                continue;
-            if (event.kind == NA_INPUT_EVENT_KIND_FRAMEBUFFER_DISABLE)
-            {
-                disable_framebuffer();
-                continue;
-            }
-            if (event.kind == NA_INPUT_EVENT_KIND_FRAMEBUFFER_ENABLE)
-            {
-                (void)enable_framebuffer();
-                continue;
-            }
-            if (event.kind == NA_INPUT_EVENT_KIND_OVERRUN)
-            {
-                console_capslock = false;
-                console_numlock = false;
-                console_scrolllock = false;
-                console_compose_pending = false;
-                console_modifier_state = 0;
-                std::memset(console_pressed, 0, sizeof(console_pressed));
-                log_to_stdout("consoled: input overrun; keyboard state reset\n");
-                continue;
-            }
-            const unsigned key_index = static_cast<unsigned>(event.key_code) & 0xff;
-            const auto key = static_cast<console_key>(event.key_code);
-            if (event.kind == NA_INPUT_EVENT_KIND_RELEASE)
-            {
-                console_pressed[key_index] = false;
-                std::uint8_t modifier = 0;
-                if (is_modifier_key(key, modifier))
-                    console_modifier_state = static_cast<std::uint8_t>(console_modifier_state & ~modifier);
-                continue;
-            }
-            const bool repeat = event.kind == NA_INPUT_EVENT_KIND_REPEAT;
-            if (event.kind != NA_INPUT_EVENT_KIND_PRESS && !repeat)
-                continue;
-            if (!repeat)
-            {
-                console_pressed[key_index] = true;
-                std::uint8_t modifier = 0;
-                if (is_modifier_key(key, modifier))
-                    console_modifier_state = static_cast<std::uint8_t>(console_modifier_state | modifier);
-            }
-            else if (!console_pressed[key_index])
-                continue;
-            emit_key_event(vt, event);
-            std::uint8_t mapped[128]{};
-            const std::size_t mapped_size = vterm_output_read(vt, reinterpret_cast<char *>(mapped), sizeof(mapped));
-            if (mapped_size != 0)
-            {
-                if (master_fd >= 0)
-                    (void)write(master_fd, mapped, mapped_size);
-                else
-                {
-                    if (mapped_size > sizeof(pending_master_output) - pending_master_output_size)
-                    {
-                        log_to_stdout("consoled: master output queue full\n");
-                        goto shutdown;
-                    }
-                    std::memcpy(pending_master_output + pending_master_output_size, mapped, mapped_size);
-                    pending_master_output_size += mapped_size;
-                }
-            }
-        }
+        if (!drain_input_receiver(input_receiver))
+            goto shutdown;
     }
 
 shutdown:
@@ -1757,6 +1877,10 @@ shutdown:
         close(master_fd);
     else
         (void)naos_handle_close(master);
+    if (virtio_input_receiver != NA_HANDLE_INVALID)
+        (void)naos_handle_close(virtio_input_receiver);
+    if (virtio_input_source != NA_HANDLE_INVALID)
+        (void)naos_handle_close(virtio_input_source);
     if (input_receiver != NA_HANDLE_INVALID)
         (void)naos_handle_close(input_receiver);
     if (input_event_source != NA_HANDLE_INVALID)

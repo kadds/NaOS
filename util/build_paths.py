@@ -20,6 +20,7 @@ class BuildPaths:
     """All generated artifacts and emulator state belonging to one build."""
 
     build_dir: Path
+    init_manifest: Path | None = None
 
     @property
     def system_dir(self) -> Path:

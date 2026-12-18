@@ -20,16 +20,18 @@ pub struct NotifyRegion {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VirtioPciCapabilities {
+    pub pci_device_id: u16,
     pub common: BarRegion,
     pub notify: NotifyRegion,
     pub isr: BarRegion,
-    pub device: BarRegion,
+    pub device: Option<BarRegion>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CapabilityParseError {
     ConfigReadFailed,
     NoCapabilityList,
+    UnsupportedDevice,
     InvalidCapabilityPointer,
     CapabilityLoop,
     InvalidCapabilityLength,
@@ -66,6 +68,7 @@ async fn parse_region<F, Fut>(
     read: &mut F,
     pointer: u8,
     capability_length: u8,
+    allow_empty: bool,
 ) -> Result<BarRegion, CapabilityParseError>
 where
     F: FnMut(u16, u8) -> Fut,
@@ -80,7 +83,7 @@ where
     }
     let offset = read_config(read, pointer as u16 + 8, 4).await?;
     let length = read_config(read, pointer as u16 + 12, 4).await?;
-    if length == 0 {
+    if length == 0 && !allow_empty {
         return Err(CapabilityParseError::InvalidCapabilityLength);
     }
     offset
@@ -103,6 +106,15 @@ where
     F: FnMut(u16, u8) -> Fut,
     Fut: Future<Output = Option<u32>>,
 {
+    let pci_id = read_config(&mut read, 0, 4).await?;
+    let (config_min, allow_optional_config) = match pci_id {
+        0x1001_1af4 | 0x1042_1af4 => (8, false),
+        0x1000_1af4 | 0x1041_1af4 => (6, false),
+        0x1003_1af4 | 0x1043_1af4 => (0, true),
+        0x1044_1af4 => (0, false),
+        0x1052_1af4 => (136, false),
+        _ => return Err(CapabilityParseError::UnsupportedDevice),
+    };
     let status = read_config(&mut read, 0x06, 2).await? as u16;
     if status & PCI_STATUS_CAPABILITY_LIST == 0 {
         return Err(CapabilityParseError::NoCapabilityList);
@@ -151,7 +163,13 @@ where
                     | VIRTIO_PCI_CAP_ISR
                     | VIRTIO_PCI_CAP_DEVICE
             ) {
-                let region = parse_region(&mut read, pointer, capability_length).await?;
+                let region = parse_region(
+                    &mut read,
+                    pointer,
+                    capability_length,
+                    configuration_type == VIRTIO_PCI_CAP_DEVICE && config_min == 0,
+                )
+                .await?;
                 match configuration_type {
                     VIRTIO_PCI_CAP_COMMON if common.is_none() => common = Some(region),
                     VIRTIO_PCI_CAP_NOTIFY if notify.is_none() => {
@@ -166,7 +184,16 @@ where
                         });
                     }
                     VIRTIO_PCI_CAP_ISR if isr.is_none() => isr = Some(region),
-                    VIRTIO_PCI_CAP_DEVICE if device.is_none() => device = Some(region),
+                    VIRTIO_PCI_CAP_DEVICE
+                        if device.is_none() && (config_min != 0 || allow_optional_config) =>
+                    {
+                        if region.length < config_min {
+                            return Err(CapabilityParseError::InvalidCapabilityLength);
+                        }
+                        if region.length != 0 {
+                            device = Some(region);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -174,11 +201,15 @@ where
         pointer = next;
     }
 
+    if config_min != 0 && device.is_none() {
+        return Err(CapabilityParseError::MissingCapability);
+    }
     Ok(VirtioPciCapabilities {
+        pci_device_id: (pci_id >> 16) as u16,
         common: common.ok_or(CapabilityParseError::MissingCapability)?,
         notify: notify.ok_or(CapabilityParseError::MissingCapability)?,
         isr: isr.ok_or(CapabilityParseError::MissingCapability)?,
-        device: device.ok_or(CapabilityParseError::MissingCapability)?,
+        device,
     })
 }
 
@@ -221,8 +252,84 @@ pub async fn discover_function_capabilities(
 }
 
 impl VirtioPciCapabilities {
-    /// BARs the polling transport accesses, suitable for the function's grant mask.
+    /// BARs the MSI-X transport accesses, suitable for the function's grant mask.
     pub fn bar_mask(self) -> u32 {
-        (1 << self.common.bar) | (1 << self.notify.region.bar) | (1 << self.device.bar)
+        (1 << self.common.bar)
+            | (1 << self.notify.region.bar)
+            | self.device.map_or(0, |r| 1 << r.bar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn probe(
+        id: u32,
+        length: Option<u32>,
+    ) -> Result<VirtioPciCapabilities, CapabilityParseError> {
+        let mut cfg = [0u8; 256];
+        cfg[..4].copy_from_slice(&id.to_le_bytes());
+        cfg[6] = 16;
+        cfg[0x34] = 0x40;
+        for (p, kind, size) in [
+            (0x40, 1, 56u32),
+            (0x60, 2, 16),
+            (0x80, 3, 1),
+            (0xa0, 4, length.unwrap_or(0)),
+        ] {
+            let next = if p == 0xa0 || (p == 0x80 && length.is_none()) {
+                0
+            } else {
+                (p + 32) as u8
+            };
+            cfg[p..p + 5].copy_from_slice(&[9, next, 20, kind, kind]);
+            cfg[p + 12..p + 16].copy_from_slice(&size.to_le_bytes());
+        }
+        discover_capabilities(|offset, width| {
+            let mut value = [0; 4];
+            let start = offset as usize;
+            value[..width as usize].copy_from_slice(&cfg[start..start + width as usize]);
+            core::future::ready(Some(u32::from_le_bytes(value)))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn rng_never_grants_a_device_config_bar() {
+        for length in [None, Some(0), Some(8)] {
+            let caps = probe(0x1044_1af4, length).await.unwrap();
+            assert!(caps.device.is_none());
+            assert_eq!(caps.bar_mask(), 0b110);
+        }
+    }
+
+    #[tokio::test]
+    async fn block_requires_capacity_and_exact_identity() {
+        for id in [0x1001_1af4, 0x1042_1af4] {
+            for length in [None, Some(0), Some(7)] {
+                assert!(probe(id, length).await.is_err());
+            }
+            assert_eq!(probe(id, Some(8)).await.unwrap().bar_mask(), 0b10110);
+        }
+        assert_eq!(
+            probe(0x1042_ffff, Some(8)).await,
+            Err(CapabilityParseError::UnsupportedDevice)
+        );
+    }
+
+    #[tokio::test]
+    async fn net_console_and_input_config_bounds() {
+        for id in [0x1000_1af4, 0x1041_1af4] {
+            assert!(probe(id, Some(5)).await.is_err());
+            assert_eq!(probe(id, Some(6)).await.unwrap().bar_mask(), 0b10110);
+        }
+        for id in [0x1003_1af4, 0x1043_1af4] {
+            let caps = probe(id, None).await.unwrap();
+            assert!(caps.device.is_none());
+            assert_eq!(caps.bar_mask(), 0b110);
+        }
+        assert!(probe(0x1052_1af4, Some(135)).await.is_err());
+        assert_eq!(probe(0x1052_1af4, Some(136)).await.unwrap().bar_mask(), 0b10110);
     }
 }

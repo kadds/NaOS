@@ -331,6 +331,10 @@ assert_runtime(const char *expression, const char *file, u32 line,
     panic(module::kernel, file, line, "from assert failed");
 }
 } // namespace detail
+
+/// Read formatted plain-text records from the runtime retention ring starting
+/// at `cursor`, advancing `cursor` past each record written into `buffer`.
+i64 read_records(u64 &cursor, char *buffer, u64 capacity);
 } // namespace log
 
 #define KLOG_MODULE(name) constexpr ::log::module klog_module = ::log::module::name

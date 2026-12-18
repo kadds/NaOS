@@ -1,0 +1,15 @@
+# Default VirtIO console port configuration for NaOS.
+# Port 0 is reserved for interactive / TTY use (opened dynamically via VirtioConsole.open_port).
+# Port 1 streams kernel retention-ring logs to the host (<build-dir>/virtio_klog.log).
+
+[[ports]]
+id = 0
+name = "console0"
+role = "tty"
+auto_open = false
+
+[[ports]]
+id = 1
+name = "kernel_log"
+role = "kernel_log"
+auto_open = true

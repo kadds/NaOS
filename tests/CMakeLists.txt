@@ -313,10 +313,6 @@ add_naos_catch_test(io_mapping_allocator_test io_mapping_allocator_test.cc)
 # Exercise read-only ECAM discovery and DMAR inventory on Q35 with a virtual
 # Intel IOMMU. Keep this separate from i440fx/pc, which validates no-MCFG boot.
 set(NAOS_Q35_PCI_DISCOVERY_EXPECTED_MARKERS)
-if(NAOS_PCIED_MSI_ROUTE_SMOKE)
-    list(APPEND NAOS_Q35_PCI_DISCOVERY_EXPECTED_MARKERS
-        --expect-marker "pcied: INFO: QEMU EDU driver smoke skipped: no compatible test function on this PCI fabric")
-endif()
 add_test(NAME q35_pci_discovery_boot
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
             --build-dir ${CMAKE_BINARY_DIR}
@@ -418,6 +414,8 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
     set(NAOS_QEMU_ROCKER_SSDT "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_rocker_ssdt.aml")
     set(NAOS_QEMU_VIRTIO_BLK_ASL "${PROJECT_SOURCE_DIR}/tests/fixtures/qemu_virtio_blk_ssdt.asl")
     set(NAOS_QEMU_VIRTIO_BLK_SSDT "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_virtio_blk_ssdt.aml")
+    set(NAOS_QEMU_VIRTIO_P0_ASL "${PROJECT_SOURCE_DIR}/tests/fixtures/qemu_virtio_p0_ssdt.asl")
+    set(NAOS_QEMU_VIRTIO_P0_SSDT "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_virtio_p0_ssdt.aml")
     set(NAOS_QEMU_GPE_ASL "${PROJECT_SOURCE_DIR}/tests/fixtures/qemu_gpe_ssdt.asl")
     set(NAOS_QEMU_GPE_SSDT "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_gpe_ssdt.aml")
     set(NAOS_QEMU_DISABLED_PCI_ROOT_ASL "${PROJECT_SOURCE_DIR}/tests/fixtures/qemu_disabled_pci_root_ssdt.asl")
@@ -462,6 +460,16 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
         DEPENDS "${NAOS_QEMU_VIRTIO_BLK_ASL}" "${NAOS_IASL_EXECUTABLE}"
         VERBATIM)
     add_custom_target(naos_qemu_virtio_blk_ssdt ALL DEPENDS "${NAOS_QEMU_VIRTIO_BLK_SSDT}")
+
+    add_custom_command(
+        OUTPUT "${NAOS_QEMU_VIRTIO_P0_SSDT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${NAOS_QEMU_EDU_ACPI_DIR}"
+        COMMAND "${NAOS_IASL_EXECUTABLE}"
+                -p "${NAOS_QEMU_EDU_ACPI_DIR}/qemu_virtio_p0_ssdt"
+                "${NAOS_QEMU_VIRTIO_P0_ASL}"
+        DEPENDS "${NAOS_QEMU_VIRTIO_P0_ASL}" "${NAOS_IASL_EXECUTABLE}"
+        VERBATIM)
+    add_custom_target(naos_qemu_virtio_p0_ssdt ALL DEPENDS "${NAOS_QEMU_VIRTIO_P0_SSDT}")
 
     add_custom_command(
         OUTPUT "${NAOS_QEMU_GPE_SSDT}"
@@ -806,6 +814,26 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
                     --build-dir ${CMAKE_BINARY_DIR}
                     --timeout 75)
         set_tests_properties(q35_virtio_block_msix_io_boot PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE)
+        add_test(NAME q35_virtio_rng_boot
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/virtio_io_boot_smoke.py
+                    --build-dir ${CMAKE_BINARY_DIR})
+        set_tests_properties(q35_virtio_rng_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+        add_test(NAME q35_virtio_net_boot
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/virtio_io_boot_smoke.py
+                    --build-dir ${CMAKE_BINARY_DIR} --mode net)
+        set_tests_properties(q35_virtio_net_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+        add_test(NAME q35_virtio_console_boot
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/virtio_io_boot_smoke.py
+                    --build-dir ${CMAKE_BINARY_DIR} --mode console)
+        set_tests_properties(q35_virtio_console_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+        add_test(NAME q35_virtio_input_boot
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/virtio_io_boot_smoke.py
+                    --build-dir ${CMAKE_BINARY_DIR} --mode input)
+        set_tests_properties(q35_virtio_input_boot PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+        add_test(NAME q35_virtio_p0_all_boot
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/virtio_io_boot_smoke.py
+                    --build-dir ${CMAKE_BINARY_DIR} --mode all)
+        set_tests_properties(q35_virtio_p0_all_boot PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
     endif()
 
     if(NAOS_PACKAGE_SMOKE_ENABLED AND NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE)
@@ -822,7 +850,7 @@ if(NAOS_PCIED_MSI_ROUTE_SMOKE)
     # The normal system-tree build precedes boot tests. Keep the generated PCI
     # smoke SSDTs current with the system artifacts too.
     add_dependencies(make-rfs-symbol naos_qemu_edu_ssdt naos_qemu_edu_multi_ssdt naos_qemu_rocker_ssdt
-                     naos_qemu_virtio_blk_ssdt naos_qemu_gpe_ssdt naos_qemu_disabled_pci_root_ssdt)
+                     naos_qemu_virtio_blk_ssdt naos_qemu_virtio_p0_ssdt naos_qemu_gpe_ssdt naos_qemu_disabled_pci_root_ssdt)
 endif()
 
 if(NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK)

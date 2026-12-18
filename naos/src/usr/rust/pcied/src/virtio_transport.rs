@@ -8,7 +8,6 @@ use servicekit::{sys, wait_ready_async};
 use std::array;
 
 const COMMON_CFG_MIN_BYTES: u32 = 56;
-const DEVICE_CFG_MIN_BYTES: u32 = 8;
 const PCI_CFG_NO_VECTOR: u16 = u16::MAX;
 
 const COMMON_DEVICE_FEATURE_SELECT: u32 = 0x00;
@@ -32,8 +31,9 @@ const STATUS_ACKNOWLEDGE: u8 = 1;
 const STATUS_DRIVER: u8 = 2;
 const STATUS_DRIVER_OK: u8 = 4;
 const STATUS_FEATURES_OK: u8 = 8;
+const STATUS_NEEDS_RESET: u8 = 64;
 const STATUS_FAILED: u8 = 128;
-const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+pub const REQUIRED_FEATURES: u64 = (1 << 32) | (1 << 33); // VERSION_1 and ACCESS_PLATFORM
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportError {
@@ -102,7 +102,7 @@ impl VirtioPciTransport {
         .map_err(|_| TransportError::QueueTimeout)?
     }
 
-    pub async fn accept_features(&mut self, features: u64) -> Result<u64, TransportError> {
+    pub fn begin_initialization(&mut self) -> Result<u64, TransportError> {
         self.write8(
             self.capabilities.common,
             COMMON_DEVICE_STATUS,
@@ -114,12 +114,15 @@ impl VirtioPciTransport {
             STATUS_ACKNOWLEDGE | STATUS_DRIVER,
         )?;
 
-        let offered = self.device_features()?;
+        self.device_features()
+    }
+
+    pub fn accept_features(&mut self, offered: u64, features: u64) -> Result<u64, TransportError> {
         if features & !offered != 0 {
             self.fail_device();
             return Err(TransportError::UnsupportedFeature);
         }
-        if features & VIRTIO_F_VERSION_1 == 0 {
+        if features & REQUIRED_FEATURES != REQUIRED_FEATURES {
             self.fail_device();
             return Err(TransportError::UnsupportedFeature);
         }
@@ -130,7 +133,8 @@ impl VirtioPciTransport {
             STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
         )?;
         let status = self.read8(self.capabilities.common, COMMON_DEVICE_STATUS)?;
-        if status & STATUS_FEATURES_OK == 0 {
+        if status & (STATUS_FAILED | STATUS_NEEDS_RESET | STATUS_FEATURES_OK) != STATUS_FEATURES_OK
+        {
             self.fail_device();
             return Err(TransportError::UnsupportedFeature);
         }
@@ -163,16 +167,53 @@ impl VirtioPciTransport {
         self.read16(self.capabilities.common, COMMON_NUM_QUEUES)
     }
 
-    pub fn device_status(&self) -> Result<u8, TransportError> {
+    pub fn running(&self) -> bool {
+        let required = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK | STATUS_FEATURES_OK;
         self.read8(self.capabilities.common, COMMON_DEVICE_STATUS)
+            .is_ok_and(|status| {
+                status & (required | STATUS_FAILED | STATUS_NEEDS_RESET) == required
+            })
     }
 
     pub fn config_generation(&self) -> Result<u8, TransportError> {
         self.read8(self.capabilities.common, COMMON_CONFIG_GENERATION)
     }
 
+    pub fn read_device_config_u8(&self, offset: u32) -> Result<u8, TransportError> {
+        self.read8(
+            self.capabilities.device.ok_or(TransportError::MissingBar)?,
+            offset,
+        )
+    }
+
+    pub fn read_device_config_u16(&self, offset: u32) -> Result<u16, TransportError> {
+        self.read16(
+            self.capabilities.device.ok_or(TransportError::MissingBar)?,
+            offset,
+        )
+    }
+
+    pub fn read_device_config_u32(&self, offset: u32) -> Result<u32, TransportError> {
+        self.read32(
+            self.capabilities.device.ok_or(TransportError::MissingBar)?,
+            offset,
+        )
+    }
+
+    pub fn write_device_config_u8(
+        &mut self,
+        offset: u32,
+        value: u8,
+    ) -> Result<(), TransportError> {
+        let region = self.capabilities.device.ok_or(TransportError::MissingBar)?;
+        self.write8(region, offset, value)
+    }
+
     pub fn read_device_config_u64(&self, offset: u32) -> Result<u64, TransportError> {
-        self.read64(self.capabilities.device, offset)
+        self.read64(
+            self.capabilities.device.ok_or(TransportError::MissingBar)?,
+            offset,
+        )
     }
 
     pub fn select_queue(&mut self, queue: u16) -> Result<(), TransportError> {
@@ -190,7 +231,7 @@ impl VirtioPciTransport {
         descriptor_iova: u64,
         available_iova: u64,
         used_iova: u64,
-    ) -> Result<u16, TransportError> {
+    ) -> Result<u32, TransportError> {
         let maximum = self.queue_size()?;
         if maximum == 0 {
             return Err(TransportError::QueueUnavailable);
@@ -223,25 +264,28 @@ impl VirtioPciTransport {
             available_iova,
         )?;
         self.write64(self.capabilities.common, COMMON_QUEUE_DEVICE, used_iova)?;
-        self.write16(self.capabilities.common, COMMON_QUEUE_ENABLE, 1)?;
-        let notify_offset = self.read16(self.capabilities.common, COMMON_QUEUE_NOTIFY_OFF)?;
-        Ok(notify_offset)
-    }
 
-    pub fn notify_queue(
-        &mut self,
-        queue: u16,
-        queue_notify_off: u16,
-    ) -> Result<(), TransportError> {
-        let relative = u32::from(queue_notify_off)
+        let notify_offset = self.read16(self.capabilities.common, COMMON_QUEUE_NOTIFY_OFF)?;
+        let relative = u32::from(notify_offset)
             .checked_mul(self.capabilities.notify.offset_multiplier)
             .ok_or(TransportError::RegionBounds)?;
-        let end = relative
+        let region = self.capabilities.notify.region;
+        if relative
             .checked_add(2)
-            .ok_or(TransportError::RegionBounds)?;
-        if end > self.capabilities.notify.region.length {
+            .is_none_or(|end| end > region.length)
+            || (region.offset + relative) % 2 != 0
+        {
             return Err(TransportError::RegionBounds);
         }
+        self.write16(self.capabilities.common, COMMON_QUEUE_ENABLE, 1)?;
+        if self.read16(self.capabilities.common, COMMON_QUEUE_ENABLE)? != 1 {
+            return Err(TransportError::QueueUnavailable);
+        }
+        Ok(relative)
+    }
+
+    pub fn notify_queue(&mut self, queue: u16, relative: u32) -> Result<(), TransportError> {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.write16(self.capabilities.notify.region, relative, queue)
     }
 
@@ -260,11 +304,10 @@ impl VirtioPciTransport {
     }
 
     fn validate_regions(&self) -> Result<(), TransportError> {
-        for region in [
-            self.capabilities.common,
-            self.capabilities.notify.region,
-            self.capabilities.device,
-        ] {
+        for region in [self.capabilities.common, self.capabilities.notify.region]
+            .into_iter()
+            .chain(self.capabilities.device)
+        {
             let bar = self.bars[region.bar as usize]
                 .as_ref()
                 .ok_or(TransportError::MissingBar)?;
@@ -276,7 +319,6 @@ impl VirtioPciTransport {
             }
         }
         if self.capabilities.common.length < COMMON_CFG_MIN_BYTES
-            || self.capabilities.device.length < DEVICE_CFG_MIN_BYTES
             || self.capabilities.notify.region.length < 2
             || self.capabilities.isr.length < 1
         {
@@ -484,8 +526,10 @@ fn validate_capability_regions(capabilities: VirtioPciCapabilities) -> Result<()
         capabilities.common,
         capabilities.notify.region,
         capabilities.isr,
-        capabilities.device,
-    ] {
+    ]
+    .into_iter()
+    .chain(capabilities.device)
+    {
         if region.bar >= 6 || region.length == 0 {
             return Err(TransportError::InvalidBar);
         }

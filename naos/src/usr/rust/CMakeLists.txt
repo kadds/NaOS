@@ -32,8 +32,11 @@ set(NAOS_PLATFORMD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/pl
 set(NAOS_PCIED_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/pcied)
 set(NAOS_EDUD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/edud)
 set(NAOS_VIRTIOBLKD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/virtioblkd)
+set(NAOS_VIRTIOIOD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/virtioiod)
 set(NAOS_VIRTIO_BLOCK_SMOKE_BINARY
     ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/virtio-block-smoke)
+set(NAOS_VIRTIO_IO_SMOKE_BINARY
+    ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/virtio-io-smoke)
 set(NAOS_LD_NAOS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/loader-cargo-target)
 set(NAOS_SHARED_TARGET_JSON ${NAOS_RUST_ROOT}/targets/x86_64-unknown-naos-shared.json)
 set(NAOS_LD_NAOS_LINK_SCRIPT ${NAOS_RUST_ROOT}/ld-naos/link.ld)
@@ -55,7 +58,9 @@ set(NAOS_PLATFORMD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/platformd)
 set(NAOS_PCIED_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/pcied)
 set(NAOS_EDUD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/edud)
 set(NAOS_VIRTIOBLKD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/virtioblkd)
+set(NAOS_VIRTIOIOD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/virtioiod)
 set(NAOS_VIRTIO_BLOCK_SMOKE_INSTALL ${ROOT_FS_DIR}/bin/virtio-block-smoke)
+set(NAOS_VIRTIO_IO_SMOKE_INSTALL ${ROOT_FS_DIR}/bin/virtio-io-smoke)
 set(NAOS_LD_NAOS_INSTALL ${ROOT_FS_DIR}/bin/ld-naos)
 set(NAOS_LD_NAOS_SYSTEM_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/ld-naos)
 set(NAOS_LD_NAOS_DEBUG ${DEBUG_OUTPUT_DIRECTORY}/rfsroot/bin/ld-naos.dbg)
@@ -188,7 +193,9 @@ file(GLOB_RECURSE NAOS_IPC_CORE_RUST_BUILD_INPUTS CONFIGURE_DEPENDS
 # build scripts, and Rust sources as well; otherwise editing a patched async
 # runtime leaves the installed service binaries incorrectly up to date.
 file(GLOB_RECURSE NAOS_RUST_ASYNC_RUNTIME_SOURCES CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/naos/third_party/virtio-drivers/*.rs"
     "${PROJECT_SOURCE_DIR}/naos/third_party/mio/*.rs"
+    "${PROJECT_SOURCE_DIR}/naos/third_party/virtio-drivers/*.toml"
     "${PROJECT_SOURCE_DIR}/naos/third_party/mio/*.toml"
     "${PROJECT_SOURCE_DIR}/naos/third_party/mio/*.lock"
     "${PROJECT_SOURCE_DIR}/naos/third_party/tokio/*.rs"
@@ -238,13 +245,13 @@ list(APPEND NAOS_RUST_SOURCES ${NAOS_RUST_IDL_SCHEMAS})
 set(NAOS_RUST_BYPRODUCTS
     ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY}
     ${NAOS_INITD_BINARY}
-    ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY}
+    ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_VIRTIOIOD_BINARY}
     ${NAOS_RUST_MAP})
 if(NAOS_PACKAGE_SMOKE_ENABLED)
     list(APPEND NAOS_RUST_BYPRODUCTS ${NAOS_RUST_BINARY} ${NAOS_RUST_TLS_PROBE_LIB} ${NAOS_RUST_DLOPEN_PROBE_LIB})
 endif()
 if(NAOS_PCIED_MSI_ROUTE_SMOKE)
-    list(APPEND NAOS_RUST_BYPRODUCTS ${NAOS_EDUD_BINARY} ${NAOS_VIRTIO_BLOCK_SMOKE_BINARY})
+    list(APPEND NAOS_RUST_BYPRODUCTS ${NAOS_EDUD_BINARY} ${NAOS_VIRTIO_BLOCK_SMOKE_BINARY} ${NAOS_VIRTIO_IO_SMOKE_BINARY})
 endif()
 
 add_custom_command(
@@ -270,6 +277,7 @@ add_custom_command(
             --input-root ${PROJECT_SOURCE_DIR}/idl
             --input-root ${PROJECT_SOURCE_DIR}/doc/examples
             --input-root ${NAOS_RUST_FORK_DIR}/library
+            --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/virtio-drivers
             --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/mio
             --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/tokio
             -- ${NAOS_CARGO_EXECUTABLE} build
@@ -427,6 +435,7 @@ function(build_naos_loader target_dir output debug_file)
                 --input-root ${PROJECT_SOURCE_DIR}/idl
                 --input-root ${PROJECT_SOURCE_DIR}/doc/examples
                 --input-root ${NAOS_RUST_FORK_DIR}/library
+                --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/virtio-drivers
                 --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/mio
                 --input-root ${PROJECT_SOURCE_DIR}/naos/third_party/tokio
                 -- ${NAOS_CARGO_EXECUTABLE} build
@@ -568,6 +577,13 @@ add_custom_command(
     DEPENDS naos_rust_build ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_RUST_BUILD_CONFIG}
     VERBATIM)
 add_custom_target(virtioblkd ALL DEPENDS ${NAOS_VIRTIOBLKD_INSTALL})
+add_custom_command(
+    OUTPUT ${NAOS_VIRTIOIOD_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_VIRTIOIOD_BINARY} ${NAOS_VIRTIOIOD_INSTALL}
+    DEPENDS naos_rust_build ${NAOS_VIRTIOIOD_BINARY} ${NAOS_RUST_BUILD_CONFIG}
+    VERBATIM)
+add_custom_target(virtioiod ALL DEPENDS ${NAOS_VIRTIOIOD_INSTALL})
 
 if(NAOS_PACKAGE_SMOKE_ENABLED AND NAOS_PCIED_MSI_ROUTE_SMOKE)
     add_custom_command(
@@ -580,6 +596,19 @@ if(NAOS_PACKAGE_SMOKE_ENABLED AND NAOS_PCIED_MSI_ROUTE_SMOKE)
 else()
     add_custom_target(virtio-block-smoke ALL
         COMMAND ${CMAKE_COMMAND} -E rm -f ${NAOS_VIRTIO_BLOCK_SMOKE_INSTALL}
+        VERBATIM)
+endif()
+if(NAOS_PACKAGE_SMOKE_ENABLED AND NAOS_PCIED_MSI_ROUTE_SMOKE)
+    add_custom_command(
+        OUTPUT ${NAOS_VIRTIO_IO_SMOKE_INSTALL}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin
+        COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_VIRTIO_IO_SMOKE_BINARY} ${NAOS_VIRTIO_IO_SMOKE_INSTALL}
+        DEPENDS naos_rust_build ${NAOS_VIRTIO_IO_SMOKE_BINARY} ${NAOS_RUST_BUILD_CONFIG}
+        VERBATIM)
+    add_custom_target(virtio-io-smoke ALL DEPENDS ${NAOS_VIRTIO_IO_SMOKE_INSTALL})
+else()
+    add_custom_target(virtio-io-smoke ALL
+        COMMAND ${CMAKE_COMMAND} -E rm -f ${NAOS_VIRTIO_IO_SMOKE_INSTALL}
         VERBATIM)
 endif()
 

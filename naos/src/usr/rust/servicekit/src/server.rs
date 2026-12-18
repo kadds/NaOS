@@ -1224,6 +1224,26 @@ mod platform {
             })
         }
 
+        /// Wrap a raw channel endpoint handle for a protocol reply (such as
+        /// `InputEventSource.subscribe`'s receiver channel).
+        pub fn from_raw_channel(handle: OwnedHandle) -> Result<Self, ServerError> {
+            let raw = handle.get() as u64;
+            if raw == 0 {
+                return Err(ServerError::Protocol);
+            }
+            let resource_id = naos_idl::object_id(handle.get()).unwrap_or(raw);
+            Ok(Self {
+                descriptor: ResourceDescriptor {
+                    resource_id,
+                    binding: sys::BINDING_RAW_CHANNEL_END,
+                    scope: 0,
+                    rights: sys::RIGHT_TRANSFER | sys::RIGHT_WAIT,
+                    ..ResourceDescriptor::default()
+                },
+                handle: Some(handle),
+            })
+        }
+
         pub(crate) fn take_handle(&mut self) -> Option<OwnedHandle> {
             self.handle.take()
         }

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "naos/third_party/virtio-drivers",
     "naos/src/usr/rust/naos-sys",
     "naos/src/usr/rust/naos-ipc-core-sys",
     "naos/src/usr/rust/naos-runtime",
@@ -49,3 +50,6 @@ panic = "abort"
 codegen-units = 1
 lto = true
 strip = "symbols"
+
+[workspace.dependencies]
+virtio-drivers = { path = "naos/third_party/virtio-drivers", version = "=0.13.0", default-features = false, features = ["alloc"] }

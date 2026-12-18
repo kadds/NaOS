@@ -1,6 +1,9 @@
 #!/bin/sh
 
-marker=/etc/naos-virtio-root-persist
+# Use the worker directory endpoint for mutations so the VFS namespace
+# service can handle reservation and commit callbacks during creation.
+cd /etc || exit 1
+marker=naos-virtio-root-persist
 expected_token="@TOKEN@"
 
 if [ -f "$marker" ]; then

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "util"))
 
-from build_paths import build_paths
+from build_paths import BuildPaths, build_paths
 import run
 from run import QemuResult, build_qemu_argv
 
@@ -97,7 +97,7 @@ def main() -> int:
         module_paths.system_dir.mkdir(parents=True, exist_ok=True)
         for name in ("kernel", "ld-naos", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
             module_paths.system_dir.joinpath(name).write_bytes(b"ELF")
-        module_paths.system_dir.joinpath("services.toml").write_text("version = 1\n", encoding="utf-8")
+        module_paths.system_dir.joinpath("services.toml").write_text("version = 1\n[boot]\n", encoding="utf-8")
         module_paths.rootfs_dir.joinpath("etc").mkdir(parents=True, exist_ok=True)
         module_paths.rootfs_dir.joinpath("etc", "hostname").write_text("naos\n", encoding="utf-8")
         module_paths.rootfs_dir.joinpath("bin").mkdir(parents=True, exist_ok=True)
@@ -129,9 +129,14 @@ def main() -> int:
         original_subprocess_run = run.subprocess.run
         try:
             run.subprocess.run = lambda *_args, **_kwargs: None
-            run.prepare_iso(module_paths)
+            override = module_paths.build_dir / "opt-in.toml"
+            override.write_text("version = 1\n[boot]\nroot_timeout_ms = 4567\n", encoding="utf-8")
+            run.prepare_iso(BuildPaths(module_paths.build_dir, override))
+            staged = module_paths.iso_dir / "etc/service/boot.toml"
+            assert "root_timeout_ms = 4567" in staged.read_text(encoding="utf-8")
             # A second QEMU boot rebuilds the ISO staging directory.
             run.prepare_iso(module_paths)
+            assert "root_timeout_ms = 4567" not in staged.read_text(encoding="utf-8")
         finally:
             run.subprocess.run = original_subprocess_run
         for path in ("bin/sys/kernel", "bin/sys/ld-naos", "etc/service/boot.toml", "bin/sys/platformd", "bin/sys/pcied", "bin/sys/vfsd",
@@ -210,7 +215,7 @@ def main() -> int:
         disk_paths.rootfs_dir.joinpath("bin", "naos-smoke-suite").write_bytes(b"enabled smoke")
         for name in ("kernel", "ld-naos", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
             disk_paths.system_dir.joinpath(name).write_bytes(b"ELF")
-        disk_paths.system_dir.joinpath("services.toml").write_text("version = 1\n", encoding="utf-8")
+        disk_paths.system_dir.joinpath("services.toml").write_text("version = 1\n[boot]\n", encoding="utf-8")
         original_disk_functions = {
             name: getattr(run.disk, name)
             for name in ("create", "mkfat", "filesystem_kind", "mount", "ensure_directory",
@@ -463,14 +468,22 @@ def main() -> int:
         original_remove_file = run.disk.remove_file
         removed_disk_files = []
         try:
-            run.prepare_disk_image = lambda _paths, _allow=(): events.append("disk stage")
+            staged_manifests = []
+
+            def stage_disk(paths, _allow=()):
+                events.append("disk stage")
+                staged_manifests.append(paths.init_manifest)
+
+            run.prepare_disk_image = stage_disk
             run.prepare_iso = lambda _paths, _allow=(), **_options: events.append("iso stage")
             run.run_checked_qemu = lambda _args, _paths: events.append("qemu") or 0
             run.disk.filesystem_kind = lambda _image: "fat32"
             run.disk.entry_exists = lambda _image, _path: False
             run.disk.remove_file = lambda _image, path: removed_disk_files.append(path)
             script_options = options(init_script=script, build_dir=str(temporary_build))
-            assert run.run_with_init_script(script_options, temporary_paths) == 0
+            override = temporary_build / "opt-in.toml"
+            assert run.run_with_init_script(script_options, BuildPaths(temporary_build, override)) == 0
+            assert staged_manifests == [override, None]
             assert events == ["disk stage", "iso stage", "qemu", "disk stage"], events
             assert target.read_text(encoding="utf-8") == original_target
             assert removed_disk_files == [], removed_disk_files

@@ -9,7 +9,7 @@ add_subdirectory(bin)
 add_subdirectory(rust)
 if(NAOS_PACKAGE_SMOKE_ENABLED)
     add_subdirectory(smoke)
-    set(NAOS_GUEST_SMOKE_TARGETS virtio-block-smoke naos_rust_smoke naos_smoke_suite)
+    set(NAOS_GUEST_SMOKE_TARGETS virtio-block-smoke virtio-io-smoke naos_rust_smoke naos_smoke_suite)
 endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/busybox-build.cmake)
 
@@ -21,6 +21,8 @@ add_custom_target(make-rfs-symbol ALL
 
 add_custom_target(update-fake-resource ALL
     COMMAND cp -rf ./run/fakeroot/* ${ROOT_FS_DIR}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/etc
+    COMMAND ${CMAKE_COMMAND} -E copy ./run/cfg/virtio-console.toml ${ROOT_FS_DIR}/etc/virtio-console.toml
     COMMAND ${CMAKE_COMMAND} -E rm -f ${ROOT_FS_DIR}/etc/init.sh
             ${ROOT_FS_DIR}/bin/dlopen-smoke-plugin.so
             ${ROOT_FS_DIR}/bin/dlopen-rust-plugin.so
@@ -41,5 +43,6 @@ if(NOT NAOS_PACKAGE_SMOKE_ENABLED)
                 ${ROOT_FS_DIR}/bin/naos-smoke-suite
                 ${ROOT_FS_DIR}/bin/rust-smoke-suite
                 ${ROOT_FS_DIR}/bin/virtio-block-smoke
+                ${ROOT_FS_DIR}/bin/virtio-io-smoke
         VERBATIM)
 endif()

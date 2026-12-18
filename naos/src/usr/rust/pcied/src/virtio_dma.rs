@@ -124,14 +124,12 @@ impl DmaRegion {
     }
 
     pub fn read_volatile_u8(&self, offset: usize) -> Result<u8, DmaRegionError> {
-        let byte = self
-            .mapping
-            .as_slice()
-            .get(offset)
-            .ok_or(DmaRegionError::RegionBounds)?;
-        // SAFETY: the checked byte is inside the live DMA mapping; u8 has no
-        // alignment requirement, and volatile observes device-written state.
-        Ok(unsafe { core::ptr::read_volatile(byte) })
+        if offset >= self.size {
+            return Err(DmaRegionError::RegionBounds);
+        }
+        // SAFETY: only the completed slot may be read. Other bytes on this
+        // page can still be device-owned, so never borrow the whole page.
+        Ok(unsafe { self.mapping.as_ptr().add(offset).read_volatile() })
     }
 
     pub fn read_volatile_into(

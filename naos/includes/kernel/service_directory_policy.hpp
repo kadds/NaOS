@@ -49,6 +49,7 @@ inline bool requires_scoped_view_to_resolve(const char *uri, u64 uri_size)
            matches(NAOS_SERVICE_ACPI_FIXED_HARDWARE, sizeof(NAOS_SERVICE_ACPI_FIXED_HARDWARE) - 1) ||
            matches(NAOS_SERVICE_ACPI_RESOURCE_AUTHORITY, sizeof(NAOS_SERVICE_ACPI_RESOURCE_AUTHORITY) - 1) ||
            matches(NAOS_SERVICE_PCI_DISCOVERY, sizeof(NAOS_SERVICE_PCI_DISCOVERY) - 1) ||
+           matches(NAOS_SERVICE_KERNEL_LOG_STREAM, sizeof(NAOS_SERVICE_KERNEL_LOG_STREAM) - 1) ||
            matches(NAOS_SERVICE_PLATFORM_PCI_TOPOLOGY, sizeof(NAOS_SERVICE_PLATFORM_PCI_TOPOLOGY) - 1) ||
            matches(NAOS_SERVICE_MANAGED_LAUNCHER, sizeof(NAOS_SERVICE_MANAGED_LAUNCHER) - 1) ||
            matches(NAOS_SERVICE_BOOT_CONFIGSET, sizeof(NAOS_SERVICE_BOOT_CONFIGSET) - 1) ||

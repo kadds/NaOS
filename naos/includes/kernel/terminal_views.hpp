@@ -50,6 +50,10 @@ class klog_stream final : public kobject
     bool capability_is_unique() const override { return false; }
     i64 read(byte *data, u64 size);
     i64 write(const byte *data, u64 size, const char *process_name);
+
+  private:
+    lock::spinlock_t read_lock_;
+    u64 read_cursor_ = 1;
 };
 
 class terminal_job_control final : public kobject

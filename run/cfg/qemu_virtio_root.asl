@@ -1,5 +1,125 @@
 DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
 {
+#ifdef NAOS_P0_FULL
+    External (\_SB.PCI0.S10_, DeviceObj)
+    External (\_SB.PCI0.S18_, DeviceObj)
+    External (\_SB.PCI0.S20_, DeviceObj)
+    External (\_SB.PCI0.S28_, DeviceObj)
+    External (\_SB.PCI0.S30_, DeviceObj)
+
+#ifdef NAOS_OVMF
+    // OVMF 32-bit PCI aperture (X-PciMmio64Mb=0) for default 5-device Q35 boot:
+    //   00:02.0 (blk), 00:03.0 (rng), 00:04.0 (net), 00:05.0 (console), 00:06.0 (input)
+#define P0_BAR4_0_MIN 0x81010000
+#define P0_BAR4_0_MAX 0x81013FFF
+#define P0_BAR1_0_MIN 0x81025000
+#define P0_BAR1_0_MAX 0x81025FFF
+#define P0_BAR4_1_MIN 0x81014000
+#define P0_BAR4_1_MAX 0x81017FFF
+#define P0_BAR1_1_MIN 0x81026000
+#define P0_BAR1_1_MAX 0x81026FFF
+#define P0_BAR4_2_MIN 0x81018000
+#define P0_BAR4_2_MAX 0x8101BFFF
+#define P0_BAR1_2_MIN 0x81027000
+#define P0_BAR1_2_MAX 0x81027FFF
+#define P0_BAR4_3_MIN 0x8101C000
+#define P0_BAR4_3_MAX 0x8101FFFF
+#define P0_BAR1_3_MIN 0x81028000
+#define P0_BAR1_3_MAX 0x81028FFF
+#define P0_BAR4_4_MIN 0x81020000
+#define P0_BAR4_4_MAX 0x81023FFF
+#define P0_BAR1_4_MIN 0x81029000
+#define P0_BAR1_4_MAX 0x81029FFF
+#else
+    // SeaBIOS BAR layout for default 5-device Q35 boot:
+    //   00:02.0 (blk), 00:03.0 (rng), 00:04.0 (net), 00:05.0 (console), 00:06.0 (input)
+#define P0_BAR4_0_MIN 0xFE000000
+#define P0_BAR4_0_MAX 0xFE003FFF
+#define P0_BAR1_0_MIN 0xFEBF1000
+#define P0_BAR1_0_MAX 0xFEBF1FFF
+#define P0_BAR4_1_MIN 0xFE004000
+#define P0_BAR4_1_MAX 0xFE007FFF
+#define P0_BAR1_1_MIN 0xFEBF2000
+#define P0_BAR1_1_MAX 0xFEBF2FFF
+#define P0_BAR4_2_MIN 0xFE008000
+#define P0_BAR4_2_MAX 0xFE00BFFF
+#define P0_BAR1_2_MIN 0xFEBF3000
+#define P0_BAR1_2_MAX 0xFEBF3FFF
+#define P0_BAR4_3_MIN 0xFE00C000
+#define P0_BAR4_3_MAX 0xFE00FFFF
+#define P0_BAR1_3_MIN 0xFEBF4000
+#define P0_BAR1_3_MAX 0xFEBF4FFF
+#define P0_BAR4_4_MIN 0xFE010000
+#define P0_BAR4_4_MAX 0xFE013FFF
+#define P0_BAR1_4_MIN 0xFEBF5000
+#define P0_BAR1_4_MAX 0xFEBF5FFF
+#endif
+
+    Scope (\_SB.PCI0.S10_)
+    {
+        Name (_CRS, ResourceTemplate ()
+        {
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR4_0_MIN, P0_BAR4_0_MAX, 0, 0x4000)
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR1_0_MIN, P0_BAR1_0_MAX, 0, 0x1000)
+        })
+    }
+
+    Scope (\_SB.PCI0.S18_)
+    {
+        Name (_CRS, ResourceTemplate ()
+        {
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR4_1_MIN, P0_BAR4_1_MAX, 0, 0x4000)
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR1_1_MIN, P0_BAR1_1_MAX, 0, 0x1000)
+        })
+    }
+
+    Scope (\_SB.PCI0.S20_)
+    {
+        Name (_CRS, ResourceTemplate ()
+        {
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR4_2_MIN, P0_BAR4_2_MAX, 0, 0x4000)
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR1_2_MIN, P0_BAR1_2_MAX, 0, 0x1000)
+        })
+    }
+
+    Scope (\_SB.PCI0.S28_)
+    {
+        Name (_CRS, ResourceTemplate ()
+        {
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR4_3_MIN, P0_BAR4_3_MAX, 0, 0x4000)
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR1_3_MIN, P0_BAR1_3_MAX, 0, 0x1000)
+        })
+    }
+
+    Scope (\_SB.PCI0.S30_)
+    {
+        Name (_CRS, ResourceTemplate ()
+        {
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR4_4_MIN, P0_BAR4_4_MAX, 0, 0x4000)
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR1_4_MIN, P0_BAR1_4_MAX, 0, 0x1000)
+        })
+    }
+#else
 #ifdef NAOS_EDU_MULTI
 #define ROOT_DEVICE \_SB.PCI0.S28_
 #else
@@ -12,8 +132,8 @@ DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
     External (ROOT_DEVICE, DeviceObj)
 
 #ifdef NAOS_OVMF
-#define VIRTIO_BAR_MIN 0x81080000
-#define VIRTIO_BAR_MAX 0x81083FFF
+#define VIRTIO_BAR_MIN 0x81084000
+#define VIRTIO_BAR_MAX 0x81087FFF
 #define MSIX_BAR_MIN   0x81089000
 #define MSIX_BAR_MAX   0x81089FFF
 #else
@@ -54,4 +174,5 @@ DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
                 0, MSIX_BAR_MIN, MSIX_BAR_MAX, 0, 0x1000)
         })
     }
+#endif
 }

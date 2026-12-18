@@ -1364,6 +1364,86 @@ void detail::emit_panic_message(module source, const char *file, u32 line, bool 
     (void)regs;
 }
 
+i64 read_records(u64 &cursor, char *buffer, u64 capacity)
+{
+    if (buffer == nullptr || capacity == 0 || !early::runtime_started())
+        return 0;
+
+    u64 written = 0;
+    char rendered[max_rendered_record + 128]{};
+
+    while (written < capacity)
+    {
+        record item{};
+        bool is_gap = false;
+        u64 gap_first = 0;
+        u64 gap_last = 0;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(core_lock);
+            const u64 committed = committed_sequence.load(std::memory_order_acquire);
+            const u64 oldest = oldest_sequence_locked();
+            if (oldest == 0 || cursor > committed)
+                break;
+            if (cursor < oldest)
+            {
+                gap_first = cursor;
+                gap_last = oldest - 1;
+                is_gap = true;
+            }
+            else
+            {
+                bool found = false;
+                for (u64 index = 0; index < runtime_slots; index++)
+                {
+                    if (runtime_ring[index].header.sequence == cursor)
+                    {
+                        item = runtime_ring[index];
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    gap_first = cursor;
+                    gap_last = oldest > cursor ? oldest - 1 : cursor;
+                    is_gap = true;
+                }
+            }
+        }
+
+        u64 line_length = 0;
+        if (is_gap)
+        {
+            freelibcxx::format_detail::writer output{freelibcxx::span<char>(rendered, sizeof(rendered))};
+            output.put("[log] dropped=");
+            append_integer(output, gap_last - gap_first + 1);
+            output.put(" records before the oldest retained record\n");
+            line_length = output.written;
+        }
+        else
+        {
+            line_length = render_record(item, rendered, sizeof(rendered), true);
+        }
+
+        if (line_length == 0)
+        {
+            cursor = is_gap ? gap_last + 1 : cursor + 1;
+            continue;
+        }
+        if (line_length > capacity - written)
+        {
+            if (written > 0)
+                break;
+            line_length = capacity;
+        }
+        memcpy(buffer + written, rendered, line_length);
+        written += line_length;
+        cursor = is_gap ? gap_last + 1 : cursor + 1;
+    }
+
+    return static_cast<i64>(written);
+}
+
 void keep_panic(const regs_t *regs)
 {
     print_stack(regs, 30);

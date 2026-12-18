@@ -45,6 +45,16 @@ def main() -> int:
     disk_image: Path | None = None
     token: str | None = None
     result_code = 1
+    # Limit catalog access to this opt-in hook. The interactive shell and
+    # normal boot configset retain their existing namespace.
+    manifest = (build_dir / "bin/system/services.toml").read_text(encoding="utf-8")
+    hook = "[session.hook_namespace]\nconnect = ["
+    if manifest.count(hook) != 1:
+        raise RuntimeError("expected a single hook namespace connect list")
+    grant = ('\n  { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog", '
+             'rights = ["invoke", "pci_block_catalog_list", "pci_block_catalog_open"] },')
+    with tempfile.NamedTemporaryFile(dir=build_dir, suffix=".toml", delete=False) as config:
+        config.write(manifest.replace(hook, hook + grant).encode())
     try:
         descriptor, disk_image_name = tempfile.mkstemp(
             prefix="virtio-blk-msix-smoke-", suffix=".img", dir=image_dir
@@ -68,6 +78,7 @@ def main() -> int:
                 "--intel-iommu-ir",
                 "--acpi-ssdt",
                 str(build_dir / "acpi-test-fixtures" / "qemu_virtio_blk_ssdt.aml"),
+                "--init-manifest", config.name,
                 "--init-script",
                 str(init_script),
                 "--qemu-drive",
@@ -181,6 +192,7 @@ def main() -> int:
                             print("second boot did not persist root marker removal", file=sys.stderr)
                             result_code = 1
     finally:
+        Path(config.name).unlink(missing_ok=True)
         if disk_image is not None:
             try:
                 disk_image.unlink(missing_ok=True)

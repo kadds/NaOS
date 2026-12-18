@@ -1,3 +1,4 @@
+mod optional;
 use crate::block_catalog::{BlockFactoryCatalog, BlockFactoryProvider};
 use crate::driver_binding::{
     DriverBinding, DriverCompatibleId, DriverFunctionIdentifiers, finish_driver_preparation,
@@ -388,7 +389,7 @@ async fn open_bound_function(
                     function.address
                 );
             } else {
-                log::debug!(
+                log::info!(
                     "PCI device resource attestation bound address={} device_id={:016x}",
                     function.address,
                     device_id
@@ -547,7 +548,7 @@ async fn narrow_driver_directory(
         protocol_rights: rights,
         meta_rights: sys::RIGHT_WAIT | sys::RIGHT_INSPECT | sys::RIGHT_TRANSFER,
     }];
-    if driver.image_uri == VIRTIO_BLK_DRIVER_IMAGE_URI {
+    if VIRTIO_BLK_DRIVER_CATALOG.contains(driver) {
         use naos_idl::block_device_factory as factory;
         grants.push(Grant {
             uri: crate::block_catalog::DRIVER_BLOCK_DEVICE_FACTORY_URI.into(),
@@ -560,6 +561,8 @@ async fn narrow_driver_directory(
             protocol_rights: sys::PROTOCOL_RIGHT_INVOKE,
             meta_rights: 0,
         });
+    } else {
+        grants.extend(optional::private_grants(driver));
     }
     let source = boot::endpoint(
         private_directory
@@ -814,7 +817,7 @@ async fn start_virtio_block_drivers(
                             });
                             registered_factory_id = Some(identity.factory_id);
                             next_factory_id = next_id;
-                            log::debug!(
+                            log::info!(
                                 "Virtio block provider registered address={} factory_id={}",
                                 address,
                                 identity.factory_id
@@ -1766,8 +1769,12 @@ pub async fn run(context: Context) -> i64 {
         tree.generation.firmware_version,
         tree.generation.pci_fabric_generation
     );
+    let optional_devices = optional::run(&context, &topology_endpoint, &tree);
+    tokio::pin!(optional_devices);
+    let mut optional_active = true;
     loop {
         tokio::select! {
+            _ = &mut optional_devices, if optional_active => optional_active = false,
             request = block_catalog_server.next() => match request {
                 Ok(request) => block_catalog.handle(&mut block_catalog_server, request).await,
                 Err(ServerError::PeerClosed | ServerError::Protocol) => continue,

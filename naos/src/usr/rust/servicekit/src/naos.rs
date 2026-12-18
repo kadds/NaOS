@@ -600,6 +600,19 @@ pub fn resolve_resource(
     resolve_resource_with_meta_rights(service_directory, uri, sys::RIGHT_WAIT | sys::RIGHT_INSPECT)
 }
 
+/// Resolve a resource while keeping TRANSFER so a manager can delegate it into
+/// a child's private ServiceDirectory.
+pub fn resolve_resource_transferable(
+    service_directory: sys::Handle,
+    uri: &str,
+) -> Result<OwnedHandle, CallError> {
+    resolve_resource_with_meta_rights(
+        service_directory,
+        uri,
+        sys::RIGHT_WAIT | sys::RIGHT_INSPECT | sys::RIGHT_TRANSFER,
+    )
+}
+
 /// Resolve an immutable image capability for an ELF loader.
 ///
 /// The loader needs to duplicate the image handle while scanning metadata and

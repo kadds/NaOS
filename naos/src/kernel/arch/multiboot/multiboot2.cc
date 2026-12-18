@@ -317,6 +317,19 @@ ExportC u64 Unpaged_Text_Section _multiboot_main(void *header, u64 *kstart, u64 
     for (u64 i = 0; i < module_count; i++)
     {
         args->boot_modules[i] = modules[i];
+        // EFI GRUB can put small modules below 1 MiB, outside the normal
+        // reserved kernel range. Preserve them before low bootstrap memory
+        // is reused. boot16.S identity maps 64 large pages during this copy.
+        if (modules[i].start < 0x100000)
+        {
+            constexpr u64 identity_limit = 64ULL * 0x200000;
+            const u64 destination = (static_cast<u64>(data_offset) + 4095) & ~4095ULL;
+            if (destination + modules[i].size > identity_limit)
+                panic();
+            void *copy = alloca_data(static_cast<u32>(modules[i].size), 4096);
+            memcpy_2(copy, reinterpret_cast<const void *>(modules[i].start), static_cast<u32>(modules[i].size));
+            args->boot_modules[i].start = reinterpret_cast<u64>(copy);
+        }
     }
     args->boot_module_count = module_count;
     args->data_base = offset;

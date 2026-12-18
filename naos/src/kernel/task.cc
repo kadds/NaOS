@@ -991,6 +991,20 @@ void init()
                                              sizeof(service::terminal_driver_factory_uri) - 1,
                                              handle_t<kobject>(factory_handle.get_control()), factory_meta) != 0)
             KLOG_PANIC("unable to publish terminal driver factory service");
+
+        auto klog_read_handle = handle_t<dev::tty::klog_stream>::make();
+        kassert(klog_read_handle, "unable to create kernel log stream service");
+        capability::metadata klog_meta;
+        klog_meta.binding = NA_BINDING_KERNEL_VIEW;
+        klog_meta.protocol_uuid = naos::system::Stream::protocol_uuid;
+        klog_meta.scope = NA_SCOPE_STREAM;
+        klog_meta.revision = naos::system::Stream::revision;
+        klog_meta.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+        klog_meta.protocol_rights =
+            NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_PROTOCOL_RIGHT_INVOKE;
+        if (service::register_kernel_service(service::kernel_log_stream_uri, sizeof(service::kernel_log_stream_uri) - 1,
+                                             handle_t<kobject>(klog_read_handle.get_control()), klog_meta) != 0)
+            KLOG_PANIC("unable to publish kernel log stream service");
         const auto terminal_driver_factory_handle =
             init_process->resource.install_native(std::move(factory_handle), factory_meta);
         kassert(terminal_driver_factory_handle != NA_HANDLE_INVALID,

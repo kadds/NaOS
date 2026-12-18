@@ -42,11 +42,11 @@ BOOT_MODULE_SOURCES = (
     ("vfsd", "vfsd"),
     ("rootfsd", "exfatd"),
 )
-# Only the production root-disk driver is part of the normal boot profile.
+# Only the root-disk driver is mandatory. Optional drivers need a matching PCI function.
 # Test-only drivers such as edud are launched by opt-in smoke configurations.
-OPTIONAL_BOOT_MODULE_TOKENS = frozenset()
+OPTIONAL_BOOT_MODULE_TOKENS = frozenset({"pdrv-vio"})
 MAX_BOOT_MODULES = 64
-PCI_DRIVER_BOOT_MODULES = (("pdrv-vblk", "virtioblkd"),)
+PCI_DRIVER_BOOT_MODULES = (("pdrv-vblk", "virtioblkd"), ("pdrv-vio", "virtioiod"))
 EDU_BOOT_MODULE = ("pdrv-edud", "edud")
 Q35_TEST_ROOT_LAYOUTS = {
     "amd": ("NAOS_EXTRA_PCI",),
@@ -62,6 +62,7 @@ OPTIONAL_ROOTFS_FILES = (
     "/bin/dlopen-smoke-plugin.so",
     "/bin/dlopen-rust-plugin.so",
     "/bin/virtio-block-smoke",
+    "/bin/virtio-io-smoke",
     "/bin/nanobox",
     "/bin/nsh",
     "/etc/init.sh",
@@ -148,7 +149,7 @@ def module_guest_path(source_name: str) -> str:
     """Return the canonical path used by GRUB and the system-root layout."""
     if source_name == "services.toml":
         return "/etc/service/boot.toml"
-    directory = "drive" if source_name in {"virtioblkd", "edud"} else "sys"
+    directory = "drive" if source_name in {"virtioblkd", "virtioiod", "edud"} else "sys"
     return f"/bin/{directory}/{source_name}"
 
 
@@ -290,6 +291,14 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
         if not drive:
             raise ValueError("QEMU drive arguments must not be empty")
         argv.extend(["-drive", drive])
+    for netdev in getattr(args, "qemu_netdev", ()):
+        if not netdev:
+            raise ValueError("QEMU netdev arguments must not be empty")
+        argv.extend(["-netdev", netdev])
+    for chardev in getattr(args, "qemu_chardev", ()):
+        if not chardev:
+            raise ValueError("QEMU chardev arguments must not be empty")
+        argv.extend(["-chardev", chardev])
     for event in getattr(args, "qemu_trace_event", ()):
         if not re.fullmatch(r"[A-Za-z0-9_.*]+", event):
             raise ValueError(f"invalid QEMU trace event pattern: {event!r}")
@@ -408,6 +417,8 @@ def validate_configset(paths: BuildPaths, modules: tuple[tuple[str, str], ...]) 
         "--system-root", str(paths.rootfs_dir),
     ]
     for token, source_name in modules:
+        if token in OPTIONAL_BOOT_MODULE_TOKENS and not (paths.system_dir / source_name).is_file():
+            continue
         command.extend(("--module", f"{token}={paths.system_dir / source_name}"))
     if subprocess.run(command, check=False).returncode != 0:
         raise RunError("invalid boot configset")
@@ -417,7 +428,7 @@ def _boot_manifest_path(
     paths: BuildPaths, modules: tuple[tuple[str, str], ...]
 ) -> Path:
     """Create the boot manifest with the exact shared-library module allowlist."""
-    source = paths.system_dir / "services.toml"
+    source = paths.init_manifest or paths.system_dir / "services.toml"
     content = source.read_text(encoding="utf-8")
     boot_header = re.search(r"(?m)^\[boot\]\s*$", content)
     if boot_header is None:
@@ -692,11 +703,14 @@ def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> No
         or args.acpi_ssdt
         or args.qemu_device
         or args.qemu_drive
+        or getattr(args, "qemu_netdev", None)
+        or getattr(args, "qemu_chardev", None)
         or args.intel_iommu
     ):
         return
     if args.machine.split(",", 1)[0] != "q35" or (args.uefi and layout in Q35_TEST_ROOT_LAYOUTS):
         raise RunError("the selected VirtIO root layout requires Q35 and a supported firmware")
+    default_p0_full = layout is None and not getattr(args, "no_vga", False)
     prefix = paths.build_dir / "qemu-virtio-root"
     source = REPOSITORY_ROOT / "run" / "cfg" / "qemu_virtio_root.asl"
     command = ["iasl", "-p", str(prefix)]
@@ -704,6 +718,8 @@ def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> No
         command.extend(["-D", "NAOS_NO_VGA"])
     if args.uefi:
         command.extend(["-D", "NAOS_OVMF"])
+    if default_p0_full:
+        command.extend(["-D", "NAOS_P0_FULL"])
     for define in Q35_TEST_ROOT_LAYOUTS.get(layout, ()):
         command.extend(["-D", define])
     try:
@@ -711,6 +727,30 @@ def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> No
     except subprocess.CalledProcessError as error:
         raise RunError(f"could not compile the Q35 root SSDT: {error.stderr.strip()}") from error
     args.acpi_ssdt = [*args.acpi_ssdt, prefix.with_suffix(".aml")]
+    if default_p0_full:
+        klog_path = paths.build_dir / "virtio_klog.log"
+        klog_path.parent.mkdir(parents=True, exist_ok=True)
+        args.qemu_netdev = [*getattr(args, "qemu_netdev", ()), "user,id=naos-net0"]
+        if getattr(args, "nographic", False):
+            vcon0_chardev = "null,id=naos-vcon0"
+            klog_chardev = f"file,id=naos-klog,path={klog_path}"
+        else:
+            vcon0_chardev = "vc,id=naos-vcon0"
+            klog_chardev = f"vc,id=naos-klog,logfile={klog_path},logappend=off"
+        args.qemu_chardev = [
+            *getattr(args, "qemu_chardev", ()),
+            vcon0_chardev,
+            klog_chardev,
+        ]
+        args.qemu_device = [
+            *args.qemu_device,
+            "virtio-rng-pci,addr=03.0,disable-legacy=on,iommu_platform=on",
+            "virtio-net-pci,netdev=naos-net0,romfile=,addr=04.0,disable-legacy=on,iommu_platform=on",
+            "virtio-serial-pci,max_ports=4,addr=05.0,disable-legacy=on,iommu_platform=on",
+            "virtconsole,nr=0,name=console0,chardev=naos-vcon0",
+            "virtserialport,nr=1,name=kernel_log,chardev=naos-klog",
+            "virtio-keyboard-pci,addr=06.0,disable-legacy=on,iommu_platform=on",
+        ]
     if not any(device.split(",", 1)[0] == "amd-iommu" for device in args.qemu_device):
         args.intel_iommu_ir = True
     args.root_virtio_profile = True
@@ -748,6 +788,18 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         default=[],
         help="attach one additional QEMU drive backend; may be repeated",
+    )
+    parser.add_argument(
+        "--qemu-netdev",
+        action="append",
+        default=[],
+        help="attach one additional QEMU netdev backend; may be repeated",
+    )
+    parser.add_argument(
+        "--qemu-chardev",
+        action="append",
+        default=[],
+        help="attach one additional QEMU chardev backend; may be repeated",
     )
     parser.add_argument(
         "--qemu-trace-event",
@@ -803,6 +855,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--qemu-start-time-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--no-reboot", action="store_true", help="keep QEMU stopped after guest shutdown or reset")
     parser.add_argument("--timeout", type=positive_timeout, help="stop QEMU after this many seconds")
+    parser.add_argument("--init-manifest", type=Path, help="use a temporary services manifest for --init-script")
     parser.add_argument(
         "--init-script",
         type=Path,
@@ -905,6 +958,8 @@ def run_with_init_script(args: argparse.Namespace, paths: BuildPaths) -> int:
                 shutil.copy2(target_backup, target)
             else:
                 target.unlink(missing_ok=True)
+            if paths.init_manifest is not None:
+                paths = BuildPaths(paths.build_dir)
             # Restore the prepared system partition, including any pre-existing
             # /etc/init.sh that the temporary run replaced.
             try:
@@ -929,6 +984,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_arguments(argv)
     try:
         paths = build_paths(resolve_build_directory(args.build_dir))
+        if args.init_manifest is not None:
+            if args.init_script is None:
+                raise RunError("--init-manifest requires --init-script")
+            paths = BuildPaths(paths.build_dir, args.init_manifest.resolve())
         if args.init_script is not None and args.emulator_name != "q":
             raise RunError("--init-script is only supported with QEMU")
 

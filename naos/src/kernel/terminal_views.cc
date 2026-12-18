@@ -26,9 +26,10 @@ i64 console_stream::write(const byte *data, u64 size)
 
 i64 klog_stream::read(byte *data, u64 size)
 {
-    (void)data;
-    (void)size;
-    return 0;
+    if (data == nullptr || size == 0)
+        return 0;
+    uctx::RawSpinLockUninterruptibleContext guard(read_lock_);
+    return log::read_records(read_cursor_, reinterpret_cast<char *>(data), size);
 }
 
 i64 klog_stream::write(const byte *data, u64 size, const char *process_name)

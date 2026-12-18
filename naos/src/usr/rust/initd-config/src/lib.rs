@@ -551,6 +551,21 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::platform_power_control::PROTOCOL_REVISION,
                 naos_idl::platform_power_control::PROTOCOL_FEATURES,
             ),
+            "VirtioDeviceAccess" => (
+                naos_idl::virtio_device_access::PROTOCOL_UUID,
+                naos_idl::virtio_device_access::PROTOCOL_REVISION,
+                naos_idl::virtio_device_access::PROTOCOL_FEATURES,
+            ),
+            "Stream" => (
+                naos_idl::stream::PROTOCOL_UUID,
+                naos_idl::stream::PROTOCOL_REVISION,
+                naos_idl::stream::PROTOCOL_FEATURES,
+            ),
+            "VirtioConsole" => (
+                naos_idl::virtio_console::PROTOCOL_UUID,
+                naos_idl::virtio_console::PROTOCOL_REVISION,
+                naos_idl::virtio_console::PROTOCOL_FEATURES,
+            ),
             "PciBlockDeviceCatalog" => (
                 naos_idl::pci_block_device_catalog::PROTOCOL_UUID,
                 naos_idl::pci_block_device_catalog::PROTOCOL_REVISION,

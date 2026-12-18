@@ -1,17 +1,15 @@
 //! Single-queue modern Virtio block driver and its BlockDevice provider.
 
 use crate::virtio_dma::{DmaDirection, DmaRegion, DmaRegionError};
-use crate::virtio_pci;
-use crate::virtio_queue::{DESC_F_NEXT, DESC_F_WRITE, Descriptor, QueueError, SplitQueueLayout};
+use crate::virtio_session::DeviceQueue;
+#[cfg(feature = "pci-virtio-block-fault-smoke")]
+use crate::virtio_session::report_fault_smoke;
+use crate::virtio_session::{CompletionWake, Session};
 use crate::virtio_transport::{TransportError, VirtioPciTransport};
 use naos_idl::block_device as device_idl;
 use naos_idl::block_device_factory as factory_idl;
-use naos_idl::interrupt_source;
-use naos_idl::pci_dma_domain;
-use naos_idl::pci_dma_fault_source;
-use naos_idl::pci_function;
 use naos_idl::transport::{RpcMethodReply, RpcOutcome};
-use naos_idl::{ProtocolClientEndpoint, ResourceSlot, ResourceTransferBuilder};
+use naos_idl::{ProtocolClientEndpoint, ResourceSlot};
 use servicekit::memory::MEMORY_PAGE_SIZE;
 use servicekit::server::{EndpointResource, Request, ServeHandler, Server, ServerError};
 use servicekit::{Context, sys};
@@ -19,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 use std::vec::Vec;
+use virtio_drivers::{Error as QueueError, device::blk::Operation};
 
 const FACTORY_URI: &str = "naos://service/pci/block-device-factory";
 const BLOCK_BYTES: u64 = 512;
@@ -38,8 +37,6 @@ const ERR_EINVAL: i64 = -22;
 const ERR_EBUSY: i64 = -16;
 const ERR_EOVERFLOW: i64 = -75;
 const ERR_EOPNOTSUPP: i64 = -95;
-const ERR_EALREADY: i64 = -114;
-
 const BLOCK_FEATURE_READ_ONLY: u64 = 1;
 const BLOCK_FEATURE_FLUSH: u64 = 1 << 1;
 const BLOCK_FEATURE_FUA: u64 = 1 << 2;
@@ -50,16 +47,8 @@ const BLOCK_RIGHT_FLUSH: u64 = 1 << 16;
 const ACQUIRE_READ_ONLY: u64 = 1;
 const WRITE_FLAG_FUA: u64 = 1;
 
-const VIRTIO_F_ACCESS_PLATFORM: u64 = 1 << 33;
-const VIRTIO_F_ORDER_PLATFORM: u64 = 1 << 36;
 const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
-const VIRTIO_BLK_T_IN: u32 = 0;
-const VIRTIO_BLK_T_OUT: u32 = 1;
-const VIRTIO_BLK_T_FLUSH: u32 = 4;
-const VIRTIO_BLK_S_OK: u8 = 0;
-const VIRTIO_BLK_S_IOERR: u8 = 1;
-const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 const QUEUE_SIZE_LIMIT: u16 = 256;
 const QUEUE_DESC_IOVA: u64 = 0x1000_0000;
@@ -76,26 +65,6 @@ const FAULT_TEST_DISK_SECTORS: u64 = 65_536;
 const FAULT_TEST_WRITE_LBA: u64 = 8;
 const DMA_PAGE_BYTES: usize = MEMORY_PAGE_SIZE;
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(10);
-const INTERRUPT_FLAG_PENDING: u32 = 1;
-const INTERRUPT_FLAG_MASKED: u32 = 1 << 1;
-const INTERRUPT_FLAG_UNCERTAIN: u32 = 1 << 2;
-
-#[cfg(feature = "pci-virtio-block-fault-smoke")]
-fn report_fault_smoke(level: log::Level, arguments: core::fmt::Arguments<'_>) {
-    let message = alloc::format!("{arguments}");
-    servicekit::tidy_log::log_stdout(level, format_args!("{message}"));
-    let mut native_message = alloc::format!("{level}: {message}\n").into_bytes();
-    native_message.push(0);
-    // SAFETY: the message buffer is NUL-terminated and lives through the syscall.
-    unsafe { naos_sys::_s_log(native_message.as_ptr()) };
-}
-
-enum CompletionWake {
-    DmaFault(Result<servicekit::ReadyEvent, sys::Status>),
-    Interrupt(Result<servicekit::ReadyEvent, sys::Status>),
-    Timeout,
-}
-
 struct DriverState {
     block: VirtioBlock,
     leases: Vec<BlockLease>,
@@ -198,23 +167,12 @@ struct BlockLease {
 }
 
 struct VirtioBlock {
-    transport: VirtioPciTransport,
-    dma_domain: ProtocolClientEndpoint,
-    _fault_source: ProtocolClientEndpoint,
-    fault_readiness: servicekit::ReadinessSet,
-    interrupt_source: Option<ProtocolClientEndpoint>,
-    interrupt_readiness: servicekit::ReadinessSet,
-    interrupt_lineage: crate::topology::GenerationLineage,
-    descriptor_available: DmaRegion,
-    used: DmaRegion,
+    session: Session,
+    queue: DeviceQueue,
     request_header: DmaRegion,
     request_status: DmaRegion,
     read_data: DmaRegion,
     write_data: DmaRegion,
-    layout: SplitQueueLayout,
-    notify_offset: u16,
-    available_index: u16,
-    used_index: u16,
     capacity_sectors: u64,
     medium_id: u64,
     read_only: bool,
@@ -227,92 +185,23 @@ struct VirtioBlock {
 
 impl VirtioBlock {
     async fn initialize(function: ProtocolClientEndpoint) -> Result<Self, String> {
-        let capabilities = virtio_pci::discover_function_capabilities(&function)
-            .await
-            .map_err(|error| format!("Virtio PCI capability discovery failed: {error:?}"))?;
-        log::debug!(
-            "Virtio PCI regions common_bar={} notify_bar={} isr_bar={} device_bar={}",
-            capabilities.common.bar,
-            capabilities.notify.region.bar,
-            capabilities.isr.bar,
-            capabilities.device.bar
-        );
-        let mut transport = VirtioPciTransport::open(function, capabilities)
-            .await
-            .map_err(|error| format!("Virtio PCI BAR open failed: {error:?}"))?;
-        transport
-            .reset()
-            .await
-            .map_err(|error| format!("Virtio device reset failed: {error:?}"))?;
-        let identity = read_function_identity(transport.function()).await?;
-        let interrupt_lineage = crate::topology::GenerationLineage::from(&identity);
-        if interrupt_lineage.firmware_version.is_empty()
-            || interrupt_lineage.aml_namespace_generation == 0
-            || interrupt_lineage.platform_topology_generation == 0
-            || interrupt_lineage.pci_fabric_generation == 0
-        {
-            return Err("Virtio PCI function has an incomplete generation lineage".into());
-        }
-        let interrupt_source = route_interrupt(transport.function()).await?;
-        let mut interrupt_readiness = servicekit::ReadinessSet::new();
-        interrupt_readiness
-            .refresh(&[interrupt_source.get()])
-            .map_err(|status| format!("register Virtio interrupt source: {status}"))?;
-        let offered = transport
-            .device_features()
-            .map_err(|error| format!("Virtio feature read failed: {error:?}"))?;
-        if offered & VIRTIO_F_ACCESS_PLATFORM == 0 {
-            return Err("Virtio device lacks ACCESS_PLATFORM for the isolated DMA domain".into());
-        }
-        let mut accepted = (1 << 32) | VIRTIO_F_ACCESS_PLATFORM;
-        if offered & VIRTIO_F_ORDER_PLATFORM != 0 {
-            accepted |= VIRTIO_F_ORDER_PLATFORM;
-        }
-        if offered & VIRTIO_BLK_F_RO != 0 {
-            accepted |= VIRTIO_BLK_F_RO;
-        }
-        if offered & VIRTIO_BLK_F_FLUSH != 0 {
-            accepted |= VIRTIO_BLK_F_FLUSH;
-        }
-        transport
-            .accept_features(accepted)
-            .await
-            .map_err(|error| format!("Virtio feature negotiation failed: {error:?}"))?;
-
-        let capacity_sectors = read_capacity(&transport)?;
+        let mut session = Session::open(
+            function,
+            &[0x1001, 0x1042],
+            VIRTIO_BLK_F_RO | VIRTIO_BLK_F_FLUSH,
+        )
+        .await?;
+        let accepted = session.features;
+        let capacity_sectors = read_capacity(&session.transport)?;
         if capacity_sectors == 0 {
             return Err("Virtio block device reported zero capacity".into());
         }
-        let read_only = offered & VIRTIO_BLK_F_RO != 0;
+        let read_only = accepted & VIRTIO_BLK_F_RO != 0;
         let flush_supported = accepted & VIRTIO_BLK_F_FLUSH != 0;
 
-        let (dma_domain, fault_source) = create_dma_domain(transport.function()).await?;
-        let mut fault_readiness = servicekit::ReadinessSet::new();
-        fault_readiness
-            .refresh(&[fault_source.get()])
-            .map_err(|status| format!("register Virtio DMA fault source: {status}"))?;
-        let requested_queue_size = selected_queue_size(&mut transport)?;
-        let layout = SplitQueueLayout::new(requested_queue_size)
-            .map_err(|error| format!("Virtio split-queue geometry invalid: {error:?}"))?;
-
-        let mut descriptor_available = DmaRegion::create(
-            &dma_domain,
-            QUEUE_DESC_IOVA,
-            layout.descriptor_available_bytes,
-            DmaDirection::DeviceReads,
-        )
-        .await
-        .map_err(|error| format_dma_error("map descriptor/available ring", error))?;
-        let mut used = DmaRegion::create(
-            &dma_domain,
-            QUEUE_USED_IOVA,
-            layout.used_bytes,
-            DmaDirection::DeviceReadsAndWrites,
-        )
-        .await
-        .map_err(|error| format_dma_error("map used ring", error))?;
+        let requested_queue_size = selected_queue_size(&mut session.transport)?;
         let request_header = DmaRegion::create(
-            &dma_domain,
+            &session.dma_domain,
             REQUEST_HEADER_IOVA,
             DMA_PAGE_BYTES,
             DmaDirection::DeviceReads,
@@ -320,7 +209,7 @@ impl VirtioBlock {
         .await
         .map_err(|error| format_dma_error("map request header", error))?;
         let request_status = DmaRegion::create(
-            &dma_domain,
+            &session.dma_domain,
             REQUEST_STATUS_IOVA,
             DMA_PAGE_BYTES,
             DmaDirection::DeviceWrites,
@@ -328,7 +217,7 @@ impl VirtioBlock {
         .await
         .map_err(|error| format_dma_error("map request status", error))?;
         let read_data = DmaRegion::create(
-            &dma_domain,
+            &session.dma_domain,
             READ_DATA_IOVA,
             READ_DATA_BYTES,
             DmaDirection::DeviceWrites,
@@ -336,7 +225,7 @@ impl VirtioBlock {
         .await
         .map_err(|error| format_dma_error("map read data", error))?;
         let write_data = DmaRegion::create(
-            &dma_domain,
+            &session.dma_domain,
             WRITE_DATA_IOVA,
             MAX_TRANSFER_BYTES,
             DmaDirection::DeviceReads,
@@ -344,57 +233,18 @@ impl VirtioBlock {
         .await
         .map_err(|error| format_dma_error("map write data", error))?;
 
-        layout
-            .clear_descriptor_available(descriptor_available.as_mut_slice())
-            .map_err(|error| format!("clear descriptor/available ring: {error:?}"))?;
-        layout
-            .clear_used(used.as_mut_slice())
-            .map_err(|error| format!("clear used ring: {error:?}"))?;
-        let available_flags_end = layout
-            .available_offset
-            .checked_add(2)
-            .ok_or_else(|| "Virtio available flags offset overflow".to_string())?;
-        descriptor_available
-            .as_mut_slice()
-            .get_mut(layout.available_offset..available_flags_end)
-            .ok_or_else(|| "Virtio available flags are outside the ring".to_string())?
-            .copy_from_slice(&0_u16.to_le_bytes());
-
-        let notify_offset = transport
-            .configure_queue(
-                requested_queue_size,
-                0,
-                layout
-                    .descriptor_address(QUEUE_DESC_IOVA)
-                    .map_err(|error| format!("Virtio descriptor address invalid: {error:?}"))?,
-                layout
-                    .available_address(QUEUE_DESC_IOVA)
-                    .map_err(|error| format!("Virtio available address invalid: {error:?}"))?,
-                layout
-                    .used_address(QUEUE_USED_IOVA)
-                    .map_err(|error| format!("Virtio used address invalid: {error:?}"))?,
-            )
-            .map_err(|error| format!("Virtio queue configuration failed: {error:?}"))?;
-        bind_interrupt_source(&interrupt_source).await?;
-        set_bus_master(&dma_domain, true).await?;
-        transport
-            .finish_initialization()
-            .map_err(|error| format!("Virtio DRIVER_OK transition failed: {error:?}"))?;
-        let status = transport
-            .device_status()
-            .map_err(|error| format!("Virtio device status read failed: {error:?}"))?;
-        if status & 0x04 == 0 || status & 0x80 != 0 {
-            return Err(format!(
-                "Virtio device rejected DRIVER_OK: status={status:#x}"
-            ));
-        }
-
-        let medium_id = naos_idl::object_id(transport.function().get())
-            .map_err(|error| format!("identify Virtio function capability: {error:?}"))?;
-        if medium_id == 0 {
-            return Err("Virtio function capability has zero object identity".into());
-        }
-        log::debug!(
+        let queue = DeviceQueue::create(
+            &mut session.transport,
+            &session.dma_domain,
+            0,
+            requested_queue_size,
+            QUEUE_DESC_IOVA,
+            QUEUE_USED_IOVA,
+        )
+        .await?;
+        session.enable().await?;
+        let medium_id = session.source_id;
+        log::info!(
             "Virtio block online capacity_sectors={} read_only={} flush={} queue_size={} max_transfer_blocks={} read_batch_max_requests={} dma=isolated interrupt=msix",
             capacity_sectors,
             read_only,
@@ -408,23 +258,12 @@ impl VirtioBlock {
         );
 
         Ok(Self {
-            transport,
-            dma_domain,
-            _fault_source: fault_source,
-            fault_readiness,
-            interrupt_source: Some(interrupt_source),
-            interrupt_readiness,
-            interrupt_lineage,
-            descriptor_available,
-            used,
+            session,
+            queue,
             request_header,
             request_status,
             read_data,
             write_data,
-            layout,
-            notify_offset,
-            available_index: 0,
-            used_index: 0,
             capacity_sectors,
             medium_id,
             read_only,
@@ -485,7 +324,7 @@ impl VirtioBlock {
 
     async fn transfer(
         &mut self,
-        request_type: u32,
+        request_type: Operation,
         sector: u64,
         data_bytes: usize,
     ) -> Result<(), i64> {
@@ -495,227 +334,36 @@ impl VirtioBlock {
         if data_bytes > MAX_TRANSFER_BYTES || data_bytes % BLOCK_BYTES as usize != 0 {
             return Err(ERR_EINVAL);
         }
-        let header = self.request_header.as_mut_slice();
-        header[0..4].copy_from_slice(&request_type.to_le_bytes());
-        header[4..8].fill(0);
-        header[8..16].copy_from_slice(&sector.to_le_bytes());
-        self.request_status.as_mut_slice()[0] = u8::MAX;
 
-        self.layout
-            .write_descriptor(
-                self.descriptor_available.as_mut_slice(),
-                0,
-                Descriptor {
-                    address: REQUEST_HEADER_IOVA,
-                    length: 16,
-                    flags: DESC_F_NEXT,
-                    next: 1,
-                },
-            )
-            .map_err(queue_error)?;
+        if request_type != Operation::Flush && data_bytes == 0 {
+            return Err(ERR_EINVAL);
+        }
+        let device_writes = request_type == Operation::Read;
+        #[cfg(feature = "pci-virtio-block-fault-smoke")]
+        let data_iova = if self.fault_injection_pending
+            && request_type == Operation::Write
+            && sector == FAULT_TEST_WRITE_LBA
+        {
+            self.fault_injection_pending = false;
+            report_fault_smoke(
+                log::Level::Info,
+                format_args!("Virtio test injected unmapped DMA IOVA={FAULT_TEST_IOVA:#x}"),
+            );
+            FAULT_TEST_IOVA
+        } else if device_writes {
+            READ_DATA_IOVA
+        } else {
+            WRITE_DATA_IOVA
+        };
+        #[cfg(not(feature = "pci-virtio-block-fault-smoke"))]
+        let data_iova = if device_writes {
+            READ_DATA_IOVA
+        } else {
+            WRITE_DATA_IOVA
+        };
 
-        let status_descriptor = if data_bytes == 0 { 1 } else { 2 };
-        if data_bytes != 0 {
-            let device_writes = request_type == VIRTIO_BLK_T_IN;
-            #[cfg(feature = "pci-virtio-block-fault-smoke")]
-            let data_iova = if self.fault_injection_pending
-                && request_type == VIRTIO_BLK_T_OUT
-                && sector == FAULT_TEST_WRITE_LBA
-            {
-                self.fault_injection_pending = false;
-                report_fault_smoke(
-                    log::Level::Info,
-                    format_args!("Virtio test injected unmapped DMA IOVA={FAULT_TEST_IOVA:#x}"),
-                );
-                FAULT_TEST_IOVA
-            } else if device_writes {
-                READ_DATA_IOVA
-            } else {
-                WRITE_DATA_IOVA
-            };
-            #[cfg(not(feature = "pci-virtio-block-fault-smoke"))]
-            let data_iova = if device_writes {
-                READ_DATA_IOVA
-            } else {
-                WRITE_DATA_IOVA
-            };
-            self.layout
-                .write_descriptor(
-                    self.descriptor_available.as_mut_slice(),
-                    1,
-                    Descriptor {
-                        address: data_iova,
-                        length: data_bytes as u32,
-                        flags: DESC_F_NEXT | if device_writes { DESC_F_WRITE } else { 0 },
-                        next: 2,
-                    },
-                )
-                .map_err(queue_error)?;
-        }
-        self.layout
-            .write_descriptor(
-                self.descriptor_available.as_mut_slice(),
-                status_descriptor,
-                Descriptor {
-                    address: REQUEST_STATUS_IOVA,
-                    length: 1,
-                    flags: DESC_F_WRITE,
-                    next: 0,
-                },
-            )
-            .map_err(queue_error)?;
-        self.available_index = self
-            .layout
-            .publish_available(
-                self.descriptor_available.as_mut_slice(),
-                self.available_index,
-                0,
-            )
-            .map_err(queue_error)?;
-        if self.transport.notify_queue(0, self.notify_offset).is_err() {
-            self.stop_after_queue_error().await;
-            return Err(ERR_EIO);
-        }
-        let deadline = tokio::time::Instant::now() + COMPLETION_TIMEOUT;
-        loop {
-            let device_index = match self.layout.read_used_index(self.used.as_slice()) {
-                Ok(index) => index,
-                Err(error) => {
-                    log::error!("Virtio used ring became invalid after queue publish: {error:?}");
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-            };
-            let pending = device_index.wrapping_sub(self.used_index);
-            if pending != 0 {
-                if pending != 1 {
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-                let completion = match self
-                    .layout
-                    .read_used_element(self.used.as_slice(), self.used_index)
-                {
-                    Ok(completion) => completion,
-                    Err(error) => {
-                        log::error!("Virtio used element invalid after queue publish: {error:?}");
-                        self.stop_after_queue_error().await;
-                        return Err(ERR_EIO);
-                    }
-                };
-                self.used_index = device_index;
-                let device_written_bytes = if request_type == VIRTIO_BLK_T_IN {
-                    data_bytes
-                } else {
-                    0
-                };
-                let expected_length =
-                    u32::try_from(device_written_bytes.checked_add(1).ok_or(ERR_EIO)?)
-                        .map_err(|_| ERR_EIO)?;
-                if completion.id != 0 || completion.length != expected_length {
-                    log::error!(
-                        "Virtio used completion mismatch id={} length={} expected_id=0 expected_length={}",
-                        completion.id,
-                        completion.length,
-                        expected_length
-                    );
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-                match self.take_dma_faults_if_ready().await {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        self.stop_after_queue_error().await;
-                        return Err(ERR_EIO);
-                    }
-                    Err(error) => {
-                        log::error!("Virtio DMA fault-source read failed: {error}");
-                        self.stop_after_queue_error().await;
-                        return Err(ERR_EIO);
-                    }
-                }
-                let status = self
-                    .request_status
-                    .read_volatile_u8(0)
-                    .map_err(|_| ERR_EIO)?;
-                return match status {
-                    VIRTIO_BLK_S_OK => Ok(()),
-                    VIRTIO_BLK_S_IOERR => {
-                        log::error!(
-                            "Virtio block device returned IOERR request_type={} sector={} bytes={}",
-                            request_type,
-                            sector,
-                            data_bytes
-                        );
-                        Err(ERR_EIO)
-                    }
-                    VIRTIO_BLK_S_UNSUPP => Err(ERR_EOPNOTSUPP),
-                    status => {
-                        log::error!(
-                            "Virtio block device returned unknown status={} request_type={} sector={} bytes={}",
-                            status,
-                            request_type,
-                            sector,
-                            data_bytes
-                        );
-                        Err(ERR_EIO)
-                    }
-                };
-            }
-            if tokio::time::Instant::now() >= deadline {
-                self.stop_after_queue_error().await;
-                return Err(ERR_EIO);
-            }
-            let wake = {
-                let fault_readiness = &mut self.fault_readiness;
-                let interrupt_readiness = &mut self.interrupt_readiness;
-                tokio::select! {
-                    biased;
-                    event = fault_readiness.wait(None) => CompletionWake::DmaFault(event),
-                    event = interrupt_readiness.wait(None) => CompletionWake::Interrupt(event),
-                    _ = tokio::time::sleep_until(deadline) => CompletionWake::Timeout,
-                }
-            };
-            match wake {
-                CompletionWake::DmaFault(Ok(event)) => {
-                    self.fault_readiness.clear(event.index);
-                    match self.consume_dma_fault_event(event).await {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            self.stop_after_queue_error().await;
-                            return Err(ERR_EIO);
-                        }
-                        Err(error) => {
-                            log::error!("Virtio DMA fault-source wait failed: {error}");
-                            self.stop_after_queue_error().await;
-                            return Err(ERR_EIO);
-                        }
-                    }
-                }
-                CompletionWake::DmaFault(Err(status)) => {
-                    log::error!("Virtio DMA fault readiness failed: {status}");
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-                CompletionWake::Interrupt(Ok(event)) => {
-                    self.interrupt_readiness.clear(event.index);
-                    if let Err(error) = self.consume_interrupt_event(event).await {
-                        log::error!("Virtio interrupt-source wait failed: {error}");
-                        self.stop_after_queue_error().await;
-                        return Err(ERR_EIO);
-                    }
-                }
-                CompletionWake::Interrupt(Err(status)) => {
-                    log::error!("Virtio interrupt readiness failed: {status}");
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-                CompletionWake::Timeout => {
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-            }
-        }
+        self.submit_batch(request_type, data_iova, &[(sector, data_bytes, 0)])
+            .await
     }
 
     /// Split one large read into independent VirtIO requests and publish them
@@ -734,10 +382,10 @@ impl VirtioBlock {
         let total_blocks = data_bytes / BLOCK_BYTES as usize;
         let request_count = core::cmp::min(
             PARALLEL_READ_REQUESTS,
-            core::cmp::min(total_blocks, usize::from(self.layout.queue_size) / 3),
+            core::cmp::min(total_blocks, self.queue.ring.available() / 3),
         );
         if request_count < 2 {
-            return self.transfer(VIRTIO_BLK_T_IN, sector, data_bytes).await;
+            return self.transfer(Operation::Read, sector, data_bytes).await;
         }
 
         let mut ranges = [(0_u64, 0_usize, 0_usize); PARALLEL_READ_REQUESTS];
@@ -771,15 +419,13 @@ impl VirtioBlock {
         }
         if ranges.is_empty()
             || ranges.len() > PARALLEL_READ_REQUESTS
-            || ranges.len() * 3 > usize::from(self.layout.queue_size)
+            || ranges.len() * 3 > self.queue.ring.available()
         {
             return Err(ERR_EINVAL);
         }
 
-        let request_count = ranges.len();
-        let mut requests = [(0_u16, 0_u64, 0_usize); PARALLEL_READ_REQUESTS];
         let mut spans = [(0_usize, 0_usize); PARALLEL_READ_REQUESTS];
-        for (slot, &(sector, bytes, data_offset)) in ranges.iter().enumerate() {
+        for (slot, &(_, bytes, data_offset)) in ranges.iter().enumerate() {
             let data_end = data_offset.checked_add(bytes).ok_or(ERR_EINVAL)?;
             if bytes == 0
                 || bytes > MAX_TRANSFER_BYTES
@@ -797,244 +443,130 @@ impl VirtioBlock {
                 return Err(ERR_EINVAL);
             }
             spans[slot] = (data_offset, data_end);
-
-            let descriptor_head = u16::try_from(slot * 3).map_err(|_| ERR_EIO)?;
-            let header_offset = slot * 16;
-            let status_descriptor = descriptor_head + 2;
-
-            let header_end = header_offset.checked_add(16).ok_or(ERR_EIO)?;
-            let header = self
-                .request_header
-                .as_mut_slice()
-                .get_mut(header_offset..header_end)
-                .ok_or(ERR_EIO)?;
-            header[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
-            header[4..8].fill(0);
-            header[8..16].copy_from_slice(&sector.to_le_bytes());
-            *self
-                .request_status
-                .as_mut_slice()
-                .get_mut(slot)
-                .ok_or(ERR_EIO)? = u8::MAX;
-
-            self.layout
-                .write_descriptor(
-                    self.descriptor_available.as_mut_slice(),
-                    descriptor_head,
-                    Descriptor {
-                        address: REQUEST_HEADER_IOVA + header_offset as u64,
-                        length: 16,
-                        flags: DESC_F_NEXT,
-                        next: descriptor_head + 1,
-                    },
-                )
-                .map_err(queue_error)?;
-            self.layout
-                .write_descriptor(
-                    self.descriptor_available.as_mut_slice(),
-                    descriptor_head + 1,
-                    Descriptor {
-                        address: READ_DATA_IOVA + data_offset as u64,
-                        length: bytes as u32,
-                        flags: DESC_F_NEXT | DESC_F_WRITE,
-                        next: status_descriptor,
-                    },
-                )
-                .map_err(queue_error)?;
-            self.layout
-                .write_descriptor(
-                    self.descriptor_available.as_mut_slice(),
-                    status_descriptor,
-                    Descriptor {
-                        address: REQUEST_STATUS_IOVA + slot as u64,
-                        length: 1,
-                        flags: DESC_F_WRITE,
-                        next: 0,
-                    },
-                )
-                .map_err(queue_error)?;
-            self.available_index = self
-                .layout
-                .publish_available(
-                    self.descriptor_available.as_mut_slice(),
-                    self.available_index,
-                    descriptor_head,
-                )
-                .map_err(queue_error)?;
-
-            requests[slot] = (descriptor_head, sector, bytes);
         }
-        if self.transport.notify_queue(0, self.notify_offset).is_err() {
+        self.submit_batch(Operation::Read, READ_DATA_IOVA, ranges)
+            .await
+    }
+
+    async fn submit_batch(
+        &mut self,
+        operation: Operation,
+        data_iova: u64,
+        ranges: &[(u64, usize, usize)],
+    ) -> Result<(), i64> {
+        let request_count = ranges.len();
+        let mut tokens = [0u16; PARALLEL_READ_REQUESTS];
+        if self.queue.ring.available()
+            < request_count * if operation == Operation::Flush { 2 } else { 3 }
+        {
+            return Err(ERR_EBUSY);
+        }
+        // Finish every CPU access to header/status pages before publishing.
+        for (slot, &(sector, _, _)) in ranges.iter().enumerate() {
+            operation
+                .encode(
+                    sector,
+                    &mut self.request_header.as_mut_slice()[slot * 16..][..16],
+                )
+                .map_err(queue_error)?;
+            self.request_status.as_mut_slice()[slot] = u8::MAX;
+        }
+        // The service dispatches a single RPC and drains it even if the
+        // client closes. If the task itself is dropped at an await, never
+        // admit another request against potentially device-owned buffers.
+        self.offline = true;
+        for (slot, &(_, bytes, offset)) in ranges.iter().enumerate() {
+            // SAFETY: one exclusive RPC owns the batch until all tokens
+            // complete or the domain is stopped. Spans were checked above.
+            let result = unsafe {
+                operation.submit(
+                    self.queue.ring.as_mut(),
+                    REQUEST_HEADER_IOVA + slot as u64 * 16,
+                    data_iova + offset as u64,
+                    bytes as u32,
+                    REQUEST_STATUS_IOVA + slot as u64,
+                )
+            };
+            match result {
+                Ok(head) => tokens[slot] = head,
+                Err(error) => {
+                    self.stop_after_queue_error().await;
+                    return Err(queue_error(error));
+                }
+            }
+        }
+        if self.queue.kick(&mut self.session.transport).is_err() {
             self.stop_after_queue_error().await;
             return Err(ERR_EIO);
         }
 
         let deadline = tokio::time::Instant::now() + COMPLETION_TIMEOUT;
-        let mut completed = [false; PARALLEL_READ_REQUESTS];
+
+        let mut failure = None;
         let mut remaining = request_count;
-        while remaining != 0 {
-            let device_index = match self.layout.read_used_index(self.used.as_slice()) {
-                Ok(index) => index,
-                Err(error) => {
-                    log::error!(
-                        "Virtio used ring became invalid after parallel read publish: {error:?}"
-                    );
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-            };
-            let pending = device_index.wrapping_sub(self.used_index);
-            if usize::from(pending) > remaining {
-                log::error!(
-                    "Virtio used ring reported too many parallel read completions pending={} remaining={}",
-                    pending,
-                    remaining
-                );
+        // With an intentionally unmapped IOVA a used entry is not proof
+        // of successful DMA. The IOMMU and device deliver separate IRQs.
+        #[cfg(feature = "pci-virtio-block-fault-smoke")]
+        let injected = data_iova == FAULT_TEST_IOVA;
+        #[cfg(not(feature = "pci-virtio-block-fault-smoke"))]
+        let injected = false;
+        while remaining != 0 || injected {
+            if !self.session.transport.running() {
                 self.stop_after_queue_error().await;
                 return Err(ERR_EIO);
             }
-
-            while self.used_index != device_index {
-                let completion = match self
-                    .layout
-                    .read_used_element(self.used.as_slice(), self.used_index)
-                {
-                    Ok(completion) => completion,
-                    Err(error) => {
-                        log::error!(
-                            "Virtio used element invalid after parallel read publish: {error:?}"
-                        );
-                        self.stop_after_queue_error().await;
-                        return Err(ERR_EIO);
-                    }
-                };
-                let Some(slot) = requests[..request_count]
+            let result = self.queue.ring.complete(&mut |head, written| {
+                let Some(slot) = tokens[..request_count]
                     .iter()
-                    .position(|(head, _, _)| u32::from(*head) == completion.id)
+                    .position(|&token| token == head)
                 else {
-                    log::error!(
-                        "Virtio parallel read completion has unknown descriptor id={}",
-                        completion.id
-                    );
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
+                    return false;
                 };
-                if completed[slot] {
-                    log::error!(
-                        "Virtio parallel read completed descriptor twice id={}",
-                        completion.id
-                    );
+                let Ok(status) = self.request_status.read_volatile_u8(slot) else {
+                    return false;
+                };
+                match operation.decode(ranges[slot].1 as u32, written, status) {
+                    Ok(()) => true,
+                    Err(QueueError::IoError) => {
+                        failure = Some(ERR_EIO);
+                        true
+                    }
+                    Err(QueueError::Unsupported) => {
+                        failure = Some(ERR_EOPNOTSUPP);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+            match result {
+                Ok(true) => {
+                    remaining -= 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
                     self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
+                    return Err(queue_error(error));
                 }
-                let expected_length =
-                    u32::try_from(requests[slot].2.checked_add(1).ok_or(ERR_EIO)?)
-                        .map_err(|_| ERR_EIO)?;
-                if completion.length != expected_length {
-                    log::error!(
-                        "Virtio parallel read completion mismatch id={} length={} expected_length={}",
-                        completion.id,
-                        completion.length,
-                        expected_length
-                    );
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-                let status = self
-                    .request_status
-                    .read_volatile_u8(slot)
-                    .map_err(|_| ERR_EIO)?;
-                match status {
-                    VIRTIO_BLK_S_OK => {}
-                    VIRTIO_BLK_S_IOERR => {
-                        log::error!(
-                            "Virtio block device returned IOERR parallel read sector={} bytes={}",
-                            requests[slot].1,
-                            requests[slot].2
-                        );
-                        self.stop_after_queue_error().await;
-                        return Err(ERR_EIO);
-                    }
-                    VIRTIO_BLK_S_UNSUPP => {
-                        self.stop_after_queue_error().await;
-                        return Err(ERR_EOPNOTSUPP);
-                    }
-                    status => {
-                        log::error!(
-                            "Virtio block device returned unknown status={} parallel read sector={} bytes={}",
-                            status,
-                            requests[slot].1,
-                            requests[slot].2
-                        );
-                        self.stop_after_queue_error().await;
-                        return Err(ERR_EIO);
-                    }
-                }
-                completed[slot] = true;
-                remaining -= 1;
-                self.used_index = self.used_index.wrapping_add(1);
-            }
-
-            if remaining == 0 {
-                break;
             }
             if tokio::time::Instant::now() >= deadline {
                 self.stop_after_queue_error().await;
                 return Err(ERR_EIO);
             }
-            let wake = {
-                let fault_readiness = &mut self.fault_readiness;
-                let interrupt_readiness = &mut self.interrupt_readiness;
-                tokio::select! {
-                    biased;
-                    event = fault_readiness.wait(None) => CompletionWake::DmaFault(event),
-                    event = interrupt_readiness.wait(None) => CompletionWake::Interrupt(event),
-                    _ = tokio::time::sleep_until(deadline) => CompletionWake::Timeout,
-                }
-            };
-            match wake {
-                CompletionWake::DmaFault(Ok(event)) => {
-                    self.fault_readiness.clear(event.index);
-                    match self.consume_dma_fault_event(event).await {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            self.stop_after_queue_error().await;
-                            return Err(ERR_EIO);
-                        }
-                        Err(error) => {
-                            log::error!("Virtio DMA fault-source wait failed: {error}");
-                            self.stop_after_queue_error().await;
-                            return Err(ERR_EIO);
-                        }
-                    }
-                }
-                CompletionWake::DmaFault(Err(status)) => {
-                    log::error!("Virtio DMA fault readiness failed: {status}");
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-                CompletionWake::Interrupt(Ok(event)) => {
-                    self.interrupt_readiness.clear(event.index);
-                    if let Err(error) = self.consume_interrupt_event(event).await {
-                        log::error!("Virtio interrupt-source wait failed: {error}");
-                        self.stop_after_queue_error().await;
-                        return Err(ERR_EIO);
-                    }
-                }
-                CompletionWake::Interrupt(Err(status)) => {
-                    log::error!("Virtio interrupt readiness failed: {status}");
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
-                CompletionWake::Timeout => {
-                    self.stop_after_queue_error().await;
-                    return Err(ERR_EIO);
-                }
+            let wake = tokio::time::timeout_at(deadline, self.session.wait())
+                .await
+                .unwrap_or(CompletionWake::Timeout);
+            if let Err(error) = self.session.acknowledge(wake).await {
+                log::error!("Virtio block completion failed: {error}");
+                self.stop_after_queue_error().await;
+                return Err(ERR_EIO);
             }
         }
-
-        match self.take_dma_faults_if_ready().await {
-            Ok(false) => Ok(()),
+        match self.session.take_dma_faults_if_ready().await {
+            Ok(false) => {
+                self.offline = false;
+                failure.map_or(Ok(()), Err)
+            }
             Ok(true) => {
                 self.stop_after_queue_error().await;
                 Err(ERR_EIO)
@@ -1054,216 +586,14 @@ impl VirtioBlock {
         if !self.flush_supported {
             return Err(ERR_EOPNOTSUPP);
         }
-        self.transfer(VIRTIO_BLK_T_FLUSH, 0, 0).await
-    }
-
-    async fn take_dma_faults(&mut self, timeout_us: Option<u64>) -> Result<bool, String> {
-        let event = match self.fault_readiness.wait(timeout_us).await {
-            Ok(event) => event,
-            Err(sys::STATUS_WAIT_TIMED_OUT) => return Ok(false),
-            Err(status) => return Err(format!("readiness returned status {status}")),
-        };
-        self.fault_readiness.clear(event.index);
-        self.consume_dma_fault_event(event).await
-    }
-
-    async fn consume_dma_fault_event(&self, event: servicekit::ReadyEvent) -> Result<bool, String> {
-        if event.error || event.read_closed || event.write_closed {
-            return Err(format!(
-                "fault source closed or failed (read_closed={} write_closed={} error={})",
-                event.read_closed, event.write_closed, event.error
-            ));
-        }
-        if !event.readable {
-            return Ok(false);
-        }
-
-        let request = pci_dma_fault_source::take_request { limit: 16 };
-        let mut request_wire = [0_u8; pci_dma_fault_source::TAKE_REQUEST_HEADER_BYTES];
-        let mut invocation = pci_dma_fault_source::submit_take(
-            &self._fault_source,
-            &request,
-            ResourceTransferBuilder::new(),
-            &mut request_wire,
-            0,
-        )
-        .map_err(|error| format!("submit PciDmaFaultSource.take: {error:?}"))?;
-        wait_for_call(invocation.get(), "PciDmaFaultSource.take").await?;
-        let mut response_wire = [0_u8; pci_dma_fault_source::TAKE_RESPONSE_HEADER_BYTES + 16 * 12];
-        let batch = pci_dma_fault_source::take_take(&mut invocation, &mut response_wire)
-            .map_err(|error| format!("take PciDmaFaultSource response: {error:?}"))?;
-        if !crate::topology::dma_fault_batch_matches_lineage(&batch, &self.interrupt_lineage) {
-            return Err("PciDmaFaultSource returned a stale or foreign generation batch".into());
-        }
-        if batch.count as usize != batch.records.len() || batch.unit_overflow > 1 {
-            return Err("PciDmaFaultSource returned an inconsistent batch".into());
-        }
-        let faulted = batch.count != 0 || batch.dropped_records != 0 || batch.unit_overflow != 0;
-        if faulted {
-            for record in &batch.records {
-                #[cfg(feature = "pci-virtio-block-fault-smoke")]
-                report_fault_smoke(
-                    log::Level::Error,
-                    format_args!(
-                        "Virtio DMA fault iova={:#x} requester={:#x} reason={} direction={}",
-                        record.iova, record.requester_id, record.reason, record.direction
-                    ),
-                );
-                #[cfg(not(feature = "pci-virtio-block-fault-smoke"))]
-                log::error!(
-                    "Virtio DMA fault iova={:#x} requester={:#x} reason={} direction={}",
-                    record.iova,
-                    record.requester_id,
-                    record.reason,
-                    record.direction
-                );
-            }
-            #[cfg(feature = "pci-virtio-block-fault-smoke")]
-            report_fault_smoke(
-                log::Level::Error,
-                format_args!(
-                    "Virtio DMA fault batch sequence={} count={} dropped={} unit_overflow={}",
-                    batch.sequence, batch.count, batch.dropped_records, batch.unit_overflow
-                ),
-            );
-            #[cfg(not(feature = "pci-virtio-block-fault-smoke"))]
-            log::error!(
-                "Virtio DMA fault batch sequence={} count={} dropped={} unit_overflow={}",
-                batch.sequence,
-                batch.count,
-                batch.dropped_records,
-                batch.unit_overflow
-            );
-        }
-        Ok(faulted)
-    }
-
-    async fn consume_interrupt_event(
-        &self,
-        readiness: servicekit::ReadyEvent,
-    ) -> Result<(), String> {
-        let interrupt_source = self
-            .interrupt_source
-            .as_ref()
-            .ok_or_else(|| "Virtio interrupt route is already closed".to_string())?;
-        if readiness.error || readiness.read_closed || readiness.write_closed {
-            return Err(format!(
-                "interrupt source closed or failed (read_closed={} write_closed={} error={})",
-                readiness.read_closed, readiness.write_closed, readiness.error
-            ));
-        }
-        if !readiness.readable {
-            return Ok(());
-        }
-
-        loop {
-            let mut request_wire = [];
-            let mut invocation = interrupt_source::submit_wait(
-                interrupt_source,
-                &interrupt_source::wait_request {},
-                ResourceTransferBuilder::new(),
-                &mut request_wire,
-                0,
-            )
-            .map_err(|error| format!("submit InterruptSource.wait: {error:?}"))?;
-            wait_for_call(invocation.get(), "InterruptSource.wait").await?;
-            let mut response_wire = [0_u8; interrupt_source::WAIT_RESPONSE_HEADER_BYTES + 32];
-            let response = interrupt_source::take_wait(&mut invocation, &mut response_wire)
-                .map_err(|error| format!("take InterruptSource.wait: {error:?}"))?;
-            if !crate::topology::interrupt_event_matches_lineage(
-                &response.event,
-                response.firmware_version,
-                &self.interrupt_lineage,
-            ) {
-                return Err("InterruptSource.wait returned a stale event lineage".into());
-            }
-            if response.event.flags & (INTERRUPT_FLAG_MASKED | INTERRUPT_FLAG_UNCERTAIN) != 0 {
-                return Err(format!(
-                    "Virtio interrupt route is masked or uncertain: flags={:#x}",
-                    response.event.flags
-                ));
-            }
-            if response.event.flags & INTERRUPT_FLAG_PENDING == 0 {
-                return Ok(());
-            }
-
-            let request = interrupt_source::ack_request {
-                sequence: response.event.sequence,
-            };
-            let mut request_wire = [0_u8; interrupt_source::ACK_REQUEST_HEADER_BYTES];
-            let mut invocation = interrupt_source::submit_ack(
-                interrupt_source,
-                &request,
-                ResourceTransferBuilder::new(),
-                &mut request_wire,
-                0,
-            )
-            .map_err(|error| format!("submit InterruptSource.ack: {error:?}"))?;
-            wait_for_call(invocation.get(), "InterruptSource.ack").await?;
-            let mut response_wire = [0_u8; interrupt_source::ACK_RESPONSE_HEADER_BYTES + 32];
-            let ack = match interrupt_source::take_ack(&mut invocation, &mut response_wire) {
-                Ok(ack) => ack,
-                Err(naos_idl::CallError::Outcome {
-                    execution: 0,
-                    reason: 0,
-                    protocol_error: ERR_EALREADY,
-                }) => {
-                    // A second MSI can advance the coalesced event sequence
-                    // between wait and ack. The kernel keeps that newer event
-                    // pending, so fetch its sequence and acknowledge it rather
-                    // than taking the device offline for this normal race.
-                    continue;
-                }
-                Err(error) => return Err(format!("take InterruptSource.ack: {error:?}")),
-            };
-            if !crate::topology::interrupt_event_matches_lineage(
-                &ack.event,
-                ack.firmware_version,
-                &self.interrupt_lineage,
-            ) || ack.event.sequence < response.event.sequence
-                || ack.event.flags & (INTERRUPT_FLAG_MASKED | INTERRUPT_FLAG_UNCERTAIN) != 0
-            {
-                return Err(format!(
-                    "InterruptSource.ack returned an invalid event: sequence={} flags={:#x}",
-                    ack.event.sequence, ack.event.flags
-                ));
-            }
-            return Ok(());
-        }
-    }
-
-    async fn take_dma_faults_if_ready(&mut self) -> Result<bool, String> {
-        tokio::select! {
-            biased;
-            faults = self.take_dma_faults(None) => faults,
-            _ = tokio::task::yield_now() => Ok(false),
-        }
+        self.transfer(Operation::Flush, 0, 0).await
     }
 
     async fn stop_after_queue_error(&mut self) {
         self.offline = true;
-        self.transport.set_failed();
-        if let Err(error) = set_bus_master(&self.dma_domain, false).await {
-            log::error!("Virtio failure path could not disable bus mastering: {error}");
-        }
-        if let Err(error) = self.transport.reset().await {
-            log::error!("Virtio failure path could not reset the device: {error:?}");
-        }
-        self.transport.set_failed();
-        if let Err(status) = self.interrupt_readiness.refresh(&[]) {
-            log::error!("Virtio failure path could not deregister MSI-X readiness: {status}");
-        }
-        drop(self.interrupt_source.take());
-        #[cfg(feature = "pci-virtio-block-fault-smoke")]
-        report_fault_smoke(
-            log::Level::Info,
-            format_args!("Virtio failure path dropped its MSI-X route capability"),
-        );
-        #[cfg(not(feature = "pci-virtio-block-fault-smoke"))]
-        log::info!("Virtio failure path dropped its MSI-X route capability");
+        self.session.stop().await;
     }
 }
-
 pub async fn run(context: Context) -> i64 {
     let function = match servicekit::resolve_resource(
         context.service_directory_handle(),
@@ -1706,7 +1036,7 @@ impl DriverState {
                 destination.copy_from_slice(source);
             })
             .map_err(map_region_error)?;
-        self.block.transfer(VIRTIO_BLK_T_OUT, sector, bytes).await?;
+        self.block.transfer(Operation::Write, sector, bytes).await?;
         if value.flags & WRITE_FLAG_FUA != 0 {
             self.block.flush().await?;
         }
@@ -1765,132 +1095,6 @@ fn read_capacity(transport: &VirtioPciTransport) -> Result<u64, String> {
         }
     }
     Err("Virtio block capacity changed during every config snapshot".into())
-}
-
-async fn read_function_identity(
-    endpoint: &ProtocolClientEndpoint,
-) -> Result<crate::topology::PciFunctionIdentitySnapshot, String> {
-    let mut request_wire = [];
-    let mut invocation = pci_function::submit_get_identity(
-        endpoint,
-        &pci_function::get_identity_request {},
-        ResourceTransferBuilder::new(),
-        &mut request_wire,
-        0,
-    )
-    .map_err(|error| format!("submit PciFunction.get_identity: {error:?}"))?;
-    wait_for_call(invocation.get(), "PciFunction.get_identity").await?;
-    let mut response_wire = [0_u8; pci_function::GET_IDENTITY_RESPONSE_HEADER_BYTES + 32];
-    pci_function::take_get_identity(&mut invocation, &mut response_wire)
-        .map(|response| crate::topology::PciFunctionIdentitySnapshot {
-            firmware_version: response.firmware_version.to_owned(),
-            value: response.value,
-        })
-        .map_err(|error| format!("take PciFunction.get_identity: {error:?}"))
-}
-
-async fn route_interrupt(
-    endpoint: &ProtocolClientEndpoint,
-) -> Result<ProtocolClientEndpoint, String> {
-    let mut request_wire = [];
-    let mut invocation = pci_function::submit_route_interrupt(
-        endpoint,
-        &pci_function::route_interrupt_request {},
-        ResourceTransferBuilder::new(),
-        &mut request_wire,
-        0,
-    )
-    .map_err(|error| format!("submit PciFunction.route_interrupt: {error:?}"))?;
-    wait_for_call(invocation.get(), "PciFunction.route_interrupt").await?;
-    let mut response_wire = [0_u8; pci_function::ROUTE_INTERRUPT_RESPONSE_HEADER_BYTES];
-    let (response, mut resources) =
-        pci_function::take_route_interrupt(&mut invocation, &mut response_wire)
-            .map_err(|error| format!("take PciFunction.route_interrupt: {error:?}"))?;
-    let source = resources
-        .take(response.source)
-        .ok_or_else(|| "PciFunction.route_interrupt omitted InterruptSource".to_string())?;
-    // SAFETY: NaoIDL validated the kernel-transferred resource's protocol
-    // scope and move disposition before returning the owned handle.
-    Ok(unsafe { ProtocolClientEndpoint::from_raw(source.into_raw()) })
-}
-
-async fn bind_interrupt_source(endpoint: &ProtocolClientEndpoint) -> Result<(), String> {
-    let mut request_wire = [];
-    let mut invocation = interrupt_source::submit_bind(
-        endpoint,
-        &interrupt_source::bind_request {},
-        ResourceTransferBuilder::new(),
-        &mut request_wire,
-        0,
-    )
-    .map_err(|error| format!("submit InterruptSource.bind: {error:?}"))?;
-    wait_for_call(invocation.get(), "InterruptSource.bind").await?;
-    let mut response_wire = [];
-    interrupt_source::take_bind(&mut invocation, &mut response_wire)
-        .map_err(|error| format!("take InterruptSource.bind: {error:?}"))?;
-    Ok(())
-}
-
-async fn create_dma_domain(
-    function: &ProtocolClientEndpoint,
-) -> Result<(ProtocolClientEndpoint, ProtocolClientEndpoint), String> {
-    let request = pci_function::create_dma_domain_request {};
-    let mut request_wire = [];
-    let mut invocation = pci_function::submit_create_dma_domain(
-        function,
-        &request,
-        ResourceTransferBuilder::new(),
-        &mut request_wire,
-        0,
-    )
-    .map_err(|error| format!("create Virtio PciDmaDomain request: {error:?}"))?;
-    wait_for_call(invocation.get(), "create Virtio PciDmaDomain").await?;
-    let mut response_wire = [0_u8; pci_function::CREATE_DMA_DOMAIN_RESPONSE_HEADER_BYTES];
-    let (response, mut resources) =
-        pci_function::take_create_dma_domain(&mut invocation, &mut response_wire)
-            .map_err(|error| format!("take Virtio PciDmaDomain response: {error:?}"))?;
-    let domain = resources
-        .take(response.domain)
-        .ok_or_else(|| "PciFunction omitted the DMA domain".to_string())?;
-    let faults = resources
-        .take(response.faults)
-        .ok_or_else(|| "PciFunction omitted the DMA fault source".to_string())?;
-    // SAFETY: NaoIDL validated both kernel-transferred handles against their
-    // declared protocol scopes before returning the owned resources.
-    Ok((
-        unsafe { ProtocolClientEndpoint::from_raw(domain.into_raw()) },
-        unsafe { ProtocolClientEndpoint::from_raw(faults.into_raw()) },
-    ))
-}
-
-async fn set_bus_master(domain: &ProtocolClientEndpoint, enabled: bool) -> Result<(), String> {
-    let request = pci_dma_domain::set_bus_master_request {
-        enabled: u8::from(enabled),
-    };
-    let mut request_wire = [0_u8; pci_dma_domain::SET_BUS_MASTER_REQUEST_HEADER_BYTES];
-    let mut invocation = pci_dma_domain::submit_set_bus_master(
-        domain,
-        &request,
-        ResourceTransferBuilder::new(),
-        &mut request_wire,
-        0,
-    )
-    .map_err(|error| format!("set Virtio bus-master request: {error:?}"))?;
-    wait_for_call(invocation.get(), "set Virtio bus master").await?;
-    let mut response_wire = [0_u8; pci_dma_domain::SET_BUS_MASTER_RESPONSE_HEADER_BYTES];
-    pci_dma_domain::take_set_bus_master(&mut invocation, &mut response_wire)
-        .map_err(|error| format!("take Virtio bus-master response: {error:?}"))?;
-    Ok(())
-}
-
-async fn wait_for_call(handle: sys::Handle, operation: &str) -> Result<(), String> {
-    let ready = servicekit::wait_ready_async(&[handle], None)
-        .await
-        .map_err(|status| format!("{operation} readiness failed: {status}"))?;
-    if !ready.readable {
-        return Err(format!("{operation} completed without a readable result"));
-    }
-    Ok(())
 }
 
 fn map_region_error(error: ServerError) -> i64 {

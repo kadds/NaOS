@@ -111,6 +111,9 @@ The standard Q35 launch supplies the root VirtIO device's BAR windows through
 an SSDT compiled in the selected build directory. Its BIOS and OVMF layouts use
 VT-d interrupt remapping and the same per-function grant path as physical
 hardware. Custom QEMU topology runs can supply their own SSDT and IOMMU options.
+The [userspace VirtIO P0 ADR](USERSPACE_VIRTIO_ADR.md) defines the shared
+asynchronous I/O requirements and acceptance criteria for the block, network,
+console, input and RNG drivers.
 
 An opt-in run (`--init-script`, used by the gated boot smokes) ends the boot from
 inside the guest: the injected `/etc/init.sh` runs its smoke, records the status, and
