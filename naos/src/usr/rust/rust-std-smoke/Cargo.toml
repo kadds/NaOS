@@ -16,7 +16,7 @@ byteorder = "1.5"
 naos-idl = { path = "../naos-idl" }
 naos-sys = { path = "../naos-sys" }
 rust-acpi-naos = { path = "../rust-acpi-naos", features = ["naos-allocator-quota-smoke"] }
-servicekit = { path = "../servicekit" }
+servicekit = { path = "../servicekit", features = ["cli-runtime"] }
 tokio = { version = "1.47", default-features = false, features = [
     "macros",
     "rt",

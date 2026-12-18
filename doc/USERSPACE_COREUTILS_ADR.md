@@ -1,6 +1,6 @@
-# PRD：NaOS 迁移 `uutils/coreutils` 为默认基础工具集（BusyBox 作为 Backup）
+# ADR：NaOS 迁移 `uutils/coreutils` 为默认基础工具集（BusyBox 作为 Backup）
 
-- 状态：Draft
+- 状态：Accepted（已实施并验收）
 - 日期：2026-12-18
 - 负责人：NaOS userland / Rust toolchain 维护者
 - 关联文档：[总体架构](ARCHITECTURE.md)、[Rust 原生用户态 ADR](RUST_NATIVE_USERLAND_ADR.md)、[用户态文件系统 ADR](USERSPACE_FILESYSTEM_ADR.md)
@@ -14,7 +14,7 @@
 2. **坚持 NaOS 原生 Rust 路线**：`uutils/coreutils` 继续编译到 `x86_64-unknown-naos`（不链接 `mlibc`，不伪造 `unix` target family），直接复用 `rust-naos` 的原生 `std`、VFS/Stream IPC 协议与 `naos_mimalloc`。
 3. **补齐 `std` 公共底座而非在工具层打补丁**：优先补齐 `rust-naos` 的 `std::sys::stdio::naos`（支持 TTY、管道与文件重定向）、启动期自动初始化（stdio + fs namespace）、`IsTerminal`、文件元数据写入（对接 `Directory` 预留槽位）与后续 `std::process::Command`，使上游 Rust CLI 能以最小改动运行。
 4. **独立子模块与独立 Cargo Workspace**：`uutils/coreutils` 作为独立 submodule 放置于 `naos/third_party/coreutils`，不并入根目录 `Cargo.toml`；通过新增 `naos/src/usr/coreutils-build.cmake` 与 `util/naos_rust_build.py` 独立构建并产出 `/bin/coreutils`。
-5. **双层 Backup 机制**：构建期提供 CMake 选项 `NAOS_COREUTILS_PROVIDER=COREUTILS|BUSYBOX`（默认 `COREUTILS`）一键切换 `/bin` 软链接指向；运行期 `/bin/busybox` 始终保留，允许用户随时通过 `busybox <applet>` 执行应急回退。
+5. **运行期 Backup 机制**：默认构建始终同时产物 `/bin/coreutils` 与 `/bin/busybox`，不引入额外的 `-D` 构建切换开关；`/bin` 下属于 coreutils 的软链接统一指向 `coreutils`，运行期 `/bin/busybox` 始终保留，允许用户随时通过 `busybox <applet>` 执行应急回退。
 
 ---
 
@@ -39,7 +39,7 @@
 
 ### 1.3 非目标
 
-- **不替换 Shell 与非 coreutils 工具**：`sh`（BusyBox `ash`）、`grep`、`sed`、`find`、`xargs`、`time`、`vi` 不在本 PRD 替换范围内。
+- **不替换 Shell 与非 coreutils 工具**：`sh`（BusyBox `ash`）、`grep`、`sed`、`find`、`xargs`、`time`、`vi` 不在本 ADR 替换范围内。
 - **不替换 NaOS 原生系统观测/电源命令**：[naos/src/usr/bin](../naos/src/usr/bin) 下的 `free`、`ps`、`poweroff`、`reboot`、`perf`、`bpf` 依赖内核/服务专有协议，保持不变。
 - **不为 `x86_64-unknown-naos` 引入 `mlibc` 链接路径**：不走“Rust 链接 `mlibc` + 补全完整 POSIX `libc` crate”的兼容路线。
 - **不追求一期全量启用 100+ GNU coreutils**：涉及完整多用户权限/ACL/SELinux/procfs/信号作业控制的命令（如 `su`、`chroot` 完整权限、`pinky`、`who`、`users`、`df` 全量挂载表等）不在一期强制交付范围内。
@@ -57,7 +57,7 @@
 | `naos/third_party/coreutils` | **新增 Submodule** | NaOS 维护的 `uutils/coreutils` fork | **新增**：`uucore` 的 `target_os = "naos"` 适配与 NaOS feature 集 |
 | `naos/src/usr/coreutils-build.cmake` | **新增 CMake** | 独立调用 Cargo 编译 `/bin/coreutils` | **新增**：复用 `util/naos_rust_build.py` 指纹机制与 `naos_mimalloc` |
 | `naos/src/usr/busybox` & `busybox-build.cmake` | Submodule + CMake | BusyBox 1.37.0（链接 `mlibc`） | **保留**：作为非 coreutils 提供方及 backup，不裁减已有 applet |
-| `naos/src/usr/CMakeLists.txt` | CMake | 用户态目标聚合与 `make-rfs-symbol` | **改动**：引入 `coreutils-build.cmake` 与 `NAOS_COREUTILS_PROVIDER` |
+| `naos/src/usr/CMakeLists.txt` | CMake | 用户态目标聚合与 `make-rfs-symbol` | **改动**：引入 `coreutils-build.cmake` 并将 coreutils 命令列表传入 `util/ln.sh` |
 | `util/ln.sh` | Shell 脚本 | 生成 `${ROOT_FS_DIR}/bin/*` 软链接 | **改动**：拆分 Coreutils 列表与 BusyBox 独占列表，按 provider 生成软链 |
 | `idl/system/directory.naidl` & `vfsd` | IDL + 服务 | VFS 目录协议（`@id(19)` 已预留 `DIRECTORY_SET_METADATA`） | **Phase 2 改动**：实现元数据修改以支持 `touch`/`chmod`/`cp -p` |
 
@@ -67,7 +67,7 @@
 | --- | --- | --- | --- |
 | **Coreutils 接管（当前 19 个）** | `ls`, `cat`, `echo`, `pwd`, `true`, `false`, `mkdir`, `rmdir`, `touch`, `rm`, `env`, `cp`, `mv`, `test`, `sleep`, `date`, `head`, `tail`, `wc` | `/bin/coreutils` | 构建期可切回 `/bin/busybox`；运行期可 `busybox <cmd>` |
 | **Coreutils 增量扩展（按需启用）** | `[`, `sort`, `uniq`, `cut`, `tr`, `tee`, `ln`, `stat`, `basename`, `dirname`, `realpath`, `readlink`, `seq`, `yes`, `printf`, `base64`, `sha256sum`, `mktemp`, `sync`, `truncate`, `uname`, `chmod`, `dd`, `od` | `/bin/coreutils` | 仅在 `COREUTILS` 模式下创建对应软链；切回 `BUSYBOX` 时清理未由 BusyBox 提供的软链 |
-| **BusyBox 独占（7 个）** | `sh`, `grep`, `sed`, `find`, `xargs`, `time`, `vi` | `/bin/busybox` | 始终指向 BusyBox，不受 `NAOS_COREUTILS_PROVIDER` 影响 |
+| **BusyBox 独占（7 个）** | `sh`, `grep`, `sed`, `find`, `xargs`, `time`, `vi` | `/bin/busybox` | 始终指向 BusyBox |
 | **NaOS 原生命令（6 个）** | `free`, `ps`, `poweroff`, `reboot`, `perf`, `bpf` | 独立 ELF | 不受影响 |
 
 ---
@@ -176,15 +176,9 @@ flowchart TD
 
 ### 4.3 构建系统、CMake 选项与 Backup 机制
 
-#### 4.3.1 CMake 配置项（根目录 [CMakeLists.txt](../CMakeLists.txt)）
-新增缓存变量：
-```cmake
-set(NAOS_COREUTILS_PROVIDER "COREUTILS" CACHE STRING
-    "Default POSIX coreutils provider for /bin symlinks: COREUTILS or BUSYBOX")
-set_property(CACHE NAOS_COREUTILS_PROVIDER PROPERTY STRINGS COREUTILS BUSYBOX)
-```
-- 非法值在 configure 阶段直接 `FATAL_ERROR`。
-- `COREUTILS` 与 `BUSYBOX` 两种模式下**均构建 `/bin/busybox`**；仅在 `NAOS_COREUTILS_PROVIDER=COREUTILS`（或显式开启打包开关）时构建 `/bin/coreutils`（也可默认始终构建两者，便于切换与对比，默认策略建议：`COREUTILS` 模式下两者都编，`BUSYBOX` 模式下可跳过 `coreutils` 编译以加速纯 C/应急构建）。
+#### 4.3.1 默认构建策略
+- 不新增 `-D` 构建期切换开关：默认构建始终同时构建并打包 `/bin/coreutils` 与 `/bin/busybox`。
+- `/bin` 下所有 coreutils 命令软链统一指向 `coreutils`；BusyBox 独占命令（`sh`/`grep`/`sed`/`find`/`xargs`/`time`/`vi`）指向 `busybox`，运行期可随时通过 `busybox <applet>` 回退。
 
 #### 4.3.2 `naos/src/usr/coreutils-build.cmake`
 参照 [naos/src/usr/rust/CMakeLists.txt](../naos/src/usr/rust/CMakeLists.txt) 的构建规范：
@@ -203,15 +197,10 @@ set_property(CACHE NAOS_COREUTILS_PROVIDER PROPERTY STRINGS COREUTILS BUSYBOX)
 - 体积优化（针对 Release/默认镜像）：在 `coreutils` 编译配置中启用 `opt-level = "z"`（或 `"s"`）、`lto = true`、`codegen-units = 1`、`panic = "abort"`、`strip = "symbols"`，并分离调试符号到 `${DEBUG_OUTPUT_DIRECTORY}/rfsroot/bin/coreutils.dbg`。
 
 #### 4.3.3 `util/ln.sh` 与根文件系统链接管理
-修改 [naos/src/usr/CMakeLists.txt](../naos/src/usr/CMakeLists.txt#L16-L20) 中 `make-rfs-symbol` 目标，将 `${NAOS_COREUTILS_PROVIDER}` 与启用的 `coreutils` 命令列表传入 [util/ln.sh](../util/ln.sh)：
-1. **清理旧软链**：避免从 `COREUTILS` 切回 `BUSYBOX` 后残留指向不存在或未启用命令的悬空软链。
+修改 [naos/src/usr/CMakeLists.txt](../naos/src/usr/CMakeLists.txt#L16-L20) 中 `make-rfs-symbol` 目标，将启用的 `coreutils` 命令列表传入 [util/ln.sh](../util/ln.sh)：
+1. **清理旧软链**：清理历史构建残留的指向 `coreutils` 的软链，避免裁剪 feature 后留下悬空链接。
 2. **BusyBox 独占列表**：始终执行 `ln -sf busybox "${r}/${applet}"`（`sh grep sed find xargs time vi`）。
-3. **Coreutils 重叠列表（19 个）**：
-   - `COREUTILS` 模式：`ln -sf coreutils "${r}/${applet}"`；
-   - `BUSYBOX` 模式：`ln -sf busybox "${r}/${applet}"`。
-4. **Coreutils 扩展列表（Phase 3 新增）**：
-   - `COREUTILS` 模式：`ln -sf coreutils "${r}/${applet}"`；
-   - `BUSYBOX` 模式：删除对应软链。
+3. **Coreutils 命令列表**：对所有启用的 coreutils 命令执行 `ln -sf coreutils "${r}/${applet}"`。
 
 ---
 
@@ -234,8 +223,7 @@ set_property(CACHE NAOS_COREUTILS_PROVIDER PROPERTY STRINGS COREUTILS BUSYBOX)
    - 主仓库：`cargo test --locked --workspace`
    - `uutils/coreutils` fork 侧：在 Linux 宿主机运行受影响 `uucore` 模块单元测试，确保未破坏上游行为。
 2. **阶段二：NaOS 工具链完整构建**
-   - 验证默认配置（`NAOS_COREUTILS_PROVIDER=COREUTILS`）完整构建默认目标，确认 `/bin/coreutils` 与 `/bin/busybox` 均正确打入 `rfsroot` 与磁盘镜像。
-   - 验证回退配置（`NAOS_COREUTILS_PROVIDER=BUSYBOX`）完整构建，确认 `/bin/ls` 等软链正确切回 `busybox` 且无悬空链接。
+   - 完整构建默认目标，确认 `/bin/coreutils` 与 `/bin/busybox` 均正确打入 `rfsroot` 与磁盘镜像，coreutils 命令软链指向 `coreutils`，BusyBox 独占命令指向 `busybox` 且无悬空链接。
 3. **阶段三：QEMU 冒烟与行为验收（opt-in `/etc/init.sh`，不侵入正常 `init`）**
    - 使用测试专用 `/etc/init.sh` 与测试 wrapper（后台启动 `util/run.py`，检查 `<build-dir>/kernel_out.log`），验证以下场景：
      - **分发与版本识别**：`ls --version` / `cat --version` 输出 `uutils`/coreutils 标识，确认默认命中 `/bin/coreutils`；`busybox ls --help` 命中 BusyBox backup。
@@ -252,7 +240,7 @@ set_property(CACHE NAOS_COREUTILS_PROVIDER PROPERTY STRINGS COREUTILS BUSYBOX)
 | 风险 | 影响 | 缓解与回退策略 |
 | --- | --- | --- |
 | **`/bin/coreutils` 二进制体积过大**（Rust multicall 含 `clap` 等解析库） | 增大磁盘镜像与加载耗时 | 1. 启用 `opt-level="z"` + `lto=true` + `panic="abort"` + `strip="symbols"`；<br>2. 通过 feature 列表严格裁剪仅启用所需命令，避免引入未用大依赖。 |
-| **`uutils` 增量编译时间长** | 拖慢日常内核开发构建 | 使用独立 `coreutils-cargo-target` 与 `naos_rust_build.py` 输入指纹，仅当 `coreutils` 或 `rust-naos` 改动时才触发重编；提供 `NAOS_COREUTILS_PROVIDER=BUSYBOX` 快速跳过编译。 |
+| **`uutils` 增量编译时间长** | 拖慢日常内核开发构建 | 使用独立 `coreutils-cargo-target` 与 `naos_rust_build.py` 输入指纹，仅当 `coreutils` 或 `rust-naos` 改动时才触发重编。 |
 | **`ash` 管道/重定向下的 `exec_fd_snapshot` 边界问题** | 某些重定向组合失败 | 在 P0 阶段用 `rust-smoke-suite` 单独覆盖 stdin/stdout/stderr 分别是 TTY、Pipe、File、Closed 四种组合，验证通过后再切默认。 |
 | **上游 `uutils/coreutils` 升级合并冲突** | 长期维护成本 | 将 NaOS 平台适配严格收口在 `uucore` 的 `naos` 子模块中，尽量不修改具体 `uu_*` 业务逻辑文件。 |
-| **默认切换后出现未知命令兼容性回归** | 影响开发与自动化脚本 | 随时可通过 `-DNAOS_COREUTILS_PROVIDER=BUSYBOX` 回退默认软链，或在运行期直接使用 `busybox <cmd>`。 |
+| **默认切换后出现未知命令兼容性回归** | 影响开发与自动化脚本 | 运行期始终保留 `/bin/busybox`，可直接使用 `busybox <cmd>` 回退。 |

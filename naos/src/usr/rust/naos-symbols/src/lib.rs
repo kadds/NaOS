@@ -1,5 +1,10 @@
 //! Bounded ELF symbol indexing shared by NaOS process tools.
 
+#[cfg(target_os = "naos")]
+#[used]
+static _NAOS_SYS_LINK: unsafe extern "C" fn(naos_sys::Handle) -> naos_sys::Status =
+    naos_sys::_na_handle_close;
+
 mod unwind;
 pub use unwind::UnwindRegs;
 

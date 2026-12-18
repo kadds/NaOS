@@ -11,6 +11,7 @@ bench = false
 
 [features]
 default = []
+cli-runtime = ["naos-runtime/cli"]
 
 [dependencies]
 naos-sys = { path = "../naos-sys" }

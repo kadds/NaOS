@@ -59,6 +59,7 @@ Q35_TEST_ROOT_LAYOUTS = {
 OPTIONAL_ROOTFS_FILES = (
     "/bin/naos-smoke-suite",
     "/bin/rust-smoke-suite",
+    "/bin/startup-needed-smoke",
     "/bin/dlopen-smoke-plugin.so",
     "/bin/dlopen-rust-plugin.so",
     "/bin/virtio-block-smoke",

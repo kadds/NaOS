@@ -6,6 +6,9 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(1);
     }
     let arguments: Vec<_> = std::env::args_os().collect();
+    if arguments.get(1).is_some_and(|arg| arg == "--stdio") {
+        return stdio_smoke::run(arguments.get(2).and_then(|mode| mode.to_str()).unwrap_or(""));
+    }
     if arguments.iter().any(|arg| arg == "--bpf-channel") {
         return bpf_channel::run();
     }
@@ -97,6 +100,9 @@ extern crate alloc;
 #[cfg(target_os = "naos")]
 #[path = "native_smoke.rs"]
 mod native_smoke;
+
+#[cfg(target_os = "naos")]
+mod stdio_smoke;
 
 #[cfg(target_os = "naos")]
 mod bpf_channel;
@@ -422,11 +428,11 @@ mod naos_entry {
             ErrorKind::Unsupported
         );
         assert_eq!(
-            process::Command::new("unsupported")
+            process::Command::new("/definitely-missing")
                 .status()
                 .unwrap_err()
                 .kind(),
-            ErrorKind::Unsupported
+            ErrorKind::NotFound
         );
         marker(b"rust-smoke-suite: std unsupported ready\0");
         let peer_closed = std::os::naos::io::from_status(13);

@@ -30,7 +30,9 @@ unsafe extern "C" fn __naos_loader_process_start(
     if unsafe { initialize_loader_tls(load_bias, tp) }.is_none() {
         startup_failure(b"ld-naos: cannot initialize loader TLS\0");
     }
-    if !crate::logging::init_with_stdout(start.header().stdout_stream) {
+    // Keep interpreter diagnostics on `_s_log` instead of duplicating or
+    // writing to the target's stdout stream (which may be a pipe or file).
+    if !crate::logging::init_with_stdout(sys::HANDLE_INVALID) {
         unsafe { sys::_s_exit(1) };
     }
     match enter_process_image(&start, record, load_bias, object) {

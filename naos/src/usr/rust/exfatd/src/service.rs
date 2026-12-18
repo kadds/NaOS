@@ -832,6 +832,30 @@ impl<'context, 'state> directory::DirectoryServiceKitHandler<FatServiceContext<'
         Ok(reply)
     }
 
+    async fn set_metadata<'s>(
+        &'s mut self,
+        context: &mut FatServiceContext<'context>,
+        request: directory::set_metadata_request<'_>,
+    ) -> Result<RpcMethodReply<directory::set_metadata_response, Self::Resource>, RpcOutcome> {
+        validate_directory_bulk(context)?;
+        if request.flags & !1 != 0 {
+            return Err(errno_failure(22));
+        }
+        let name = path(request.path).map_err(errno_failure)?;
+        let u = request.update;
+        self.state
+            .service
+            .set_metadata(
+                &name,
+                u.mask,
+                u.mode,
+                (u.access_seconds, u.access_nanoseconds),
+                (u.modify_seconds, u.modify_nanoseconds),
+            )
+            .map_err(filesystem_failure)?;
+        Ok(RpcMethodReply::new(directory::set_metadata_response {}))
+    }
+
     async fn stat_node<'s>(
         &'s mut self,
         _context: &mut FatServiceContext<'context>,
@@ -877,6 +901,32 @@ impl<'context, 'state> file::FileServiceKitHandler<FatServiceContext<'context>>
     for FatHandler<'state>
 {
     type Resource = EndpointResource;
+
+    async fn set_metadata<'s>(
+        &'s mut self,
+        context: &mut FatServiceContext<'context>,
+        request: file::set_metadata_request,
+    ) -> Result<RpcMethodReply<file::set_metadata_response, Self::Resource>, RpcOutcome> {
+        let resource = file_resource(context.request).map_err(errno_failure)?;
+        let name = &self
+            .state
+            .service
+            .description(resource)
+            .ok_or_else(|| errno_failure(9))?
+            .path;
+        let u = request.update;
+        self.state
+            .service
+            .set_metadata(
+                name,
+                u.mask,
+                u.mode,
+                (u.access_seconds, u.access_nanoseconds),
+                (u.modify_seconds, u.modify_nanoseconds),
+            )
+            .map_err(filesystem_failure)?;
+        Ok(RpcMethodReply::new(file::set_metadata_response {}))
+    }
 
     async fn pread<'s>(
         &'s mut self,

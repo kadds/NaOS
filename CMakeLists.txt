@@ -4,30 +4,21 @@ project (Naos C CXX ASM)
 ENABLE_LANGUAGE( ASM)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
-set(NAOS_PACKAGE_SMOKE "AUTO" CACHE STRING "Package guest smoke binaries: AUTO (Debug only), ON, or OFF")
-set_property(CACHE NAOS_PACKAGE_SMOKE PROPERTY STRINGS AUTO ON OFF)
-if(NAOS_PACKAGE_SMOKE STREQUAL "AUTO")
-    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-        set(NAOS_PACKAGE_SMOKE_ENABLED ON)
-    else()
-        set(NAOS_PACKAGE_SMOKE_ENABLED OFF)
-    endif()
-elseif(NAOS_PACKAGE_SMOKE STREQUAL "ON" OR NAOS_PACKAGE_SMOKE STREQUAL "OFF")
-    set(NAOS_PACKAGE_SMOKE_ENABLED ${NAOS_PACKAGE_SMOKE})
+set(NAOS_PACKAGE_SMOKE "OFF" CACHE STRING "Package guest smoke binaries: OFF (default) or ON")
+set_property(CACHE NAOS_PACKAGE_SMOKE PROPERTY STRINGS OFF ON)
+if(NAOS_PACKAGE_SMOKE STREQUAL "ON")
+    set(NAOS_PACKAGE_SMOKE_ENABLED ON)
+elseif(NAOS_PACKAGE_SMOKE STREQUAL "OFF" OR NAOS_PACKAGE_SMOKE STREQUAL "AUTO")
+    set(NAOS_PACKAGE_SMOKE_ENABLED OFF)
 else()
-    message(FATAL_ERROR "NAOS_PACKAGE_SMOKE must be AUTO, ON, or OFF")
+    message(FATAL_ERROR "NAOS_PACKAGE_SMOKE must be OFF or ON")
 endif()
 
-# Keep the standard QEMU EDU route suite available in developer builds. Release
-# images stay production-like unless the smoke is explicitly requested.
-set(NAOS_PCIED_MSI_ROUTE_SMOKE_DEFAULT OFF)
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(NAOS_PCIED_MSI_ROUTE_SMOKE_DEFAULT ON)
-endif()
+# Keep normal Debug and Release images production-like unless smoke packaging
+# or the PCIe EDU MSI route smoke is explicitly requested.
 option(NAOS_PCIED_MSI_ROUTE_SMOKE
     "Build pcied with the QEMU EDU MSI route-prepare/teardown smoke"
-    ${NAOS_PCIED_MSI_ROUTE_SMOKE_DEFAULT})
-unset(NAOS_PCIED_MSI_ROUTE_SMOKE_DEFAULT)
+    ${NAOS_PACKAGE_SMOKE_ENABLED})
 option(NAOS_PCIED_VIRTIO_BLOCK_FAULT_SMOKE
     "Inject one unmapped DMA access in virtioblkd for its opt-in terminal-cleanup smoke"
     OFF)

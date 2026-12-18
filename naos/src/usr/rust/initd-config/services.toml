@@ -6,6 +6,7 @@ externals = [
   { uri = "naos://kernel/hw/acpi-resource-authority", protocol = "AcpiResourceAuthority", kind = "resource", phase = "early" },
   { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric", kind = "resource", phase = "early" },
   { uri = "naos://kernel/log/stream", protocol = "Stream", kind = "resource", phase = "early" },
+  { uri = "naos://kernel/null", protocol = "Stream", kind = "resource", phase = "early" },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", kind = "listener", phase = "early" },
   { uri = "naos://service/fs/vfs", protocol = "Directory", kind = "listener", phase = "system" },
   { uri = "naos://service/system/status", protocol = "SystemStatus", kind = "resource", phase = "early" },
@@ -88,6 +89,7 @@ connect = [
   { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl", rights = ["invoke"] },
 ]
 resolve = [
+  { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
   { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list"] },
   { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
   { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },

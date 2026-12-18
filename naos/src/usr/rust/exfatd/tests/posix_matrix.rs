@@ -89,3 +89,22 @@ fn errno_values_match_linux_abi() {
     assert_eq!(Errno::ERofs.to_i32(), 30);
     assert_eq!(Errno::EOpNotSupp.to_i32(), 95);
 }
+
+#[test]
+fn metadata_updates_time_fields_without_changing_other_fields() {
+    let w = worker();
+    w.create_file("/time").unwrap();
+    let before = w.lookup("/time").unwrap();
+    let seconds = 1_767_225_601; // 2026-01-01 00:00:01 UTC
+    w.set_metadata("/time", 4, 0, (0, 0), (seconds, 123_000_000))
+        .unwrap();
+    let after = w.lookup("/time").unwrap();
+    assert_eq!(after.modified, (seconds - 1, 0)); // FAT modification time has two-second precision.
+    assert_eq!(after.accessed, before.accessed);
+    assert_eq!(after.created, before.created);
+    assert!(
+        w.set_metadata("/time", 5, 0o600, (0, 0), (seconds + 10, 0))
+            .is_err()
+    );
+    assert_eq!(w.lookup("/time").unwrap(), after);
+}

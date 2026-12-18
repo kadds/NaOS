@@ -1,7 +1,7 @@
 #![no_std]
 #![cfg_attr(target_os = "naos", feature(allocator_api))]
 
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "naos", feature = "cli")))]
 extern crate std;
 
 #[cfg(feature = "alloc")]
@@ -26,6 +26,11 @@ mod thread;
 
 #[cfg(feature = "alloc")]
 mod startup;
+
+#[cfg(feature = "alloc")]
+pub use startup::{
+    __naos_runtime_arg, __naos_runtime_arg_count, __naos_runtime_env, __naos_runtime_env_count,
+};
 
 pub mod loader;
 
@@ -302,6 +307,8 @@ pub struct Bootstrap {
     stdin_stream: BootstrapHandle,
     stdout_stream: BootstrapHandle,
     stderr_stream: BootstrapHandle,
+    #[cfg(all(target_os = "naos", feature = "cli"))]
+    inherited_fds: Option<alloc::vec::Vec<sys::ProcessFdEntry>>,
 }
 
 impl Bootstrap {
@@ -313,6 +320,8 @@ impl Bootstrap {
             stdin_stream: unsafe { BootstrapHandle::from_raw(frame.stdin_stream) },
             stdout_stream: unsafe { BootstrapHandle::from_raw(frame.stdout_stream) },
             stderr_stream: unsafe { BootstrapHandle::from_raw(frame.stderr_stream) },
+            #[cfg(all(target_os = "naos", feature = "cli"))]
+            inherited_fds: None,
         }
     }
 
@@ -356,6 +365,104 @@ impl Bootstrap {
             BootstrapHandle::from_raw(sys::HANDLE_INVALID)
         });
         handle.into_raw()
+    }
+}
+
+/// Adopt the startup descriptor table and filesystem namespace for a CLI.
+/// Call once at main entry before opening files or using standard I/O.
+#[cfg(all(target_os = "naos", feature = "cli"))]
+pub fn init_cli() -> std::io::Result<()> {
+    with_context(|_, boot| {
+        let entries: alloc::vec::Vec<_> = match &boot.inherited_fds {
+            Some(inherited) => inherited
+                .iter()
+                .map(|item| (item.fd as i32, item.handle))
+                .collect(),
+            None => [
+                boot.stdin_stream.raw(),
+                boot.stdout_stream.raw(),
+                boot.stderr_stream.raw(),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(fd, raw)| (fd as i32, raw))
+            .collect(),
+        };
+        std::os::naos::init_service_directory(boot.service_directory.raw())?;
+        std::os::naos::init_fds(&entries)?;
+
+        // The descriptor table owns all mapped handles after successful
+        // installation, including any aliases of the original console.
+        for stream in [
+            &mut boot.stdin_stream,
+            &mut boot.stdout_stream,
+            &mut boot.stderr_stream,
+        ] {
+            if entries.iter().any(|&(_, raw)| raw == stream.raw()) {
+                stream.0 = sys::HANDLE_INVALID;
+            }
+        }
+        if let Some(inherited) = boot.inherited_fds.take() {
+            let mut controls = alloc::collections::BTreeSet::new();
+            for item in inherited {
+                if item.job_control != sys::HANDLE_INVALID
+                    && !entries.iter().any(|&(_, raw)| raw == item.job_control)
+                    && controls.insert(item.job_control)
+                {
+                    unsafe {
+                        sys::_na_handle_close(item.job_control);
+                    }
+                }
+            }
+        }
+
+        let root = boot.take_root_directory();
+        let cwd = boot.take_current_directory();
+        if root != sys::HANDLE_INVALID && cwd != sys::HANDLE_INVALID {
+            std::os::naos::init_fs(root, cwd)?;
+        }
+        Ok(())
+    })
+    .ok_or_else(|| std::io::Error::other("NaOS runtime context unavailable"))?
+}
+
+impl Drop for Bootstrap {
+    fn drop(&mut self) {
+        // The three console roles can be aliases in the same capability table.
+        let mut streams = [
+            &mut self.stdin_stream,
+            &mut self.stdout_stream,
+            &mut self.stderr_stream,
+        ];
+        for index in 1..streams.len() {
+            if streams[..index]
+                .iter()
+                .any(|previous| previous.raw() == streams[index].raw())
+            {
+                streams[index].0 = sys::HANDLE_INVALID;
+            }
+        }
+        #[cfg(all(target_os = "naos", feature = "cli"))]
+        if let Some(inherited) = self.inherited_fds.take() {
+            let mut seen = alloc::collections::BTreeSet::from([
+                self.root_directory.raw(),
+                self.current_directory.raw(),
+                self.service_directory.raw(),
+                self.stdin_stream.raw(),
+                self.stdout_stream.raw(),
+                self.stderr_stream.raw(),
+                sys::HANDLE_INVALID,
+            ]);
+            for item in inherited {
+                for raw in [item.handle, item.job_control] {
+                    if seen.insert(raw) {
+                        unsafe {
+                            sys::_na_handle_close(raw);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -463,7 +570,7 @@ fn validate_bootstrap(frame: &sys::BootstrapFrame) -> bool {
     if frame.struct_size < size_of::<sys::BootstrapFrame>() as u32 || frame.reserved0 != 0 {
         return false;
     }
-    if frame.inherited_fd_capacity == 0 && frame.inherited_fd_count != 0 {
+    if frame.inherited_fd_count > frame.inherited_fd_capacity {
         return false;
     }
 
@@ -543,6 +650,13 @@ unsafe fn bootstrap_with_flags(
         flags,
         ..sys::BootstrapFrame::default()
     };
+    #[cfg(all(target_os = "naos", feature = "cli"))]
+    let mut inherited = alloc::vec![sys::ProcessFdEntry::default(); sys::PROCESS_FD_MAX];
+    #[cfg(all(target_os = "naos", feature = "cli"))]
+    {
+        frame.inherited_fds = inherited.as_mut_ptr() as u64;
+        frame.inherited_fd_capacity = inherited.len() as u32;
+    }
     let status = unsafe { sys::_na_bootstrap(&mut frame) };
     if status != sys::STATUS_OK {
         return Err(RuntimeError::BootstrapStatus(status));
@@ -550,7 +664,14 @@ unsafe fn bootstrap_with_flags(
     if !validate_bootstrap(&frame) {
         return Err(RuntimeError::InvalidBootstrap);
     }
-    Ok((parsed, Bootstrap::from_frame(frame)))
+    #[allow(unused_mut)]
+    let mut bootstrap = Bootstrap::from_frame(frame);
+    #[cfg(all(target_os = "naos", feature = "cli"))]
+    if frame.flags & sys::BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT != 0 {
+        inherited.truncate(frame.inherited_fd_count as usize);
+        bootstrap.inherited_fds = Some(inherited);
+    }
+    Ok((parsed, bootstrap))
 }
 
 /// Bootstrap both kernel-launched early services and ordinary channel-spawned
@@ -565,6 +686,9 @@ pub unsafe fn bootstrap(stack: *const usize) -> Result<(InitialStack, Bootstrap)
         let start = unsafe { sys::process_start::ProcessStart::from_ptr(address as *const _) }
             .map_err(|_| RuntimeError::InvalidBootstrap)?;
         let header = start.header();
+        if header.flags & sys::process_start::PROCESS_START_FLAG_EXEC != 0 {
+            return unsafe { bootstrap_with_flags(stack, 0) };
+        }
         let frame = sys::BootstrapFrame {
             struct_size: size_of::<sys::BootstrapFrame>() as u32,
             flags: if header.flags & sys::process_start::PROCESS_START_FLAG_EARLY_SERVICE != 0 {

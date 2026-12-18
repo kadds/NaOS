@@ -29,6 +29,7 @@ members = [
 ]
 exclude = [
     "naos/third_party/rust-naos/src/bootstrap",
+    "naos/third_party/coreutils",
     "naos/third_party/rust-acpi-naos",
 ]
 

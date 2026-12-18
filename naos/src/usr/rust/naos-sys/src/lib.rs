@@ -197,6 +197,26 @@ pub struct BootstrapFrame {
     pub inherited_fd_count: u32,
 }
 
+pub const PROCESS_FD_MAX: usize = 1024;
+
+/// POSIX descriptor mapping returned by bootstrap after exec.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ProcessFdEntry {
+    pub fd: u32,
+    pub flags: u32,
+    pub attributes: u32,
+    pub pty_number: i32,
+    pub handle: Handle,
+    pub job_control: Handle,
+    pub terminal_id: u64,
+    pub terminal_generation: u64,
+    pub terminal_token: [u8; 16],
+    pub reserved0: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ProcessFdEntry>() == 72);
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ChannelOptions {

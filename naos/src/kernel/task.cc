@@ -1005,6 +1005,13 @@ void init()
         if (service::register_kernel_service(service::kernel_log_stream_uri, sizeof(service::kernel_log_stream_uri) - 1,
                                              handle_t<kobject>(klog_read_handle.get_control()), klog_meta) != 0)
             KLOG_PANIC("unable to publish kernel log stream service");
+        auto null_stream = handle_t<dev::tty::console_stream>::make(dev::tty::console_stream::null_index);
+        kassert(null_stream, "unable to create null stream");
+        auto null_meta = klog_meta;
+        null_meta.protocol_rights = NA_PROTOCOL_RIGHT_INVOKE;
+        if (service::register_kernel_service(NAOS_SERVICE_NULL_STREAM, sizeof(NAOS_SERVICE_NULL_STREAM) - 1,
+                                             handle_t<kobject>(null_stream.get_control()), null_meta) != 0)
+            KLOG_PANIC("unable to publish null stream");
         const auto terminal_driver_factory_handle =
             init_process->resource.install_native(std::move(factory_handle), factory_meta);
         kassert(terminal_driver_factory_handle != NA_HANDLE_INVALID,

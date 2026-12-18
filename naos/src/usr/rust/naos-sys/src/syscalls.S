@@ -56,6 +56,7 @@ naos_syscall _na_bootstrap, 36
 naos_syscall _na_memory_map, 38
 naos_syscall _na_process_handle_open, 41
 naos_syscall _na_process_spawn, 42
+naos_syscall _na_pipe_create, 43
 naos_syscall _na_memory_create, 44
 naos_syscall _na_memory_unmap, 39
 naos_syscall _na_memory_protect, 46

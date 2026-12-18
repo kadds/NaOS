@@ -1611,6 +1611,27 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
             t,
         ))
     }
+    fn set_metadata<'s>(
+        &'s mut self,
+        request: directory::set_metadata_request<'_>,
+    ) -> Result<MethodReply<'s, directory::set_metadata_response>, FailInvocation> {
+        if request.flags & !LOOKUP_NOFOLLOW != 0 {
+            return Err(fail(FsError::new(Errno::EInval)));
+        }
+        let path = self.join_path(request.path)?;
+        let u = request.update;
+        self.service
+            .set_metadata(
+                &path,
+                u.mask,
+                u.mode,
+                (u.access_seconds, u.access_nanoseconds),
+                (u.modify_seconds, u.modify_nanoseconds),
+            )
+            .map_err(fail)?;
+        Ok(MethodReply::new(directory::set_metadata_response {}))
+    }
+
     fn stat_node<'s>(
         &'s mut self,
         r: directory::stat_node_request<'_>,
@@ -1693,6 +1714,24 @@ impl<D: BlockClient + Clone> FileContext<'_, D> {
     }
 }
 impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
+    fn set_metadata<'s>(
+        &'s mut self,
+        request: file::set_metadata_request,
+    ) -> Result<MethodReply<'s, file::set_metadata_response>, FailInvocation> {
+        let path = self.description()?.path;
+        let u = request.update;
+        self.service
+            .set_metadata(
+                &path,
+                u.mask,
+                u.mode,
+                (u.access_seconds, u.access_nanoseconds),
+                (u.modify_seconds, u.modify_nanoseconds),
+            )
+            .map_err(fail)?;
+        Ok(MethodReply::new(file::set_metadata_response {}))
+    }
+
     fn pread<'s>(
         &'s mut self,
         r: file::pread_request,
@@ -2258,6 +2297,9 @@ mod tests {
             ino: 7,
             size: 512,
             kind: NodeKind::File,
+            accessed: (0, 0),
+            modified: (0, 0),
+            created: (0, 0),
         };
         let result = stat_value(value, 11);
         assert_eq!(result.device, 11);

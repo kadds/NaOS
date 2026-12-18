@@ -16,6 +16,8 @@ i64 console_stream::read(byte *data, u64 size)
 
 i64 console_stream::write(const byte *data, u64 size)
 {
+    if (terminal_index_ == null_index)
+        return static_cast<i64>(size);
     if (terminal_index_ == eof_index)
         return EACCES;
     if (data == nullptr)

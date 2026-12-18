@@ -131,15 +131,15 @@ impl HostVfs {
 
     fn stat(meta: vfsd::backend::Metadata) -> directory::Stat {
         let mode = match meta.kind {
-            FileKind::Regular => 0o100000 | 0o644,
-            FileKind::Directory => 0o040000 | 0o755,
-            FileKind::Symlink => 0o120000 | 0o755,
+            FileKind::Regular => 0o100000,
+            FileKind::Directory => 0o040000,
+            FileKind::Symlink => 0o120000,
         };
         directory::Stat {
             device: 1,
             inode: meta.node_id,
             links: meta.nlink,
-            mode,
+            mode: mode | meta.permissions,
             uid: 0,
             gid: 0,
             padding: 0,
@@ -147,12 +147,12 @@ impl HostVfs {
             size: meta.size as i64,
             block_size: 4096,
             blocks: meta.size.div_ceil(512) as i64,
-            access_seconds: 0,
-            access_nanoseconds: 0,
-            modify_seconds: 0,
-            modify_nanoseconds: 0,
-            change_seconds: 0,
-            change_nanoseconds: 0,
+            access_seconds: meta.accessed.0,
+            access_nanoseconds: meta.accessed.1,
+            modify_seconds: meta.modified.0,
+            modify_nanoseconds: meta.modified.1,
+            change_seconds: meta.changed.0,
+            change_nanoseconds: meta.changed.1,
             unused0: 0,
             unused1: 0,
             unused2: 0,
@@ -449,6 +449,39 @@ impl<'ctx> directory::DirectoryServiceKitHandler<HostRequestContext<'ctx>> for H
         }))
     }
 
+    async fn set_metadata<'s>(
+        &'s mut self,
+        context: &mut HostRequestContext<'ctx>,
+        request: directory::set_metadata_request<'_>,
+    ) -> Result<RpcMethodReply<directory::set_metadata_response, Self::Resource>, RpcOutcome> {
+        let (root, current) = self.state.scope(context.request).map_err(errno_failure)?;
+        if request.flags & !LOOKUP_NOFOLLOW != 0 || !context.request.bulk.is_empty() {
+            return Err(errno_failure(Errno::EInval));
+        }
+        let id = self
+            .state
+            .fs
+            .lookup_scoped(
+                root,
+                current,
+                strip_nul(request.path),
+                request.flags & LOOKUP_NOFOLLOW == 0,
+            )
+            .map_err(errno_failure)?;
+        let u = request.update;
+        self.state
+            .fs
+            .set_metadata(
+                id,
+                u.mask,
+                u.mode,
+                (u.access_seconds, u.access_nanoseconds),
+                (u.modify_seconds, u.modify_nanoseconds),
+            )
+            .map_err(errno_failure)?;
+        Ok(RpcMethodReply::new(directory::set_metadata_response {}))
+    }
+
     async fn stat_node<'s>(
         &'s mut self,
         context: &mut HostRequestContext<'ctx>,
@@ -605,6 +638,30 @@ macro_rules! unsupported_file_method {
 
 impl<'ctx> file::FileServiceKitHandler<HostRequestContext<'ctx>> for Handler {
     type Resource = EndpointResource;
+
+    async fn set_metadata<'s>(
+        &'s mut self,
+        context: &mut HostRequestContext<'ctx>,
+        request: file::set_metadata_request,
+    ) -> Result<RpcMethodReply<file::set_metadata_response, Self::Resource>, RpcOutcome> {
+        let (fd, _) = self
+            .state
+            .descriptor(context.request)
+            .map_err(errno_failure)?;
+        let id = self.state.fs.fstat(fd).map_err(errno_failure)?.node_id;
+        let u = request.update;
+        self.state
+            .fs
+            .set_metadata(
+                id,
+                u.mask,
+                u.mode,
+                (u.access_seconds, u.access_nanoseconds),
+                (u.modify_seconds, u.modify_nanoseconds),
+            )
+            .map_err(errno_failure)?;
+        Ok(RpcMethodReply::new(file::set_metadata_response {}))
+    }
 
     async fn pread<'s>(
         &'s mut self,

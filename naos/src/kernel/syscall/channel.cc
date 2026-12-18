@@ -7,6 +7,7 @@
 #include "kernel/ipc/invocation.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/memory_intrinsic.hpp"
+#include "kernel/pipe.hpp"
 #include "kernel/service_directory.hpp"
 #include "kernel/service_directory_policy.hpp"
 #include "kernel/syscall.hpp"
@@ -17,6 +18,7 @@
 #include "kernel/usercopy.hpp"
 #include "naos/bootstrap.hpp"
 #include "naos/generated/system/Directory.hpp"
+#include "naos/generated/system/File.hpp"
 #include "naos/generated/system/InputEventSource.hpp"
 #include "naos/generated/system/ServiceDirectory.hpp"
 #include "naos/generated/system/Stream.hpp"
@@ -100,7 +102,12 @@ bool valid_bootstrap_stream(task::resource_table_t &resources, na_handle_t handl
         protocol_uuid_matches(entry.meta.protocol_uuid, naos::system::Stream::protocol_uuid) &&
         entry.meta.revision == naos::system::Stream::revision &&
         (entry.object->get<dev::tty::console_stream>() != nullptr ||
-         entry.object->get<dev::tty::klog_stream>() != nullptr))
+         entry.object->get<dev::tty::klog_stream>() != nullptr ||
+         entry.object->get<dev::pipe::stream_endpoint>() != nullptr))
+        return true;
+    if (entry.meta.binding == NA_BINDING_CLIENT_END && entry.meta.scope == NA_SCOPE_FILE &&
+        protocol_uuid_matches(entry.meta.protocol_uuid, naos::system::File::protocol_uuid) &&
+        entry.meta.revision == naos::system::File::revision)
         return true;
     return entry.meta.binding == NA_BINDING_CLIENT_END &&
            (entry.meta.scope == NA_SCOPE_TERMINAL_MASTER || entry.meta.scope == NA_SCOPE_TERMINAL_SLAVE) &&

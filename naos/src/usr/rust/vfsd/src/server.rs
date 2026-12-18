@@ -284,7 +284,7 @@ fn directory_stat(meta: Metadata) -> directory::Stat {
         device: PSEUDO_DEVICE,
         inode: meta.node_id,
         links: meta.nlink,
-        mode: mode_bits | 0o755,
+        mode: mode_bits | meta.permissions,
         uid: 0,
         gid: 0,
         padding: 0,
@@ -292,12 +292,12 @@ fn directory_stat(meta: Metadata) -> directory::Stat {
         size: meta.size as i64,
         block_size: 4096,
         blocks: ((meta.size + 511) / 512) as i64,
-        access_seconds: 0,
-        access_nanoseconds: 0,
-        modify_seconds: 0,
-        modify_nanoseconds: 0,
-        change_seconds: 0,
-        change_nanoseconds: 0,
+        access_seconds: meta.accessed.0,
+        access_nanoseconds: meta.accessed.1,
+        modify_seconds: meta.modified.0,
+        modify_nanoseconds: meta.modified.1,
+        change_seconds: meta.changed.0,
+        change_nanoseconds: meta.changed.1,
         unused0: 0,
         unused1: 0,
         unused2: 0,
@@ -330,6 +330,15 @@ fn file_stat(meta: Metadata) -> file::Stat {
     }
 }
 
+/// Namespace path scope carried by a vfsd-managed `Directory` endpoint
+/// pointing inside an external mount, keeping `..`, cross-mount traversal, and
+/// chroot confinement inside vfsd.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ExternalDirectoryScope {
+    pub(crate) root_path: Vec<u8>,
+    pub(crate) current_path: Vec<u8>,
+}
+
 /// What a live server endpoint is bound to.
 #[derive(Clone, Copy, Debug)]
 pub enum Binding {
@@ -339,6 +348,13 @@ pub enum Binding {
         mount: u64,
         root: NodeId,
         current: NodeId,
+    },
+    /// A vfsd-managed Directory endpoint pointing inside an external mount.
+    ExternalDirectory {
+        mount: u64,
+        root: NodeId,
+        current: NodeId,
+        scope_id: u64,
     },
     /// A File endpoint over one open description; `mode` keeps the open-mode
     /// bits so read/write enforcement survives clones.
@@ -401,6 +417,11 @@ pub struct VfsServer {
     /// the kernel may renumber a moved capability, so the association cannot
     /// be reconstructed from the server handle later.
     client_by_server: BTreeMap<sys::Handle, u64>,
+    /// External-mount Directory scopes keyed by `scope_id`.
+    external_directories: BTreeMap<u64, ExternalDirectoryScope>,
+    /// Client capability object_id -> ExternalDirectoryScope for `rename_at`.
+    external_clients: BTreeMap<u64, ExternalDirectoryScope>,
+    next_external_directory_id: u64,
     pending: Vec<PendingRegistration>,
     /// Mount topology, shared reservation table and ticket machines.
     topology: crate::mount::Topology,
@@ -438,6 +459,9 @@ impl VfsServer {
             entries: BTreeMap::new(),
             clients: BTreeMap::new(),
             client_by_server: BTreeMap::new(),
+            external_directories: BTreeMap::new(),
+            external_clients: BTreeMap::new(),
+            next_external_directory_id: 1,
             pending: Vec::new(),
             topology: crate::mount::Topology::new(0),
             backends: BTreeMap::new(),
@@ -575,6 +599,9 @@ impl VfsServer {
                 entries,
                 clients,
                 client_by_server,
+                external_directories,
+                external_clients,
+                next_external_directory_id,
                 pending,
                 topology,
                 backends,
@@ -606,6 +633,8 @@ impl VfsServer {
                             entries,
                             clients,
                             client_by_server,
+                            external_directories,
+                            external_clients,
                             binding_clients,
                             topology,
                             pending_backends,
@@ -629,20 +658,40 @@ impl VfsServer {
                     mount,
                     root,
                     current,
+                }
+                | Binding::ExternalDirectory {
+                    mount,
+                    root,
+                    current,
+                    ..
                 } => {
-                    let backend = match mount {
-                        crate::mount::ROOT_MOUNT_ID => fs,
-                        m => backends
-                            .get_mut(&m)
-                            .expect("backend alive while endpoints live"),
+                    let external_scope = match binding {
+                        Binding::ExternalDirectory { scope_id, .. } => {
+                            external_directories.get(&scope_id).cloned()
+                        }
+                        _ => None,
+                    };
+                    let (backend, sub_backends) = match mount {
+                        crate::mount::ROOT_MOUNT_ID => (fs, Some(backends)),
+                        m => (
+                            backends
+                                .get_mut(&m)
+                                .expect("backend alive while endpoints live"),
+                            None,
+                        ),
                     };
                     let mut handler = DirectoryContext {
                         fs: backend,
+                        backends: sub_backends,
                         topology,
                         root_anchors,
                         pending,
-                        entries: &*entries,
+                        entries,
                         clients: &*clients,
+                        external_directories,
+                        external_clients: &*external_clients,
+                        next_external_directory_id,
+                        external_scope,
                         mount,
                         root,
                         current,
@@ -755,6 +804,17 @@ impl VfsServer {
                         } => {
                             clients.insert(*object_id, (*mount, *root, *current));
                         }
+                        Binding::ExternalDirectory {
+                            mount,
+                            root,
+                            current,
+                            scope_id,
+                        } => {
+                            clients.insert(*object_id, (*mount, *root, *current));
+                            if let Some(scope) = external_directories.get(scope_id).cloned() {
+                                external_clients.insert(*object_id, scope);
+                            }
+                        }
                         Binding::NamespaceBinding(state) => {
                             binding_clients.insert(*object_id, *state);
                         }
@@ -778,6 +838,8 @@ impl VfsServer {
                         entries,
                         clients,
                         client_by_server,
+                        external_directories,
+                        external_clients,
                         binding_clients,
                         topology,
                         pending_backends,
@@ -952,6 +1014,8 @@ impl VfsServer {
                     &mut self.entries,
                     &mut self.clients,
                     &mut self.client_by_server,
+                    &mut self.external_directories,
+                    &mut self.external_clients,
                     &mut self.binding_clients,
                     &mut self.topology,
                     &mut self.pending_backends,
@@ -1082,6 +1146,8 @@ fn retire_endpoint(
     entries: &mut BTreeMap<sys::Handle, Entry>,
     clients: &mut BTreeMap<u64, (u64, NodeId, NodeId)>,
     client_by_server: &mut BTreeMap<sys::Handle, u64>,
+    external_directories: &mut BTreeMap<u64, ExternalDirectoryScope>,
+    external_clients: &mut BTreeMap<u64, ExternalDirectoryScope>,
     binding_clients: &mut BTreeMap<u64, NsBindingState>,
     topology: &mut crate::mount::Topology,
     pending_backends: &mut BTreeMap<u64, RamFs>,
@@ -1090,8 +1156,12 @@ fn retire_endpoint(
     let Some(entry) = entries.remove(&handle) else {
         return;
     };
+    if let Binding::ExternalDirectory { scope_id, .. } = entry.binding {
+        external_directories.remove(&scope_id);
+    }
     if let Some(client) = client_by_server.remove(&handle) {
         clients.remove(&client);
+        external_clients.remove(&client);
         binding_clients.remove(&client);
     }
     cleanup_peer_binding_with_controls(
@@ -1224,7 +1294,7 @@ fn run_pair_method(
 pub(crate) fn dispatch_directory_for_test(
     fs: &mut RamFs,
     topology: &mut crate::mount::Topology,
-    entries: &BTreeMap<sys::Handle, Entry>,
+    entries: &mut BTreeMap<sys::Handle, Entry>,
     clients: &BTreeMap<u64, (u64, NodeId, NodeId)>,
     scope: (u64, NodeId, NodeId),
     incoming: naos_idl::IncomingRequest<'_>,
@@ -1232,13 +1302,21 @@ pub(crate) fn dispatch_directory_for_test(
 ) -> Result<DispatchOutcome, CallError> {
     let root_anchors = BTreeMap::new();
     let mut pending = Vec::new();
+    let mut external_directories = BTreeMap::new();
+    let external_clients = BTreeMap::new();
+    let mut next_external_directory_id = 1;
     let mut handler = DirectoryContext {
         fs,
+        backends: None,
         topology,
         root_anchors: &root_anchors,
         pending: &mut pending,
         entries,
         clients,
+        external_directories: &mut external_directories,
+        external_clients: &external_clients,
+        next_external_directory_id: &mut next_external_directory_id,
+        external_scope: None,
         mount: scope.0,
         root: scope.1,
         current: scope.2,
@@ -1337,11 +1415,16 @@ fn link_following(
 
 struct DirectoryContext<'a> {
     fs: &'a mut RamFs,
+    backends: Option<&'a mut BTreeMap<u64, RamFs>>,
     topology: &'a mut crate::mount::Topology,
     root_anchors: &'a BTreeMap<u64, OwnedHandle>,
     pending: &'a mut Vec<PendingRegistration>,
-    entries: &'a BTreeMap<sys::Handle, Entry>,
+    entries: &'a mut BTreeMap<sys::Handle, Entry>,
     clients: &'a BTreeMap<u64, (u64, NodeId, NodeId)>,
+    external_directories: &'a mut BTreeMap<u64, ExternalDirectoryScope>,
+    external_clients: &'a BTreeMap<u64, ExternalDirectoryScope>,
+    next_external_directory_id: &'a mut u64,
+    external_scope: Option<ExternalDirectoryScope>,
     mount: u64,
     root: NodeId,
     current: NodeId,
@@ -1349,6 +1432,15 @@ struct DirectoryContext<'a> {
     error_metrics_enabled: Cell<bool>,
     region: Option<sys::Handle>,
     scratch: Vec<u8>,
+}
+
+enum ResolvedPath {
+    External {
+        mount: u64,
+        relative: Vec<u8>,
+        absolute: Vec<u8>,
+    },
+    Local(Vec<u8>),
 }
 
 fn worker_call_failure(error: CallError) -> FailInvocation {
@@ -1404,6 +1496,7 @@ fn worker_open_directory(
     path: &[u8],
     mode: u64,
     flags: u64,
+    mut wait: impl FnMut(&Invocation) -> Result<(), FailInvocation>,
 ) -> Result<OwnedHandle, FailInvocation> {
     let request = directory::open_request { mode, flags, path };
     let mut request_wire = [0_u8; 8192];
@@ -1415,13 +1508,55 @@ fn worker_open_directory(
         0,
     )
     .map_err(worker_call_failure)?;
-    wait_worker_call(&invocation)?;
+    wait(&invocation)?;
     let mut response_wire = [0_u8; 8192];
     let (response, mut resources) =
         directory::take_open(&mut invocation, &mut response_wire).map_err(worker_call_failure)?;
     resources
         .take(response.object)
         .ok_or_else(|| fail(Errno::EIo))
+}
+
+fn worker_list(
+    endpoint: &ProtocolClientEndpoint,
+    offset: u64,
+    requested_bytes: u64,
+    buffer_handle: OwnedHandle,
+) -> Result<directory::list_response, FailInvocation> {
+    let mut resources = ResourceTransferBuilder::new();
+    let buffer = resources
+        .push_duplicate(&buffer_handle)
+        .map_err(|_| fail(Errno::EIo))?;
+    let request = directory::list_request {
+        offset,
+        requested_bytes,
+        buffer,
+    };
+    let mut request_wire = [0_u8; 64];
+    let mut invocation =
+        directory::submit_list(endpoint, &request, resources, &mut request_wire, 0)
+            .map_err(worker_call_failure)?;
+    wait_worker_call(&invocation)?;
+    let mut response_wire = [0_u8; 64];
+    directory::take_list(&mut invocation, &mut response_wire).map_err(worker_call_failure)
+}
+
+fn worker_sync(endpoint: &ProtocolClientEndpoint) -> Result<(), FailInvocation> {
+    let request = directory::sync_request {};
+    let mut request_wire = [0_u8; 16];
+    let mut invocation = directory::submit_sync(
+        endpoint,
+        &request,
+        ResourceTransferBuilder::new(),
+        &mut request_wire,
+        0,
+    )
+    .map_err(worker_call_failure)?;
+    wait_worker_call(&invocation)?;
+    let mut response_wire = [0_u8; 16];
+    directory::take_sync(&mut invocation, &mut response_wire)
+        .map(|_| ())
+        .map_err(worker_call_failure)
 }
 
 fn worker_stat_directory(
@@ -1475,6 +1610,7 @@ fn worker_create(
     path: &[u8],
     mode: u64,
     flags: u64,
+    mut wait: impl FnMut(&Invocation) -> Result<(), FailInvocation>,
 ) -> Result<(), FailInvocation> {
     let request = directory::create_request { mode, flags, path };
     let mut request_wire = vec![0_u8; 8192];
@@ -1486,7 +1622,7 @@ fn worker_create(
         0,
     )
     .map_err(worker_call_failure)?;
-    wait_worker_call(&invocation)?;
+    wait(&invocation)?;
     let mut response_wire = [0_u8; 64];
     directory::take_create(&mut invocation, &mut response_wire)
         .map(|_| ())
@@ -1498,6 +1634,7 @@ fn worker_remove(
     path: &[u8],
     mode: u64,
     flags: u64,
+    mut wait: impl FnMut(&Invocation) -> Result<(), FailInvocation>,
 ) -> Result<(), FailInvocation> {
     let request = directory::remove_request { mode, flags, path };
     let mut request_wire = vec![0_u8; 8192];
@@ -1509,7 +1646,7 @@ fn worker_remove(
         0,
     )
     .map_err(worker_call_failure)?;
-    wait_worker_call(&invocation)?;
+    wait(&invocation)?;
     let mut response_wire = [0_u8; 64];
     directory::take_remove(&mut invocation, &mut response_wire)
         .map(|_| ())
@@ -1542,6 +1679,7 @@ fn worker_rename(
     endpoint: &ProtocolClientEndpoint,
     first: &[u8],
     second: &[u8],
+    mut wait: impl FnMut(&Invocation) -> Result<(), FailInvocation>,
 ) -> Result<(), FailInvocation> {
     let request = directory::rename_request {
         first_size: first.len() as u64,
@@ -1558,7 +1696,7 @@ fn worker_rename(
         0,
     )
     .map_err(worker_call_failure)?;
-    wait_worker_call(&invocation)?;
+    wait(&invocation)?;
     let mut response_wire = [0_u8; 64];
     directory::take_rename(&mut invocation, &mut response_wire)
         .map(|_| ())
@@ -1578,14 +1716,29 @@ fn namespace_path(components: &[&[u8]]) -> Vec<u8> {
 
 fn resolve_dot_components<F>(
     path: &[u8],
+    ensure_directory: F,
+) -> Result<Vec<u8>, FailInvocation>
+where
+    F: FnMut(&[u8]) -> Result<(), FailInvocation>,
+{
+    resolve_dot_components_in_root(path, b"/", ensure_directory)
+}
+
+fn resolve_dot_components_in_root<F>(
+    path: &[u8],
+    root_path: &[u8],
     mut ensure_directory: F,
 ) -> Result<Vec<u8>, FailInvocation>
 where
     F: FnMut(&[u8]) -> Result<(), FailInvocation>,
 {
-    if !path.starts_with(b"/") {
+    if !path.starts_with(b"/") || !root_path.starts_with(b"/") {
         return Err(fail(Errno::EInval));
     }
+    let min_depth = root_path
+        .split(|byte| *byte == b'/')
+        .filter(|component| !component.is_empty())
+        .count();
     let components: Vec<&[u8]> = path
         .split(|byte| *byte == b'/')
         .filter(|component| !component.is_empty())
@@ -1594,16 +1747,19 @@ where
         || components
             .last()
             .is_some_and(|component| *component == b"." || *component == b"..");
+    let has_dotdot = components.iter().any(|component| *component == b"..");
     let mut resolved: Vec<&[u8]> = Vec::new();
     for (index, component) in components.iter().enumerate() {
         match *component {
             b"." => {}
             b".." => {
-                resolved.pop();
+                if resolved.len() > min_depth {
+                    resolved.pop();
+                }
             }
             _ => {
                 resolved.push(component);
-                if index + 1 < components.len() {
+                if has_dotdot && index + 1 < components.len() {
                     ensure_directory(&namespace_path(&resolved))?;
                 }
             }
@@ -1616,7 +1772,132 @@ where
     Ok(resolved)
 }
 
+fn join_namespace_path(root_path: &[u8], current_path: &[u8], path: &[u8]) -> Vec<u8> {
+    if path.starts_with(b"/") {
+        if root_path == b"/" {
+            Vec::from(path)
+        } else {
+            let mut joined = Vec::from(root_path);
+            joined.extend_from_slice(path);
+            joined
+        }
+    } else {
+        let mut joined = Vec::from(current_path);
+        if joined != b"/" {
+            joined.push(b'/');
+        }
+        joined.extend_from_slice(path);
+        joined
+    }
+}
+
+fn path_relative_to_root(absolute: &[u8], root_path: &[u8]) -> Vec<u8> {
+    if root_path == b"/" {
+        return absolute.to_vec();
+    }
+    if absolute == root_path {
+        return b"/".to_vec();
+    }
+    if absolute.starts_with(root_path) && absolute.get(root_path.len()) == Some(&b'/') {
+        return absolute[root_path.len()..].to_vec();
+    }
+    b"/".to_vec()
+}
+
+fn terminal_component_is_dot(path: &[u8]) -> bool {
+    matches!(
+        path.split(|byte| *byte == b'/')
+            .rfind(|component| !component.is_empty()),
+        Some(b"." | b"..")
+    )
+}
+
 impl<'a> DirectoryContext<'a> {
+    fn pump_mutations(&mut self) -> bool {
+        let handles: Vec<(sys::Handle, Binding)> = self
+            .entries
+            .iter()
+            .filter_map(|(&handle, entry)| match entry.binding {
+                Binding::NamespaceBinding(_) | Binding::MutationTicket { .. } => {
+                    Some((handle, entry.binding))
+                }
+                _ => None,
+            })
+            .collect();
+        if handles.is_empty() {
+            return false;
+        }
+        let mut progressed = false;
+        let mut req_wire = vec![0_u8; 8192];
+        let mut rep_wire = [0_u8; 256];
+        for (handle, binding) in handles {
+            let incoming = {
+                let Some(entry) = self.entries.get(&handle) else {
+                    continue;
+                };
+                match naos_idl::receive_request(&entry.endpoint, &mut req_wire) {
+                    Ok(incoming) => incoming,
+                    Err(CallError::Status(status)) if status == sys::STATUS_WOULD_BLOCK => {
+                        continue;
+                    }
+                    Err(_) => {
+                        if let Binding::MutationTicket { ticket } = binding {
+                            self.entries.remove(&handle);
+                            let _ = self.topology.abort_mutation(ticket);
+                        }
+                        continue;
+                    }
+                }
+            };
+            progressed = true;
+            match binding {
+                Binding::MutationTicket { ticket } => {
+                    let _ = run_mutation_ticket(self.topology, ticket, incoming);
+                }
+                Binding::NamespaceBinding(state) => {
+                    if let Some(backends) = self.backends.as_deref_mut() {
+                        let mut local_pending = Vec::new();
+                        let _ = run_namespace_binding(
+                            NamespaceCtx {
+                                root_fs: self.fs,
+                                backends,
+                                topology: self.topology,
+                                pending: &mut local_pending,
+                                state,
+                                mint_directory: crate::mount_admin::real_directory_pair,
+                                mint_ns_binding: crate::mount_admin::real_namespace_binding_pair,
+                                mint_mutation_ticket:
+                                    crate::mount_admin::real_mutation_ticket_pair,
+                            },
+                            incoming,
+                            &mut rep_wire,
+                        );
+                        for (server, registration, _) in local_pending {
+                            insert_entry(self.entries, server, registration);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        progressed
+    }
+
+    fn wait_worker_call_pumping(&mut self, invocation: &Invocation) -> Result<(), FailInvocation> {
+        for _ in 0..5_000 {
+            if servicekit::wait_for_completion(invocation.get(), 0) {
+                return Ok(());
+            }
+            if self.pump_mutations() {
+                continue;
+            }
+            if servicekit::wait_for_completion(invocation.get(), 1_000) {
+                return Ok(());
+            }
+        }
+        Err(fail(Errno::EIo))
+    }
+
     fn mounted_system_root(&self) -> Option<u64> {
         if self.mount != crate::mount::ROOT_MOUNT_ID {
             return None;
@@ -1651,67 +1932,154 @@ impl<'a> DirectoryContext<'a> {
         if relative.is_empty() {
             worker_stat_directory(&endpoint)?;
         } else {
-            let _directory = worker_open_directory(&endpoint, &relative, 0, walk_flags::DIRECTORY)?;
+            let _directory = worker_open_directory(
+                &endpoint,
+                &relative,
+                0,
+                walk_flags::DIRECTORY,
+                wait_worker_call,
+            )?;
         }
         Ok(())
     }
 
-    /// Return an external mount and its mount-relative path when this binding
-    /// addresses the system root. Relative paths remain anchored at the binding's
-    /// current directory. Dot components are resolved one at a time; every prefix
-    /// traversed before `.` or `..` must exist as a directory, not be erased lexically.
-    fn external_mount_path(&self, path: &[u8]) -> Result<Option<(u64, Vec<u8>)>, FailInvocation> {
+    fn lookup_ram_submount(&self, absolute: &[u8]) -> Result<Option<(u64, Vec<u8>)>, FailInvocation> {
+        let generation = self
+            .topology
+            .mount(crate::mount::ROOT_MOUNT_ID)
+            .map(|record| record.backend_generation)
+            .unwrap_or(0);
+        let components: Vec<&[u8]> = absolute
+            .split(|byte| *byte == b'/')
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mut cursor = self.root;
+        for (index, part) in components.iter().enumerate() {
+            let node = match self.fs.lookup_scoped(self.root, cursor, part, false) {
+                Ok(node) => node,
+                Err(Errno::ENoent) => return Ok(None),
+                Err(errno) => return Err(fail(errno)),
+            };
+            if let Some(mount) = self.topology.child_at(
+                crate::mount::ROOT_MOUNT_ID,
+                crate::internal::NodeKey {
+                    node_id: node,
+                    generation,
+                },
+            ) {
+                let mut relative = Vec::new();
+                for (tail_index, tail) in components[index + 1..].iter().enumerate() {
+                    if tail_index != 0 {
+                        relative.push(b'/');
+                    }
+                    relative.extend_from_slice(tail);
+                }
+                return Ok(Some((mount, relative)));
+            }
+            cursor = node;
+        }
+        Ok(None)
+    }
+
+    fn ensure_namespace_directory(
+        &self,
+        root_mount: Option<u64>,
+        path: &[u8],
+    ) -> Result<(), FailInvocation> {
+        if let Some(root_mount) = root_mount {
+            return self.ensure_external_directory(root_mount, path);
+        }
+        if let Some((mount, relative)) = self.lookup_ram_submount(path)? {
+            let anchor = self
+                .root_anchors
+                .get(&mount)
+                .ok_or_else(|| fail(Errno::ENodev))?;
+            let endpoint = worker_endpoint(anchor);
+            if relative.is_empty() {
+                worker_stat_directory(&endpoint)?;
+            } else {
+                let _directory = worker_open_directory(
+                    &endpoint,
+                    &relative,
+                    0,
+                    walk_flags::DIRECTORY,
+                    wait_worker_call,
+                )?;
+            }
+            return Ok(());
+        }
+        let node = self
+            .fs
+            .lookup_scoped(self.root, self.root, path, true)
+            .map_err(fail)?;
+        let meta = self.fs.metadata_of(node).map_err(fail)?;
+        if meta.kind != FileKind::Directory {
+            return Err(fail(Errno::ENotDir));
+        }
+        Ok(())
+    }
+
+    fn resolve_path_from(
+        &self,
+        scope: Option<&ExternalDirectoryScope>,
+        path: &[u8],
+    ) -> Result<ResolvedPath, FailInvocation> {
         if self.mount != crate::mount::ROOT_MOUNT_ID {
-            return Ok(None);
+            return Ok(ResolvedPath::Local(path.to_vec()));
         }
         let path = strip_nul(path);
-        if let Some(root_mount) = self.mounted_system_root() {
-            // Requests resolved through an external mount are accounted by
-            // that filesystem owner, including failures while resolving its
-            // mount-relative path.
-            self.error_metrics_enabled.set(false);
+        let root_mount = self.mounted_system_root();
+        if root_mount.is_some() || scope.is_some() {
             if path.is_empty() {
                 return Err(fail(Errno::ENoent));
             }
-            let mut absolute = if path.starts_with(b"/") {
-                Vec::from(path)
-            } else {
-                let mut current_path = self
+            let root_path = scope.map(|s| s.root_path.as_slice()).unwrap_or(b"/");
+            let current_path = match scope {
+                Some(s) => s.current_path.clone(),
+                None => self
                     .fs
                     .path_of(self.root, self.current)
-                    .ok_or_else(|| fail(Errno::ENoent))?;
-                if current_path != b"/" {
-                    current_path.push(b'/');
-                }
-                current_path.extend_from_slice(path);
-                current_path
+                    .ok_or_else(|| fail(Errno::ENoent))?,
             };
+            let mut absolute = join_namespace_path(root_path, &current_path, path);
             let has_dot_components = absolute
                 .split(|byte| *byte == b'/')
                 .any(|component| component == b"." || component == b"..");
             if has_dot_components || absolute.ends_with(b"/") {
-                absolute = resolve_dot_components(&absolute, |prefix| {
-                    self.ensure_external_directory(root_mount, prefix)
+                absolute = resolve_dot_components_in_root(&absolute, root_path, |prefix| {
+                    self.ensure_namespace_directory(root_mount, prefix)
                 })?;
             }
-            return self
-                .topology
-                .resolve_active_mount_path(root_mount, &absolute)
-                .map(Some)
-                .ok_or_else(|| fail(Errno::ENoent));
+            if let Some(root_mount) = root_mount {
+                self.error_metrics_enabled.set(false);
+                let (mount, relative) = self
+                    .topology
+                    .resolve_active_mount_path(root_mount, &absolute)
+                    .ok_or_else(|| fail(Errno::ENoent))?;
+                return Ok(ResolvedPath::External {
+                    mount,
+                    relative,
+                    absolute,
+                });
+            }
+            if let Some((mount, relative)) = self.lookup_ram_submount(&absolute)? {
+                return Ok(ResolvedPath::External {
+                    mount,
+                    relative,
+                    absolute,
+                });
+            }
+            return Ok(ResolvedPath::Local(absolute));
         }
         let mut components = path
             .split(|byte| *byte == b'/')
             .filter(|part| !part.is_empty());
         let Some(first) = components.next() else {
-            return Ok(None);
+            return Ok(ResolvedPath::Local(path.to_vec()));
         };
         let node = match self.fs.lookup_scoped(self.root, self.current, first, false) {
             Ok(node) => node,
-            // A missing first component simply means this is a local path;
-            // the caller's normal backend operation will produce the proper
-            // POSIX error (or create the final component) below.
-            Err(Errno::ENoent) => return Ok(None),
+            Err(Errno::ENoent) => return Ok(ResolvedPath::Local(path.to_vec())),
             Err(errno) => return Err(fail(errno)),
         };
         let generation = self
@@ -1726,7 +2094,7 @@ impl<'a> DirectoryContext<'a> {
                 generation,
             },
         ) else {
-            return Ok(None);
+            return Ok(ResolvedPath::Local(path.to_vec()));
         };
         let mut relative = Vec::new();
         for (index, part) in components.enumerate() {
@@ -1735,30 +2103,141 @@ impl<'a> DirectoryContext<'a> {
             }
             relative.extend_from_slice(part);
         }
-        Ok(Some((mount, relative)))
+        let current_path = self
+            .fs
+            .path_of(self.root, self.current)
+            .unwrap_or_else(|| b"/".to_vec());
+        let absolute = join_namespace_path(b"/", &current_path, path);
+        Ok(ResolvedPath::External {
+            mount,
+            relative,
+            absolute,
+        })
+    }
+
+    fn resolve_path(&self, path: &[u8]) -> Result<ResolvedPath, FailInvocation> {
+        self.resolve_path_from(self.external_scope.as_ref(), path)
+    }
+
+    /// Return an external mount and its mount-relative path when this binding
+    /// addresses an external mount.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn external_mount_path(&self, path: &[u8]) -> Result<Option<(u64, Vec<u8>)>, FailInvocation> {
+        match self.resolve_path(path)? {
+            ResolvedPath::External {
+                mount, relative, ..
+            } => Ok(Some((mount, relative))),
+            ResolvedPath::Local(_) => Ok(None),
+        }
+    }
+
+    fn current_external_mount(&self) -> Result<Option<(u64, Vec<u8>)>, FailInvocation> {
+        if self.mount != crate::mount::ROOT_MOUNT_ID {
+            return Ok(None);
+        }
+        if let Some(scope) = &self.external_scope {
+            if let Some(root_mount) = self.mounted_system_root() {
+                self.error_metrics_enabled.set(false);
+                return self
+                    .topology
+                    .resolve_active_mount_path(root_mount, &scope.current_path)
+                    .map(Some)
+                    .ok_or_else(|| fail(Errno::ENoent));
+            }
+            return self.lookup_ram_submount(&scope.current_path);
+        }
+        if let Some(root_mount) = self.mounted_system_root() {
+            self.error_metrics_enabled.set(false);
+            let current_path = self
+                .fs
+                .path_of(self.root, self.current)
+                .ok_or_else(|| fail(Errno::ENoent))?;
+            return self
+                .topology
+                .resolve_active_mount_path(root_mount, &current_path)
+                .map(Some)
+                .ok_or_else(|| fail(Errno::ENoent));
+        }
+        Ok(None)
+    }
+
+    fn spawn_external_directory(
+        &mut self,
+        root_path: Vec<u8>,
+        current_path: Vec<u8>,
+    ) -> Result<(ResourceSlot, ResourceTransferBuilder<'static>), FailInvocation> {
+        let scope_id = *self.next_external_directory_id;
+        *self.next_external_directory_id = scope_id.wrapping_add(1).max(1);
+        self.external_directories.insert(
+            scope_id,
+            ExternalDirectoryScope {
+                root_path,
+                current_path,
+            },
+        );
+        match self.spawn_endpoint(Binding::ExternalDirectory {
+            mount: self.mount,
+            root: self.root,
+            current: self.current,
+            scope_id,
+        }) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.external_directories.remove(&scope_id);
+                Err(error)
+            }
+        }
     }
 
     fn open_external(
         &mut self,
         mount: u64,
         relative: &[u8],
+        resolved_abs: Vec<u8>,
         flags: u64,
         mode: u64,
     ) -> Result<MethodReply<'a, directory::open_response>, FailInvocation> {
         let Some(anchor) = self.root_anchors.get(&mount) else {
             return Err(fail(Errno::ENodev));
         };
+        let next_root = if flags & OPEN_FLAG_CHROOT != 0 {
+            resolved_abs.clone()
+        } else {
+            self.external_scope
+                .as_ref()
+                .map(|s| s.root_path.clone())
+                .unwrap_or_else(|| b"/".to_vec())
+        };
         if relative.is_empty() {
-            let cloned = worker_clone_directory(anchor)?;
-            let mut resources = ResourceTransferBuilder::new();
-            let slot = resources.push_move(cloned).map_err(|_| fail(Errno::EIo))?;
+            if flags & walk_flags::TRUNC != 0 {
+                return Err(fail(Errno::EIsDir));
+            }
+            let endpoint = worker_endpoint(anchor);
+            worker_stat_directory(&endpoint)?;
+            let (slot, resources) = self.spawn_external_directory(next_root, resolved_abs)?;
             return Ok(MethodReply::with_resources(
                 directory::open_response { object: slot },
                 resources,
             ));
         }
         let endpoint = worker_endpoint(anchor);
-        let object = worker_open_directory(&endpoint, relative, mode, flags)?;
+        let object = worker_open_directory(&endpoint, relative, mode, flags, |inv| {
+            self.wait_worker_call_pumping(inv)
+        })?;
+        let is_directory = naos_idl::handle_info(object.get())
+            .map(|info| info.protocol_uuid.bytes == directory::PROTOCOL_UUID)
+            .unwrap_or(false);
+        if is_directory {
+            drop(object);
+            if flags & walk_flags::TRUNC != 0 {
+                return Err(fail(Errno::EIsDir));
+            }
+            let (slot, resources) = self.spawn_external_directory(next_root, resolved_abs)?;
+            return Ok(MethodReply::with_resources(
+                directory::open_response { object: slot },
+                resources,
+            ));
+        }
         let mut resources = ResourceTransferBuilder::new();
         let slot = resources.push_move(object).map_err(|_| fail(Errno::EIo))?;
         Ok(MethodReply::with_resources(
@@ -1857,17 +2336,27 @@ impl DirectoryHandler for DirectoryContext<'_> {
         let path = strip_nul(request.path);
         let flags = request.flags;
         let mode = request.mode;
-        if let Some((mount, relative)) = self.external_mount_path(path)? {
-            return self.open_external(mount, &relative, flags, mode);
-        }
+        let local_path = match self.resolve_path(path)? {
+            ResolvedPath::External {
+                mount,
+                relative,
+                absolute,
+            } => return self.open_external(mount, &relative, absolute, flags, mode),
+            ResolvedPath::Local(local) => local,
+        };
         if let Some(metrics) = self.root_metrics {
             metrics.record_open();
         }
         let follow_final = flags & walk_flags::NOFOLLOW_FINAL == 0;
+        let base = if self.external_scope.is_some() {
+            self.root
+        } else {
+            self.current
+        };
 
         let node = match self
             .fs
-            .lookup_scoped(self.root, self.current, path, follow_final)
+            .lookup_scoped(self.root, base, &local_path, follow_final)
         {
             Ok(node) => node,
             Err(Errno::ENoent) if flags & walk_flags::CREATE != 0 => {
@@ -1878,7 +2367,12 @@ impl DirectoryHandler for DirectoryContext<'_> {
                 }
                 let meta = self
                     .fs
-                    .create_scoped(self.root, self.current, path, mode & open_mode::EXCL != 0)
+                    .create_scoped(
+                        self.root,
+                        base,
+                        &local_path,
+                        mode & open_mode::EXCL != 0,
+                    )
                     .map_err(fail)?;
                 meta.node_id
             }
@@ -1891,8 +2385,43 @@ impl DirectoryHandler for DirectoryContext<'_> {
     fn list<'s>(
         &'s mut self,
         request: directory::list_request,
-        _request_resources: &mut ReceivedResources,
+        request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, directory::list_response>, FailInvocation> {
+        if let Some((mount, relative)) = self.current_external_mount()? {
+            let anchor = self
+                .root_anchors
+                .get(&mount)
+                .ok_or_else(|| fail(Errno::ENodev))?;
+            let buffer_handle = request_resources
+                .take(request.buffer)
+                .ok_or_else(|| fail(Errno::EInval))?;
+            let response = if relative.is_empty() {
+                let endpoint = worker_endpoint(anchor);
+                worker_list(
+                    &endpoint,
+                    request.offset,
+                    request.requested_bytes,
+                    buffer_handle,
+                )?
+            } else {
+                let endpoint = worker_endpoint(anchor);
+                let dir = worker_open_directory(
+                    &endpoint,
+                    &relative,
+                    0,
+                    walk_flags::DIRECTORY,
+                    wait_worker_call,
+                )?;
+                let dir_endpoint = worker_endpoint(&dir);
+                worker_list(
+                    &dir_endpoint,
+                    request.offset,
+                    request.requested_bytes,
+                    buffer_handle,
+                )?
+            };
+            return Ok(MethodReply::new(response));
+        }
         if let Some(metrics) = self.root_metrics {
             metrics.record_getdents();
         }
@@ -1965,6 +2494,19 @@ impl DirectoryHandler for DirectoryContext<'_> {
         &'s mut self,
         _request: directory::stat_request,
     ) -> Result<MethodReply<'s, directory::stat_response>, FailInvocation> {
+        if let Some((mount, relative)) = self.current_external_mount()? {
+            let anchor = self
+                .root_anchors
+                .get(&mount)
+                .ok_or_else(|| fail(Errno::ENodev))?;
+            let endpoint = worker_endpoint(anchor);
+            let value = if relative.is_empty() {
+                worker_stat_directory(&endpoint)?
+            } else {
+                worker_stat_node(&endpoint, &relative, 0)?
+            };
+            return Ok(MethodReply::new(directory::stat_response { value }));
+        }
         if let Some(metrics) = self.root_metrics {
             metrics.record_stat();
         }
@@ -1979,26 +2521,38 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::create_request<'_>,
     ) -> Result<MethodReply<'s, directory::create_response>, FailInvocation> {
         let path = strip_nul(request.path);
-        if let Some((mount, relative)) = self.external_mount_path(path)? {
-            if relative.is_empty() {
-                return Err(fail(Errno::EExist));
+        let local_path = match self.resolve_path(path)? {
+            ResolvedPath::External {
+                mount, relative, ..
+            } => {
+                if relative.is_empty() {
+                    return Err(fail(Errno::EExist));
+                }
+                let anchor = self
+                    .root_anchors
+                    .get(&mount)
+                    .ok_or_else(|| fail(Errno::ENodev))?;
+                let cloned = worker_clone_directory(anchor)?;
+                let endpoint = worker_endpoint(&cloned);
+                worker_create(&endpoint, &relative, request.mode, request.flags, |inv| {
+                    self.wait_worker_call_pumping(inv)
+                })?;
+                return Ok(MethodReply::new(directory::create_response {}));
             }
-            let anchor = self
-                .root_anchors
-                .get(&mount)
-                .ok_or_else(|| fail(Errno::ENodev))?;
-            let cloned = worker_clone_directory(anchor)?;
-            let endpoint = worker_endpoint(&cloned);
-            worker_create(&endpoint, &relative, request.mode, request.flags)?;
-            return Ok(MethodReply::new(directory::create_response {}));
-        }
+            ResolvedPath::Local(local) => local,
+        };
+        let base = if self.external_scope.is_some() {
+            self.root
+        } else {
+            self.current
+        };
         if request.flags & CREATE_FLAG_DIRECTORY != 0 {
             self.fs
-                .mkdir_scoped(self.root, self.current, path)
+                .mkdir_scoped(self.root, base, &local_path)
                 .map_err(fail)?;
         } else {
             self.fs
-                .create_scoped(self.root, self.current, path, false)
+                .create_scoped(self.root, base, &local_path, false)
                 .map_err(fail)?;
         }
         Ok(MethodReply::new(directory::create_response {}))
@@ -2009,26 +2563,41 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::remove_request<'_>,
     ) -> Result<MethodReply<'s, directory::remove_response>, FailInvocation> {
         let path = strip_nul(request.path);
-        if let Some((mount, relative)) = self.external_mount_path(path)? {
-            if relative.is_empty() {
-                return Err(fail(Errno::EBusy));
-            }
-            let anchor = self
-                .root_anchors
-                .get(&mount)
-                .ok_or_else(|| fail(Errno::ENodev))?;
-            let cloned = worker_clone_directory(anchor)?;
-            let endpoint = worker_endpoint(&cloned);
-            worker_remove(&endpoint, &relative, request.mode, request.flags)?;
-            return Ok(MethodReply::new(directory::remove_response {}));
+        if terminal_component_is_dot(path) {
+            return Err(fail(Errno::EInval));
         }
+        let local_path = match self.resolve_path(path)? {
+            ResolvedPath::External {
+                mount, relative, ..
+            } => {
+                if relative.is_empty() {
+                    return Err(fail(Errno::EBusy));
+                }
+                let anchor = self
+                    .root_anchors
+                    .get(&mount)
+                    .ok_or_else(|| fail(Errno::ENodev))?;
+                let cloned = worker_clone_directory(anchor)?;
+                let endpoint = worker_endpoint(&cloned);
+                worker_remove(&endpoint, &relative, request.mode, request.flags, |inv| {
+                    self.wait_worker_call_pumping(inv)
+                })?;
+                return Ok(MethodReply::new(directory::remove_response {}));
+            }
+            ResolvedPath::Local(local) => local,
+        };
+        let base = if self.external_scope.is_some() {
+            self.root
+        } else {
+            self.current
+        };
         if request.flags & CREATE_FLAG_DIRECTORY != 0 {
             self.fs
-                .rmdir_scoped(self.root, self.current, path)
+                .rmdir_scoped(self.root, base, &local_path)
                 .map_err(fail)?;
         } else {
             self.fs
-                .unlink_scoped(self.root, self.current, path)
+                .unlink_scoped(self.root, base, &local_path)
                 .map_err(fail)?;
         }
         Ok(MethodReply::new(directory::remove_response {}))
@@ -2038,10 +2607,13 @@ impl DirectoryHandler for DirectoryContext<'_> {
         &'s mut self,
         _request: directory::path_request,
     ) -> Result<MethodReply<'s, directory::path_response<'s>>, FailInvocation> {
-        let path = self
-            .fs
-            .path_of(self.root, self.current)
-            .unwrap_or_else(|| b"/".to_vec());
+        let path = if let Some(scope) = &self.external_scope {
+            path_relative_to_root(&scope.current_path, &scope.root_path)
+        } else {
+            self.fs
+                .path_of(self.root, self.current)
+                .unwrap_or_else(|| b"/".to_vec())
+        };
         self.scratch = path;
         Ok(MethodReply::new(directory::path_response {
             path: &self.scratch,
@@ -2053,19 +2625,29 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::access_request<'_>,
     ) -> Result<MethodReply<'s, directory::access_response>, FailInvocation> {
         let path = strip_nul(request.path);
-        if let Some((mount, relative)) = self.external_mount_path(path)? {
-            let anchor = self
-                .root_anchors
-                .get(&mount)
-                .ok_or_else(|| fail(Errno::ENodev))?;
-            let cloned = worker_clone_directory(anchor)?;
-            let endpoint = worker_endpoint(&cloned);
-            worker_access(&endpoint, &relative, request.mode)?;
-            return Ok(MethodReply::new(directory::access_response {}));
-        }
+        let local_path = match self.resolve_path(path)? {
+            ResolvedPath::External {
+                mount, relative, ..
+            } => {
+                let anchor = self
+                    .root_anchors
+                    .get(&mount)
+                    .ok_or_else(|| fail(Errno::ENodev))?;
+                let cloned = worker_clone_directory(anchor)?;
+                let endpoint = worker_endpoint(&cloned);
+                worker_access(&endpoint, &relative, request.mode)?;
+                return Ok(MethodReply::new(directory::access_response {}));
+            }
+            ResolvedPath::Local(local) => local,
+        };
+        let base = if self.external_scope.is_some() {
+            self.root
+        } else {
+            self.current
+        };
         // Single-user uid/gid 0 policy (ADR §5.2): possession is authority,
         // so any existing node grants every access mode.
-        match self.fs.lookup_scoped(self.root, self.current, path, true) {
+        match self.fs.lookup_scoped(self.root, base, &local_path, true) {
             Ok(_) => Ok(MethodReply::new(directory::access_response {})),
             Err(_) => Err(FailInvocation::domain(-Errno::EAccess.to_i32() as i64)),
         }
@@ -2077,41 +2659,61 @@ impl DirectoryHandler for DirectoryContext<'_> {
     ) -> Result<MethodReply<'s, directory::rename_response>, FailInvocation> {
         let first = strip_nul(request.first);
         let second = strip_nul(request.second);
-        let first_external = self.external_mount_path(first)?;
-        let second_external = self.external_mount_path(second)?;
-        if first_external.is_some() || second_external.is_some() {
-            let Some((first_mount, first_relative)) = first_external else {
-                return Err(fail(Errno::EXdev));
-            };
-            let Some((second_mount, second_relative)) = second_external else {
-                return Err(fail(Errno::EXdev));
-            };
-            if first_mount != second_mount
-                || first_relative.is_empty()
-                || second_relative.is_empty()
-            {
+        let first_resolved = self.resolve_path(first)?;
+        let second_resolved = self.resolve_path(second)?;
+        match (first_resolved, second_resolved) {
+            (
+                ResolvedPath::External {
+                    mount: first_mount,
+                    relative: first_relative,
+                    ..
+                },
+                ResolvedPath::External {
+                    mount: second_mount,
+                    relative: second_relative,
+                    ..
+                },
+            ) => {
+                if first_mount != second_mount
+                    || first_relative.is_empty()
+                    || second_relative.is_empty()
+                {
+                    return Err(fail(Errno::EXdev));
+                }
+                let anchor = self
+                    .root_anchors
+                    .get(&first_mount)
+                    .ok_or_else(|| fail(Errno::ENodev))?;
+                let cloned = worker_clone_directory(anchor)?;
+                let endpoint = worker_endpoint(&cloned);
+                worker_rename(&endpoint, &first_relative, &second_relative, |inv| {
+                    self.wait_worker_call_pumping(inv)
+                })?;
+                return Ok(MethodReply::new(directory::rename_response {}));
+            }
+            (ResolvedPath::External { .. }, ResolvedPath::Local(_))
+            | (ResolvedPath::Local(_), ResolvedPath::External { .. }) => {
                 return Err(fail(Errno::EXdev));
             }
-            let anchor = self
-                .root_anchors
-                .get(&first_mount)
-                .ok_or_else(|| fail(Errno::ENodev))?;
-            let cloned = worker_clone_directory(anchor)?;
-            let endpoint = worker_endpoint(&cloned);
-            worker_rename(&endpoint, &first_relative, &second_relative)?;
-            return Ok(MethodReply::new(directory::rename_response {}));
+            (ResolvedPath::Local(first_local), ResolvedPath::Local(second_local)) => {
+                let base = if self.external_scope.is_some() {
+                    self.root
+                } else {
+                    self.current
+                };
+                self.fs
+                    .rename_scoped(
+                        self.root,
+                        base,
+                        &first_local,
+                        self.root,
+                        base,
+                        &second_local,
+                    )
+                    .map_err(fail)?;
+                Ok(MethodReply::new(directory::rename_response {}))
+            }
         }
-        self.fs
-            .rename_scoped(
-                self.root,
-                self.current,
-                first,
-                self.root,
-                self.current,
-                second,
-            )
-            .map_err(fail)?;
-        Ok(MethodReply::new(directory::rename_response {}))
     }
 
     fn link<'s>(
@@ -2193,11 +2795,15 @@ impl DirectoryHandler for DirectoryContext<'_> {
         &'s mut self,
         _request: directory::clone_binding_request,
     ) -> Result<MethodReply<'s, directory::clone_binding_response>, FailInvocation> {
-        let (slot, resources) = self.spawn_endpoint(Binding::Directory {
-            mount: self.mount,
-            root: self.root,
-            current: self.current,
-        })?;
+        let (slot, resources) = if let Some(scope) = self.external_scope.clone() {
+            self.spawn_external_directory(scope.root_path, scope.current_path)?
+        } else {
+            self.spawn_endpoint(Binding::Directory {
+                mount: self.mount,
+                root: self.root,
+                current: self.current,
+            })?
+        };
         Ok(MethodReply::with_resources(
             directory::clone_binding_response { directory: slot },
             resources,
@@ -2212,28 +2818,38 @@ impl DirectoryHandler for DirectoryContext<'_> {
             return Err(fail(Errno::EInval));
         }
         let path = strip_nul(request.path);
-        if let Some((mount, relative)) = self.external_mount_path(path)? {
-            let anchor = self
-                .root_anchors
-                .get(&mount)
-                .ok_or_else(|| fail(Errno::ENodev))?;
-            let endpoint = worker_endpoint(anchor);
-            let value = if relative.is_empty() {
-                worker_stat_directory(&endpoint)?
-            } else {
-                worker_stat_node(&endpoint, &relative, request.flags)?
-            };
-            return Ok(MethodReply::new(directory::stat_node_response { value }));
-        }
+        let local_path = match self.resolve_path(path)? {
+            ResolvedPath::External {
+                mount, relative, ..
+            } => {
+                let anchor = self
+                    .root_anchors
+                    .get(&mount)
+                    .ok_or_else(|| fail(Errno::ENodev))?;
+                let endpoint = worker_endpoint(anchor);
+                let value = if relative.is_empty() {
+                    worker_stat_directory(&endpoint)?
+                } else {
+                    worker_stat_node(&endpoint, &relative, request.flags)?
+                };
+                return Ok(MethodReply::new(directory::stat_node_response { value }));
+            }
+            ResolvedPath::Local(local) => local,
+        };
         if let Some(metrics) = self.root_metrics {
             metrics.record_stat();
         }
         let follow_final = request.flags & LOOKUP_NOFOLLOW == 0;
+        let base = if self.external_scope.is_some() {
+            self.root
+        } else {
+            self.current
+        };
         // Dangling symlinks report themselves under NOFOLLOW because the
         // final component resolves without following it.
         let node = self
             .fs
-            .lookup_scoped(self.root, self.current, path, follow_final)
+            .lookup_scoped(self.root, base, &local_path, follow_final)
             .map_err(fail)?;
         let meta = self.fs.metadata_of(node).map_err(fail)?;
         Ok(MethodReply::new(directory::stat_node_response {
@@ -2241,10 +2857,90 @@ impl DirectoryHandler for DirectoryContext<'_> {
         }))
     }
 
+    fn set_metadata<'s>(
+        &'s mut self,
+        request: directory::set_metadata_request<'_>,
+    ) -> Result<MethodReply<'s, directory::set_metadata_response>, FailInvocation> {
+        if request.flags & !LOOKUP_NOFOLLOW != 0 {
+            return Err(fail(Errno::EInval));
+        }
+        let path = strip_nul(request.path);
+        match self.resolve_path(path)? {
+            ResolvedPath::External {
+                mount, relative, ..
+            } => {
+                let anchor = self
+                    .root_anchors
+                    .get(&mount)
+                    .ok_or_else(|| fail(Errno::ENodev))?;
+                let endpoint = worker_endpoint(anchor);
+                let mut wire = [0u8; 8192];
+                let path = if relative.is_empty() {
+                    b".".as_slice()
+                } else {
+                    &relative
+                };
+                let value = directory::set_metadata_request {
+                    flags: request.flags,
+                    update: request.update,
+                    path_size: path.len() as u64,
+                    path,
+                };
+                let mut invocation = directory::submit_set_metadata(
+                    &endpoint,
+                    &value,
+                    ResourceTransferBuilder::new(),
+                    &mut wire,
+                    0,
+                )
+                .map_err(worker_call_failure)?;
+                wait_worker_call(&invocation)?;
+                directory::take_set_metadata(&mut invocation, &mut [0u8; 64])
+                    .map_err(worker_call_failure)?;
+            }
+            ResolvedPath::Local(local_path) => {
+                let base = if self.external_scope.is_some() {
+                    self.root
+                } else {
+                    self.current
+                };
+                let node = self
+                    .fs
+                    .lookup_scoped(
+                        self.root,
+                        base,
+                        &local_path,
+                        request.flags & LOOKUP_NOFOLLOW == 0,
+                    )
+                    .map_err(fail)?;
+                let u = request.update;
+                self.fs
+                    .set_metadata(
+                        node,
+                        u.mask,
+                        u.mode,
+                        (u.access_seconds, u.access_nanoseconds),
+                        (u.modify_seconds, u.modify_nanoseconds),
+                    )
+                    .map_err(fail)?;
+            }
+        }
+        Ok(MethodReply::new(directory::set_metadata_response {}))
+    }
+
     fn sync<'s>(
         &'s mut self,
         _request: directory::sync_request,
     ) -> Result<MethodReply<'s, directory::sync_response>, FailInvocation> {
+        if let Some((mount, _)) = self.current_external_mount()? {
+            let anchor = self
+                .root_anchors
+                .get(&mount)
+                .ok_or_else(|| fail(Errno::ENodev))?;
+            let endpoint = worker_endpoint(anchor);
+            worker_sync(&endpoint)?;
+            return Ok(MethodReply::new(directory::sync_response {}));
+        }
         // RAM backend: success without durability (documented §5.3.6).
         Ok(MethodReply::new(directory::sync_response {}))
     }
@@ -2254,8 +2950,66 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::rename_at_request<'_>,
         request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, directory::rename_at_response>, FailInvocation> {
-        if self.mounted_system_root().is_some() {
+        if request.flags != 0 {
+            return Err(fail(Errno::EInval));
+        }
+        if self.mounted_system_root().is_some() || self.external_scope.is_some() {
             self.error_metrics_enabled.set(false);
+            let first = strip_nul(request.first);
+            let second = strip_nul(request.second);
+            let new_parent_raw = request_resources
+                .get(request.new_parent)
+                .ok_or_else(|| fail(Errno::EInval))?
+                .get();
+            let new_parent_scope = if let Some(Entry {
+                binding: Binding::ExternalDirectory { scope_id, .. },
+                ..
+            }) = self.entries.get(&new_parent_raw)
+            {
+                self.external_directories.get(scope_id).cloned()
+            } else if let Ok(object_id) = naos_idl::object_id(new_parent_raw) {
+                self.external_clients.get(&object_id).cloned()
+            } else {
+                None
+            };
+            let first_resolved = self.resolve_path(first)?;
+            let second_resolved = self.resolve_path_from(new_parent_scope.as_ref(), second)?;
+            match (first_resolved, second_resolved) {
+                (
+                    ResolvedPath::External {
+                        mount: first_mount,
+                        relative: first_relative,
+                        ..
+                    },
+                    ResolvedPath::External {
+                        mount: second_mount,
+                        relative: second_relative,
+                        ..
+                    },
+                ) => {
+                    if first_mount != second_mount
+                        || first_relative.is_empty()
+                        || second_relative.is_empty()
+                    {
+                        return Err(fail(Errno::EXdev));
+                    }
+                    let anchor = self
+                        .root_anchors
+                        .get(&first_mount)
+                        .ok_or_else(|| fail(Errno::ENodev))?;
+                    let cloned = worker_clone_directory(anchor)?;
+                    let endpoint = worker_endpoint(&cloned);
+                    worker_rename(&endpoint, &first_relative, &second_relative, |inv| {
+                        self.wait_worker_call_pumping(inv)
+                    })?;
+                    return Ok(MethodReply::new(directory::rename_at_response {}));
+                }
+                (ResolvedPath::External { .. }, ResolvedPath::Local(_))
+                | (ResolvedPath::Local(_), ResolvedPath::External { .. }) => {
+                    return Err(fail(Errno::EXdev));
+                }
+                (ResolvedPath::Local(_), ResolvedPath::Local(_)) => {}
+            }
         }
         run_pair_method(
             self.fs,
@@ -2348,6 +3102,24 @@ impl FileHandler for FileContext<'_> {
         if let Some(metrics) = self.root_metrics {
             metrics.record_error();
         }
+    }
+
+    fn set_metadata<'s>(
+        &'s mut self,
+        request: file::set_metadata_request,
+    ) -> Result<MethodReply<'s, file::set_metadata_response>, FailInvocation> {
+        let id = self.fs.fstat(self.fd).map_err(fail)?.node_id;
+        let u = request.update;
+        self.fs
+            .set_metadata(
+                id,
+                u.mask,
+                u.mode,
+                (u.access_seconds, u.access_nanoseconds),
+                (u.modify_seconds, u.modify_nanoseconds),
+            )
+            .map_err(fail)?;
+        Ok(MethodReply::new(file::set_metadata_response {}))
     }
 
     fn pread<'s>(
@@ -2898,6 +3670,27 @@ mod tests {
         .unwrap();
         assert_eq!(result, b"/etc/hostname");
         assert_eq!(checked, [b"/var".to_vec(), b"/etc".to_vec()]);
+
+        // Pure `.` inside a non-terminal path does not trigger extra directory
+        // probes; the downstream lookup validates every remaining prefix.
+        let mut dot_checked = Vec::new();
+        let dot_result = resolve_dot_components(b"/bin/./ls", |prefix| {
+            dot_checked.push(prefix.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(dot_result, b"/bin/ls");
+        assert!(dot_checked.is_empty());
+
+        // Terminal `.` still validates that the target itself is a directory.
+        let mut terminal_checked = Vec::new();
+        let terminal_result = resolve_dot_components(b"/bin/.", |prefix| {
+            terminal_checked.push(prefix.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(terminal_result, b"/bin");
+        assert_eq!(terminal_checked, [b"/bin".to_vec()]);
     }
 
     #[test]
@@ -2937,15 +3730,23 @@ mod tests {
         let mut topology = topology_with_mounted_root(root);
         let root_anchors = BTreeMap::new();
         let mut pending = Vec::new();
-        let entries = BTreeMap::new();
+        let mut entries = BTreeMap::new();
         let clients = BTreeMap::new();
+        let mut external_directories = BTreeMap::new();
+        let external_clients = BTreeMap::new();
+        let mut next_external_directory_id = 1;
         let context = DirectoryContext {
             fs: &mut fs,
+            backends: None,
             topology: &mut topology,
             root_anchors: &root_anchors,
             pending: &mut pending,
-            entries: &entries,
+            entries: &mut entries,
             clients: &clients,
+            external_directories: &mut external_directories,
+            external_clients: &external_clients,
+            next_external_directory_id: &mut next_external_directory_id,
+            external_scope: None,
             mount: crate::mount::ROOT_MOUNT_ID,
             root,
             current,
@@ -2969,15 +3770,23 @@ mod tests {
         let mut topology = topology_with_mounted_root(root);
         let root_anchors = BTreeMap::new();
         let mut pending = Vec::new();
-        let entries = BTreeMap::new();
+        let mut entries = BTreeMap::new();
         let clients = BTreeMap::new();
+        let mut external_directories = BTreeMap::new();
+        let external_clients = BTreeMap::new();
+        let mut next_external_directory_id = 1;
         let context = DirectoryContext {
             fs: &mut fs,
+            backends: None,
             topology: &mut topology,
             root_anchors: &root_anchors,
             pending: &mut pending,
-            entries: &entries,
+            entries: &mut entries,
             clients: &clients,
+            external_directories: &mut external_directories,
+            external_clients: &external_clients,
+            next_external_directory_id: &mut next_external_directory_id,
+            external_scope: None,
             mount: crate::mount::ROOT_MOUNT_ID,
             root,
             current: root,
@@ -2995,6 +3804,97 @@ mod tests {
             context.external_mount_path(b"\0").unwrap_err(),
             fail(Errno::ENoent)
         );
+    }
+
+    #[test]
+    fn external_directory_scope_resolves_dotdot_and_crosses_mounts() {
+        let mut fs = seeded_fs();
+        let root = fs.root();
+        let sub = fs.lookup_scoped(root, root, b"/sub", true).unwrap();
+        let mut topology = crate::mount::Topology::new(1);
+        let ticket = topology
+            .prepare(
+                crate::mount::TargetResolution {
+                    owner_mount: crate::mount::ROOT_MOUNT_ID,
+                    parent_dir: crate::internal::NodeKey {
+                        node_id: root,
+                        generation: 1,
+                    },
+                    node: crate::internal::NodeKey {
+                        node_id: sub,
+                        generation: 1,
+                    },
+                    name: b"sub".to_vec(),
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        topology
+            .commit_mount(
+                ticket,
+                crate::internal::NodeKey {
+                    node_id: 99,
+                    generation: 2,
+                },
+                2,
+            )
+            .unwrap();
+
+        // Crossing out of a sub-mount `/sub` via `..` lands back on local RAM `/`.
+        let resolved = resolve_dot_components_in_root(b"/sub/..", b"/", |_| Ok(())).unwrap();
+        assert_eq!(resolved, b"/");
+        assert_eq!(path_relative_to_root(b"/srv/sub", b"/srv"), b"/sub");
+        assert_eq!(path_relative_to_root(b"/srv", b"/srv"), b"/");
+        // Chroot confinement keeps `..` inside `/srv`.
+        let confined = resolve_dot_components_in_root(b"/srv/sub/../..", b"/srv", |_| Ok(())).unwrap();
+        assert_eq!(confined, b"/srv");
+
+        let root_anchors = BTreeMap::new();
+        let mut pending = Vec::new();
+        let mut entries = BTreeMap::new();
+        let clients = BTreeMap::new();
+        let mut external_directories = BTreeMap::new();
+        let external_clients = BTreeMap::new();
+        let mut next_external_directory_id = 1;
+        let context = DirectoryContext {
+            fs: &mut fs,
+            backends: None,
+            topology: &mut topology,
+            root_anchors: &root_anchors,
+            pending: &mut pending,
+            entries: &mut entries,
+            clients: &clients,
+            external_directories: &mut external_directories,
+            external_clients: &external_clients,
+            next_external_directory_id: &mut next_external_directory_id,
+            external_scope: Some(ExternalDirectoryScope {
+                root_path: b"/".to_vec(),
+                current_path: b"/sub".to_vec(),
+            }),
+            mount: crate::mount::ROOT_MOUNT_ID,
+            root,
+            current: root,
+            root_metrics: None,
+            error_metrics_enabled: Cell::new(true),
+            region: None,
+            scratch: Vec::new(),
+        };
+        match context.resolve_path(b"/").unwrap() {
+            ResolvedPath::Local(path) => assert_eq!(path, b"/"),
+            ResolvedPath::External { .. } => {
+                panic!("expected / from /sub mount to cross back to RAM /")
+            }
+        }
+        match context.resolve_path(b"child").unwrap() {
+            ResolvedPath::External {
+                relative, absolute, ..
+            } => {
+                assert_eq!(relative, b"child");
+                assert_eq!(absolute, b"/sub/child");
+            }
+            ResolvedPath::Local(_) => panic!("expected relative path under /sub to stay external"),
+        }
     }
 
     #[test]
@@ -3033,15 +3933,23 @@ mod tests {
 
         let root_anchors = BTreeMap::new();
         let mut pending = Vec::new();
-        let entries = BTreeMap::new();
+        let mut entries = BTreeMap::new();
         let clients = BTreeMap::new();
+        let mut external_directories = BTreeMap::new();
+        let external_clients = BTreeMap::new();
+        let mut next_external_directory_id = 1;
         let mut context = DirectoryContext {
             fs: &mut fs,
+            backends: None,
             topology: &mut topology,
             root_anchors: &root_anchors,
             pending: &mut pending,
-            entries: &entries,
+            entries: &mut entries,
             clients: &clients,
+            external_directories: &mut external_directories,
+            external_clients: &external_clients,
+            next_external_directory_id: &mut next_external_directory_id,
+            external_scope: None,
             mount: crate::mount::ROOT_MOUNT_ID,
             root,
             current: root,

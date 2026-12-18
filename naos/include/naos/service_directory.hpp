@@ -37,6 +37,7 @@ extern "C" {
 #define NAOS_SERVICE_PLATFORM_POWER_CONTROL "naos://system/platform/power/control"
 #define NAOS_SERVICE_PCI_BLOCK_DEVICE_CATALOG "naos://system/pci/block-device-catalog"
 #define NAOS_SERVICE_KERNEL_LOG_STREAM "naos://kernel/log/stream"
+#define NAOS_SERVICE_NULL_STREAM "naos://kernel/null"
 
 /* Registers and consumes handle on success; the handle remains owned by the caller on failure. */
 int naos_service_register_handle(const char *uri, na_handle_t handle);

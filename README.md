@@ -132,9 +132,9 @@ An ISO boot can be selected explicitly. The same build-local FAT32 disk is
 attached as a VirtIO block device. The ISO carries the kernel, `ld-naos`,
 and the five early services. Init and ordinary commands load from the disk.
 
-Debug builds include the guest smoke binaries by default. For a Release smoke
-run, configure with `-DNAOS_PACKAGE_SMOKE=ON`. Set it to `OFF` to omit the
-binaries from a Debug image. Smoke scripts run only through an opt-in init hook.
+Normal Debug and Release builds omit guest smoke binaries by default. To include
+guest smoke binaries for a smoke run, configure with `-DNAOS_PACKAGE_SMOKE=ON`.
+Smoke scripts run only through an opt-in init hook.
 
 ```bash
 python3 util/run.py --build-dir build-debug q --iso -n

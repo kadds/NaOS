@@ -8,7 +8,7 @@
 //! resolution is 2 s with an optional 10 ms high-resolution byte, creation
 //! time carries 10 ms; atime has date-only resolution. Callers must not
 //! expect ns timestamps from this backend. The time source used for new
-//! entries is [`FixedTimeSource`] until the runtime clock lands.
+//! entries is [`RuntimeTimeSource`], using UTC.
 //!
 //! st_dev/st_ino (row "st_dev/st_ino 唯一性"): pseudo device numbers are
 //! derived from the lease's `medium_id`; pseudo inode numbers are stable
@@ -28,30 +28,93 @@ use crate::block::{BlockClient, BlockError};
 use crate::errno::{Errno, FsError};
 use crate::volume::{ReadCacheStats, VolumeAdapter};
 
-/// Deterministic time source used until the NaOS runtime clock is wired.
-///
-/// 2026-08-24 00:00:00 UTC. Swapping this for a real clock is a one-line
-/// change behind the fatfs `TimeProvider` seam.
-#[derive(Clone, Copy, Debug)]
-pub struct FixedTimeSource;
+/// FAT calendar conversion uses UTC and the format's 1980–2107 range.
+fn days_in_month(year: u16, month: u16) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
 
-static FIXED_TIME_SOURCE: FixedTimeSource = FixedTimeSource;
+fn datetime_to_epoch(value: DateTime) -> (i64, i64) {
+    let mut days = 0i64;
+    for year in 1970..value.date.year {
+        days += (1..=12)
+            .map(|month| days_in_month(year, month))
+            .sum::<i64>();
+    }
+    for month in 1..value.date.month {
+        days += days_in_month(value.date.year, month);
+    }
+    days += i64::from(value.date.day.saturating_sub(1));
+    let time = value.time;
+    (
+        days * 86400 + i64::from(time.hour) * 3600 + i64::from(time.min) * 60 + i64::from(time.sec),
+        i64::from(time.millis) * 1_000_000,
+    )
+}
 
-impl TimeProvider for FixedTimeSource {
-    fn get_current_date(&self) -> fatfs::Date {
-        fatfs::Date {
-            year: 2026,
-            month: 8,
-            day: 24,
+fn epoch_to_datetime((seconds, nanos): (i64, i64)) -> Result<DateTime, FsError> {
+    if seconds < 315_532_800 || !(0..1_000_000_000).contains(&nanos) {
+        return Err(FsError::new(Errno::EInval));
+    }
+    let mut days = seconds / 86400;
+    let mut year = 1970;
+    loop {
+        let length = (1..=12)
+            .map(|month| days_in_month(year, month))
+            .sum::<i64>();
+        if days < length {
+            break;
         }
+        days -= length;
+        year += 1;
+        if year > 2107 {
+            return Err(FsError::new(Errno::EInval));
+        }
+    }
+    let mut month = 1;
+    while days >= days_in_month(year, month) {
+        days -= days_in_month(year, month);
+        month += 1;
+    }
+    let rest = seconds % 86400;
+    Ok(DateTime {
+        date: fatfs::Date {
+            year,
+            month,
+            day: (days + 1) as u16,
+        },
+        time: Time {
+            hour: (rest / 3600) as u16,
+            min: ((rest / 60) % 60) as u16,
+            sec: (rest % 60) as u16,
+            millis: (nanos / 1_000_000) as u16,
+        },
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeTimeSource;
+
+static RUNTIME_TIME_SOURCE: RuntimeTimeSource = RuntimeTimeSource;
+
+impl TimeProvider for RuntimeTimeSource {
+    fn get_current_date(&self) -> fatfs::Date {
+        self.get_current_date_time().date
     }
 
     fn get_current_date_time(&self) -> DateTime {
-        DateTime {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        epoch_to_datetime((time.as_secs() as i64, time.subsec_nanos() as i64)).unwrap_or(DateTime {
             date: fatfs::Date {
-                year: 2026,
-                month: 8,
-                day: 24,
+                year: 1980,
+                month: 1,
+                day: 1,
             },
             time: Time {
                 hour: 0,
@@ -59,7 +122,7 @@ impl TimeProvider for FixedTimeSource {
                 sec: 0,
                 millis: 0,
             },
-        }
+        })
     }
 }
 
@@ -77,6 +140,9 @@ pub struct NodeStat {
     pub ino: u64,
     pub size: u64,
     pub kind: NodeKind,
+    pub accessed: (i64, i64),
+    pub modified: (i64, i64),
+    pub created: (i64, i64),
 }
 
 /// One directory-cursor entry.
@@ -126,7 +192,7 @@ pub struct FatWorker<D: BlockClient> {
 }
 
 // `FatWorker::mount` and `FatWorker::format` always install the immutable
-// `FixedTimeSource` below and never expose the library's policy
+// `RuntimeTimeSource` below and never expose the library's policy
 // trait objects.  The worker is transferred once to the dedicated blocking
 // executor used by the Linux daemon; it is not shared concurrently.  The
 // explicit bound keeps the transfer honest for the block client.
@@ -256,6 +322,9 @@ struct CachedDirectoryEntry {
     short_name: Vec<u8>,
     size: u64,
     kind: NodeKind,
+    accessed: (i64, i64),
+    modified: (i64, i64),
+    created: (i64, i64),
 }
 
 type DirectoryIndex = BTreeMap<String, Rc<Vec<CachedDirectoryEntry>>>;
@@ -274,6 +343,17 @@ fn scan_directory_index<D: BlockClient>(
             name,
             short_name: entry.short_file_name_as_bytes().to_vec(),
             size: entry.len(),
+            accessed: datetime_to_epoch(DateTime {
+                date: entry.accessed(),
+                time: Time {
+                    hour: 0,
+                    min: 0,
+                    sec: 0,
+                    millis: 0,
+                },
+            }),
+            modified: datetime_to_epoch(entry.modified()),
+            created: datetime_to_epoch(entry.created()),
             kind: if entry.is_dir() {
                 NodeKind::Dir
             } else {
@@ -332,11 +412,14 @@ impl<D: BlockClient + Clone> FatWorker<D> {
         let adapter = VolumeAdapter::new(client.clone()).map_err(map_block_error)?;
         let info = *adapter.info();
         let read_cache_stats = adapter.read_cache_stats();
-        let fs = FileSystem::new(adapter, FsOptions::new().time_provider(&FIXED_TIME_SOURCE))
-            .map_err(|error| {
-                log::error!("FAT filesystem open failed: {error:?}");
-                map_io_error(&error)
-            })?;
+        let fs = FileSystem::new(
+            adapter,
+            FsOptions::new().time_provider(&RUNTIME_TIME_SOURCE),
+        )
+        .map_err(|error| {
+            log::error!("FAT filesystem open failed: {error:?}");
+            map_io_error(&error)
+        })?;
         Ok(Self {
             fs,
             read_cache_stats,
@@ -403,6 +486,9 @@ impl<D: BlockClient + Clone> FatWorker<D> {
                 ino: pseudo_ino("/"),
                 size: 0,
                 kind: NodeKind::Dir,
+                accessed: (0, 0),
+                modified: (0, 0),
+                created: (0, 0),
             });
         }
         let (parent, name) = split_parent(&rel);
@@ -417,6 +503,9 @@ impl<D: BlockClient + Clone> FatWorker<D> {
             ino: pseudo_ino(&rel),
             size: entry.size,
             kind: entry.kind,
+            accessed: entry.accessed,
+            modified: entry.modified,
+            created: entry.created,
         })
     }
 
@@ -442,6 +531,54 @@ impl<D: BlockClient + Clone> FatWorker<D> {
     }
 
     /// Appendix A row "mkdir/rmdir/unlink/rename（同 FS）".
+    pub fn set_metadata(
+        &self,
+        path: &str,
+        mask: u64,
+        mode: u32,
+        accessed: (i64, i64),
+        modified: (i64, i64),
+    ) -> Result<(), FsError> {
+        if mask & !7 != 0 || (mask & 1 != 0 && mode & !0o7777 != 0) {
+            return Err(FsError::new(Errno::EInval));
+        }
+        if self.read_only && mask != 0 {
+            return Err(FsError::new(Errno::ERofs));
+        }
+        let stat = self.lookup(path)?;
+        if mask & 1 != 0 && mode != 0o755 {
+            return Err(FsError::new(Errno::EOpNotSupp));
+        }
+        let atime = if mask & 2 != 0 {
+            Some(epoch_to_datetime(accessed)?)
+        } else {
+            None
+        };
+        let mtime = if mask & 4 != 0 {
+            Some(epoch_to_datetime(modified)?)
+        } else {
+            None
+        };
+        if atime.is_none() && mtime.is_none() {
+            return Ok(());
+        }
+        if stat.kind == NodeKind::Dir {
+            return Err(FsError::new(Errno::EOpNotSupp));
+        }
+        let mut file = self.open_file(path)?;
+        #[allow(deprecated)]
+        {
+            if let Some(time) = atime {
+                file.file.set_accessed(time.date);
+            }
+            if let Some(time) = mtime {
+                file.file.set_modified(time);
+            }
+        }
+        self.invalidate_directory_index();
+        file.flush()
+    }
+
     pub fn mkdir(&self, path: &str) -> Result<(), FsError> {
         let rel = normalize_mutation(path)?;
         if rel.is_empty() {
@@ -660,6 +797,9 @@ pub struct FileHandle<'a, D: BlockClient> {
 impl<'a, D: BlockClient + Clone> FileHandle<'a, D> {
     /// Sequential read at the current position; fills `buf` unless EOF.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
+        if !self.read_only {
+            self.directory_index.borrow_mut().clear();
+        }
         let mut total = 0usize;
         while total < buf.len() {
             let n = std::io::Read::read(&mut self.file, &mut buf[total..])

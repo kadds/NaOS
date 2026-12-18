@@ -41,6 +41,46 @@ pub(crate) fn synthetic_symbols() -> Result<Vec<SyntheticSymbol>, ()> {
             c"__naos_runtime_abort",
             runtime::__naos_runtime_abort as *const (),
         ),
+        (
+            c"__naos_runtime_current_pid",
+            runtime::__naos_runtime_current_pid as *const (),
+        ),
+        (
+            c"__naos_runtime_current_tid",
+            runtime::__naos_runtime_current_tid as *const (),
+        ),
+        (
+            c"__naos_runtime_clock",
+            runtime::__naos_runtime_clock as *const (),
+        ),
+        (
+            c"__naos_runtime_sleep",
+            runtime::__naos_runtime_sleep as *const (),
+        ),
+        (
+            c"__naos_runtime_yield",
+            runtime::__naos_runtime_yield as *const (),
+        ),
+        (
+            c"__naos_runtime_getrandom",
+            runtime::__naos_runtime_getrandom as *const (),
+        ),
+        (
+            c"__naos_runtime_arg_count",
+            runtime::__naos_runtime_arg_count as *const (),
+        ),
+        (
+            c"__naos_runtime_arg",
+            runtime::__naos_runtime_arg as *const (),
+        ),
+        (
+            c"__naos_runtime_env_count",
+            runtime::__naos_runtime_env_count as *const (),
+        ),
+        (
+            c"__naos_runtime_env",
+            runtime::__naos_runtime_env as *const (),
+        ),
         (c"_s_futex", naos_sys::_s_futex as *const ()),
         (c"memcpy", memcpy as *const ()),
         (c"memmove", memmove as *const ()),

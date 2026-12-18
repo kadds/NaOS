@@ -48,6 +48,10 @@ pub struct Metadata {
     pub kind: FileKind,
     pub size: u64,
     pub nlink: u64,
+    pub permissions: u32,
+    pub accessed: (i64, i64),
+    pub modified: (i64, i64),
+    pub changed: (i64, i64),
 }
 
 enum NodeKind {
@@ -58,6 +62,10 @@ enum NodeKind {
 
 struct NodeBody {
     nlink: u64,
+    permissions: u32,
+    accessed: (i64, i64),
+    modified: (i64, i64),
+    changed: (i64, i64),
     /// Changes whenever regular-file contents or length changes. Materialized
     /// snapshots carry this value so consumers can distinguish in-place
     /// updates without hashing file bytes.
@@ -117,6 +125,13 @@ pub struct RamFs {
     max_bytes: u64,
 }
 
+fn now() -> (i64, i64) {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (time.as_secs() as i64, time.subsec_nanos() as i64)
+}
+
 impl RamFs {
     pub fn new(max_bytes: u64) -> Self {
         let mut fs = Self {
@@ -132,6 +147,10 @@ impl RamFs {
             generation: 0,
             node: Some(NodeBody {
                 nlink: 2,
+                permissions: 0o755,
+                accessed: now(),
+                modified: now(),
+                changed: now(),
                 content_generation: 0,
                 open_refs: 0,
                 kind: NodeKind::Directory(BTreeMap::new()),
@@ -181,7 +200,42 @@ impl RamFs {
             kind: body.kind.file_kind(),
             size: body.kind.byte_len(),
             nlink: body.nlink,
+            permissions: body.permissions,
+            accessed: body.accessed,
+            modified: body.modified,
+            changed: body.changed,
         })
+    }
+
+    pub fn set_metadata(
+        &mut self,
+        id: NodeId,
+        mask: u64,
+        mode: u32,
+        accessed: (i64, i64),
+        modified: (i64, i64),
+    ) -> Result<(), Errno> {
+        if mask & !7 != 0
+            || (mask & 1 != 0 && mode & !0o7777 != 0)
+            || (mask & 2 != 0 && !(0..1_000_000_000).contains(&accessed.1))
+            || (mask & 4 != 0 && !(0..1_000_000_000).contains(&modified.1))
+        {
+            return Err(Errno::EInval);
+        }
+        let node = self.node_mut(id)?;
+        if mask & 1 != 0 {
+            node.permissions = mode;
+        }
+        if mask & 2 != 0 {
+            node.accessed = accessed;
+        }
+        if mask & 4 != 0 {
+            node.modified = modified;
+        }
+        if mask != 0 {
+            node.changed = now();
+        }
+        Ok(())
     }
 
     fn alloc_slot(&mut self, nlink: u64, kind: NodeKind) -> NodeId {
@@ -196,6 +250,10 @@ impl RamFs {
             slot.generation = slot.generation.wrapping_add(1);
             slot.node = Some(NodeBody {
                 nlink,
+                permissions: 0o755,
+                accessed: now(),
+                modified: now(),
+                changed: now(),
                 content_generation,
                 open_refs: 0,
                 kind,
@@ -207,6 +265,10 @@ impl RamFs {
                 generation: 0,
                 node: Some(NodeBody {
                     nlink,
+                    permissions: 0o755,
+                    accessed: now(),
+                    modified: now(),
+                    changed: now(),
                     content_generation,
                     open_refs: 0,
                     kind,
@@ -496,7 +558,12 @@ impl RamFs {
                 }
                 _ => unreachable!("checked above"),
             }
-            self.node_mut(existing)?.content_generation = next_generation;
+            let body = self.node_mut(existing)?;
+            if body.content_generation != next_generation {
+                body.modified = now();
+                body.changed = body.modified;
+            }
+            body.content_generation = next_generation;
             return self.metadata_of(existing);
         }
         self.charge_bytes(0, initial_data.len() as u64)?;
@@ -920,7 +987,12 @@ impl RamFs {
             _ => unreachable!("checked above"),
         }
         self.charge_bytes(current_len, size)?;
-        self.node_mut(id)?.content_generation = next_generation;
+        let body = self.node_mut(id)?;
+        if body.content_generation != next_generation {
+            body.modified = now();
+            body.changed = body.modified;
+        }
+        body.content_generation = next_generation;
         Ok(())
     }
 
@@ -995,6 +1067,7 @@ impl RamFs {
             _ => unreachable!("matched above"),
         };
         out[..count].copy_from_slice(&data[offset..offset + count]);
+        self.node_mut(node)?.accessed = now();
         self.desc_set_offset(fd, offset as u64 + count as u64);
         Ok(count)
     }
@@ -1042,7 +1115,12 @@ impl RamFs {
         if growing {
             self.charge_bytes(current, end)?;
         }
-        self.node_mut(node)?.content_generation = next_generation;
+        let body = self.node_mut(node)?;
+        if body.content_generation != next_generation {
+            body.modified = now();
+            body.changed = body.modified;
+        }
+        body.content_generation = next_generation;
         self.desc_set_offset(fd, end);
         Ok(data.len())
     }
@@ -1296,7 +1374,7 @@ impl RamFs {
     }
 
     /// Positioned read that leaves the description cursor untouched.
-    pub fn pread(&self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, Errno> {
+    pub fn pread(&mut self, fd: u64, offset: u64, out: &mut [u8]) -> Result<usize, Errno> {
         let node = self.desc_node(fd)?;
         let data = match self.node_kind(node)? {
             NodeKind::Regular(data) => data,
@@ -1309,6 +1387,7 @@ impl RamFs {
         let start = offset as usize;
         let count = (data.len() - start).min(out.len());
         out[..count].copy_from_slice(&data[start..start + count]);
+        self.node_mut(node)?.accessed = now();
         Ok(count)
     }
 
@@ -1351,7 +1430,12 @@ impl RamFs {
         if growing {
             self.charge_bytes(current_len, end)?;
         }
-        self.node_mut(node)?.content_generation = next_generation;
+        let body = self.node_mut(node)?;
+        if body.content_generation != next_generation {
+            body.modified = now();
+            body.changed = body.modified;
+        }
+        body.content_generation = next_generation;
         Ok(data.len())
     }
 

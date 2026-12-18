@@ -14,10 +14,11 @@ endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/busybox-build.cmake)
 
 add_custom_target(make-rfs-symbol ALL
-    COMMAND ${UTIL_LN} ${ROOT_FS_DIR}
-    DEPENDS kernel initd ttyd consoled busybox vfsd exfatd platformd pcied edud virtioblkd
+    COMMAND ${UTIL_LN} ${ROOT_FS_DIR} ${NAOS_COREUTILS_COMMANDS}
+    DEPENDS kernel initd ttyd consoled busybox naos_coreutils vfsd exfatd platformd pcied edud virtioblkd
             ld-naos naos_symbols perf bpf free ps poweroff reboot make-kernel-symbol ${UTIL_LN} ${NAOS_GUEST_SMOKE_TARGETS}
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    VERBATIM)
 
 add_custom_target(update-fake-resource ALL
     COMMAND cp -rf ./run/fakeroot/* ${ROOT_FS_DIR}
@@ -42,6 +43,7 @@ if(NOT NAOS_PACKAGE_SMOKE_ENABLED)
         COMMAND ${CMAKE_COMMAND} -E rm -f
                 ${ROOT_FS_DIR}/bin/naos-smoke-suite
                 ${ROOT_FS_DIR}/bin/rust-smoke-suite
+                ${ROOT_FS_DIR}/bin/startup-needed-smoke
                 ${ROOT_FS_DIR}/bin/virtio-block-smoke
                 ${ROOT_FS_DIR}/bin/virtio-io-smoke
         VERBATIM)

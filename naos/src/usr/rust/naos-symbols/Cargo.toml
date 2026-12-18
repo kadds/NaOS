@@ -12,3 +12,6 @@ cpp_demangle = "=0.5.1"
 gimli = { path = "../../../../third_party/gimli", default-features = false, features = ["read", "std"] }
 object = { version = "=0.41.0", default-features = false, features = ["read", "elf", "std"] }
 rustc-demangle = "=0.1.28"
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-sys = { path = "../naos-sys" }

@@ -325,6 +325,7 @@ add_custom_command(
             --target-dir ${NAOS_SYMBOLS_TARGET_DIR}
             --fingerprint-file ${NAOS_SYMBOLS_TARGET_DIR}/.naos-rust-input.sha256
             --input-root ${NAOS_RUST_ROOT}/naos-symbols
+            --input-root ${NAOS_RUST_ROOT}/naos-sys
             --input-root ${NAOS_SHARED_TARGET_JSON}
             --input-root ${NAOS_RUST_FORK_DIR}/library
             -- ${NAOS_CARGO_EXECUTABLE} build
@@ -637,3 +638,5 @@ if(NAOS_PACKAGE_SMOKE_ENABLED)
                 -DMAP=${NAOS_RUST_MAP}
                 -P ${PROJECT_SOURCE_DIR}/tests/rust_native_elf_contract.cmake)
 endif()
+
+include(${CMAKE_CURRENT_SOURCE_DIR}/../coreutils-build.cmake)

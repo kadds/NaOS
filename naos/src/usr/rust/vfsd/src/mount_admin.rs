@@ -312,7 +312,9 @@ fn node_is_regular_or_dir(backend: &RamFs, node: NodeId) -> Result<bool, Errno> 
 
 pub(crate) fn binding_references_mount(binding: &Binding, mount: u64) -> bool {
     match binding {
-        Binding::Directory { mount: m, .. } | Binding::File { mount: m, .. } => *m == mount,
+        Binding::Directory { mount: m, .. }
+        | Binding::ExternalDirectory { mount: m, .. }
+        | Binding::File { mount: m, .. } => *m == mount,
         Binding::NamespaceBinding(state) => {
             state.visible_root_mount == mount || state.current_mount == mount
         }
@@ -3198,7 +3200,7 @@ mod tests {
         let outcome = crate::server::dispatch_directory_for_test(
             rig.backends.get_mut(&mount_id).unwrap(),
             &mut rig.topology,
-            &rig.entries,
+            &mut rig.entries,
             &rig.clients,
             (mount_id, child_root, child_root),
             incoming,
@@ -3280,7 +3282,7 @@ mod tests {
         let outcome = crate::server::dispatch_directory_for_test(
             rig.backends.get_mut(&mount_id).unwrap(),
             &mut rig.topology,
-            &rig.entries,
+            &mut rig.entries,
             &rig.clients,
             (mount_id, child_root, child_root),
             incoming,

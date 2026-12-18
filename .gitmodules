@@ -31,3 +31,15 @@
 [submodule "naos/third_party/rust-acpi-naos"]
 	path = naos/third_party/rust-acpi-naos
 	url = https://github.com/kadds/acpi.git
+[submodule "naos/third_party/coreutils"]
+	path = naos/third_party/coreutils
+	url = https://github.com/kadds/coreutils.git
+[submodule "naos/third_party/iana-time-zone"]
+	path = naos/third_party/iana-time-zone
+	url = https://github.com/kadds/iana-time-zone.git
+[submodule "naos/third_party/filetime"]
+	path = naos/third_party/filetime
+	url = https://github.com/kadds/filetime.git
+[submodule "naos/third_party/console"]
+	path = naos/third_party/console
+	url = https://github.com/kadds/console.git

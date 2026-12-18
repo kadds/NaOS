@@ -8,6 +8,7 @@ publish = false
 default = []
 linux = []
 entry = []
+cli = ["alloc", "entry"]
 alloc = []
 loader-tls-bootstrap = []
 

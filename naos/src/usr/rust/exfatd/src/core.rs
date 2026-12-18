@@ -149,6 +149,18 @@ impl<D: BlockClient + Clone> FatService<D> {
         self.worker.open_dir_cursor(path)
     }
 
+    pub fn set_metadata(
+        &self,
+        path: &str,
+        mask: u64,
+        mode: u32,
+        accessed: (i64, i64),
+        modified: (i64, i64),
+    ) -> Result<(), FsError> {
+        self.worker
+            .set_metadata(path, mask, mode, accessed, modified)
+    }
+
     pub fn mkdir(&self, path: &str) -> Result<(), FsError> {
         self.worker.mkdir(path)
     }
@@ -286,12 +298,12 @@ pub fn stat_value(stat: NodeStat, device: u64) -> directory::Stat {
         size: stat.size as i64,
         block_size: 512,
         blocks: stat.size.div_ceil(512) as i64,
-        access_seconds: 0,
-        access_nanoseconds: 0,
-        modify_seconds: 0,
-        modify_nanoseconds: 0,
-        change_seconds: 0,
-        change_nanoseconds: 0,
+        access_seconds: stat.accessed.0,
+        access_nanoseconds: stat.accessed.1,
+        modify_seconds: stat.modified.0,
+        modify_nanoseconds: stat.modified.1,
+        change_seconds: stat.created.0,
+        change_nanoseconds: stat.created.1,
         unused0: 0,
         unused1: 0,
         unused2: 0,
@@ -335,6 +347,9 @@ mod tests {
                 ino: 1,
                 size: 1,
                 kind: NodeKind::File,
+                accessed: (0, 0),
+                modified: (0, 0),
+                created: (0, 0),
             },
             1,
         );
