@@ -599,12 +599,14 @@ struct memory_object_kernel_handler
     const capability::metadata &object_meta;
 
     na_status_t invalid_request() { return NA_STATUS_INVALID_MESSAGE; }
+    u64 view_offset() const { return object_meta.dynamic_view ? 0 : object_meta.view_offset; }
+    u64 view_length() const { return object_meta.dynamic_view ? object.size() : object_meta.view_length; }
 
     kernel_dispatch::method_result seal(const naos::system::MemoryObject::seal_request &,
-                                        naos::system::MemoryObject::seal_response &,
+                                        const naos::system::MemoryObject::seal_response &,
                                         const capability::transfer_record_list &, capability::transfer_record_list &)
     {
-        if (object_meta.view_offset != 0 || object_meta.view_length != object.size())
+        if (view_offset() != 0 || view_length() != object.size())
             return kernel_dispatch::method_result::error(EACCES);
         switch (object.seal())
         {
@@ -621,10 +623,11 @@ struct memory_object_kernel_handler
 
     bool resolve_object_offset(u64 offset, u64 length, u64 &absolute) const
     {
-        if (length == 0 || offset > object_meta.view_length || length > object_meta.view_length - offset ||
-            object_meta.view_offset > ~u64(0) - offset)
+        const auto extent = view_length();
+        const auto base = view_offset();
+        if (length == 0 || offset > extent || length > extent - offset || base > ~u64(0) - offset)
             return false;
-        absolute = object_meta.view_offset + offset;
+        absolute = base + offset;
         return true;
     }
 
@@ -634,7 +637,7 @@ struct memory_object_kernel_handler
                                             capability::transfer_record_list &)
     {
         response.flags = object.flags();
-        response.size = object_meta.view_length;
+        response.size = view_length();
         response.max_size = NA_MEMORY_OBJECT_MAX_BYTES;
         return kernel_dispatch::method_result::success();
     }

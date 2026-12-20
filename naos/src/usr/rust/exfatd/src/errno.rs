@@ -33,6 +33,8 @@ pub enum Errno {
     EIsDir = 21,
     /// Invalid argument.
     EInval = 22,
+    /// Operation would block (LOCK_NB contention).
+    EWouldBlock = 11,
     /// File too large for a MemoryObject snapshot.
     EFbig = 27,
     /// No space left on device (FAT full / cluster chain exhausted).

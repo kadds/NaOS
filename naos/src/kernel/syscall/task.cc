@@ -825,7 +825,8 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     if (copy_status != NA_STATUS_OK)
         return copy_status;
     if (values.struct_size != sizeof(values) ||
-        (values.flags & ~(NA_PROCESS_SPAWN_DEFERRED_START | NA_PROCESS_SPAWN_KLOG_STDIO)) != 0 ||
+        (values.flags & ~(NA_PROCESS_SPAWN_DEFERRED_START | NA_PROCESS_SPAWN_KLOG_STDIO |
+                          NA_PROCESS_SPAWN_UNMANAGED)) != 0 ||
         values.reserved0 != 0 || values.reserved1 != 0 || values.executable == NA_HANDLE_INVALID ||
         values.bootstrap_endpoint == NA_HANDLE_INVALID || values.process == 0)
         return NA_STATUS_INVALID_ARGUMENT;
@@ -843,6 +844,9 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     // cannot pass the privilege on through fork or exec.
     const bool managed_child_spawn = parent != nullptr && parent->managed_daemon && parent->managed_process_spawn;
     if (parent != nullptr && parent->managed_daemon && !managed_child_spawn)
+        return NA_STATUS_ACCESS_DENIED;
+    const bool unmanaged_spawn = (values.flags & NA_PROCESS_SPAWN_UNMANAGED) != 0;
+    if (unmanaged_spawn && !managed_child_spawn)
         return NA_STATUS_ACCESS_DENIED;
     capability::entry executable_entry;
     capability::entry endpoint_entry;
@@ -922,7 +926,7 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     child->console_out_handle = NA_HANDLE_INVALID;
     child->console_err_handle = NA_HANDLE_INVALID;
     child->klog_stdio = (values.flags & NA_PROCESS_SPAWN_KLOG_STDIO) != 0;
-    child->managed_daemon = managed_child_spawn;
+    child->managed_daemon = managed_child_spawn && !unmanaged_spawn;
 
     auto metadata = target.meta();
     metadata.meta_rights &= NA_RIGHT_INSPECT;

@@ -85,6 +85,8 @@ void signal_pack_t::send(process_t *to, signal_num_t num, i64 error, i64 code, i
     if (queued)
     {
         wait_queue.do_wake_up();
+        wait_queue.notify_subscribers();
+        to->signal_readiness.notify_readiness();
         task::notify_signal_waiters(to, num);
     }
 }
@@ -197,6 +199,47 @@ bool signal_pack_t::has_unblocked_pending(u64 blocked_mask)
             return true;
     }
     return false;
+}
+
+bool signal_pack_t::has_pending_matching(u64 mask)
+{
+    uctx::RawSpinLockUninterruptibleContext guard(lock);
+    for (const auto &event : events)
+    {
+        if (event.number > 0 && event.number < static_cast<i64>(max_signal_count) &&
+            (mask & (1ULL << event.number)) != 0)
+            return true;
+    }
+    return false;
+}
+
+bool signal_pack_t::take_pending_matching(u64 mask, signal_info_t &info)
+{
+    uctx::RawSpinLockUninterruptibleContext guard(lock);
+    for (auto event = events.begin(); event != events.end();)
+    {
+        if (event->number <= 0 || event->number >= static_cast<i64>(max_signal_count))
+        {
+            event = events.remove(event);
+            continue;
+        }
+        if ((mask & (1ULL << event->number)) == 0)
+        {
+            ++event;
+            continue;
+        }
+        info = *event;
+        events.remove(event);
+        return true;
+    }
+    return false;
+}
+
+wait_result signal_pack_t::wait_for_matching(u64 mask)
+{
+    return wait_queue.do_wait_result(
+        [this, mask] { return has_pending_matching(mask); }, nullptr, nullptr, nullptr, false, nullptr,
+        block_reason::notification);
 }
 
 bool signal_pack_t::is_ignored_or_blocked(signal_num_t num)

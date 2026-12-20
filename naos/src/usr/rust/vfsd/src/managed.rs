@@ -29,7 +29,12 @@ pub struct BootPlan {
 }
 
 pub fn parse_config(bytes: &[u8]) -> Result<BootPlan, String> {
-    log::info!("boot configset bytes={}", bytes.len());
+    let digest = initd_config::sha256_hex(bytes);
+    log::info!(
+        "boot configset bytes={} sha256={}",
+        bytes.len(),
+        core::str::from_utf8(&digest).unwrap_or("")
+    );
     let manifest = Manifest::parse(bytes).map_err(|error| {
         alloc::format!(
             "{}: {} ({}:{})",
@@ -508,7 +513,7 @@ pub async fn commit_init_profiles(
             argv.extend(service.args.iter().cloned());
             policies.push((
                 index as u32 + 1,
-                1u8,
+                if service.allow_process_spawn { 4u8 } else { 1u8 },
                 service.name.as_str(),
                 path,
                 argv,
@@ -1833,7 +1838,7 @@ impl LauncherHandler<'_> {
                     .cloned()
                     .collect::<Vec<_>>();
                 (
-                    1,
+                    if service.allow_process_spawn { 4u8 } else { 1u8 },
                     policy_id,
                     required,
                     Vec::new(),
@@ -1946,7 +1951,7 @@ impl LauncherHandler<'_> {
             drop(terminal);
             stdio_index = [0; 3];
             stdio.push(boot_launch_control::LaunchStdio { stream: slot });
-        } else if profile_kind == 1 {
+        } else if profile_kind == 1 || profile_kind == 4 {
             for (index, source) in [sources.0, sources.1, sources.2].into_iter().enumerate() {
                 if source != 2 {
                     continue;

@@ -221,7 +221,7 @@ def read_file(image_file: str | Path, guest_path: str) -> bytes:
     return process.stdout
 
 
-def create(image_file: str | Path, size: str = "96M") -> None:
+def create(image_file: str | Path, size: str = "384M") -> None:
     """Create a raw image with a DOS partition table and a single p1 slot."""
     image = image_path(image_file)
     if image.exists():

@@ -76,7 +76,7 @@ static_assert(offsetof(na_memory_protect_frame_t, reserved1) == 32);
 static_assert(NA_SYSCALL_MEMORY_PROTECT == 46);
 static_assert(NA_SYSCALL_MEMORY_RESERVE == 47);
 static_assert(NA_SYSCALL_MEMORY_RELEASE_RESERVATION == 48);
-static_assert(NA_SYSCALL_COUNT == 54);
+static_assert(NA_SYSCALL_COUNT == 64);
 static_assert(NA_SYSCALL_IMAGE_ENTER == 49);
 static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET == 50);
 static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL == 51);

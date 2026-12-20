@@ -96,6 +96,9 @@ class kobject
         address_region,
         managed_thread,
         profile_session,
+        eventfd,
+        timerfd,
+        signalfd,
     };
 
     explicit kobject(type_e ty);

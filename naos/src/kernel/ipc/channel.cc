@@ -1682,7 +1682,15 @@ na_status_t wait_for_condition(task::wait_queue_t &queue, freelibcxx::function_r
             return NA_STATUS_WAIT_TIMED_OUT;
         deadline_watcher = timer::schedule_at(deadline, timer::timer_handler::bind<&deadline_wakeup::wake>(wake));
         if (deadline_watcher == timer::invalid_watcher_id)
+        {
+            // The deadline can expire between the initial check and timer
+            // insertion. That is a normal timed-out wait, not allocation
+            // exhaustion (which would surface as a runtime panic in callers
+            // such as Tokio's mio selector).
+            if (expired())
+                return NA_STATUS_WAIT_TIMED_OUT;
             return NA_STATUS_RESOURCE_EXHAUSTED;
+        }
         if (waiter != nullptr)
             waiter->wait_timeout_watcher = deadline_watcher;
     }

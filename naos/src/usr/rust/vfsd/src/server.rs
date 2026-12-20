@@ -32,9 +32,10 @@ use naos_idl::file::{self, FileHandler};
 use naos_idl::mount_control as mc_wire;
 use naos_idl::{
     CallError, DispatchOutcome, FailInvocation, Invocation, MethodReply, OwnedHandle,
-    ProtocolClientEndpoint, ProtocolServerEndpoint, ReceivedResources, ResourceSlot,
-    ResourceTransferBuilder,
+    ProtocolClientEndpoint, ProtocolServerEndpoint, ReceivedResources, ResponderHandle,
+    ResourceSlot, ResourceTransferBuilder,
 };
+use naos_file_lock::{AcquireOutcome, Grant, LockKey, LockMode, LockTable};
 use naos_sys as sys;
 
 use crate::backend::{FileKind, Metadata, NodeId, RamFs};
@@ -405,8 +406,16 @@ enum PairOperation {
 pub(crate) type PendingRegistration = (ProtocolServerEndpoint, Binding, Option<(sys::Handle, u64)>);
 
 /// The whole vfsd serving state: RAM backend plus the endpoint table.
+struct PendingLock {
+    session: u64,
+    responder: ResponderHandle,
+}
+
 pub struct VfsServer {
     fs: RamFs,
+    locks: LockTable,
+    pending_lock_grants: Vec<Grant>,
+    pending_flocks: BTreeMap<u64, PendingLock>,
     entries: BTreeMap<sys::Handle, Entry>,
     /// Directory client ends this server minted, keyed by stable capability
     /// identity and mapped to their `(root, current)` scope. The identity is
@@ -456,6 +465,9 @@ impl VfsServer {
     pub fn new(fs: RamFs) -> Self {
         Self {
             fs,
+            locks: LockTable::new(),
+            pending_lock_grants: Vec::new(),
+            pending_flocks: BTreeMap::new(),
             entries: BTreeMap::new(),
             clients: BTreeMap::new(),
             client_by_server: BTreeMap::new(),
@@ -596,6 +608,9 @@ impl VfsServer {
             // loop reads the entry table.
             let VfsServer {
                 fs,
+                locks,
+                pending_lock_grants,
+                pending_flocks,
                 entries,
                 clients,
                 client_by_server,
@@ -639,6 +654,9 @@ impl VfsServer {
                             topology,
                             pending_backends,
                             mount_controls,
+                            locks,
+                            pending_lock_grants,
+                            pending_flocks,
                         );
                         return;
                     }
@@ -713,20 +731,36 @@ impl VfsServer {
                             .get_mut(&m)
                             .expect("backend alive while endpoints live"),
                     };
-                    let mut handler = FileContext {
-                        fs: backend,
-                        fd,
-                        mode,
-                        region,
-                        caller_pid: incoming.caller_pid,
-                        process_io,
-                        root_metrics: if mount == crate::mount::ROOT_MOUNT_ID {
-                            Some(root_metrics)
-                        } else {
-                            None
-                        },
-                    };
-                    file::dispatch(&mut handler, incoming, reply_wire)
+                    if incoming.method_id == file::METHOD_FLOCK {
+                        handle_file_flock(
+                            incoming,
+                            mount,
+                            fd,
+                            backend,
+                            locks,
+                            pending_lock_grants,
+                            pending_flocks,
+                        );
+                        Ok(DispatchOutcome::Completed)
+                    } else {
+                        let mut handler = FileContext {
+                            fs: backend,
+                            mount,
+                            fd,
+                            mode,
+                            locks,
+                            pending_lock_grants,
+                            region,
+                            caller_pid: incoming.caller_pid,
+                            process_io,
+                            root_metrics: if mount == crate::mount::ROOT_MOUNT_ID {
+                                Some(root_metrics)
+                            } else {
+                                None
+                            },
+                        };
+                        file::dispatch(&mut handler, incoming, reply_wire)
+                    }
                 }
                 Binding::VfsAdmin => run_vfs_admin(
                     VfsCtl {
@@ -844,6 +878,9 @@ impl VfsServer {
                         topology,
                         pending_backends,
                         mount_controls,
+                        locks,
+                        pending_lock_grants,
+                        pending_flocks,
                     );
                     return;
                 }
@@ -1020,6 +1057,9 @@ impl VfsServer {
                     &mut self.topology,
                     &mut self.pending_backends,
                     &mut self.mount_controls,
+                    &mut self.locks,
+                    &mut self.pending_lock_grants,
+                    &mut self.pending_flocks,
                 );
             }
         }
@@ -1152,6 +1192,9 @@ fn retire_endpoint(
     topology: &mut crate::mount::Topology,
     pending_backends: &mut BTreeMap<u64, RamFs>,
     mount_controls: &mut BTreeMap<u64, OwnedHandle>,
+    locks: &mut LockTable,
+    pending_lock_grants: &mut Vec<Grant>,
+    pending_flocks: &mut BTreeMap<u64, PendingLock>,
 ) {
     let Some(entry) = entries.remove(&handle) else {
         return;
@@ -1164,12 +1207,123 @@ fn retire_endpoint(
         external_clients.remove(&client);
         binding_clients.remove(&client);
     }
+    if let Binding::File { mount, fd, .. } = entry.binding {
+        let session = file_lock_session(mount, fd);
+        pending_flocks.retain(|_, pending| pending.session != session);
+        pending_lock_grants.extend(locks.release_session(session));
+        deliver_lock_grants(pending_flocks, locks, pending_lock_grants);
+    }
     cleanup_peer_binding_with_controls(
         entry.binding,
         topology,
         pending_backends,
         Some(mount_controls),
     );
+}
+
+fn file_lock_session(mount: u64, fd: u64) -> u64 {
+    mount.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ fd
+}
+
+fn deliver_lock_grants(
+    pending_flocks: &mut BTreeMap<u64, PendingLock>,
+    locks: &mut LockTable,
+    pending_grants: &mut Vec<Grant>,
+) {
+    pending_grants.extend(locks.take_grants());
+    while let Some(grant) = pending_grants.pop() {
+        if let Some(mut pending) = pending_flocks.remove(&grant.responder) {
+            if pending.responder.reply(&[], &[]).is_err() {
+                pending_grants.extend(locks.release_session(pending.session));
+            }
+        }
+    }
+}
+
+fn handle_file_flock(
+    mut incoming: naos_idl::IncomingRequest<'_>,
+    mount: u64,
+    fd: u64,
+    backend: &mut RamFs,
+    locks: &mut LockTable,
+    pending_lock_grants: &mut Vec<Grant>,
+    pending_flocks: &mut BTreeMap<u64, PendingLock>,
+) {
+    let Some(mut responder) = incoming.responder.take() else {
+        return;
+    };
+    let request = match file::decode_flock_request(incoming.wire) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = responder.fail(FailInvocation::domain(-Errno::EInval.to_i32() as i64));
+            return;
+        }
+    };
+    if file::validate_flock_request_received_resources(&request, &incoming.resources).is_err() {
+        let _ = responder.fail(FailInvocation::domain(-Errno::EInval.to_i32() as i64));
+        return;
+    }
+    let metadata = match backend.fstat(fd) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = responder.fail(FailInvocation::domain(-error.to_i32() as i64));
+            return;
+        }
+    };
+    let key = LockKey::new(mount, metadata.node_id);
+    let session = file_lock_session(mount, fd);
+    if request.flags & !1 != 0 {
+        let _ = responder.fail(FailInvocation::domain(-Errno::EInval.to_i32() as i64));
+        return;
+    }
+    let nonblock = request.flags & 1 != 0;
+    let responder_id = responder.get();
+    let outcome = match request.operation {
+        1 => Ok(Some(locks.acquire(
+            key,
+            session,
+            LockMode::Shared,
+            nonblock,
+            responder_id,
+        ))),
+        2 => Ok(Some(locks.acquire(
+            key,
+            session,
+            LockMode::Exclusive,
+            nonblock,
+            responder_id,
+        ))),
+        3 => {
+            pending_lock_grants.extend(locks.unlock(key, session));
+            Ok(None)
+        }
+        _ => Err(()),
+    };
+    match outcome {
+        Err(()) => {
+            let _ = responder.fail(FailInvocation::domain(-Errno::EInval.to_i32() as i64));
+        }
+        Ok(None) => {
+            deliver_lock_grants(pending_flocks, locks, pending_lock_grants);
+            let _ = responder.reply(&[], &[]);
+        }
+        Ok(Some(AcquireOutcome::Acquired)) => {
+            deliver_lock_grants(pending_flocks, locks, pending_lock_grants);
+            let _ = responder.reply(&[], &[]);
+        }
+        Ok(Some(AcquireOutcome::WouldBlock)) => {
+            let _ = responder.fail(FailInvocation::domain(-11));
+        }
+        Ok(Some(AcquireOutcome::Queued { .. })) => {
+            pending_flocks.insert(
+                responder_id,
+                PendingLock {
+                    session,
+                    responder,
+                },
+            );
+        }
+    }
 }
 
 /// Apply a typed rename_at/link_at request. The generated dispatcher already
@@ -1699,6 +1853,86 @@ fn worker_rename(
     wait(&invocation)?;
     let mut response_wire = [0_u8; 64];
     directory::take_rename(&mut invocation, &mut response_wire)
+        .map(|_| ())
+        .map_err(worker_call_failure)
+}
+
+fn worker_symlink(
+    endpoint: &ProtocolClientEndpoint,
+    target: &[u8],
+    link_path: &[u8],
+    mut wait: impl FnMut(&Invocation) -> Result<(), FailInvocation>,
+) -> Result<(), FailInvocation> {
+    let request = directory::symlink_request {
+        first_size: target.len() as u64,
+        second_size: link_path.len() as u64,
+        first: target,
+        second: link_path,
+    };
+    let mut request_wire = vec![0_u8; 8192];
+    let mut invocation = directory::submit_symlink(
+        endpoint,
+        &request,
+        ResourceTransferBuilder::new(),
+        &mut request_wire,
+        0,
+    )
+    .map_err(worker_call_failure)?;
+    wait(&invocation)?;
+    let mut response_wire = [0_u8; 64];
+    directory::take_symlink(&mut invocation, &mut response_wire)
+        .map(|_| ())
+        .map_err(worker_call_failure)
+}
+
+fn worker_readlink(
+    endpoint: &ProtocolClientEndpoint,
+    path: &[u8],
+) -> Result<Vec<u8>, FailInvocation> {
+    let request = directory::readlink_request {
+        size: path.len() as u64,
+        path,
+    };
+    let mut request_wire = vec![0_u8; 8192];
+    let mut invocation = directory::submit_readlink(
+        endpoint,
+        &request,
+        ResourceTransferBuilder::new(),
+        &mut request_wire,
+        0,
+    )
+    .map_err(worker_call_failure)?;
+    wait_worker_call(&invocation)?;
+    let mut response_wire = vec![0_u8; 8192];
+    let response = directory::take_readlink(&mut invocation, &mut response_wire)
+        .map_err(worker_call_failure)?;
+    Ok(response.target.to_vec())
+}
+
+fn worker_link(
+    endpoint: &ProtocolClientEndpoint,
+    first: &[u8],
+    second: &[u8],
+    mut wait: impl FnMut(&Invocation) -> Result<(), FailInvocation>,
+) -> Result<(), FailInvocation> {
+    let request = directory::link_request {
+        first_size: first.len() as u64,
+        second_size: second.len() as u64,
+        first,
+        second,
+    };
+    let mut request_wire = vec![0_u8; 8192];
+    let mut invocation = directory::submit_link(
+        endpoint,
+        &request,
+        ResourceTransferBuilder::new(),
+        &mut request_wire,
+        0,
+    )
+    .map_err(worker_call_failure)?;
+    wait(&invocation)?;
+    let mut response_wire = [0_u8; 64];
+    directory::take_link(&mut invocation, &mut response_wire)
         .map(|_| ())
         .map_err(worker_call_failure)
 }
@@ -2742,15 +2976,29 @@ impl DirectoryHandler for DirectoryContext<'_> {
         &'s mut self,
         request: directory::symlink_request<'_>,
     ) -> Result<MethodReply<'s, directory::symlink_response>, FailInvocation> {
-        if self.mounted_system_root().is_some() {
-            return Err(fail(Errno::EOpNotSupp));
-        }
         // Wire order pinned by the kernel adapter: first = link content,
         // second = path of the new link.
         let target = strip_nul(request.first);
         let link_path = strip_nul(request.second);
+        let local_path = match self.resolve_path(link_path)? {
+            ResolvedPath::External { mount, relative, .. } => {
+                if relative.is_empty() {
+                    return Err(fail(Errno::EExist));
+                }
+                let anchor = self
+                    .root_anchors
+                    .get(&mount)
+                    .ok_or_else(|| fail(Errno::ENodev))?;
+                let endpoint = worker_endpoint(anchor);
+                worker_symlink(&endpoint, target, &relative, |inv| {
+                    self.wait_worker_call_pumping(inv)
+                })?;
+                return Ok(MethodReply::new(directory::symlink_response {}));
+            }
+            ResolvedPath::Local(local) => local,
+        };
         self.fs
-            .symlink_scoped(self.root, self.current, target, link_path)
+            .symlink_scoped(self.root, self.current, target, &local_path)
             .map_err(fail)?;
         Ok(MethodReply::new(directory::symlink_response {}))
     }
@@ -2759,20 +3007,32 @@ impl DirectoryHandler for DirectoryContext<'_> {
         &'s mut self,
         request: directory::readlink_request<'_>,
     ) -> Result<MethodReply<'s, directory::readlink_response<'s>>, FailInvocation> {
-        if self.mounted_system_root().is_some() {
-            return Err(fail(Errno::EOpNotSupp));
-        }
         let path = strip_nul(request.path);
-        let node = self
-            .fs
-            .lookup_scoped(self.root, self.current, path, false)
-            .map_err(fail)?;
-        self.scratch.resize(crate::backend::MAX_PATH_BYTES + 1, 0);
-        let len = self.fs.read_target(node, &mut self.scratch).map_err(fail)?;
-        self.scratch.truncate(len);
-        Ok(MethodReply::new(directory::readlink_response {
-            target: &self.scratch,
-        }))
+        match self.resolve_path(path)? {
+            ResolvedPath::External { mount, relative, .. } => {
+                let anchor = self
+                    .root_anchors
+                    .get(&mount)
+                    .ok_or_else(|| fail(Errno::ENodev))?;
+                let endpoint = worker_endpoint(anchor);
+                self.scratch = worker_readlink(&endpoint, &relative)?;
+                return Ok(MethodReply::new(directory::readlink_response {
+                    target: &self.scratch,
+                }));
+            }
+            ResolvedPath::Local(path) => {
+                let node = self
+                    .fs
+                    .lookup_scoped(self.root, self.current, &path, false)
+                    .map_err(fail)?;
+                self.scratch.resize(crate::backend::MAX_PATH_BYTES + 1, 0);
+                let len = self.fs.read_target(node, &mut self.scratch).map_err(fail)?;
+                self.scratch.truncate(len);
+                Ok(MethodReply::new(directory::readlink_response {
+                    target: &self.scratch,
+                }))
+            }
+        }
     }
 
     fn set_current<'s>(
@@ -3032,8 +3292,63 @@ impl DirectoryHandler for DirectoryContext<'_> {
         request: directory::link_at_request<'_>,
         request_resources: &mut ReceivedResources,
     ) -> Result<MethodReply<'s, directory::link_at_response>, FailInvocation> {
-        if self.mounted_system_root().is_some() {
+        if self.mounted_system_root().is_some() || self.external_scope.is_some() {
             self.error_metrics_enabled.set(false);
+            let first = strip_nul(request.first);
+            let second = strip_nul(request.second);
+            let new_parent_raw = request_resources
+                .get(request.new_parent)
+                .ok_or_else(|| fail(Errno::EInval))?
+                .get();
+            let new_parent_scope = if let Some(Entry {
+                binding: Binding::ExternalDirectory { scope_id, .. },
+                ..
+            }) = self.entries.get(&new_parent_raw)
+            {
+                self.external_directories.get(scope_id).cloned()
+            } else if let Ok(object_id) = naos_idl::object_id(new_parent_raw) {
+                self.external_clients.get(&object_id).cloned()
+            } else {
+                None
+            };
+            let first_resolved = self.resolve_path(first)?;
+            let second_resolved = self.resolve_path_from(new_parent_scope.as_ref(), second)?;
+            match (first_resolved, second_resolved) {
+                (
+                    ResolvedPath::External {
+                        mount: first_mount,
+                        relative: first_relative,
+                        ..
+                    },
+                    ResolvedPath::External {
+                        mount: second_mount,
+                        relative: second_relative,
+                        ..
+                    },
+                ) => {
+                    if first_mount != second_mount
+                        || first_relative.is_empty()
+                        || second_relative.is_empty()
+                    {
+                        return Err(fail(Errno::EXdev));
+                    }
+                    let anchor = self
+                        .root_anchors
+                        .get(&first_mount)
+                        .ok_or_else(|| fail(Errno::ENodev))?;
+                    let cloned = worker_clone_directory(anchor)?;
+                    let endpoint = worker_endpoint(&cloned);
+                    worker_link(&endpoint, &first_relative, &second_relative, |inv| {
+                        self.wait_worker_call_pumping(inv)
+                    })?;
+                    return Ok(MethodReply::new(directory::link_at_response {}));
+                }
+                (ResolvedPath::External { .. }, ResolvedPath::Local(_))
+                | (ResolvedPath::Local(_), ResolvedPath::External { .. }) => {
+                    return Err(fail(Errno::EXdev));
+                }
+                (ResolvedPath::Local(_), ResolvedPath::Local(_)) => {}
+            }
         }
         run_pair_method(
             self.fs,
@@ -3057,8 +3372,11 @@ impl DirectoryHandler for DirectoryContext<'_> {
 // ---------------------------------------------------------------------------
 struct FileContext<'a> {
     fs: &'a mut RamFs,
+    mount: u64,
     fd: u64,
     mode: u64,
+    locks: &'a mut LockTable,
+    pending_lock_grants: &'a mut Vec<Grant>,
     region: Option<sys::Handle>,
     caller_pid: u64,
     process_io: &'a mut ProcessIoTable,
@@ -3120,6 +3438,50 @@ impl FileHandler for FileContext<'_> {
             )
             .map_err(fail)?;
         Ok(MethodReply::new(file::set_metadata_response {}))
+    }
+
+    fn flock<'s>(
+        &'s mut self,
+        request: file::flock_request,
+    ) -> Result<MethodReply<'s, file::flock_response>, FailInvocation> {
+        if request.flags & !1 != 0 || !matches!(request.operation, 1..=3) {
+            return Err(fail(Errno::EInval));
+        }
+        let metadata = self.fs.fstat(self.fd).map_err(fail)?;
+        let key = LockKey::new(self.mount, metadata.node_id);
+        let session = file_lock_session(self.mount, self.fd);
+        let nonblock = request.flags & 1 != 0;
+        let outcome = match request.operation {
+            1 => Some(self.locks.acquire(
+                key,
+                session,
+                LockMode::Shared,
+                nonblock,
+                0,
+            )),
+            2 => Some(self.locks.acquire(
+                key,
+                session,
+                LockMode::Exclusive,
+                nonblock,
+                0,
+            )),
+            3 => {
+                self.pending_lock_grants
+                    .extend(self.locks.unlock(key, session));
+                None
+            }
+            _ => return Err(fail(Errno::EInval)),
+        };
+        self.pending_lock_grants.extend(self.locks.take_grants());
+        match outcome {
+            None | Some(AcquireOutcome::Acquired) => {
+                Ok(MethodReply::new(file::flock_response {}))
+            }
+            Some(AcquireOutcome::WouldBlock | AcquireOutcome::Queued { .. }) => {
+                Err(FailInvocation::domain(-11))
+            }
+        }
     }
 
     fn pread<'s>(

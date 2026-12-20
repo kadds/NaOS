@@ -18,6 +18,7 @@ bench = false
 [dependencies]
 naos-sys = { path = "../naos-sys" }
 naos-idl = { path = "../naos-idl", features = ["alloc", "internal"] }
+naos-file-lock = { path = "../naos-file-lock" }
 servicekit = { path = "../servicekit" }
 initd-config = { path = "../initd-config" }
 log = { version = "0.4.34", default-features = false }

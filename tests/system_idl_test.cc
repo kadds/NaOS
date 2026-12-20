@@ -1313,9 +1313,13 @@ TEST_CASE("generated system IDL contract", "[system-idl]")
     naos::system::File::materialize_response materialize_response{};
     materialize_response.length = 4096;
     materialize_response.generation = 7;
+    materialize_response.device = 3;
+    materialize_response.inode = 42;
     REQUIRE(naos::system::File::encode_materialize_response(buffer, sizeof(buffer), materialize_response, written));
-    REQUIRE(written == 20);
+    REQUIRE(written == 36);
     REQUIRE(naos::system::File::decode_materialize_response(buffer, written, materialize_response));
     REQUIRE(materialize_response.length == 4096);
     REQUIRE(materialize_response.generation == 7);
+    REQUIRE(materialize_response.device == 3);
+    REQUIRE(materialize_response.inode == 42);
 }

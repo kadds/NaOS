@@ -1605,7 +1605,7 @@ struct boot_launch_handler
                 authority.abort_staging(request.generation);
             return kernel_dispatch::method_result::error(error);
         };
-        if (request.profile_kind < 1 || request.profile_kind > 3 || request.root_mode > 1 || request.stdin_source < 1 ||
+        if (request.profile_kind < 1 || request.profile_kind > 4 || request.root_mode > 1 || request.stdin_source < 1 ||
             request.stdin_source > 2 || request.stdout_source < 1 || request.stdout_source > 2 ||
             request.stderr_source < 1 || request.stderr_source > 2 ||
             !valid_image_path(reinterpret_cast<const u8 *>(request.image_path.data), request.image_path.size) ||
@@ -1863,7 +1863,8 @@ struct boot_launch_handler
             authority.cancel_profile_claim(request.policy_id);
             return kernel_dispatch::method_result::error(result);
         }
-        child->managed_daemon = profile.profile_kind == 1;
+        child->managed_daemon = profile.profile_kind == 1 || profile.profile_kind == 4;
+        child->managed_process_spawn = profile.profile_kind == 4;
         result = boot::bind_dependencies(*child, std::move(dependencies));
         if (result != 0)
         {

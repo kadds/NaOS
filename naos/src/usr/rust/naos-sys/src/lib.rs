@@ -37,6 +37,21 @@ pub const BINDING_INVOCATION: u32 = 5;
 pub const BINDING_RESPONDER: u32 = 6;
 pub const BINDING_MEMORY_OBJECT: u32 = 7;
 pub const BINDING_EPOLL: u32 = 8;
+pub const BINDING_EVENTFD: u32 = 9;
+pub const BINDING_TIMERFD: u32 = 10;
+pub const BINDING_SIGNALFD: u32 = 11;
+pub const RTC_RIGHT_ADMIN: u64 = 1 << 43;
+pub const EVENTFD_FLAG_SEMAPHORE: u32 = 1 << 0;
+pub const EVENTFD_FLAG_NONBLOCK: u32 = 1 << 11;
+pub const EVENTFD_FLAG_CLOEXEC: u32 = 1 << 19;
+pub const TIMERFD_FLAG_ABSTIME: u32 = 1 << 0;
+pub const TIMERFD_FLAG_CANCEL_ON_SET: u32 = 1 << 1;
+pub const TIMERFD_FLAG_NONBLOCK: u32 = 1 << 11;
+pub const TIMERFD_FLAG_CLOEXEC: u32 = 1 << 19;
+pub const SIGNALFD_FLAG_NONBLOCK: u32 = 1 << 11;
+pub const SIGNALFD_FLAG_CLOEXEC: u32 = 1 << 19;
+pub const TIMERFD_CLOCK_REALTIME: u32 = 0;
+pub const TIMERFD_CLOCK_MONOTONIC: u32 = 1;
 pub const RIGHT_DUPLICATE: u64 = 1 << 0;
 pub const RIGHT_TRANSFER: u64 = 1 << 1;
 pub const RIGHT_WAIT: u64 = 1 << 2;
@@ -89,7 +104,19 @@ pub const SYSCALL_MEMORY_RELEASE_RESERVATION: u64 = 48;
 pub const SYSCALL_IMAGE_ENTER: u64 = 49;
 pub const SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET: u64 = 50;
 pub const SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL: u64 = 51;
-pub const SYSCALL_COUNT: u64 = 52;
+pub const SYSCALL_SIGACTION: u64 = 52;
+pub const SYSCALL_SIGRETURN: u64 = 53;
+pub const SYSCALL_EVENTFD_CREATE: u64 = 54;
+pub const SYSCALL_EVENTFD_READ: u64 = 55;
+pub const SYSCALL_EVENTFD_WRITE: u64 = 56;
+pub const SYSCALL_TIMERFD_CREATE: u64 = 57;
+pub const SYSCALL_TIMERFD_SETTIME: u64 = 58;
+pub const SYSCALL_TIMERFD_GETTIME: u64 = 59;
+pub const SYSCALL_TIMERFD_READ: u64 = 60;
+pub const SYSCALL_SIGNALFD_CREATE: u64 = 61;
+pub const SYSCALL_SIGNALFD_READ: u64 = 62;
+pub const SYSCALL_MEMORY_RESIZE: u64 = 63;
+pub const SYSCALL_COUNT: u64 = 64;
 pub const MEMORY_MAP_MAX_BYTES: u64 = 1 << 30;
 pub const MEMORY_RIGHT_READ: u64 = 1 << 0;
 pub const MEMORY_RIGHT_WRITE: u64 = 1 << 1;
@@ -101,6 +128,7 @@ pub const MEMORY_FLAG_IMMUTABLE: u32 = 1 << 4;
 pub const MEMORY_RIGHT_SEAL: u64 = 1 << 4;
 pub const MEMORY_FLAG_LOADER_IMAGE: u32 = 1 << 5;
 pub const MEMORY_RIGHT_LOAD_IMAGE: u64 = 1 << 5;
+pub const MEMORY_FLAG_RESIZABLE: u32 = 1 << 6;
 pub const SCOPE_MEMORY_OBJECT: u64 = 7;
 /// IDL-defined protocol rights used by the system boot manifest.
 pub const VFS_RIGHT_MOUNT: u64 = 1 << 19;
@@ -115,7 +143,7 @@ pub const RESTRICTION_META_RIGHTS: u32 = 1 << 3;
 pub const RESTRICTION_PROTOCOL_RIGHTS: u32 = 1 << 4;
 pub const RESTRICTION_RANGE: u32 = 1 << 5;
 /// Hard upper bound for one MemoryObject (abi.h NA_MEMORY_OBJECT_MAX_BYTES).
-pub const MEMORY_OBJECT_MAX_BYTES: u64 = 16 << 20;
+pub const MEMORY_OBJECT_MAX_BYTES: u64 = 64 << 20;
 pub const GETRANDOM_FLAG_NONBLOCK: u32 = 1 << 0;
 pub const GETRANDOM_FLAG_RANDOM: u32 = 1 << 1;
 pub const GETRANDOM_FLAG_INSECURE: u32 = 1 << 2;
@@ -129,6 +157,7 @@ pub const BOOTSTRAP_FLAG_EARLY_SERVICE: u32 = 2;
 pub const BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT: u32 = 4;
 pub const PROCESS_SPAWN_DEFERRED_START: u32 = 1 << 0;
 pub const PROCESS_SPAWN_KLOG_STDIO: u32 = 1 << 1;
+pub const PROCESS_SPAWN_UNMANAGED: u32 = 1 << 2;
 pub const PROCESS_WAIT_FLAG_NOHANG: u64 = 1;
 
 /// Auxv pointer to the immutable ProcessStart snapshot.
@@ -529,6 +558,32 @@ pub struct TimeClock {
 }
 
 #[repr(C)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PipeCreateFrame {
+    pub read_end: Handle,
+    pub write_end: Handle,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Itimerspec {
+    pub interval: TimeClock,
+    pub value: TimeClock,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Siginfo {
+    pub number: i64,
+    pub error: i64,
+    pub code: i64,
+    pub pid: i64,
+    pub tid: i64,
+    pub status: i64,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SignalTarget {
     pub id: i64,
@@ -611,7 +666,28 @@ unsafe extern "C" {
     pub fn _na_invocation_take_result(invocation: Handle, frame: *mut ResultFrame) -> Status;
     pub fn _na_responder_reply(responder: Handle, frame: *const ReplyFrame) -> Status;
     pub fn _na_responder_fail(responder: Handle, frame: *const FailFrame) -> Status;
+    pub fn _na_pipe_create(frame: *mut PipeCreateFrame) -> Status;
     pub fn _na_memory_create(size: u64, flags: u64, result: *mut Handle) -> Status;
+    pub fn _na_memory_resize(handle: Handle, size: u64) -> Status;
+    pub fn _na_eventfd_create(initial: u64, flags: u32, result: *mut Handle) -> Status;
+    pub fn _na_eventfd_read(handle: Handle, value: *mut u64) -> Status;
+    pub fn _na_eventfd_write(handle: Handle, value: u64) -> Status;
+    pub fn _na_timerfd_create(clock_id: u32, flags: u32, result: *mut Handle) -> Status;
+    pub fn _na_timerfd_settime(
+        handle: Handle,
+        flags: u32,
+        new_value: *const Itimerspec,
+        old_value: *mut Itimerspec,
+    ) -> Status;
+    pub fn _na_timerfd_gettime(handle: Handle, current: *mut Itimerspec) -> Status;
+    pub fn _na_timerfd_read(handle: Handle, expirations: *mut u64) -> Status;
+    pub fn _na_signalfd_create(
+        handle: Handle,
+        mask: *const u64,
+        flags: u32,
+        result: *mut Handle,
+    ) -> Status;
+    pub fn _na_signalfd_read(handle: Handle, info: *mut Siginfo) -> Status;
     pub fn _na_process_handle_open(pid: i64, result: *mut Handle) -> Status;
     pub fn _na_process_spawn(frame: *mut ProcessSpawnFrame) -> Status;
     pub fn _na_bootstrap(frame: *mut BootstrapFrame) -> Status;
@@ -654,7 +730,12 @@ mod tests {
         assert_eq!(SYSCALL_IMAGE_ENTER, 49);
         assert_eq!(SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET, 50);
         assert_eq!(SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL, 51);
-        assert_eq!(SYSCALL_COUNT, 52);
+        assert_eq!(SYSCALL_SIGACTION, 52);
+        assert_eq!(SYSCALL_SIGRETURN, 53);
+        assert_eq!(SYSCALL_EVENTFD_CREATE, 54);
+        assert_eq!(SYSCALL_SIGNALFD_READ, 62);
+        assert_eq!(SYSCALL_MEMORY_RESIZE, 63);
+        assert_eq!(SYSCALL_COUNT, 64);
     }
 
     #[test]

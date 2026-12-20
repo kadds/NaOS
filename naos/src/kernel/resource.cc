@@ -667,6 +667,8 @@ na_status_t resource_table_t::restrict_native(na_handle_t source, const na_handl
                                 restricted.meta.features = restriction.features;
                             restricted.meta.view_offset = restricted_view_offset;
                             restricted.meta.view_length = restricted_view_length;
+                            restricted.meta.dynamic_view =
+                                source_backup.meta.dynamic_view && (restriction.flags & NA_RESTRICTION_RANGE) == 0;
                             restricted.generation = handle;
                             prepared_node->content.value = std::move(restricted);
                             prepared_node->content.key = handle;

@@ -102,6 +102,17 @@ na_status_t _na_process_spawn(const na_process_spawn_frame_t *frame);
 na_status_t _na_image_enter(const na_image_enter_frame_t *frame);
 na_status_t _na_pipe_create(na_pipe_create_frame_t *frame);
 na_status_t _na_memory_create(uint64_t size, uint64_t flags, na_handle_t *result);
+na_status_t _na_memory_resize(na_handle_t handle, uint64_t size);
+na_status_t _na_eventfd_create(uint64_t initial, uint32_t flags, na_handle_t *result);
+na_status_t _na_eventfd_read(na_handle_t handle, uint64_t *value);
+na_status_t _na_eventfd_write(na_handle_t handle, uint64_t value);
+na_status_t _na_timerfd_create(uint32_t clock_id, uint32_t flags, na_handle_t *result);
+na_status_t _na_timerfd_settime(na_handle_t handle, uint32_t flags, const na_itimerspec_t *new_value,
+                                na_itimerspec_t *old_value);
+na_status_t _na_timerfd_gettime(na_handle_t handle, na_itimerspec_t *current);
+na_status_t _na_timerfd_read(na_handle_t handle, uint64_t *expirations);
+na_status_t _na_signalfd_create(na_handle_t handle, const uint64_t *mask, uint32_t flags, na_handle_t *result);
+na_status_t _na_signalfd_read(na_handle_t handle, na_siginfo_t *info);
 #ifdef __cplusplus
 }
 #endif

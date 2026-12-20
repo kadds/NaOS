@@ -37,6 +37,9 @@ struct metadata
     /// non-memory capabilities these remain zero.
     u64 view_offset = 0;
     u64 view_length = 0;
+    /// True for a resizable MemoryObject handle whose extent follows the
+    /// object's current size instead of a frozen view_length.
+    bool dynamic_view = false;
 };
 
 inline constexpr na_meta_rights_t derive_tty_control_rights(na_meta_rights_t source)

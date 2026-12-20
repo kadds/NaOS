@@ -128,6 +128,15 @@ mod naos_driver {
         rows: u32,
     }
 
+    #[derive(Clone, Copy)]
+    struct WatchEvent {
+        seq: u64,
+        port_id: u32,
+        flags: u32,
+        cols: u32,
+        rows: u32,
+    }
+
     enum ConsoleCommand {
         GetInfo(oneshot::Sender<DeviceInfo>),
         ListPorts(oneshot::Sender<Vec<PortSnapshot>>),
@@ -152,6 +161,10 @@ mod naos_driver {
             port_id: u32,
             bytes: Vec<u8>,
             reply: oneshot::Sender<Result<u64, i64>>,
+        },
+        WatchEvents {
+            last_seq: u64,
+            reply: oneshot::Sender<Result<WatchEvent, i64>>,
         },
     }
 
@@ -655,6 +668,104 @@ mod naos_driver {
             result.await.map_err(|_| failure(EIO))?.map_err(failure)?;
             Ok(RpcMethodReply::new(vcon_idl::send_control_response {}))
         }
+
+        async fn watch_port_events<'s>(
+            &'s mut self,
+            _ctx: &mut (),
+            value: vcon_idl::watch_port_events_request,
+        ) -> Result<
+            RpcMethodReply<vcon_idl::watch_port_events_response, Self::Resource>,
+            RpcOutcome,
+        > {
+            watch_events(self.cmd_tx, value.last_seq)
+                .await
+                .map(RpcMethodReply::new)
+        }
+    }
+
+    async fn watch_events(
+        cmd_tx: &mpsc::Sender<ConsoleCommand>,
+        last_seq: u64,
+    ) -> Result<vcon_idl::watch_port_events_response, RpcOutcome> {
+        let (reply, result) = oneshot::channel();
+        cmd_tx
+            .send(ConsoleCommand::WatchEvents { last_seq, reply })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let event = result.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(vcon_idl::watch_port_events_response {
+            seq: event.seq,
+            port_id: event.port_id,
+            flags: event.flags,
+            cols: event.cols,
+            rows: event.rows,
+        })
+    }
+
+    struct WatchOnlyHandler {
+        cmd_tx: mpsc::Sender<ConsoleCommand>,
+    }
+
+    impl vcon_idl::VirtioConsoleServiceKitHandler<()> for WatchOnlyHandler {
+        type Resource = EndpointResource;
+
+        async fn get_info<'s>(
+            &'s mut self,
+            _ctx: &mut (),
+            _request: vcon_idl::get_info_request,
+        ) -> Result<RpcMethodReply<vcon_idl::get_info_response, Self::Resource>, RpcOutcome>
+        {
+            Err(failure(EOPNOTSUPP))
+        }
+
+        async fn list_ports<'s>(
+            &'s mut self,
+            _ctx: &mut (),
+            _request: vcon_idl::list_ports_request,
+        ) -> Result<RpcMethodReply<vcon_idl::list_ports_response, Self::Resource>, RpcOutcome>
+        {
+            Err(failure(EOPNOTSUPP))
+        }
+
+        async fn open_port<'s>(
+            &'s mut self,
+            _ctx: &mut (),
+            _request: vcon_idl::open_port_request,
+        ) -> Result<RpcMethodReply<vcon_idl::open_port_response, Self::Resource>, RpcOutcome>
+        {
+            Err(failure(EOPNOTSUPP))
+        }
+
+        async fn close_port<'s>(
+            &'s mut self,
+            _ctx: &mut (),
+            _request: vcon_idl::close_port_request,
+        ) -> Result<RpcMethodReply<vcon_idl::close_port_response, Self::Resource>, RpcOutcome>
+        {
+            Err(failure(EOPNOTSUPP))
+        }
+
+        async fn send_control<'s>(
+            &'s mut self,
+            _ctx: &mut (),
+            _request: vcon_idl::send_control_request,
+        ) -> Result<RpcMethodReply<vcon_idl::send_control_response, Self::Resource>, RpcOutcome>
+        {
+            Err(failure(EOPNOTSUPP))
+        }
+
+        async fn watch_port_events<'s>(
+            &'s mut self,
+            _ctx: &mut (),
+            request: vcon_idl::watch_port_events_request,
+        ) -> Result<
+            RpcMethodReply<vcon_idl::watch_port_events_response, Self::Resource>,
+            RpcOutcome,
+        > {
+            watch_events(&self.cmd_tx, request.last_seq)
+                .await
+                .map(RpcMethodReply::new)
+        }
     }
 
     async fn wait_for_call(handle: sys::Handle) -> Result<(), String> {
@@ -834,6 +945,34 @@ mod naos_driver {
         }
     }
 
+    fn emit_watch_event(
+        info: DeviceInfo,
+        port_id: u32,
+        flags: u32,
+        event_seq: &mut u64,
+        last_event: &mut Option<WatchEvent>,
+        waiters: &mut VecDeque<(u64, oneshot::Sender<Result<WatchEvent, i64>>)>,
+    ) {
+        *event_seq = event_seq.saturating_add(1);
+        let event = WatchEvent {
+            seq: *event_seq,
+            port_id,
+            flags,
+            cols: info.cols,
+            rows: info.rows,
+        };
+        *last_event = Some(event);
+        let mut remaining = VecDeque::new();
+        while let Some((last_seq, reply)) = waiters.pop_front() {
+            if last_seq < event.seq {
+                let _ = reply.send(Ok(event));
+            } else {
+                remaining.push_back((last_seq, reply));
+            }
+        }
+        *waiters = remaining;
+    }
+
     async fn console_task(
         session: &mut Session,
         info: DeviceInfo,
@@ -841,6 +980,10 @@ mod naos_driver {
         mut ports: Vec<PortState>,
         mut cmd_rx: mpsc::Receiver<ConsoleCommand>,
     ) -> Result<(), String> {
+        let mut event_seq: u64 = 0;
+        let mut last_event: Option<WatchEvent> = None;
+        let mut watch_waiters: VecDeque<(u64, oneshot::Sender<Result<WatchEvent, i64>>)> =
+            VecDeque::new();
         loop {
             if !session.transport.running() {
                 return Err("console device requires reset".into());
@@ -906,13 +1049,41 @@ mod naos_driver {
                         return Err("console ctrl RX volatile read failed".into());
                     }
                     if let Some((msg, extra)) = console::decode_control(&raw) {
-                        if let Some(port) = ports.iter_mut().find(|p| p.id == msg.id) {
+                        if let Some(index) = ports.iter().position(|p| p.id == msg.id) {
                             match msg.event {
                                 console::CTRL_PORT_OPEN => {
-                                    port.host_connected = msg.value != 0;
+                                    let value = msg.value != 0;
+                                    let changed = ports[index].host_connected != value;
+                                    ports[index].host_connected = value;
+                                    if changed {
+                                        let port_id = ports[index].id;
+                                        let flags = ports[index].flags();
+                                        emit_watch_event(
+                                            info,
+                                            port_id,
+                                            flags,
+                                            &mut event_seq,
+                                            &mut last_event,
+                                            &mut watch_waiters,
+                                        );
+                                    }
                                 }
                                 console::CTRL_CONSOLE_PORT => {
-                                    port.console_port = msg.value != 0;
+                                    let value = msg.value != 0;
+                                    let changed = ports[index].console_port != value;
+                                    ports[index].console_port = value;
+                                    if changed {
+                                        let port_id = ports[index].id;
+                                        let flags = ports[index].flags();
+                                        emit_watch_event(
+                                            info,
+                                            port_id,
+                                            flags,
+                                            &mut event_seq,
+                                            &mut last_event,
+                                            &mut watch_waiters,
+                                        );
+                                    }
                                 }
                                 console::CTRL_PORT_NAME => {
                                     let trimmed = extra
@@ -921,7 +1092,7 @@ mod naos_driver {
                                         .unwrap_or(&[]);
                                     if let Ok(name) = core::str::from_utf8(trimmed) {
                                         if !name.is_empty() {
-                                            port.name = name.to_string();
+                                            ports[index].name = name.to_string();
                                         }
                                     }
                                 }
@@ -1059,6 +1230,11 @@ mod naos_driver {
                                 continue;
                             };
                             port.open = open;
+                            if !open {
+                                while let Some((_, waiter)) = port.rx_waiters.pop_front() {
+                                    let _ = waiter.send(Err(EIO));
+                                }
+                            }
                             if let Some(c) = ctrl.as_mut() {
                                 c.enqueue_tx(
                                     ConsoleControl {
@@ -1120,6 +1296,22 @@ mod naos_driver {
                             };
                             port.tx_backlog.push_back((bytes, reply));
                             port.flush_tx_backlog(&mut session.transport)?;
+                        }
+                        ConsoleCommand::WatchEvents { last_seq, reply } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
+                            if last_seq > event_seq {
+                                let _ = reply.send(Err(EINVAL));
+                                continue;
+                            }
+                            if let Some(event) = last_event {
+                                if event.seq > last_seq {
+                                    let _ = reply.send(Ok(event));
+                                    continue;
+                                }
+                            }
+                            watch_waiters.push_back((last_seq, reply));
                         }
                     }
                 }
@@ -1278,7 +1470,7 @@ mod naos_driver {
                 kernel_log: pcfg.role == "kernel_log",
                 open: pcfg.auto_open || pcfg.role == "kernel_log",
                 host_connected: false,
-                console_port: pcfg.id == 0,
+                console_port: pcfg.role == "tty",
                 rx_queue,
                 tx_queue,
                 rx_pool: Pool::new(PORT_DEPTH.into(), rx_bufs),
@@ -1384,6 +1576,24 @@ mod naos_driver {
                         Err(ServerError::PeerClosed | ServerError::Protocol) => continue,
                         Err(error) => return Err(format!("console server stopped: {error:?}")),
                     };
+                    if request.protocol_uuid == vcon_idl::PROTOCOL_UUID
+                        && request.method_id == vcon_idl::METHOD_WATCH_PORT_EVENTS
+                    {
+                        let cmd_tx = cmd_tx.clone();
+                        tokio::spawn(async move {
+                            let mut handler = WatchOnlyHandler { cmd_tx };
+                            let result = vcon_idl::dispatch_servicekit(
+                                &request.rpc_request(),
+                                &mut (),
+                                &mut handler,
+                            )
+                            .await;
+                            if let Err(error) = request.respond_dispatch(result).await {
+                                log::debug!("VirtioConsole watcher closed: {error:?}");
+                            }
+                        });
+                        continue;
+                    }
                     if request.protocol_uuid == vcon_idl::PROTOCOL_UUID {
                         let mut handler = ConsoleControlHandler {
                             server: &mut server,

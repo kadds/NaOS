@@ -58,6 +58,18 @@ observe = [
   { uri = "naos://service/system/status", protocol = "SystemStatus" },
   { uri = "naos://service/system/observation", protocol = "ProcessObservation" },
   { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl" },
+  { uri = "naos://system/dev/null", protocol = "PseudoDevice" },
+  { uri = "naos://system/dev/zero", protocol = "PseudoDevice" },
+  { uri = "naos://system/dev/full", protocol = "PseudoDevice" },
+  { uri = "naos://system/dev/urandom", protocol = "EntropySource" },
+  { uri = "naos://system/dev/random", protocol = "EntropySource" },
+  { uri = "naos://system/dev/rtc", protocol = "RtcClock" },
+  { uri = "naos://system/dev/rtc0", protocol = "RtcClock" },
+  { uri = "naos://system/shm", protocol = "SharedMemoryManager" },
+  { uri = "naos://system/fifo", protocol = "FifoManager" },
+  { uri = "naos://system/uds", protocol = "UnixSocketManager" },
+  { uri = "naos://service/fs/tmpfs", protocol = "Directory" },
+  { uri = "naos://system/pci/console", protocol = "VirtioDeviceAccess" },
 ]
 listen = [
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs" },
@@ -87,6 +99,16 @@ connect = [
   { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_inspect"] },
   { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl", rights = ["invoke"] },
+  { uri = "naos://system/dev/null", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/zero", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/full", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/urandom", protocol = "EntropySource", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/random", protocol = "EntropySource", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/rtc", protocol = "RtcClock", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/rtc0", protocol = "RtcClock", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/shm", protocol = "SharedMemoryManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/fifo", protocol = "FifoManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
@@ -207,4 +229,127 @@ resolve = [
 connect = [
   { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke", "terminal_console_master"] },
   { uri = "naos://system/pci/input", protocol = "VirtioDeviceAccess", rights = ["invoke"] },
+]
+
+[[services]]
+name = "vdevd"
+phase = "system"
+image = { path = "/bin/sys/vdevd" }
+provides = [
+  { uri = "naos://system/dev/null", protocol = "PseudoDevice" },
+  { uri = "naos://system/dev/zero", protocol = "PseudoDevice" },
+  { uri = "naos://system/dev/full", protocol = "PseudoDevice" },
+  { uri = "naos://system/dev/urandom", protocol = "EntropySource" },
+  { uri = "naos://system/dev/random", protocol = "EntropySource" },
+  { uri = "naos://system/dev/rtc", protocol = "RtcClock" },
+  { uri = "naos://system/dev/rtc0", protocol = "RtcClock" },
+]
+ready = { uris = [
+  "naos://system/dev/null",
+  "naos://system/dev/zero",
+  "naos://system/dev/full",
+  "naos://system/dev/urandom",
+  "naos://system/dev/random",
+  "naos://system/dev/rtc",
+  "naos://system/dev/rtc0",
+] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "none"
+
+[services.namespace]
+connect = [
+  { uri = "naos://system/pci/rng", protocol = "VirtioDeviceAccess", rights = ["invoke"] },
+]
+
+[[services]]
+name = "shmd"
+phase = "system"
+image = { path = "/bin/sys/shmd" }
+provides = [
+  { uri = "naos://system/shm", protocol = "SharedMemoryManager" },
+]
+ready = { uris = ["naos://system/shm"] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "none"
+
+[[services]]
+name = "fifod"
+phase = "system"
+image = { path = "/bin/sys/fifod" }
+provides = [
+  { uri = "naos://system/fifo", protocol = "FifoManager" },
+]
+ready = { uris = ["naos://system/fifo"] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "none"
+
+[[services]]
+name = "udsd"
+phase = "system"
+image = { path = "/bin/sys/udsd" }
+provides = [
+  { uri = "naos://system/uds", protocol = "UnixSocketManager" },
+]
+ready = { uris = ["naos://system/uds"] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "none"
+
+[[services]]
+name = "tmpfsd"
+phase = "system"
+image = { path = "/bin/sys/tmpfsd" }
+requires = ["naos://service/fs/vfs/admin"]
+provides = [
+  { uri = "naos://service/fs/tmpfs", protocol = "Directory" },
+]
+ready = { uris = ["naos://service/fs/tmpfs"] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "system"
+
+[services.namespace]
+connect = [
+  { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_mount"] },
+]
+
+[[services]]
+name = "gettyd"
+phase = "system"
+image = { path = "/bin/sys/gettyd" }
+allow_process_spawn = true
+requires = ["naos://system/terminal", "naos://service/fs/vfs"]
+when_present = ["naos://system/pci/console"]
+provides = []
+ready = { uris = [] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "system"
+
+[services.namespace]
+connect = [
+  { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke"] },
+  { uri = "naos://system/pci/console", protocol = "VirtioDeviceAccess", rights = ["invoke"] },
+  { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
+  { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_inspect"] },
+  { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl", rights = ["invoke"] },
+  { uri = "naos://system/dev/null", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/zero", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/full", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/urandom", protocol = "EntropySource", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/random", protocol = "EntropySource", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/rtc", protocol = "RtcClock", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/rtc0", protocol = "RtcClock", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/shm", protocol = "SharedMemoryManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/fifo", protocol = "FifoManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+]
+resolve = [
+  { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
+  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list"] },
+  { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
+  { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
 ]

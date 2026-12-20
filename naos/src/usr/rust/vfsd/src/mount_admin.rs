@@ -78,6 +78,18 @@ fn backend_of<'a>(
     }
 }
 
+fn map_admin_call_error(error: CallError) -> FailInvocation {
+    match error {
+        CallError::Outcome { protocol_error, .. } if protocol_error != 0 => {
+            FailInvocation::domain(protocol_error)
+        }
+        CallError::Status(status) if status == sys::STATUS_PEER_CLOSED => {
+            FailInvocation::domain(-Errno::ENoent.to_i32() as i64)
+        }
+        _ => FailInvocation::domain(-Errno::EIo.to_i32() as i64),
+    }
+}
+
 fn node_key(topology: &Topology, mount: u64, id: NodeId) -> NodeKey {
     NodeKey {
         node_id: id,
@@ -672,6 +684,57 @@ impl VfsAdminService<'_> {
         }
     }
 
+    fn resolve_external_target(
+        &mut self,
+        mount: u64,
+        path: &[u8],
+    ) -> Result<ResolvedTarget, FailInvocation> {
+        let ticket = control_mount_ticket_for_mount(mount).ok_or_else(|| fail(Errno::ENoent))?;
+        let control = self
+            .mount_controls
+            .get(&ticket)
+            .ok_or_else(|| fail(Errno::ENodev))?;
+        let request = mc_wire::lookup_target_request {
+            walk: mc_wire::WalkContext {
+                open_flags: 0,
+                remaining_symlinks: 16,
+                reserved: 0,
+            },
+            path_size: path.len() as u64,
+            path,
+        };
+        let endpoint = ManuallyDrop::new(unsafe {
+            ProtocolClientEndpoint::from_raw(control.get())
+        });
+        let mut request_wire = vec![0_u8; 256 + path.len()];
+        let mut invocation = mc_wire::submit_lookup_target(
+            &endpoint,
+            &request,
+            ResourceTransferBuilder::new(),
+            &mut request_wire,
+            0,
+        )
+        .map_err(|error| map_admin_call_error(error))?;
+        if !wait_invocation(&invocation) {
+            return Err(fail(Errno::EIo));
+        }
+        let mut response_wire = vec![0_u8; 4096];
+        let response = mc_wire::take_lookup_target(&mut invocation, &mut response_wire)
+            .map_err(map_admin_call_error)?;
+        let parent = response.parent_dir.node_id;
+        let node = response.node.node_id;
+        let name = response.name.to_vec();
+        if node == 0 {
+            return Err(fail(Errno::ENoent));
+        }
+        Ok(ResolvedTarget {
+            mount,
+            parent,
+            name,
+            node,
+        })
+    }
+
     /// Resolve a Vfs-instance-absolute target path down the topology.
     fn resolve_target(&mut self, path: &[u8]) -> Result<ResolvedTarget, FailInvocation> {
         if path.is_empty() || path[0] != b'/' {
@@ -688,6 +751,15 @@ impl VfsAdminService<'_> {
                 name: Vec::new(),
                 node: root,
             });
+        }
+        if self.external_workers {
+            let root = self.root_fs.root();
+            let root_key = node_key(self.topology, ROOT_MOUNT_ID, root);
+            if let Some(system_mount) = self.topology.child_at(ROOT_MOUNT_ID, root_key) {
+                if self.root_anchors.contains_key(&system_mount) {
+                    return self.resolve_external_target(system_mount, path);
+                }
+            }
         }
         let mut budget = DEFAULT_SYMLINK_BUDGET;
         resolve_route(
@@ -732,11 +804,14 @@ impl vfs::VfsHandler for VfsAdminService<'_> {
             return Err(fail(Errno::EInval));
         }
         let resolved = self.resolve_target(strip_nul(request.target))?;
-        let backend = backend_of(self.root_fs, self.backends, resolved.mount)
-            .ok_or_else(|| fail(Errno::ENoent))?;
-        let meta = backend.metadata_of(resolved.node).map_err(fail)?;
-        if meta.kind != FileKind::Directory {
-            return Err(fail(Errno::ENotDir));
+        let external_target = self.external_workers && self.root_anchors.contains_key(&resolved.mount);
+        if !external_target {
+            let backend = backend_of(self.root_fs, self.backends, resolved.mount)
+                .ok_or_else(|| fail(Errno::ENoent))?;
+            let meta = backend.metadata_of(resolved.node).map_err(fail)?;
+            if meta.kind != FileKind::Directory {
+                return Err(fail(Errno::ENotDir));
+            }
         }
         let target = TargetResolution {
             owner_mount: resolved.mount,

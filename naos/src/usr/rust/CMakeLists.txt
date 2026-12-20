@@ -37,6 +37,12 @@ set(NAOS_VIRTIO_BLOCK_SMOKE_BINARY
     ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/virtio-block-smoke)
 set(NAOS_VIRTIO_IO_SMOKE_BINARY
     ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/virtio-io-smoke)
+set(NAOS_VDEVD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/vdevd)
+set(NAOS_SHMD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/shmd)
+set(NAOS_FIFOD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/fifod)
+set(NAOS_UDSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/udsd)
+set(NAOS_TMPFSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/tmpfsd)
+set(NAOS_GETTYD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/gettyd)
 set(NAOS_LD_NAOS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/loader-cargo-target)
 set(NAOS_SHARED_TARGET_JSON ${NAOS_RUST_ROOT}/targets/x86_64-unknown-naos-shared.json)
 set(NAOS_LD_NAOS_LINK_SCRIPT ${NAOS_RUST_ROOT}/ld-naos/link.ld)
@@ -47,6 +53,12 @@ set(NAOS_RUST_BUILD_STAMP ${CMAKE_CURRENT_BINARY_DIR}/rust-build.stamp)
 set(NAOS_RUST_INSTALL ${ROOT_FS_DIR}/bin/rust-smoke-suite)
 set(NAOS_VFS_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/vfsd)
 set(NAOS_INITD_INSTALL ${ROOT_FS_DIR}/bin/sys/initd)
+set(NAOS_VDEVD_INSTALL ${ROOT_FS_DIR}/bin/sys/vdevd)
+set(NAOS_SHMD_INSTALL ${ROOT_FS_DIR}/bin/sys/shmd)
+set(NAOS_FIFOD_INSTALL ${ROOT_FS_DIR}/bin/sys/fifod)
+set(NAOS_UDSD_INSTALL ${ROOT_FS_DIR}/bin/sys/udsd)
+set(NAOS_TMPFSD_INSTALL ${ROOT_FS_DIR}/bin/sys/tmpfsd)
+set(NAOS_GETTYD_INSTALL ${ROOT_FS_DIR}/bin/sys/gettyd)
 set(NAOS_SERVICES_MANIFEST "${NAOS_RUST_ROOT}/initd-config/services.toml" CACHE FILEPATH
     "Service manifest to package as the boot configset")
 set(NAOS_CONFIGSET_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/services.toml)
@@ -245,6 +257,8 @@ list(APPEND NAOS_RUST_SOURCES ${NAOS_RUST_IDL_SCHEMAS})
 set(NAOS_RUST_BYPRODUCTS
     ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY}
     ${NAOS_INITD_BINARY}
+    ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_FIFOD_BINARY}
+    ${NAOS_UDSD_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY}
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_VIRTIOIOD_BINARY}
     ${NAOS_RUST_MAP})
 if(NAOS_PACKAGE_SMOKE_ENABLED)
@@ -289,6 +303,12 @@ add_custom_command(
             --package vfsd
             --package ramdiskd
             --package exfatd
+            --package vdevd
+            --package shmd
+            --package fifod
+            --package udsd
+            --package tmpfsd
+            --package gettyd
             --package platformd
             --package pcied
             ${NAOS_PLATFORMD_CARGO_FEATURE_ARGS}
@@ -638,5 +658,22 @@ if(NAOS_PACKAGE_SMOKE_ENABLED)
                 -DMAP=${NAOS_RUST_MAP}
                 -P ${PROJECT_SOURCE_DIR}/tests/rust_native_elf_contract.cmake)
 endif()
+
+
+function(add_naos_special_service name binary install_path)
+    add_custom_command(
+        OUTPUT ${install_path}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin/sys
+        COMMAND ${CMAKE_COMMAND} -E copy ${binary} ${install_path}
+        DEPENDS naos_rust_build ${binary} ${NAOS_RUST_BUILD_CONFIG}
+        VERBATIM)
+    add_custom_target(${name} ALL DEPENDS ${install_path})
+endfunction()
+add_naos_special_service(vdevd ${NAOS_VDEVD_BINARY} ${NAOS_VDEVD_INSTALL})
+add_naos_special_service(shmd ${NAOS_SHMD_BINARY} ${NAOS_SHMD_INSTALL})
+add_naos_special_service(fifod ${NAOS_FIFOD_BINARY} ${NAOS_FIFOD_INSTALL})
+add_naos_special_service(udsd ${NAOS_UDSD_BINARY} ${NAOS_UDSD_INSTALL})
+add_naos_special_service(tmpfsd ${NAOS_TMPFSD_BINARY} ${NAOS_TMPFSD_INSTALL})
+add_naos_special_service(gettyd ${NAOS_GETTYD_BINARY} ${NAOS_GETTYD_INSTALL})
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../coreutils-build.cmake)

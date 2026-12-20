@@ -209,6 +209,7 @@ struct process_t
     wait_queue_t wait_queue;
     wait_queue_t child_wait_queue;
     kobject completion_readiness{kobject::type_e::unknown};
+    kobject signal_readiness{kobject::type_e::unknown};
     std::atomic_int wait_counter;
     std::atomic_bool wait_claimed;
     std::atomic_bool wait_stop_reported{false};

@@ -9,8 +9,9 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 
+use naos_file_lock::{AcquireOutcome, Grant, LockKey, LockMode, LockTable};
 use crate::block::BlockClient;
-use crate::errno::FsError;
+use crate::errno::{Errno, FsError};
 use crate::volume::ReadCacheStats;
 use crate::worker::{DirCursor, FatWorker, NodeKind, NodeStat};
 use naos_idl::{directory, file};
@@ -25,10 +26,19 @@ pub const OPEN_TRUNC: u64 = 256;
 pub const CREATE_DIRECTORY: u64 = 1;
 
 /// The common filesystem state used by every process transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockRequestOutcome {
+    Granted,
+    WouldBlock,
+    Queued { request_id: u64 },
+}
+
 pub struct FatService<D: BlockClient> {
     worker: FatWorker<D>,
     open_descriptions: BTreeMap<u64, OpenDescription>,
     next_description: u64,
+    locks: LockTable,
+    pending_grants: Vec<Grant>,
 }
 
 /// Transport-independent state for one application-facing open description.
@@ -47,6 +57,8 @@ impl<D: BlockClient + Clone> FatService<D> {
             worker,
             open_descriptions: BTreeMap::new(),
             next_description: 1,
+            locks: LockTable::new(),
+            pending_grants: Vec::new(),
         }
     }
 
@@ -99,7 +111,96 @@ impl<D: BlockClient + Clone> FatService<D> {
     }
 
     pub fn remove_description(&mut self, id: u64) -> bool {
-        self.open_descriptions.remove(&id).is_some()
+        let removed = self.open_descriptions.remove(&id).is_some();
+        if removed {
+            self.release_session_locks(id);
+        }
+        removed
+    }
+
+    pub fn flock(
+        &mut self,
+        session_id: u64,
+        operation: u32,
+        flags: u32,
+        responder: u64,
+    ) -> Result<LockRequestOutcome, FsError> {
+        if flags & !1 != 0 {
+            return Err(FsError::new(Errno::EInval));
+        }
+        let path = self
+            .open_descriptions
+            .get(&session_id)
+            .map(|description| description.path.clone())
+            .ok_or(FsError::new(Errno::EBadf))?;
+        let inode = self.worker.lookup(&path).map_err(|error| error)?.ino;
+        let key = LockKey::new(1, inode);
+        let nonblock = flags & 1 != 0;
+        let result = match operation {
+            1 => self
+                .locks
+                .acquire(key, session_id, LockMode::Shared, nonblock, responder),
+            2 => self
+                .locks
+                .acquire(key, session_id, LockMode::Exclusive, nonblock, responder),
+            3 => {
+                let grants = self.locks.unlock(key, session_id);
+                self.pending_grants.extend(grants);
+                let woken = self.locks.take_grants();
+                self.pending_grants.extend(woken);
+                return Ok(LockRequestOutcome::Granted);
+            }
+            _ => return Err(FsError::new(Errno::EInval)),
+        };
+        let woken = self.locks.take_grants();
+        self.pending_grants.extend(woken);
+        Ok(match result {
+            AcquireOutcome::Acquired => LockRequestOutcome::Granted,
+            AcquireOutcome::WouldBlock => LockRequestOutcome::WouldBlock,
+            AcquireOutcome::Queued { request_id } => {
+                LockRequestOutcome::Queued { request_id }
+            }
+        })
+    }
+
+    pub fn cancel_flock(
+        &mut self,
+        session_id: u64,
+        request_id: u64,
+    ) -> Result<(), FsError> {
+        let path = self
+            .open_descriptions
+            .get(&session_id)
+            .map(|description| description.path.clone())
+            .ok_or(FsError::new(Errno::EBadf))?;
+        let inode = self.worker.lookup(&path).map_err(|error| error)?.ino;
+        let grants = self.locks.cancel_wait(
+            LockKey::new(1, inode),
+            session_id,
+            request_id,
+        );
+        self.pending_grants.extend(grants);
+        Ok(())
+    }
+
+    pub fn flush_lock_grants(&mut self) -> Vec<Grant> {
+        let mut grants = core::mem::take(&mut self.pending_grants);
+        grants.extend(self.locks.take_grants());
+        grants
+    }
+
+    pub fn release_session_locks(&mut self, session_id: u64) {
+        let grants = self.locks.release_session(session_id);
+        self.pending_grants.extend(grants);
+    }
+
+    pub fn lock_holders(&self, path: &str) -> Result<Vec<u64>, FsError> {
+        let inode = self.worker.lookup(path)?.ino;
+        Ok(self
+            .locks
+            .entry(LockKey::new(1, inode))
+            .map(|entry| entry.holders.keys().copied().collect())
+            .unwrap_or_default())
     }
 
     pub fn set_flags(&mut self, id: u64, flags: u64) -> bool {

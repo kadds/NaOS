@@ -769,7 +769,12 @@ async fn run_supervisor(context: Context) -> Result<(), String> {
             .await
             .map_err(|error| format!("map configset: {error:?}"))?;
         let bytes = mapping.as_slice();
-        log::info!("configset bytes={}", bytes.len());
+        let digest = initd_config::sha256_hex(bytes);
+        log::info!(
+            "configset bytes={} sha256={}",
+            bytes.len(),
+            core::str::from_utf8(&digest).unwrap_or("")
+        );
         let manifest = Manifest::parse(bytes)
             .and_then(|manifest| manifest.validate(&SystemProtocolCatalog))
             .map_err(|error| format!("configset error: {error:?}"))?;

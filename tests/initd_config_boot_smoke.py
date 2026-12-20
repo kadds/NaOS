@@ -195,10 +195,12 @@ def _run_case(source_build: Path, case: str, timeout: int, gdb_port: str | None)
 
         if case == "valid":
             assert configset is not None
-            config_hash = hashlib.sha256(configset).hexdigest()
+            staged = isolated_build / "boot-config" / "services.toml"
+            boot_config = staged.read_bytes() if staged.is_file() else configset
+            config_hash = hashlib.sha256(boot_config).hexdigest()
             expected = (
-                f"vfsd: INFO: boot configset bytes={len(configset)} sha256={config_hash}",
-                f"initd: INFO: configset bytes={len(configset)} sha256={config_hash}",
+                f"vfsd: INFO: boot configset bytes={len(boot_config)} sha256={config_hash}",
+                f"initd: INFO: configset bytes={len(boot_config)} sha256={config_hash}",
                 "initd: INFO: shell started",
             )
             missing = [marker for marker in expected if marker not in serial]

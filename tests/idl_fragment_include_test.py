@@ -36,8 +36,8 @@ def main() -> int:
 
     # 2. Consumers merge included declarations exactly once and keep theirs.
     for consumer, expected_chain in (
-        (IDL_DIR / "system" / "directory.naidl", ["fragments/stat.naidl"]),
-        (IDL_DIR / "system" / "file.naidl", ["fragments/stat.naidl"]),
+        (IDL_DIR / "system" / "directory.naidl", ["fragments/stat.naidl", "fragments/metadata.naidl"]),
+        (IDL_DIR / "system" / "file.naidl", ["fragments/stat.naidl", "fragments/metadata.naidl"]),
         (IDL_DIR / "internal" / "namespace_binding.naidl", ["fragments/node.naidl"]),
         (IDL_DIR / "internal" / "mount_control.naidl", ["fragments/node.naidl"]),
     ):

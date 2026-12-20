@@ -20,6 +20,18 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
     output.copy_from_slice(&digest);
     output
 }
+
+/// Lowercase hexadecimal rendering of [`sha256`] for boot audit logs.
+pub fn sha256_hex(input: &[u8]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = sha256(input);
+    let mut output = [0_u8; 64];
+    for (index, byte) in digest.iter().enumerate() {
+        output[index * 2] = HEX[(byte >> 4) as usize];
+        output[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    output
+}
 pub const PRODUCTION_MANIFEST: &[u8] = include_bytes!("../services.toml");
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -596,6 +608,41 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::managed_service_launcher::PROTOCOL_REVISION,
                 naos_idl::managed_service_launcher::PROTOCOL_FEATURES,
             ),
+            "EntropySource" => (
+                naos_idl::entropy_source::PROTOCOL_UUID,
+                naos_idl::entropy_source::PROTOCOL_REVISION,
+                naos_idl::entropy_source::PROTOCOL_FEATURES,
+            ),
+            "PseudoDevice" => (
+                naos_idl::pseudo_device::PROTOCOL_UUID,
+                naos_idl::pseudo_device::PROTOCOL_REVISION,
+                naos_idl::pseudo_device::PROTOCOL_FEATURES,
+            ),
+            "RtcClock" => (
+                naos_idl::rtc_clock::PROTOCOL_UUID,
+                naos_idl::rtc_clock::PROTOCOL_REVISION,
+                naos_idl::rtc_clock::PROTOCOL_FEATURES,
+            ),
+            "SharedMemoryManager" => (
+                naos_idl::shared_memory_manager::PROTOCOL_UUID,
+                naos_idl::shared_memory_manager::PROTOCOL_REVISION,
+                naos_idl::shared_memory_manager::PROTOCOL_FEATURES,
+            ),
+            "UnixSocketManager" => (
+                naos_idl::unix_socket_manager::PROTOCOL_UUID,
+                naos_idl::unix_socket_manager::PROTOCOL_REVISION,
+                naos_idl::unix_socket_manager::PROTOCOL_FEATURES,
+            ),
+            "UnixSocketListener" => (
+                naos_idl::unix_socket_listener::PROTOCOL_UUID,
+                naos_idl::unix_socket_listener::PROTOCOL_REVISION,
+                naos_idl::unix_socket_listener::PROTOCOL_FEATURES,
+            ),
+            "FifoManager" => (
+                naos_idl::fifo_manager::PROTOCOL_UUID,
+                naos_idl::fifo_manager::PROTOCOL_REVISION,
+                naos_idl::fifo_manager::PROTOCOL_FEATURES,
+            ),
             _ => return None,
         };
         Some(ProtocolInfo {
@@ -623,6 +670,7 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                     right,
                     "memory_object_read" | "memory_object_map" | "memory_object_info"
                 ),
+                "RtcClock" => right == "rtc_admin",
                 _ => false,
             }
     }
@@ -956,10 +1004,10 @@ fn validate_service<C: ProtocolCatalog>(
             "early services require mandatory dependencies",
         ));
     }
-    if service.allow_process_spawn && !early {
+    if service.allow_process_spawn && !early && service.name != "gettyd" {
         return Err(ConfigError::field(
             format!("{prefix}.allow_process_spawn"),
-            "only early services may enable process_spawn",
+            "only early services and gettyd may enable process_spawn",
         ));
     }
     if !service.namespace.observe.is_empty() || !service.namespace.listen.is_empty() {
@@ -989,7 +1037,11 @@ fn validate_service<C: ProtocolCatalog>(
             }
         }
     }
-    if service.provides.is_empty() {
+    // A subsystem bridge such as gettyd may expose no protocol of its own.
+    // Such a service must also have no readiness URI; initd marks it ready
+    // as soon as it starts.
+    let silent_service = service.provides.is_empty() && service.ready.uris.is_empty();
+    if service.provides.is_empty() && !silent_service {
         return Err(ConfigError::field(
             format!("{prefix}.provides"),
             "must declare at least one publication",
@@ -1020,7 +1072,7 @@ fn validate_service<C: ProtocolCatalog>(
             (publication.kind, publication.protocol.as_str()),
         );
     }
-    if service.ready.uris.is_empty() {
+    if service.ready.uris.is_empty() && !silent_service {
         return Err(ConfigError::field(
             format!("{prefix}.ready.uris"),
             "ready set must not be empty",
@@ -1706,12 +1758,26 @@ fn validate_graph(
             incoming[service_index] += 1;
         }
         for uri in &service.when_present {
-            let Some(Provider::External(_)) = providers.get(uri) else {
+            let Some(provider) = providers.get(uri) else {
                 return Err(ConfigError::field(
                     format!("services[{service_index}].when_present"),
-                    "optional conditions must name declared externals",
+                    "optional conditions must name a declared provider",
                 ));
             };
+            if let Provider::Service(provider_index) = provider {
+                if *provider_index == service_index {
+                    return Err(ConfigError::field(
+                        format!("services[{service_index}].when_present"),
+                        "service cannot gate on its own publication",
+                    ));
+                }
+                if phases[*provider_index] > phases[service_index] {
+                    return Err(ConfigError::field(
+                        format!("services[{service_index}].when_present"),
+                        "optional condition points to a later phase",
+                    ));
+                }
+            }
         }
     }
     let mut ready: BTreeSet<(Phase, usize)> = incoming

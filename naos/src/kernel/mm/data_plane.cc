@@ -1037,6 +1037,19 @@ na_status_t memory_object::write(u64 offset, const byte *source, u64 size, u64 &
     return NA_STATUS_OK;
 }
 
+na_status_t memory_object::resize(u64 new_size)
+{
+    if (!resizable() || immutable() || new_size > NA_MEMORY_OBJECT_MAX_BYTES)
+        return NA_STATUS_INVALID_ARGUMENT;
+    if (view_ != nullptr || physical_.get() != nullptr || !pages_.empty() || pager_)
+        return NA_STATUS_INVALID_ARGUMENT;
+    uctx::RawSpinLockUninterruptibleContext guard(lock_);
+    if (immutable() || writable_mappings_ != 0)
+        return NA_STATUS_WOULD_BLOCK;
+    resize_bytes(bytes_, new_size);
+    return bytes_.size() == new_size ? NA_STATUS_OK : NA_STATUS_RESOURCE_EXHAUSTED;
+}
+
 u64 memory_object::size() const
 {
     uctx::RawSpinLockUninterruptibleContext context(lock_);

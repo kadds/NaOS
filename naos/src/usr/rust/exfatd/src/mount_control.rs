@@ -8,8 +8,8 @@ extern crate alloc;
 
 use crate::block::BlockClient;
 use crate::core::{
-    CREATE_DIRECTORY, FatService, OPEN_APPEND, OPEN_CREATE, OPEN_DIRECTORY, OPEN_EXCL, OPEN_READ,
-    OPEN_TRUNC, OPEN_WRITE, file_stat, stat_value,
+    CREATE_DIRECTORY, FatService, LockRequestOutcome, OPEN_APPEND, OPEN_CREATE, OPEN_DIRECTORY,
+    OPEN_EXCL, OPEN_READ, OPEN_TRUNC, OPEN_WRITE, file_stat, stat_value,
 };
 use crate::errno::{Errno, FsError};
 use crate::worker::{FatWorker, NodeKind};
@@ -22,7 +22,7 @@ use naos_idl::namespace_binding as namespace_wire;
 use naos_idl::{
     CallError, DispatchOutcome, FailInvocation, MethodReply, OwnedHandle, ProtocolClientEndpoint,
     ProtocolServerEndpoint, ReceivedResources, ResourceSlot, ResourceTransferBuilder,
-    receive_request,
+    ResponderHandle, receive_request,
 };
 use naos_sys as sys;
 
@@ -347,6 +347,11 @@ struct FileBinding {
     description: u64,
 }
 
+struct PendingFlock {
+    session: u64,
+    responder: ResponderHandle,
+}
+
 #[derive(Default)]
 struct ContentVersions {
     next: u64,
@@ -401,6 +406,7 @@ pub struct MountControlServer<D: BlockClient + Clone> {
     service: Option<FatService<D>>,
     directories: Vec<DirectoryBinding>,
     files: Vec<FileBinding>,
+    pending_flocks: BTreeMap<u64, PendingFlock>,
     pending_directories: Vec<DirectoryBinding>,
     pending_files: Vec<FileBinding>,
     /// Successful renames are applied to all open descriptions after the
@@ -433,6 +439,7 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
             service: None,
             directories: Vec::new(),
             files: Vec::new(),
+            pending_flocks: BTreeMap::new(),
             pending_directories: Vec::new(),
             pending_files: Vec::new(),
             pending_renames: Vec::new(),
@@ -469,6 +476,66 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
     }
     pub fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    fn flush_lock_grants(&mut self) {
+        let grants = match self.service.as_mut() {
+            Some(service) => service.flush_lock_grants(),
+            None => return,
+        };
+        for grant in grants {
+            let Some(mut pending) = self.pending_flocks.remove(&grant.responder) else {
+                continue;
+            };
+            if pending.responder.reply(&[], &[]).is_err() {
+                if let Some(service) = self.service.as_mut() {
+                    service.release_session_locks(pending.session);
+                }
+            }
+        }
+    }
+
+    fn handle_file_flock(
+        &mut self,
+        session: u64,
+        incoming: &mut naos_idl::IncomingRequest<'_>,
+    ) {
+        let Some(mut responder) = incoming.responder.take() else {
+            return;
+        };
+        let request = match file::decode_flock_request(incoming.wire) {
+            Ok(request) => request,
+            Err(_) => {
+                let _ = responder.fail(FailInvocation::protocol_violation());
+                return;
+            }
+        };
+        if file::validate_flock_request_received_resources(&request, &incoming.resources).is_err()
+        {
+            let _ = responder.fail(FailInvocation::protocol_violation());
+            return;
+        }
+        let responder_id = responder.get();
+        let Some(service) = self.service.as_mut() else {
+            let _ = responder.fail(fail(FsError::new(Errno::EIo)));
+            return;
+        };
+        match service.flock(session, request.operation, request.flags, responder_id) {
+            Ok(LockRequestOutcome::Granted) => {
+                self.flush_lock_grants();
+                let _ = responder.reply(&[], &[]);
+            }
+            Ok(LockRequestOutcome::WouldBlock) => {
+                let _ = responder.fail(fail(FsError::new(Errno::EWouldBlock)));
+            }
+            Ok(LockRequestOutcome::Queued { .. }) => {
+                self.pending_flocks
+                    .insert(responder_id, PendingFlock { session, responder });
+            }
+            Err(error) => {
+                let _ = responder.fail(fail(error));
+            }
+        }
     }
 
     /// Return every endpoint that can make [`serve_once`] do work. The Tokio
@@ -518,32 +585,40 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
             let mut w = core::mem::take(&mut self.request_wire);
             let r = receive_request(&self.files[i].endpoint, &mut w);
             match r {
-                Ok(incoming) => {
+                Ok(mut incoming) => {
                     did = true;
-                    let region = request_region(&incoming);
-                    let Some(worker) = self.service.as_mut() else {
-                        return Err(sys::STATUS_PEER_CLOSED);
-                    };
-                    let state = &mut self.files[i];
-                    let mut h = FileContext {
-                        service: worker,
-                        state,
-                        content_versions: &mut self.content_versions,
-                        region,
-                        metrics: Rc::clone(&self.metrics),
-                        caller_pid: incoming.caller_pid,
-                        process_io: Rc::clone(&self.process_io),
-                    };
-                    let _ = file::dispatch(&mut h, incoming, &mut self.reply_wire);
-                    i += 1;
+                    if incoming.method_id == file::METHOD_FLOCK {
+                        let session = self.files[i].description;
+                        self.handle_file_flock(session, &mut incoming);
+                        i += 1;
+                    } else {
+                        let region = request_region(&incoming);
+                        let Some(worker) = self.service.as_mut() else {
+                            return Err(sys::STATUS_PEER_CLOSED);
+                        };
+                        let state = &mut self.files[i];
+                        let mut h = FileContext {
+                            service: worker,
+                            state,
+                            content_versions: &mut self.content_versions,
+                            region,
+                            metrics: Rc::clone(&self.metrics),
+                            caller_pid: incoming.caller_pid,
+                            process_io: Rc::clone(&self.process_io),
+                        };
+                        let _ = file::dispatch(&mut h, incoming, &mut self.reply_wire);
+                        i += 1;
+                    }
                 }
                 Err(naos_idl::CallError::Status(s)) if s == sys::STATUS_WOULD_BLOCK => i += 1,
                 Err(_) => {
                     let description = self.files[i].description;
                     self.files.swap_remove(i);
+                    self.pending_flocks.retain(|_, pending| pending.session != description);
                     if let Some(service) = self.service.as_mut() {
                         service.remove_description(description);
                     }
+                    self.flush_lock_grants();
                 }
             }
             self.request_wire = w;
@@ -1730,6 +1805,30 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
             )
             .map_err(fail)?;
         Ok(MethodReply::new(file::set_metadata_response {}))
+    }
+
+    fn flock<'s>(
+        &'s mut self,
+        request: file::flock_request,
+    ) -> Result<MethodReply<'s, file::flock_response>, FailInvocation> {
+        let session = self.state.description;
+        match self
+            .service
+            .flock(session, request.operation, request.flags, 0)
+            .map_err(fail)?
+        {
+            LockRequestOutcome::Granted => {
+                let _ = self.service.flush_lock_grants();
+                Ok(MethodReply::new(file::flock_response {}))
+            }
+            LockRequestOutcome::WouldBlock => {
+                Err(fail(FsError::new(Errno::EWouldBlock)))
+            }
+            LockRequestOutcome::Queued { request_id } => {
+                let _ = self.service.cancel_flock(session, request_id);
+                Err(fail(FsError::new(Errno::EWouldBlock)))
+            }
+        }
     }
 
     fn pread<'s>(

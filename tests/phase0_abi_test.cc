@@ -114,7 +114,7 @@ void test_layouts()
     static_assert(NA_CHANNEL_MAX_RESOURCES == 64);
     static_assert(NA_HANDLE_INVALID == 0);
     static_assert(NA_SYSCALL_NONE == 0);
-    static_assert(NA_SYSCALL_COUNT == 54);
+    static_assert(NA_SYSCALL_COUNT == 64);
     static_assert(NA_SYSCALL_IMAGE_ENTER == 49);
     static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET == 50);
     static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL == 51);

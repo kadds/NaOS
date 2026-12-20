@@ -252,6 +252,9 @@ struct signal_pack_t
     void process_masks(u64 &valid, u64 &ignore);
     void update_process_masks(int operation, bool update_valid, u64 valid, bool update_ignore, u64 ignore);
     bool has_unblocked_pending(u64 blocked_mask);
+    bool has_pending_matching(u64 mask);
+    bool take_pending_matching(u64 mask, signal_info_t &info);
+    wait_result wait_for_matching(u64 mask);
     void reset_for_exec();
     void inherit_fork_from(signal_pack_t &other);
 

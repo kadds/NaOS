@@ -213,12 +213,59 @@ mod naos_boot {
         service_directory: OwnedHandle,
         terminal: OwnedHandle,
     ) -> Result<(u64, OwnedHandle), SpawnError> {
+        prepare_session_process_flags(
+            executable,
+            path,
+            argv,
+            env,
+            root_and_cwd,
+            service_directory,
+            terminal,
+            0,
+        )
+    }
+
+    /// Prepare an unmanaged interactive session process. The caller must hold
+    /// managed process-spawn authority; the child runs as an ordinary process
+    /// so its shell can fork/exec commands.
+    #[cfg(target_os = "naos")]
+    pub fn prepare_unmanaged_session_process(
+        executable: OwnedHandle,
+        path: &CStr,
+        argv: &[&CStr],
+        env: &[&CStr],
+        root_and_cwd: [OwnedHandle; 2],
+        service_directory: OwnedHandle,
+        terminal: OwnedHandle,
+    ) -> Result<(u64, OwnedHandle), SpawnError> {
+        prepare_session_process_flags(
+            executable,
+            path,
+            argv,
+            env,
+            root_and_cwd,
+            service_directory,
+            terminal,
+            sys::PROCESS_SPAWN_UNMANAGED,
+        )
+    }
+
+    fn prepare_session_process_flags(
+        executable: OwnedHandle,
+        path: &CStr,
+        argv: &[&CStr],
+        env: &[&CStr],
+        root_and_cwd: [OwnedHandle; 2],
+        service_directory: OwnedHandle,
+        terminal: OwnedHandle,
+        extra_flags: u32,
+    ) -> Result<(u64, OwnedHandle), SpawnError> {
         let [root, cwd] = root_and_cwd;
         let PreparedEarlyService {
             pid,
             process,
             parent,
-        } = prepare_process_image(executable, path, argv, env)?;
+        } = prepare_process_image_with_flags(executable, path, argv, env, extra_flags)?;
         let message = BootstrapMessage {
             struct_size: size_of::<BootstrapMessage>() as u32,
             flags: 0,
@@ -385,6 +432,16 @@ mod naos_boot {
         argv: &[&CStr],
         env: &[&CStr],
     ) -> Result<PreparedEarlyService, SpawnError> {
+        prepare_process_image_with_flags(executable, path, argv, env, 0)
+    }
+
+    fn prepare_process_image_with_flags(
+        executable: OwnedHandle,
+        path: &CStr,
+        argv: &[&CStr],
+        env: &[&CStr],
+        extra_flags: u32,
+    ) -> Result<PreparedEarlyService, SpawnError> {
         if path.is_empty() || argv.is_empty() {
             return Err(SpawnError::Invalid);
         }
@@ -413,7 +470,7 @@ mod naos_boot {
         let mut pid = 0;
         let mut frame = sys::ProcessSpawnFrame {
             struct_size: size_of::<sys::ProcessSpawnFrame>() as u32,
-            flags: sys::PROCESS_SPAWN_DEFERRED_START,
+            flags: sys::PROCESS_SPAWN_DEFERRED_START | extra_flags,
             executable: executable.get(),
             bootstrap_endpoint: child.get(),
             path: path.as_ptr() as u64,
@@ -444,7 +501,7 @@ mod naos_boot {
 #[cfg(target_os = "naos")]
 pub use naos_boot::{
     PreparedEarlyService, open_executable_module, open_module, prepare_early_service, prepare_init,
-    prepare_session_process, read_module,
+    prepare_session_process, prepare_unmanaged_session_process, read_module,
 };
 
 #[cfg(test)]

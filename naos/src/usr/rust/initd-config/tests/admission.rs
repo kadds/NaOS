@@ -34,7 +34,7 @@ fn production_config_parses_and_hash_changes_when_the_source_changes() {
     let parsed = Manifest::parse(source.as_bytes()).unwrap();
     let validated = parsed.validate(&SystemProtocolCatalog).unwrap();
 
-    assert_eq!(validated.manifest.services.len(), 5);
+    assert_eq!(validated.manifest.services.len(), 11);
     assert!(
         validated
             .manifest
@@ -265,12 +265,12 @@ fn early_services_cannot_depend_on_system_phase_externals() {
 fn optional_gates_must_name_declared_externals_and_dependency_cycles_fail() {
     let source = production().replace(
         "when_present = [\"naos://service/framebuffer\"]",
-        "when_present = [\"naos://system/platform/power/control\"]",
+        "when_present = [\"naos://system/missing-frontend\"]",
     );
     assert_error(
         &source,
         "services[4].when_present",
-        "optional conditions must name declared externals",
+        "optional conditions must name a declared provider",
     );
 
     let source = production().replace(

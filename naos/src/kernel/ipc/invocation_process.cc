@@ -448,7 +448,11 @@ struct process_kernel_handler
                                                capability::transfer_record_list &)
     {
         if (target != caller)
-            return kernel_dispatch::method_result::error(EACCES);
+        {
+            if (caller == nullptr || target->parent_pid != caller->pid ||
+                target->start_state.load(std::memory_order_acquire) != task::process_start_state::unstarted)
+                return kernel_dispatch::method_result::error(EACCES);
+        }
         const auto session = task::setsid(target);
         if (session < 0)
             return kernel_dispatch::method_result::error(session);

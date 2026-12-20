@@ -592,7 +592,7 @@ na_status_t channel_create(const na_channel_options_t *options, na_handle_t *lef
 
     capability::metadata meta;
     meta.binding = NA_BINDING_RAW_CHANNEL_END;
-    meta.meta_rights = NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+    meta.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
     capability::transferred_resource left_resource(std::move(left_object), meta);
     capability::transferred_resource right_resource(std::move(right_object), meta);
 

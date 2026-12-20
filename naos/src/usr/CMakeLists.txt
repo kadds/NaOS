@@ -29,6 +29,8 @@ add_custom_target(update-fake-resource ALL
             ${ROOT_FS_DIR}/bin/dlopen-rust-plugin.so
             ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/lib/libdlopendep.so
     COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin/sys
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/tmp
+    COMMAND ${CMAKE_COMMAND} -E touch ${ROOT_FS_DIR}/tmp/.keep
     COMMAND ${CMAKE_COMMAND} -E rm -f
             ${ROOT_FS_DIR}/bin/naos-vfsd
             ${ROOT_FS_DIR}/bin/naos-ramdiskd

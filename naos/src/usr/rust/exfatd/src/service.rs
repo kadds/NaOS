@@ -12,7 +12,7 @@ use exfatd::block::{
     BlockClient, BlockError, BlockInfo, BlockReadRange, FEATURE_FLUSH, FEATURE_READ_ONLY,
     MAX_BLOCK_READ_RANGES,
 };
-use exfatd::core::{FatService, file_stat, path, stat_value};
+use exfatd::core::{FatService, LockRequestOutcome, file_stat, path, stat_value};
 use exfatd::errno::FsError;
 use exfatd::worker::FatWorker;
 use naos_idl::block_device as block_idl;
@@ -926,6 +926,30 @@ impl<'context, 'state> file::FileServiceKitHandler<FatServiceContext<'context>>
             )
             .map_err(filesystem_failure)?;
         Ok(RpcMethodReply::new(file::set_metadata_response {}))
+    }
+
+    async fn flock<'s>(
+        &'s mut self,
+        context: &mut FatServiceContext<'context>,
+        request: file::flock_request,
+    ) -> Result<RpcMethodReply<file::flock_response, Self::Resource>, RpcOutcome> {
+        let resource = file_resource(context.request).map_err(errno_failure)?;
+        let outcome = self
+            .state
+            .service
+            .flock(resource, request.operation, request.flags, 0)
+            .map_err(filesystem_failure)?;
+        match outcome {
+            LockRequestOutcome::Granted => {
+                let _ = self.state.service.flush_lock_grants();
+                Ok(RpcMethodReply::new(file::flock_response {}))
+            }
+            LockRequestOutcome::WouldBlock => Err(rpc_failure(-11)),
+            LockRequestOutcome::Queued { request_id } => {
+                let _ = self.state.service.cancel_flock(resource, request_id);
+                Err(rpc_failure(-11))
+            }
+        }
     }
 
     async fn pread<'s>(

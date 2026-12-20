@@ -95,8 +95,15 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
             // fault. WRITE authority is required only when writes can reach
             // the shared MemoryObject itself.
             memory_object = entry.object->get<naos::data_plane::memory_object>();
-            if (memory_object == nullptr || values.offset > entry.meta.view_length ||
-                values.length > entry.meta.view_length - values.offset)
+            if (memory_object == nullptr)
+                return NA_STATUS_INVALID_ARGUMENT;
+            if (entry.meta.dynamic_view)
+            {
+                object_meta.view_offset = 0;
+                object_meta.view_length = memory_object->size();
+            }
+            if (values.offset > object_meta.view_length ||
+                values.length > object_meta.view_length - values.offset)
                 return NA_STATUS_INVALID_ARGUMENT;
             if ((values.flags & NA_MEMORY_MAP_WRITE) != 0 &&
                 (shared_mapping || memory_object->physical().get() != nullptr))
@@ -321,13 +328,14 @@ na_status_t memory_create(u64 size, u64 flags, na_handle_t *result)
     if (result == nullptr || !is_user_space_range(result, sizeof(*result)))
         return NA_STATUS_FAULT;
 
-    constexpr u64 allowed_flags = NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_SEALABLE | NA_MEMORY_FLAG_LOADER_IMAGE;
+    constexpr u64 allowed_flags = NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_SEALABLE | NA_MEMORY_FLAG_LOADER_IMAGE |
+                                  NA_MEMORY_FLAG_RESIZABLE;
     if ((flags & ~allowed_flags) != 0 ||
         ((flags & NA_MEMORY_FLAG_LOADER_IMAGE) != 0 && (flags & NA_MEMORY_FLAG_SEALABLE) == 0))
         return NA_STATUS_INVALID_ARGUMENT;
     // Oversized requests are the EFBIG-equivalent negative path
     // (USERSPACE_FILESYSTEM_ADR §5.3.2); the global cap is never raised here.
-    if (size == 0 || size > NA_MEMORY_OBJECT_MAX_BYTES)
+    if (size > NA_MEMORY_OBJECT_MAX_BYTES || (size == 0 && (flags & NA_MEMORY_FLAG_RESIZABLE) == 0))
         return NA_STATUS_INVALID_ARGUMENT;
 
     auto object = handle_t<data_plane::memory_object>::make(size, static_cast<u32>(flags));
@@ -342,6 +350,7 @@ na_status_t memory_create(u64 size, u64 flags, na_handle_t *result)
     metadata.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
     metadata.view_offset = 0;
     metadata.view_length = size;
+    metadata.dynamic_view = (flags & NA_MEMORY_FLAG_RESIZABLE) != 0;
     // Creators get read/map/info plus write unless the object is read-only.
     // INVOKE admits the object into the kernel dispatch path so callers can
     // fill/read buffers via MemoryObject.read/write invocations.
@@ -367,6 +376,24 @@ na_status_t memory_create(u64 size, u64 flags, na_handle_t *result)
     return NA_STATUS_OK;
 }
 
+na_status_t memory_resize(na_handle_t handle, u64 size)
+{
+    auto *process = task::current_process();
+    if (process == nullptr)
+        return NA_STATUS_INVALID_ARGUMENT;
+    capability::entry entry;
+    if (!process->resource.lookup_native(handle, entry) || !entry.object)
+        return NA_STATUS_INVALID_HANDLE;
+    if (entry.meta.binding != NA_BINDING_MEMORY_OBJECT || entry.meta.scope != NA_SCOPE_MEMORY_OBJECT)
+        return NA_STATUS_WRONG_BINDING;
+    if ((entry.meta.protocol_rights & NA_MEMORY_RIGHT_WRITE) == 0)
+        return NA_STATUS_ACCESS_DENIED;
+    auto *object = entry.object->get<naos::data_plane::memory_object>();
+    if (object == nullptr)
+        return NA_STATUS_WRONG_BINDING;
+    return object->resize(size);
+}
+
 BEGIN_SYSCALL
 SYSCALL(NA_SYSCALL_MEMORY_MAP, memory_map)
 SYSCALL(NA_SYSCALL_MEMORY_UNMAP, memory_unmap)
@@ -374,5 +401,6 @@ SYSCALL(NA_SYSCALL_MEMORY_CREATE, memory_create)
 SYSCALL(NA_SYSCALL_MEMORY_PROTECT, memory_protect)
 SYSCALL(NA_SYSCALL_MEMORY_RESERVE, memory_reserve)
 SYSCALL(NA_SYSCALL_MEMORY_RELEASE_RESERVATION, memory_release_reservation)
+SYSCALL(NA_SYSCALL_MEMORY_RESIZE, memory_resize)
 END_SYSCALL
 } // namespace naos::syscall

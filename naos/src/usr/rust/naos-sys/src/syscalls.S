@@ -63,3 +63,13 @@ naos_syscall _na_memory_protect, 46
 naos_syscall _na_memory_reserve, 47
 naos_syscall _na_memory_release_reservation, 48
 naos_syscall _na_image_enter, 49
+naos_syscall _na_eventfd_create, 54
+naos_syscall _na_eventfd_read, 55
+naos_syscall _na_eventfd_write, 56
+naos_syscall _na_timerfd_create, 57
+naos_syscall _na_timerfd_settime, 58
+naos_syscall _na_timerfd_gettime, 59
+naos_syscall _na_timerfd_read, 60
+naos_syscall _na_signalfd_create, 61
+naos_syscall _na_signalfd_read, 62
+naos_syscall _na_memory_resize, 63

@@ -90,6 +90,14 @@ mod platform {
             self.resources.len()
         }
 
+        pub fn responder_cancelled(&self) -> bool {
+            false
+        }
+
+        pub fn responder_handle(&self) -> Option<sys::Handle> {
+            None
+        }
+
         pub fn read_memory(
             &self,
             slot: ResourceSlot,
@@ -1293,6 +1301,34 @@ mod platform {
 
         pub fn resource_count(&self) -> usize {
             self.resources.len()
+        }
+
+        /// True when the caller has cancelled the invocation or disconnected.
+        /// Blocking service handlers poll this to remove abandoned waiters.
+        pub fn responder_cancelled(&self) -> bool {
+            let Some(state) = self.state.as_ref() else {
+                return true;
+            };
+            let Some(responder) = state.responder.as_ref() else {
+                return true;
+            };
+            match naos_idl::handle_info(responder.get()) {
+                Ok(info) => (info.signals
+                    & (sys::SIGNAL_CANCEL_REQUESTED
+                        | sys::SIGNAL_PEER_CLOSED
+                        | sys::SIGNAL_OBJECT_REVOKED))
+                    != 0,
+                Err(_) => true,
+            }
+        }
+
+        /// Raw capability handle for the pending responder. Readiness watchers
+        /// can await its peer-closed/cancel signal without polling.
+        pub fn responder_handle(&self) -> Option<sys::Handle> {
+            self.state
+                .as_ref()
+                .and_then(|state| state.responder.as_ref())
+                .map(|responder| responder.get())
         }
 
         pub fn read_memory(

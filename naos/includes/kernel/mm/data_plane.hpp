@@ -87,8 +87,10 @@ class memory_object final : public kobject
     na_status_t write(u64 offset, const byte *source, u64 size, u64 &actual);
 
     u64 size() const;
+    na_status_t resize(u64 new_size);
     u32 flags() const { return flags_.load(std::memory_order_acquire); }
     bool immutable() const { return (flags() & NA_MEMORY_FLAG_IMMUTABLE) != 0; }
+    bool resizable() const { return (flags() & NA_MEMORY_FLAG_RESIZABLE) != 0; }
     na_status_t seal();
     na_status_t acquire_writable_mapping();
     void release_writable_mapping();

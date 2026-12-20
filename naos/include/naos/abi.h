@@ -22,7 +22,7 @@ typedef uint64_t na_handle_t;
 #define NA_CHANNEL_GLOBAL_MAX_BYTES ((uint64_t)(16 << 20))
 #define NA_CHANNEL_GLOBAL_MAX_RESOURCES ((uint64_t)16384)
 #define NA_CAPABILITY_MAX_PER_PROCESS ((uint64_t)4096)
-#define NA_MEMORY_OBJECT_MAX_BYTES ((uint64_t)(16 << 20))
+#define NA_MEMORY_OBJECT_MAX_BYTES ((uint64_t)(64 << 20))
 #define NA_MEMORY_MAP_MAX_BYTES ((uint64_t)(1ULL << 30))
 #define NA_PROTOCOL_METHOD_BITMAP_WORDS 4
 #define NA_PROTOCOL_MAX_METHOD_ID ((uint64_t)(NA_PROTOCOL_METHOD_BITMAP_WORDS * 64))
@@ -162,6 +162,8 @@ typedef enum na_status
     NA_STATUS_ALREADY_CONSUMED = 14,
     NA_STATUS_NOT_SUPPORTED = 15,
     NA_STATUS_IO_ERROR = 16,
+    /* Blocking wait interrupted by a signal or process-exit request. */
+    NA_STATUS_INTERRUPTED = 17,
 } na_status_t;
 
 typedef uint64_t na_meta_rights_t;
@@ -260,6 +262,8 @@ enum
     NA_TERMINAL_RIGHT_ADMIN = ((uint64_t)1 << 12),
     NA_TERMINAL_RIGHT_CONSOLE_MASTER = ((uint64_t)1 << 13),
     NA_DISPLAY_RIGHT_WRITER = ((uint64_t)1 << 3),
+    /* RtcClock administration right declared by idl/system/rtc_clock.naidl. */
+    NA_RTC_RIGHT_ADMIN = ((uint64_t)1 << 43),
     /* VFS / block device stack named rights (bits 13..26, frozen by
      * doc/VFS_BLOCK_DEVICE_ADR.md §6) live in the IDL layer now: declared
      * per-protocol in idl/system + idl/internal and emitted as NA_*_RIGHT_*
@@ -283,7 +287,65 @@ enum
     NA_BINDING_RESPONDER = 6,
     NA_BINDING_MEMORY_OBJECT = 7,
     NA_BINDING_EPOLL = 8,
+    NA_BINDING_EVENTFD = 9,
+    NA_BINDING_TIMERFD = 10,
+    NA_BINDING_SIGNALFD = 11,
 };
+
+/* POSIX epoll event-source flags. Values match Linux O_NONBLOCK/O_CLOEXEC
+ * so the mlibc translation layer can pass them through unchanged. */
+enum
+{
+    NA_EVENTFD_FLAG_SEMAPHORE = ((uint32_t)1 << 0),
+    NA_EVENTFD_FLAG_NONBLOCK = ((uint32_t)1 << 11),
+    NA_EVENTFD_FLAG_CLOEXEC = ((uint32_t)1 << 19),
+};
+
+enum
+{
+    NA_TIMERFD_FLAG_ABSTIME = ((uint32_t)1 << 0),
+    NA_TIMERFD_FLAG_CANCEL_ON_SET = ((uint32_t)1 << 1),
+    NA_TIMERFD_FLAG_NONBLOCK = ((uint32_t)1 << 11),
+    NA_TIMERFD_FLAG_CLOEXEC = ((uint32_t)1 << 19),
+};
+
+enum
+{
+    NA_SIGNALFD_FLAG_NONBLOCK = ((uint32_t)1 << 11),
+    NA_SIGNALFD_FLAG_CLOEXEC = ((uint32_t)1 << 19),
+};
+
+enum
+{
+    NA_TIMERFD_CLOCK_REALTIME = 0,
+    NA_TIMERFD_CLOCK_MONOTONIC = 1,
+};
+
+typedef struct na_timespec
+{
+    int64_t tv_sec;
+    int64_t tv_nsec;
+} na_timespec_t;
+
+typedef struct na_itimerspec
+{
+    na_timespec_t interval;
+    na_timespec_t value;
+} na_itimerspec_t;
+
+/* Timer set/get helper name used by native clients. */
+typedef na_itimerspec_t na_timerfd_spec_t;
+
+/* Fixed-layout signal notification returned by signalfd_read. */
+typedef struct na_siginfo
+{
+    int64_t number;
+    int64_t error;
+    int64_t code;
+    int64_t pid;
+    int64_t tid;
+    int64_t status;
+} na_siginfo_t;
 
 enum
 {
@@ -307,6 +369,8 @@ enum
     NA_PROCESS_SPAWN_DEFERRED_START = ((uint32_t)1 << 0),
     /* Replace child stdout/stderr with the kernel klog stream on bootstrap. */
     NA_PROCESS_SPAWN_KLOG_STDIO = ((uint32_t)1 << 1),
+    /* Spawn an unmanaged interactive child (requires managed_process_spawn). */
+    NA_PROCESS_SPAWN_UNMANAGED = ((uint32_t)1 << 2),
 };
 
 enum
@@ -372,6 +436,8 @@ enum
     NA_MEMORY_FLAG_IMMUTABLE = ((uint32_t)1 << 4),
     /* Authorize this process-owned sealable RAM as a library source. */
     NA_MEMORY_FLAG_LOADER_IMAGE = ((uint32_t)1 << 5),
+    /* Owned RAM may grow or shrink through NA_SYSCALL_MEMORY_RESIZE. */
+    NA_MEMORY_FLAG_RESIZABLE = ((uint32_t)1 << 6),
 };
 
 enum
@@ -931,7 +997,17 @@ enum
     NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL = 51,
     NA_SYSCALL_SIGACTION = 52,
     NA_SYSCALL_SIGRETURN = 53,
-    NA_SYSCALL_COUNT = 54,
+    NA_SYSCALL_EVENTFD_CREATE = 54,
+    NA_SYSCALL_EVENTFD_READ = 55,
+    NA_SYSCALL_EVENTFD_WRITE = 56,
+    NA_SYSCALL_TIMERFD_CREATE = 57,
+    NA_SYSCALL_TIMERFD_SETTIME = 58,
+    NA_SYSCALL_TIMERFD_GETTIME = 59,
+    NA_SYSCALL_TIMERFD_READ = 60,
+    NA_SYSCALL_SIGNALFD_CREATE = 61,
+    NA_SYSCALL_SIGNALFD_READ = 62,
+    NA_SYSCALL_MEMORY_RESIZE = 63,
+    NA_SYSCALL_COUNT = 64,
 };
 
 #ifdef __cplusplus
