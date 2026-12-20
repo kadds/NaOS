@@ -20,70 +20,18 @@ enum class scheduler_class : flag_t
 class scheduler
 {
   public:
-    ///
-    /// \brief add task to scheduler
-    ///
-    /// \param thread the task thread to add
-    ///
-    virtual void add(thread_t *thread) = 0;
-    ///
-    /// \brief remove task from scheduler
-    ///
-    /// \param thread the task to remove
-    ///
-    virtual void remove(thread_t *thread) = 0;
-    ///
-    /// \brief update task state
-    ///
-    /// \param thread
-    /// \param state state to switch
-    /// \note called when state is updated
-    ///
-    virtual void update_state(thread_t *thread, thread_state state) = 0;
-
-    /// Commit the outgoing thread's queue membership before a context switch.
-    /// This is an operation, never a persistent thread_state.
-    virtual void prepare_switch_out(thread_t *thread) = 0;
-
-    ///
-    /// \brief call when the task is migrating to other cpu
-    ///
-    /// \param thread
-    ///
-    virtual void on_migrate(thread_t *thread) = 0;
-
-    ///
-    /// \brief try if switch task
-    ///
-    /// \return return has switch thread
-    ///
-    virtual bool schedule() = 0;
-
-    ///
-    /// \brief timer tick schedule calc
-    ///
+    // All queue operations require the owner's rq_lock and disabled interrupts.
+    virtual void add(thread_t *thread, cpu::cpu_data_t &owner = cpu::current()) = 0;
+    virtual void remove(thread_t *thread, cpu::cpu_data_t &owner = cpu::current()) = 0;
+    virtual void update_state(thread_t *thread, thread_state state, cpu::cpu_data_t &owner = cpu::current()) = 0;
+    virtual void prepare_switch_out(thread_t *thread, cpu::cpu_data_t &owner = cpu::current()) = 0;
+    virtual thread_t *pick_next(cpu::cpu_data_t &owner) = 0;
+    virtual void take_ready(thread_t *thread, cpu::cpu_data_t &owner) = 0;
     virtual void schedule_tick() = 0;
-
-    ///
-    /// \brief return task count which can scheduleable (unmasked, ready state)
-    ///
-    virtual u64 scheduleable_task_count() = 0;
-
-    ///
-    /// \brief select a task to migrate
-    ///
-    /// \param cpuid cpu to migrate
-    /// \return task
-    virtual thread_t *get_migratable_task(u32 cpuid) = 0;
-
-    ///
-    /// \brief commit task to migrate
-    ///
-    /// \param thd task
-    ///
-    virtual bool commit_migrate(thread_t *thd) = 0;
-
-    /// Initialize per cpu data
+    virtual u64 scheduleable_task_count(cpu::cpu_data_t &owner = cpu::current()) = 0;
+    virtual thread_t *get_migratable_task(cpu::cpu_data_t &source, u32 destination, bool affinity_only) = 0;
+    virtual void migrate(thread_t *thread, cpu::cpu_data_t &source, cpu::cpu_data_t &destination) = 0;
+    virtual void set_affinity(thread_t *thread, cpu_mask_t mask, cpu::cpu_data_t &owner) = 0;
     virtual void init_cpu() = 0;
     virtual void destroy_cpu() = 0;
 
@@ -92,6 +40,28 @@ class scheduler
     scheduler &operator=(const scheduler &) = delete;
     virtual ~scheduler() {};
 };
+
+// Select before committing the outgoing membership so CFS can keep its
+// current thread without removing and reinserting the same AVL node.
+inline thread_t *pick_next(cpu::cpu_data_t &owner, scheduler &rr, scheduler &cfs)
+{
+    thread_t *next = nullptr;
+    if (owner.get_task()->attributes & thread_attributes::block_to_stop)
+        next = cfs.pick_next(owner);
+    if (!next)
+        next = rr.pick_next(owner);
+    if (!next)
+        next = cfs.pick_next(owner);
+    return next ? next : owner.get_idle_task();
+}
+
+inline void commit_switch(cpu::cpu_data_t &owner, thread_t *previous, thread_t *next)
+{
+    previous->scheduler->prepare_switch_out(previous, owner);
+    if (next != owner.get_idle_task())
+        next->scheduler->take_ready(next, owner);
+    transition_thread_state(next, thread_state::running);
+}
 
 void init();
 void init_cpu();
@@ -103,11 +73,9 @@ void remove(thread_t *thread, remove_func, u64 user_data);
 void update_state(thread_t *thread, thread_state state);
 void update_state_async(thread_t *thread, thread_state state, std::atomic_uint32_t *wake_reference = nullptr);
 void update_state_sync(thread_t *thread, thread_state state);
-bool reschedule_task_push(thread_t *task, u32 cpuid);
-bool reschedule_task_pull(thread_t *task);
+void set_cpu_mask(thread_t *thread, cpu_mask_t mask);
+ExportC void finish_switch();
 
 ExportC void schedule();
-
-bool migrate_pre_check();
 
 } // namespace task::scheduler

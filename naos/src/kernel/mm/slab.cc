@@ -20,6 +20,28 @@ namespace memory
 {
 namespace
 {
+#if !defined(NAOS_KASAN_SHADOW)
+// Only the fixed, small kmalloc classes use magazines. Each CPU owns its
+// cache and touches the shared slab bitmap only when moving a batch.
+constexpr u32 magazine_classes = 16; // kmalloc-8 through kmalloc-384
+constexpr u32 magazine_capacity = 16;
+constexpr u32 magazine_batch = 8;
+struct alignas(64) cpu_magazine
+{
+    void *slots[magazine_capacity]{};
+    std::atomic<u32> count{0};
+    std::atomic<u64> allocations{0};
+    std::atomic<u64> frees{0};
+};
+cpu_magazine magazines[magazine_classes][arch::cpu::max_cpu_support]{};
+
+cpu_magazine *local_magazine(u32 index)
+{
+    if (index >= magazine_classes || !cpu::current_is_initialized() || cpu::count() <= 1)
+        return nullptr;
+    return &magazines[index][cpu::current().id()];
+}
+#endif
 #if defined(NAOS_KASAN_SHADOW)
 constexpr u64 quarantine_budget_divisor = 64;
 constexpr u64 quarantine_budget_cap = 16 * 1024 * 1024;
@@ -365,7 +387,7 @@ void slab_group::delete_memory_node(slab *s)
     memory::KernelBuddyAllocatorV->deallocate(s);
 }
 
-slab_group::slab_group(u64 size, const char *name, u64 align, u64 flags, bool static_name)
+slab_group::slab_group(u64 size, const char *name, u64 align, u64 flags, bool static_name, u32 magazine_index)
 #if defined(NAOS_KASAN_SHADOW)
     : slot_alignment(align < 8 ? 8 : align)
     , obj_align_size(checked_kasan_align_up(size, slot_alignment))
@@ -385,7 +407,13 @@ slab_group::slab_group(u64 size, const char *name, u64 align, u64 flags, bool st
     , all_obj_used(0)
     , free_head(nullptr)
     , used_head(nullptr)
+#if !defined(NAOS_KASAN_SHADOW)
+    , magazine_index(magazine_index)
+#endif
 {
+#if defined(NAOS_KASAN_SHADOW)
+    (void)magazine_index;
+#endif
     const u64 slot_alignment = slot_alignment_value();
     const u64 slot_stride = slot_stride_value();
     u64 restsize = memory::page_size - memory::align_up(sizeof(slab), slot_alignment);
@@ -428,9 +456,59 @@ slab_group::slab_group(u64 size, const char *name, u64 align, u64 flags, bool st
     }
 }
 
+#if !defined(NAOS_KASAN_SHADOW)
+void slab_group::set_slot_live(void *ptr, bool live)
+{
+    if (unlikely(ptr == nullptr))
+        KLOG_PANIC("null magazine slot");
+    const u64 address = reinterpret_cast<u64>(ptr);
+    auto *owner = reinterpret_cast<slab *>(address & ~(memory::page_size * page_pre_slab - 1));
+    const u64 offset = address - reinterpret_cast<u64>(owner->data_ptr);
+    const u64 index = offset / slot_stride_value();
+    if (unlikely(offset % slot_stride_value() != 0 || index >= node_pre_slab))
+        KLOG_PANIC("invalid magazine slot ptr={}", log::hex(ptr));
+    auto &word = owner->live_bits[index / 64];
+    const u64 bit = 1ul << (index % 64);
+    const auto previous =
+        live ? word.fetch_or(bit, std::memory_order_relaxed) : word.fetch_and(~bit, std::memory_order_relaxed);
+    if (unlikely(((previous & bit) != 0) == live))
+        KLOG_PANIC("invalid magazine slot lifetime ptr={}", log::hex(ptr));
+}
+#endif
+
 void *slab_group::alloc()
 {
-    uctx::RawWriteLockUninterruptibleContext ctx(slab_lock);
+    uctx::UninterruptibleContext interrupts;
+#if !defined(NAOS_KASAN_SHADOW)
+    if (auto *cache = local_magazine(magazine_index))
+    {
+        auto count = cache->count.load(std::memory_order_relaxed);
+        if (count == 0)
+        {
+            uctx::RawWriteLockContext guard(slab_lock);
+            for (; count < magazine_batch; ++count)
+                cache->slots[count] = alloc_locked();
+            cache->count.store(count, std::memory_order_relaxed);
+        }
+        auto *ptr = cache->slots[--count];
+        set_slot_live(ptr, true);
+        cache->count.store(count, std::memory_order_relaxed);
+        cache->allocations.fetch_add(1, std::memory_order_relaxed);
+        return ptr;
+    }
+#endif
+    uctx::RawWriteLockContext guard(slab_lock);
+    auto *ptr = alloc_locked();
+    ++allocation_count;
+#if !defined(NAOS_KASAN_SHADOW)
+    if (magazine_index < magazine_classes)
+        set_slot_live(ptr, true);
+#endif
+    return ptr;
+}
+
+void *slab_group::alloc_locked()
+{
     if (free_head == nullptr)
     {
         free_head = new_memory_node();
@@ -460,7 +538,6 @@ void *slab_group::alloc()
 
     slab->rest--;
     all_obj_used++;
-    allocation_count++;
 
     if (slab->rest == 0)
     {
@@ -485,7 +562,33 @@ void *slab_group::alloc()
     return slab->data_ptr + i * slot_stride_value() + payload_offset_value();
 }
 
-void slab_group::free(void *ptr) { free_impl(ptr, nullptr); }
+void slab_group::free(void *ptr)
+{
+#if !defined(NAOS_KASAN_SHADOW)
+    uctx::UninterruptibleContext interrupts;
+    if (magazine_index < magazine_classes)
+        set_slot_live(ptr, false);
+    if (auto *cache = local_magazine(magazine_index))
+    {
+        auto count = cache->count.load(std::memory_order_relaxed);
+        if (count == magazine_capacity)
+        {
+            uctx::RawWriteLockContext guard(slab_lock);
+            for (u32 i = 0; i < magazine_batch; ++i)
+                free_locked(cache->slots[--count], nullptr);
+            cache->count.store(count, std::memory_order_relaxed);
+        }
+#ifdef _DEBUG
+        memset(ptr, 0xff, obj_align_size);
+#endif
+        cache->slots[count++] = ptr;
+        cache->count.store(count, std::memory_order_relaxed);
+        cache->frees.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+#endif
+    free_impl(ptr, nullptr);
+}
 
 #if defined(NAOS_KASAN_SHADOW)
 void slab_group::free_with_owner_page(void *ptr, page *owner_page)
@@ -498,7 +601,12 @@ void slab_group::free_with_owner_page(void *ptr, page *owner_page)
 void slab_group::free_impl(void *ptr, page *owner_page)
 {
     uctx::RawWriteLockUninterruptibleContext ctx(slab_lock);
+    free_locked(ptr, owner_page);
+    ++free_count;
+}
 
+void slab_group::free_locked(void *ptr, page *owner_page)
+{
     if (unlikely(ptr == nullptr))
     {
         KLOG_PANIC("free null slab pointer");
@@ -607,7 +715,22 @@ void slab_group::free_impl(void *ptr, page *owner_page)
             free_head = s;
         }
     }
-    free_count++;
+    if (release_slot && s->rest == node_pre_slab)
+    {
+        for (auto *node = free_head; node; node = node->next)
+        {
+            if (node == s || node->rest != node_pre_slab)
+                continue;
+            if (s->prev)
+                s->prev->next = s->next;
+            else
+                free_head = s->next;
+            if (s->next)
+                s->next->prev = s->prev;
+            delete_memory_node(s);
+            break;
+        }
+    }
 }
 
 void slab_group::snapshot(slab_cache_status_t &result)
@@ -620,9 +743,20 @@ void slab_group::snapshot(slab_cache_status_t &result)
     result.allocations = allocation_count;
     result.frees = free_count;
     result.allocation_failures = allocation_failure_count;
-    // slab_group currently allocates directly from shared slab lists and has
-    // no per-CPU object magazines, so their occupancy is measured as zero.
-    result.per_cpu_cache_objects = 0;
+#if !defined(NAOS_KASAN_SHADOW)
+    if (magazine_index < magazine_classes)
+    {
+        for (auto &cache : magazines[magazine_index])
+        {
+            result.per_cpu_cache_objects += cache.count.load(std::memory_order_relaxed);
+            result.allocations += cache.allocations.load(std::memory_order_relaxed);
+            result.frees += cache.frees.load(std::memory_order_relaxed);
+        }
+        result.active_objects = result.per_cpu_cache_objects <= result.active_objects
+                                    ? result.active_objects - result.per_cpu_cache_objects
+                                    : 0;
+    }
+#endif
     const auto name_bytes = name.size() < sizeof(result.name) - 1 ? name.size() : sizeof(result.name) - 1;
     memcpy(result.name, name.cdata(), name_bytes);
     for (auto *node = free_head; node != nullptr; node = node->next)

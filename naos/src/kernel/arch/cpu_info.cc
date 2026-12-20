@@ -571,94 +571,61 @@ int logic_counter()
     return bits(ebx, 16, 23);
 }
 
-int count_bits(int val)
+int apic_width(u32 count)
 {
-    int n = 0;
-    while (val != 0)
-    {
-        val <<= 1;
-        n++;
-    }
-    return n;
-}
-int count_lbits(int val)
-{
-    int n = 0;
-    while (val != 0)
-    {
-        val >>= 1;
-        n++;
-    }
-    return n;
-}
-
-freelibcxx::tuple<int, int> get_amd_apic_bits()
-{
-    u32 eax, ebx, ecx, edx;
-    int core_bits = 0, logic_bits = 0;
-    if (max_extend_number >= 0x8000'0008)
-    {
-        cpu_id(0x80000008, 0, eax, ebx, ecx, edx);
-        core_bits = bits(ecx, 12, 15);
-        if (core_bits == 0)
-        {
-            core_bits = bits(ecx, 0, 7);
-            core_bits = freelibcxx::next_pow_of_2(core_bits);
-        }
-
-        int logic_count = logic_counter();
-
-        logic_count >>= core_bits;
-        logic_bits = freelibcxx::next_pow_of_2(logic_count);
-    }
-    else
-    {
-        int logic_count = logic_counter();
-        core_bits = freelibcxx::next_pow_of_2(logic_count);
-    }
-
-    return freelibcxx::make_tuple(core_bits, logic_bits);
-}
-freelibcxx::tuple<int, int> get_intel_apic_bits()
-{
-    u32 eax, ebx, ecx, edx;
-    if (max_basic_number >= 0xB)
-    {
-        cpu_id(0xB, 0, eax, ebx, ecx, edx);
-        int logic_bits = bits(eax, 0, 4);
-        cpu_id(0xB, 1, eax, ebx, ecx, edx);
-        int tmp = bits(eax, 0, 4);
-        return freelibcxx::make_tuple(tmp - logic_bits, logic_bits);
-    }
-    else if (max_basic_number >= 0x4)
-    {
-        int logic_count = logic_counter();
-        cpu_id(0x4, 0, eax, ebx, ecx, edx);
-        int apic_chip_bits = bits(eax, 26, 31);
-        int max_cores_on_chip = logic_count & 0x3F;
-        int core_bits = count_bits(max_cores_on_chip);
-        return freelibcxx::make_tuple(core_bits, count_bits(apic_chip_bits - 1) - core_bits);
-    }
-    else
-    {
-        return freelibcxx::make_tuple(0, 0);
-    }
+    int width = 0;
+    for (u32 mask = count > 0 ? count - 1 : 0; mask != 0; mask >>= 1)
+        ++width;
+    return width;
 }
 
 freelibcxx::tuple<int, int> get_apic_bits()
 {
-    if (!has_feature(feature::htt))
+    // CPUID topology subleaves report shifts directly, including package
+    // levels beyond the core (die/module). Prefer the newer leaf when valid.
+    for (u32 leaf : {0x1fu, 0x0bu})
     {
-        return freelibcxx::make_tuple(0, 0);
+        if (max_basic_number < leaf)
+            continue;
+        int smt = 0, package = 0;
+        bool has_core = false;
+        for (u32 subleaf = 0; subleaf < 8; ++subleaf)
+        {
+            const auto value = read_cpuid(leaf, subleaf);
+            const u32 type = (value.ecx >> 8) & 0xff;
+            if (type == 0 || (value.ebx & 0xffff) == 0)
+                break;
+            const int shift = value.eax & 0x1f;
+            if (type == 1)
+                smt = shift;
+            if (type == 2)
+                has_core = true;
+            if (shift > package)
+                package = shift;
+        }
+        if (has_core && package >= smt)
+            return freelibcxx::make_tuple(package - smt, smt);
     }
-    if (intel_cpu)
+    const u32 logical = has_feature(feature::htt) ? logic_counter() : 1;
+    u32 cores = logical ? logical : 1;
+    if (intel_cpu && max_basic_number >= 4)
+        cores = ((read_cpuid(4).eax >> 26) & 0x3f) + 1;
+    else if (!intel_cpu && max_extend_number >= 0x80000008)
     {
-        return get_intel_apic_bits();
+        const auto value = read_cpuid(0x80000008);
+        cores = (value.ecx & 0xff) + 1;
+        if (max_extend_number >= 0x8000001e)
+        {
+            const u32 threads = ((read_cpuid(0x8000001e).ebx >> 8) & 0xff) + 1;
+            const int smt = apic_width(threads);
+            const int reported = (value.ecx >> 12) & 0xf;
+            const int width = reported ? reported : apic_width(cores) + smt;
+            if (width >= smt)
+                return freelibcxx::make_tuple(width - smt, smt);
+        }
     }
-    else
-    {
-        return get_amd_apic_bits();
-    }
+    const u32 threads = logical > cores ? (logical + cores - 1) / cores : 1;
+    return freelibcxx::make_tuple(apic_width(cores), apic_width(threads));
 }
 
 const char *get_cpu_manufacturer() { return family_name; }
@@ -688,8 +655,7 @@ void load_cpu_mesh(cpu_mesh &mesh)
                 auto &numa = *numa_info;
                 if (numa.enabled)
                 {
-                    // TODO: chip_index should be corrected
-                    id.chip_index = lapic_info.apic_id & ~((1 << chip_bits) - 1);
+                    id.chip_index = lapic_info.apic_id >> chip_bits;
                     id.numa_index = numa.domain;
                 }
                 else
@@ -701,8 +667,8 @@ void load_cpu_mesh(cpu_mesh &mesh)
             {
                 id.chip_index = lapic_info.apic_id >> chip_bits;
             }
-            id.logic_index = lapic_info.apic_id & ((1 << logic_bits) - 1);
-            id.core_index = (lapic_info.apic_id >> logic_bits) & ((1 << core_bits) - 1);
+            id.logic_index = lapic_info.apic_id & ((1u << logic_bits) - 1);
+            id.core_index = (lapic_info.apic_id >> logic_bits) & ((1u << core_bits) - 1);
             logic_core logic;
             logic.enabled = lapic_info.enabled;
             logic.apic_id = lapic_info.apic_id;

@@ -199,6 +199,7 @@ void early_init();
 void init();
 void start_workers();
 void flush_sinks();
+void drain_sinks(u64 timeout_us = 250'000);
 void request_console_flush();
 NoReturn void keep_panic(const regs_t *regs = nullptr);
 

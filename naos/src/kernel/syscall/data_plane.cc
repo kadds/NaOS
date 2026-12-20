@@ -102,8 +102,7 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
                 object_meta.view_offset = 0;
                 object_meta.view_length = memory_object->size();
             }
-            if (values.offset > object_meta.view_length ||
-                values.length > object_meta.view_length - values.offset)
+            if (values.offset > object_meta.view_length || values.length > object_meta.view_length - values.offset)
                 return NA_STATUS_INVALID_ARGUMENT;
             if ((values.flags & NA_MEMORY_MAP_WRITE) != 0 &&
                 (shared_mapping || memory_object->physical().get() != nullptr))
@@ -197,14 +196,23 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
     }
     else
     {
+        constexpr u64 large_page = arch::paging::frame_size::size_2mb;
+        // A matching anonymous mapping with an aligned address hint may use
+        // a large page. Ordinary anonymous and small mappings retain demand
+        // paging at 4 KiB granularity, and allocation can fall back to 4 KiB.
+        const bool prefer_large = memory_object == nullptr && values.length == large_page && values.hint != 0 &&
+                                  (values.hint & (large_page - 1)) == 0 &&
+                                  (values.flags == (NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE));
+        if (prefer_large)
+            vm_flags |= memory::vm::flags::big_page;
         vm = memory_object != nullptr
                  ? vm_info->map_memory_object(values.hint, std::move(backing), memory_object, object_offset,
                                               data_offset, values.length, map_length, vm_flags, &map_failure,
                                               physical_write_authorized)
-                 : vm_info->vma().allocate_map((values.length + memory::page_size - 1) & ~(memory::page_size - 1),
-                                               vm_flags | memory::vm::flags::lock | memory::vm::flags::user_mode |
-                                                   memory::vm::flags::expand,
-                                               memory::vm::page_fault_method::common, 0);
+                 : vm_info->vma().allocate_map(
+                       (values.length + memory::page_size - 1) & ~(memory::page_size - 1),
+                       vm_flags | memory::vm::flags::lock | memory::vm::flags::user_mode | memory::vm::flags::expand,
+                       memory::vm::page_fault_method::common, 0, prefer_large ? large_page : memory::page_size);
         if (vm == nullptr)
             return map_failure;
         values.address = vm->start;
@@ -328,8 +336,8 @@ na_status_t memory_create(u64 size, u64 flags, na_handle_t *result)
     if (result == nullptr || !is_user_space_range(result, sizeof(*result)))
         return NA_STATUS_FAULT;
 
-    constexpr u64 allowed_flags = NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_SEALABLE | NA_MEMORY_FLAG_LOADER_IMAGE |
-                                  NA_MEMORY_FLAG_RESIZABLE;
+    constexpr u64 allowed_flags =
+        NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_SEALABLE | NA_MEMORY_FLAG_LOADER_IMAGE | NA_MEMORY_FLAG_RESIZABLE;
     if ((flags & ~allowed_flags) != 0 ||
         ((flags & NA_MEMORY_FLAG_LOADER_IMAGE) != 0 && (flags & NA_MEMORY_FLAG_SEALABLE) == 0))
         return NA_STATUS_INVALID_ARGUMENT;

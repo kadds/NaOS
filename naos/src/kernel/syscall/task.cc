@@ -24,6 +24,7 @@
 #include <limits>
 #include <utility>
 
+KLOG_MODULE(kernel);
 namespace naos::syscall
 {
 
@@ -631,16 +632,12 @@ int clone(void *entry, void *arg, void *tcb)
     if (tcb_validation != 0)
         return tcb_validation;
 
-    auto t = task::create_thread(task::current_process(), task::enter_userland_start, entry, arg, 0, tcb);
-    if (t)
-    {
-        // Native and mlibc join state is maintained in user space with
-        // futexes. Reap the kernel thread as soon as it exits so a process
-        // exit cannot encounter a destroy-state thread that has no kernel
-        // join syscall.
-        t->attributes |= task::thread_attributes::detached;
-        return t->tid;
-    }
+    // Native and mlibc join state is maintained with user-space futexes.
+    // Publish detachment and the return TID before another CPU can run the thread.
+    thread_id tid = 0;
+    if (task::create_thread(task::current_process(), task::enter_userland_start, entry, arg,
+                            task::create_thread_flags::detached, tcb, &tid))
+        return tid;
     return EFAILED;
 }
 
@@ -712,7 +709,11 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
 
             capability::entry descriptor_entry;
             if (!process->resource.lookup_native(descriptor.handle, descriptor_entry) || !descriptor_entry.object)
+            {
+                KLOG_WARN("exec invalid inherited descriptor pid={} fd={} handle={}", process->pid, descriptor.fd,
+                          descriptor.handle);
                 return NA_STATUS_INVALID_HANDLE;
+            }
             const bool terminal_scope = descriptor_entry.meta.scope == NA_SCOPE_TERMINAL_MASTER ||
                                         descriptor_entry.meta.scope == NA_SCOPE_TERMINAL_SLAVE;
             if (terminal_scope != ((descriptor.attributes & NA_PROCESS_FD_FLAG_TERMINAL) != 0))
@@ -722,7 +723,11 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
                 capability::entry job_control_entry;
                 if (!process->resource.lookup_native(descriptor.job_control, job_control_entry) ||
                     !job_control_entry.object)
+                {
+                    KLOG_WARN("exec invalid job control pid={} fd={} handle={}", process->pid, descriptor.fd,
+                              descriptor.job_control);
                     return NA_STATUS_INVALID_HANDLE;
+                }
             }
             seen_fds[descriptor.fd] = true;
             inherited_fds.push_back(descriptor);
@@ -753,7 +758,10 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
 
             capability::entry close_entry;
             if (!process->resource.lookup_native(handle, close_entry) || !close_entry.object)
+            {
+                KLOG_WARN("exec invalid close-on-exec pid={} handle={}", process->pid, handle);
                 return NA_STATUS_INVALID_HANDLE;
+            }
             const bool preserved = handle == values.executable || handle == values.root_directory ||
                                    handle == values.current_directory || handle == values.service_directory ||
                                    // The process keeps these handles as its bootstrap console
@@ -772,7 +780,10 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
 
     capability::entry entry;
     if (process == nullptr || !process->resource.lookup_native(values.executable, entry) || !entry.object)
+    {
+        KLOG_WARN("exec invalid image handle={}", values.executable);
         return NA_STATUS_INVALID_HANDLE;
+    }
     if (entry.meta.binding == NA_BINDING_MEMORY_OBJECT)
     {
         // Executables may travel as MemoryObjects (USERSPACE_FILESYSTEM_ADR
@@ -825,8 +836,8 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     if (copy_status != NA_STATUS_OK)
         return copy_status;
     if (values.struct_size != sizeof(values) ||
-        (values.flags & ~(NA_PROCESS_SPAWN_DEFERRED_START | NA_PROCESS_SPAWN_KLOG_STDIO |
-                          NA_PROCESS_SPAWN_UNMANAGED)) != 0 ||
+        (values.flags &
+         ~(NA_PROCESS_SPAWN_DEFERRED_START | NA_PROCESS_SPAWN_KLOG_STDIO | NA_PROCESS_SPAWN_UNMANAGED)) != 0 ||
         values.reserved0 != 0 || values.reserved1 != 0 || values.executable == NA_HANDLE_INVALID ||
         values.bootstrap_endpoint == NA_HANDLE_INVALID || values.process == 0)
         return NA_STATUS_INVALID_ARGUMENT;

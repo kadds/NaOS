@@ -60,10 +60,10 @@ class page
     void remove_flags(u32 flags) { flags_ &= ~flags; }
     bool has_flags(u32 flags) const { return flags_ & flags; }
 
-    u32 get_ref_count() const { return ref_count_; }
-    void clear_ref_count() { ref_count_ = 0; }
-    void add_ref_count() { ref_count_++; }
-    void remove_ref_count() { ref_count_--; }
+    u32 get_ref_count() const { return ref_count_.load(std::memory_order_acquire); }
+    void clear_ref_count() { ref_count_.store(0, std::memory_order_relaxed); }
+    void add_ref_count(u32 count = 1) { ref_count_.fetch_add(count, std::memory_order_relaxed); }
+    void remove_ref_count() { ref_count_.fetch_sub(1, std::memory_order_acq_rel); }
 
     void set_buddy_order(int order) { buddy_order = order; }
     int get_buddy_order() const { return buddy_order; }
@@ -107,7 +107,7 @@ class page
 
   private:
     u32 flags_;
-    u32 ref_count_;
+    std::atomic<u32> ref_count_;
     union
     {
         slab_group *ref_slab;

@@ -1555,7 +1555,24 @@ static bool install_pci_msi_route(const pci::function_identity &identity, u8 vec
                                              identity.platform_topology_generation))
         return false;
 
-    const u32 destination_apic_id = static_cast<u32>(arch::APIC::local_ID());
+    static std::atomic<u32> next_cpu{0};
+    u32 destination_apic_id = static_cast<u32>(arch::APIC::local_ID());
+    const u32 count = static_cast<u32>(::cpu::count());
+    if (count != 0)
+    {
+        const u32 start = next_cpu.fetch_add(1, std::memory_order_relaxed) % count;
+        for (u32 offset = 0; offset < count; ++offset)
+        {
+            const u32 id = (start + offset) % count;
+            auto *target = ::cpu::get_if_initialized(id);
+            if (target != nullptr && target->scheduler_ready.load(std::memory_order_acquire) &&
+                arch::cpu::get(id).get_apic_id() <= 0xff)
+            {
+                destination_apic_id = static_cast<u32>(arch::cpu::get(id).get_apic_id());
+                break;
+            }
+        }
+    }
     if (destination_apic_id > 0xff)
         return false;
 

@@ -92,7 +92,6 @@ irq::request_result _ctx_interrupt_ page_fault_cow(const irq::interrupt_info *in
         {
             memory::record_cow_fault();
             arch::paging::page_table_t::reload();
-            arch::paging::page_table_t::flush_pending_tlb();
             return irq::request_result::ok;
         }
     }
@@ -154,7 +153,7 @@ irq::request_result _ctx_interrupt_ page_fault_present(const irq::interrupt_info
                 }
             }
         }
-        arch::paging::page_table_t::flush_pending_tlb();
+        info->flush_pending_tlb();
         if (handled)
             return irq::request_result::ok;
 
@@ -891,14 +890,18 @@ vm_t *vm_allocator::get_vm_area(u64 p)
     // KLOG_INFO("not find {} {}-{}", log::hex(p), log::hex(it->start), log::hex(it->end));
     return nullptr;
 }
-bool vm_allocator::clone(info_t *info, vm_allocator &to, flag_t flag)
+bool vm_allocator::clone_locked(info_t *info, vm_allocator &to, flag_t flag, bool &retry)
 {
-    // The source page table is made read-only by share_to().  Both address
+    // Owned source leaf mappings are made read-only by share_to().  Both address
     // spaces therefore need the COW VMA marker so a write in either process
     // can be resolved by copy_at().
-    uctx::RawWriteLockUninterruptibleContext ctx(list_lock);
     for (const auto &item : list)
     {
+        if (item.method == page_fault_method::unmapping)
+        {
+            retry = true;
+            return false;
+        }
         if ((item.flags & (reservation_closing_flag | reservation_releasing_flag)) != 0)
             return false;
     }
@@ -923,11 +926,6 @@ bool vm_allocator::clone(info_t *info, vm_allocator &to, flag_t flag)
     };
     for (auto &item : list)
     {
-        if (item.method == page_fault_method::unmapping)
-        {
-            rollback();
-            return false;
-        }
         if ((item.flags & flags::dont_fork) != 0)
             continue;
         auto new_item = item;
@@ -1002,13 +1000,45 @@ void info_t::initialize_runtime_vma()
     invalidate_status_cache();
 }
 
+void info_t::load()
+{
+    uctx::UninterruptibleContext interrupts;
+    auto &owner = cpu::current();
+    auto *previous = owner.active_mm;
+    const u64 bit = 1ul << owner.id();
+    // Publish entry before loading CR3; remove the old bit only after CR3
+    // has discarded the previous space's non-global translations.
+    active_cpu_mask.fetch_or(bit, std::memory_order_seq_cst);
+    paging_.load();
+    owner.active_mm = this;
+    if (previous && previous != this)
+        previous->active_cpu_mask.fetch_and(~bit, std::memory_order_seq_cst);
+}
+
+void info_t::flush_tlb(u64 address, u64 pages)
+{
+    // A copied page-table ancestor can affect more than the modified leaf.
+    if (paging_.take_pending_tlb())
+        pages = 0;
+    if (this == memory::kernel_vm_info)
+        SMP::flush_tlb(~u64{0}, address, pages);
+    else
+        SMP::flush_tlb(active_cpu_mask.load(std::memory_order_seq_cst), address, pages);
+}
+
+void info_t::flush_pending_tlb()
+{
+    if (paging_.has_pending_tlb())
+        flush_tlb();
+}
+
 info_t::~info_t()
 {
     // Process address spaces are destroyed only after their threads have
     // exited. Flush any translations they left on remote CPUs once, before
     // taking uninterruptible VMA/page-table locks; flushing once per VMA
     // while interrupts are disabled can deadlock two concurrent teardowns.
-    SMP::flush_all_tlb();
+    flush_tlb();
     {
         uctx::RawWriteLockUninterruptibleContext ctx(vma_.get_lock());
         paging_lock_guard icu(paging_spin_);
@@ -1039,7 +1069,7 @@ info_t::~info_t()
     }
     // unmap() may clone shared page-table paths and downgrade permissions;
     // drain that deferred shootdown only after the VMA and paging locks drop.
-    arch::paging::page_table_t::flush_pending_tlb();
+    flush_pending_tlb();
 }
 
 bool head_expand_vm(vm_allocator &vma, u64 page_addr, vm_t *item);
@@ -1213,7 +1243,14 @@ bool info_t::expand_brk(u64 alignment_page, u64 access_address, vm_t *item)
         u64 page_flags = to_paging_flags(item->flags);
         {
             paging_lock_guard icu(paging_spin_);
-            paging_.map(reinterpret_cast<void *>(alignment_page), 1, page_flags, arch::paging::action_flags::override);
+            if (paging_.get_map(reinterpret_cast<void *>(alignment_page)).has_value())
+                return true;
+            auto *frame = memory::KernelBuddyAllocatorV->allocate_category(
+                memory::page_size, 0,
+                (item->flags & flags::user_mode) ? memory::physical_page_category::user_anonymous
+                                                 : memory::physical_page_category::kernel_other);
+            memset(frame, 0, memory::page_size);
+            paging_.map_to(reinterpret_cast<void *>(alignment_page), 1, memory::va2pa(frame), page_flags, 0);
         }
         return true;
     }
@@ -1230,11 +1267,26 @@ bool info_t::expand_vm(u64 alignment_page, u64 access_address, vm_t *item)
     u64 page_flags = to_paging_flags(item->flags);
     {
         paging_lock_guard icu(paging_spin_);
-        paging_.map(reinterpret_cast<void *>(alignment_page), 1, page_flags, arch::paging::action_flags::override);
-        auto phy = paging_.get_map(reinterpret_cast<void *>(alignment_page));
-        if (!phy.has_value())
-            return false;
-        memset(pa2va(*phy), 0, memory::page_size);
+        if (paging_.get_map(reinterpret_cast<void *>(alignment_page)).has_value())
+            return true;
+        if ((item->flags & flags::big_page) && item->end - item->start == arch::paging::frame_size::size_2mb &&
+            (item->start & (arch::paging::frame_size::size_2mb - 1)) == 0 && paging_.can_map_big_page(item->start))
+        {
+            auto *large_frame = memory::KernelBuddyAllocatorV->try_allocate_category(
+                arch::paging::frame_size::size_2mb, arch::paging::frame_size::size_2mb,
+                memory::physical_page_category::user_anonymous);
+            if (large_frame != nullptr)
+            {
+                memset(large_frame, 0, arch::paging::frame_size::size_2mb);
+                paging_.big_page_map_to(reinterpret_cast<void *>(item->start), arch::paging::big_pages,
+                                        memory::va2pa(large_frame), page_flags, 0);
+                return true;
+            }
+        }
+        auto *frame = memory::KernelBuddyAllocatorV->allocate_category(memory::page_size, 0,
+                                                                       memory::physical_page_category::user_anonymous);
+        memset(frame, 0, memory::page_size);
+        paging_.map_to(reinterpret_cast<void *>(alignment_page), 1, memory::va2pa(frame), page_flags, 0);
     }
     return true;
 }
@@ -1249,11 +1301,12 @@ bool info_t::expand_bss(u64 alignment_page, u64 access_address, vm_t *item)
 
     {
         paging_lock_guard icu(paging_spin_);
-        paging_.map(reinterpret_cast<void *>(alignment_page), 1, page_flags, arch::paging::action_flags::override);
-        auto phy = paging_.get_map(reinterpret_cast<void *>(alignment_page));
-        if (!phy.has_value())
-            return false;
-        memset(pa2va(*phy), 0, memory::page_size);
+        if (paging_.get_map(reinterpret_cast<void *>(alignment_page)).has_value())
+            return true;
+        auto *frame = memory::KernelBuddyAllocatorV->allocate_category(memory::page_size, 0,
+                                                                       memory::physical_page_category::user_anonymous);
+        memset(frame, 0, memory::page_size);
+        paging_.map_to(reinterpret_cast<void *>(alignment_page), 1, memory::va2pa(frame), page_flags, 0);
     }
 
     return true;
@@ -1337,30 +1390,33 @@ bool info_t::expand_memory_object(u64 alignment_page, u64 access_address, vm_t *
     }
     {
         paging_lock_guard icu(paging_spin_);
-        paging_.map(reinterpret_cast<void *>(alignment_page), 1, page_flags, arch::paging::action_flags::override);
-        auto physical_page = paging_.get_map(reinterpret_cast<void *>(alignment_page));
-        if (!physical_page.has_value())
-            return false;
-        buffer = reinterpret_cast<byte *>(pa2va(*physical_page));
+        if (paging_.get_map(reinterpret_cast<void *>(alignment_page)).has_value())
+            return true;
     }
-
+    buffer = static_cast<byte *>(memory::KernelBuddyAllocatorV->allocate_category(
+        memory::page_size, 0, memory::physical_page_category::user_anonymous));
     memset(buffer, 0, memory::page_size);
-    if (relative >= mapping->file_length)
-        return true;
-    if (relative >= logical_end || page_end <= mapping->data_offset)
-        return true;
-    const u64 object_offset = mapping->file_offset + begin;
-    const u64 amount = end - begin;
-    u64 actual = 0;
-    const bool loaded = mapping->memory_object->read(object_offset, buffer + (begin - relative), amount, actual,
-                                                     mapping->backing) == NA_STATUS_OK &&
-                        actual == amount;
-    if (!loaded)
+    if (relative < mapping->file_length && begin < end)
+    {
+        u64 actual = 0;
+        const u64 amount = end - begin;
+        if (mapping->memory_object->read(mapping->file_offset + begin, buffer + (begin - relative), amount, actual,
+                                         mapping->backing) != NA_STATUS_OK ||
+            actual != amount)
+        {
+            memory::KernelBuddyAllocatorV->deallocate(buffer);
+            return false;
+        }
+    }
     {
         paging_lock_guard icu(paging_spin_);
-        paging_.unmap(reinterpret_cast<void *>(alignment_page), 1);
+        if (paging_.get_map(reinterpret_cast<void *>(alignment_page)).has_value())
+            memory::KernelBuddyAllocatorV->deallocate(buffer);
+        else
+            paging_.map_to(reinterpret_cast<void *>(alignment_page), 1, memory::va2pa(buffer), page_flags,
+                           arch::paging::action_flags::override);
     }
-    return loaded;
+    return true;
 }
 
 namespace
@@ -1649,7 +1705,7 @@ bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags, bo
     }
     if (jit_publish_phase)
     {
-        SMP::flush_all_tlb();
+        flush_tlb(addr, size / page_size);
         bool published = false;
         {
             uctx::RawWriteLockUninterruptibleContext vma_guard(vma_.get_lock());
@@ -1664,8 +1720,8 @@ bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags, bo
                 vm->flags &= ~flags::jit_publishing;
                 return fail(NA_STATUS_ACCESS_DENIED);
             }
-            const u64 published_flags = (vm->flags & ~(permission_mask | flags::jit_publishing)) | access_flags |
-                                        flags::jit_published;
+            const u64 published_flags =
+                (vm->flags & ~(permission_mask | flags::jit_publishing)) | access_flags | flags::jit_published;
             paging_lock_guard paging_guard(paging_spin_);
             if (!paging_.protect_range(reinterpret_cast<void *>(addr), size / memory::page_size,
                                        to_paging_flags(published_flags)))
@@ -1678,7 +1734,7 @@ bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags, bo
         }
         if (published)
         {
-            arch::paging::page_table_t::flush_tlb();
+            flush_tlb(addr, size / page_size);
             invalidate_status_cache();
         }
         return published;
@@ -1755,8 +1811,10 @@ bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags, bo
         }
 
         paging_lock_guard paging_guard(paging_spin_);
-        if (!paging_.protect_range(reinterpret_cast<void *>(addr), size / memory::page_size,
-                                   to_paging_flags(access_flags)))
+        if (!paging_.protect_range(
+                reinterpret_cast<void *>(addr), size / memory::page_size, to_paging_flags(access_flags),
+                (original.flags & flags::cow) && (mapping == nullptr || !mapping->pages_shared),
+                mapping && (mapping->pages_shared || mapping->memory_object->physical().get() != nullptr)))
         {
             destroy_mapping_copy(left_mapping);
             destroy_mapping_copy(right_mapping);
@@ -1808,7 +1866,7 @@ bool info_t::protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags, bo
     destroy_mapping_copy(right_mapping);
     if (protected_range)
     {
-        arch::paging::page_table_t::flush_tlb();
+        flush_tlb(addr, size / page_size);
         invalidate_status_cache();
     }
     return protected_range;
@@ -1886,7 +1944,7 @@ bool info_t::unmap(u64 addr, u64 size)
                 release_frames = !map_data->pages_shared && map_data->memory_object->physical().get() == nullptr;
                 {
                     paging_lock_guard paging_context(paging_spin_);
-                    paging_.unmap_deferred_reclaim(reinterpret_cast<void *>(addr), vm_pages);
+                    paging_.unmap_deferred_reclaim(reinterpret_cast<void *>(addr), vm_pages, release_frames);
                 }
                 vma_list.remove(*vm);
                 if (left_length != 0)
@@ -1983,7 +2041,7 @@ bool info_t::unmap(u64 addr, u64 size)
                              (!map_data->pages_shared && map_data->memory_object->physical().get() == nullptr);
             {
                 paging_lock_guard paging_context(paging_spin_);
-                paging_.unmap_deferred_reclaim(reinterpret_cast<void *>(vm_snapshot.start), vm_pages);
+                paging_.unmap_deferred_reclaim(reinterpret_cast<void *>(vm_snapshot.start), vm_pages, release_frames);
             }
             // Keep the MemoryObject metadata on the unmapping tombstone until
             // remote TLB invalidation completes. Alias admission must continue
@@ -1996,7 +2054,7 @@ bool info_t::unmap(u64 addr, u64 size)
             vma_.executable_.invalidate();
     }
 
-    arch::paging::page_table_t::flush_tlb();
+    flush_tlb(addr, size / page_size);
 
     {
         uctx::RawWriteLockUninterruptibleContext vma_context(vma_.get_lock());
@@ -2062,7 +2120,7 @@ bool info_t::decommit(u64 addr, u64 size)
         deferred_unmap_count_.fetch_add(1, std::memory_order_release);
     }
 
-    arch::paging::page_table_t::flush_tlb();
+    flush_tlb(addr, size / page_size);
 
     {
         uctx::RawWriteLockUninterruptibleContext vma_context(vma_.get_lock());
@@ -2100,46 +2158,43 @@ bool info_t::commit(u64 addr, u64 size)
            item->method == page_fault_method::common && (item->flags & flags::memory_object) == 0;
 }
 
-bool info_t::share_to(process_id from_id, process_id to_id, info_t *info)
+bool info_t::share_to(process_id from_id, process_id to_id, info_t *info, bool &retry)
 {
     (void)from_id;
     (void)to_id;
-    if (deferred_unmap_count_.load(std::memory_order_acquire) != 0)
-        return false;
-    if (!vma_.clone(info, info->vma_, flags::cow))
-        return false;
+    // Thread exit can be reclaiming its user stack while another CPU enters
+    // fork. Wait outside process_list_lock for an in-flight unmap instead of
+    // publishing a child with a half-cloned VMA/page table.
     {
-        paging_lock_guard icu(paging_spin_);
+        uctx::RawWriteLockUninterruptibleContext vma_guard(vma_.get_lock());
         if (deferred_unmap_count_.load(std::memory_order_acquire) != 0)
-            return false;
-        paging_.clone_readonly_to((void *)0, memory::user_mmap_top_address / memory::page_size, &info->paging_);
-        restore_fork_disallowed_mappings();
-        arch::paging::page_table_t::reload();
-    }
-    // clone_readonly_to made every user mapping read-only and COW.  That is
-    // correct for private memory, but a shared-page memory-object mapping is
-    // the object's own storage in both address spaces; re-establish it
-    // writable and out of COW before either process can fault on it.
-    restore_shared_memory_mappings();
-    info->restore_shared_memory_mappings();
-    {
-        uctx::RawReadLockUninterruptibleContext vma_guard(vma_.get_lock());
-        paging_lock_guard child_paging(info->paging_spin_);
-        for (const auto &item : vma_.get_list())
         {
-            if ((item.flags & flags::dont_fork) == 0)
+            retry = true;
+            return false;
+        }
+        if (!vma_.clone_locked(info, info->vma_, flags::cow, retry))
+            return false;
+        paging_lock_guard icu(paging_spin_);
+        for (auto &item : info->vma_.get_list())
+        {
+            if (item.method == page_fault_method::none)
                 continue;
-            bool release_frames = true;
-            if ((item.flags & flags::memory_object) != 0 && item.user_data != 0)
+            bool borrowed = false;
+            if ((item.flags & flags::memory_object) != 0)
             {
                 const auto *mapping = reinterpret_cast<const map_t *>(item.user_data);
-                release_frames = !mapping->pages_shared && mapping->memory_object->physical().get() == nullptr;
+                borrowed = mapping->pages_shared || mapping->memory_object->physical().get() != nullptr;
             }
-            const u64 pages = (item.end - item.start) / page_size;
-            info->paging_.unmap(reinterpret_cast<void *>(item.start), pages, release_frames);
+            if (!paging_.clone_user_range_to(item.start, item.end, info->paging_, borrowed))
+                return false;
+            if (item.method == page_fault_method::heap_break)
+            {
+                info->heap_top_ = heap_top_;
+                info->heap_vm_ = &item;
+            }
         }
+        arch::paging::page_table_t::reload();
     }
-    info->remove_fork_disallowed_mappings();
     invalidate_status_cache();
     info->invalidate_status_cache();
     return true;
@@ -2179,99 +2234,26 @@ void info_t::revoke_physical_mappings()
 
         // The VMA is no longer discoverable before the shootdown starts, so
         // no new access can race the physical mapping release.
-        arch::paging::page_table_t::flush_tlb();
+        flush_tlb();
         release_physical_mapping(*mapping);
         memory::Delete<>(memory::KernelCommonAllocatorV, mapping);
         invalidate_status_cache();
     }
 }
 
-void info_t::restore_shared_memory_mappings()
-{
-    bool remapped = false;
-    {
-        uctx::RawWriteLockUninterruptibleContext vma_guard(vma_.get_lock());
-        paging_lock_guard icu(paging_spin_);
-        for (auto &item : vma_.get_list())
-        {
-            if (!(item.flags & flags::memory_object))
-                continue;
-            auto *mapping = reinterpret_cast<map_t *>(item.user_data);
-            if (mapping == nullptr || mapping->memory_object == nullptr)
-                continue;
-            const phy_addr_t physical = mapping->memory_object->physical();
-            if (physical.get() != nullptr)
-            {
-                const u64 length = item.end - item.start;
-                if (mapping->file_length < length)
-                    continue;
-                const u64 page_flags = to_paging_flags(item.flags) | arch::paging::flags::write_through |
-                                       arch::paging::flags::cache_disable;
-                for (u64 offset = 0; offset < length; offset += memory::page_size)
-                    paging_.map_to(reinterpret_cast<void *>(item.start + offset), 1,
-                                   physical + mapping->file_offset + offset, page_flags,
-                                   arch::paging::action_flags::override);
-                item.flags &= ~flags::cow;
-                remapped = true;
-                continue;
-            }
-            // A read-only mapping never faults on write, so COW is harmless
-            // there and the PTE must stay read-only.
-            if (!(item.flags & flags::writeable))
-                continue;
-            if (!mapping->pages_shared)
-                continue;
-            // A mapping whose object range does not cover the whole VMA has
-            // private pages past the object end; leave it entirely to COW
-            // rather than leaving a non-COW VMA that cannot fault.
-            if (mapping->file_length < item.end - item.start)
-                continue;
-            const u64 length = item.end - item.start;
-            const u64 page_flags = to_paging_flags(item.flags);
-            bool complete = true;
-            for (u64 offset = 0; offset < length; offset += memory::page_size)
-            {
-                const phy_addr_t frame = mapping->memory_object->page_frame(mapping->file_offset + offset);
-                if (frame.get() == nullptr)
-                {
-                    complete = false;
-                    break;
-                }
-                paging_.map_to(reinterpret_cast<void *>(item.start + offset), 1, frame, page_flags,
-                               arch::paging::action_flags::override);
-            }
-            // Only lift COW when every page was restored; a partially
-            // restored VMA would fault on a write it can no longer resolve.
-            if (!complete)
-                continue;
-            item.flags &= ~flags::cow;
-            remapped = true;
-        }
-    }
-    if (remapped)
-    {
-        arch::paging::page_table_t::reload();
-        invalidate_status_cache();
-    }
-}
-
-void info_t::restore_fork_disallowed_mappings() {}
-
-void info_t::remove_fork_disallowed_mappings() {}
-
 bool info_t::copy_at(u64 virt_addr)
 {
-    auto vm = vma_.get_vm_area(virt_addr);
-    if (vm != nullptr)
+    const u64 address = align_down(virt_addr, page_size);
+    void *retired_frame = nullptr;
     {
-        if (!(vm->flags & vm::flags::writeable))
-        {
+        uctx::RawReadLockUninterruptibleContext vma_guard(vma_.get_lock());
+        auto &list = vma_.get_list();
+        auto vm = list.upper_find(vm_t(virt_addr, virt_addr, 0));
+        if (vm == list.end() || vm->start > virt_addr || vm->end <= virt_addr || !(vm->flags & flags::writeable) ||
+            vm->method == page_fault_method::unmapping)
             return false;
-        }
-        // A shared-page mapping is already the object's own storage in this
-        // and every other address space.  Privatizing it here would break the
-        // sharing contract, so the fault must stay an access violation.
-        if (vm->flags & vm::flags::memory_object)
+        paging_lock_guard paging_guard(paging_spin_);
+        if (vm->flags & flags::memory_object)
         {
             auto *mapping = reinterpret_cast<map_t *>(vm->user_data);
             if (mapping != nullptr && mapping->pages_shared)
@@ -2279,33 +2261,27 @@ bool info_t::copy_at(u64 virt_addr)
             if (mapping != nullptr && mapping->memory_object != nullptr &&
                 mapping->memory_object->physical().get() != nullptr)
             {
-                const u64 alignment_page = align_down(virt_addr, page_size);
-                const u64 relative = alignment_page - vm->start;
-                if (relative >= mapping->file_length ||
-                    mapping->file_offset > std::numeric_limits<u64>::max() - relative)
+                const u64 relative = address - vm->start;
+                if (relative >= mapping->file_length || mapping->file_offset > ~u64{0} - relative)
                     return false;
                 const u64 page_flags = to_paging_flags(vm->flags) | arch::paging::flags::write_through |
                                        arch::paging::flags::cache_disable;
-                paging_lock_guard icu(paging_spin_);
-                paging_.map_to(reinterpret_cast<void *>(alignment_page), 1,
+                paging_.map_to(reinterpret_cast<void *>(address), 1,
                                mapping->memory_object->physical() + mapping->file_offset + relative, page_flags,
                                arch::paging::action_flags::override);
-                return true;
             }
+            else if (!(vm->flags & flags::cow) ||
+                     !paging_.resolve_cow(reinterpret_cast<void *>(address), to_paging_flags(vm->flags), retired_frame))
+                return false;
         }
-        // TODO: big page COW
-        u64 alignment_page = align_down(virt_addr, memory::page_size);
-        if (vm->flags & vm::flags::cow)
-        {
-            paging_lock_guard icu(paging_spin_);
-            u64 page_flags = to_paging_flags(vm->flags);
-            // KLOG_INFO("cow at {} at {}", log::hex(alignment_page), task::current_process()->pid);
-            paging_.map(reinterpret_cast<void *>(alignment_page), 1, page_flags,
-                        arch::paging::action_flags::override | arch::paging::action_flags::cow);
-            return true;
-        }
+        else if (!(vm->flags & flags::cow) ||
+                 !paging_.resolve_cow(reinterpret_cast<void *>(address), to_paging_flags(vm->flags), retired_frame))
+            return false;
     }
-    return false;
+    flush_tlb(address, 1);
+    if (retired_frame)
+        memory::KernelBuddyAllocatorV->deallocate(retired_frame);
+    return true;
 }
 
 status_t info_t::status()

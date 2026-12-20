@@ -501,7 +501,7 @@ inline process_t *new_process()
     return process;
 }
 
-inline process_t *copy_process(process_t *p)
+inline process_t *copy_process(process_t *p, bool &retry)
 {
     process_t *process = nullptr;
     thread_list_t *thread_list = nullptr;
@@ -534,7 +534,7 @@ inline process_t *copy_process(process_t *p)
         process->thread_list = thread_list;
         process->thread_id_gen = thread_id_gen;
         failed = thread_list == nullptr || thread_id_gen == nullptr || info == nullptr ||
-                 !reinterpret_cast<mm_info_t *>(p->mm_info)->share_to(p->pid, id, info);
+                 !reinterpret_cast<mm_info_t *>(p->mm_info)->share_to(p->pid, id, info, retry);
         if (!failed)
         {
             process->mm_info = info;
@@ -694,8 +694,8 @@ void delete_thread_claimed(thread_t *thd)
         thd->wait_timeout_watcher = timer::invalid_watcher_id;
         (void)timer::cancel(watcher);
     }
-    if (thd->do_wait_queue_now)
-        thd->do_wait_queue_now->remove(thd);
+    if (auto *queue = thd->do_wait_queue_now.load(std::memory_order_acquire))
+        queue->remove(thd);
     while (thd->wait_queue_wake_refs.load(std::memory_order_acquire) != 0)
         cpu_pause();
 
@@ -1194,7 +1194,7 @@ void init()
 }
 
 thread_t *create_thread(process_t *process, thread_start_func start_func, void *entry, void *arg, flag_t flags,
-                        void *tcb)
+                        void *tcb, thread_id *created_tid)
 {
     if (process == nullptr || start_func == nullptr)
         return nullptr;
@@ -1235,7 +1235,8 @@ thread_t *create_thread(process_t *process, thread_start_func start_func, void *
         thd->user_stack_bottom = (void *)stack_vm->start;
     }
 
-    thd->cpumask.mask = cpumask_none;
+    if (flags & create_thread_flags::pin_current_cpu)
+        thd->cpumask = current_cpu_mask();
 
     thread_start_info_t *info = memory::New<thread_start_info_t>(memory::KernelCommonAllocatorV);
     if (info == nullptr)
@@ -1270,6 +1271,10 @@ thread_t *create_thread(process_t *process, thread_start_func start_func, void *
 
     arch::task::create_thread(thd, (void *)start_func, reinterpret_cast<u64>(info), 0, 0, 0);
 
+    if (flags & create_thread_flags::detached)
+        thd->attributes |= thread_attributes::detached;
+    if (created_tid)
+        *created_tid = thd->tid;
     if (flags & create_thread_flags::real_time_rr)
         scheduler::add(thd, scheduler::scheduler_class::round_robin);
     else
@@ -1903,7 +1908,9 @@ process_t *create_kernel_process(const char *name, thread_start_func start_func,
 
     if (!claim_process_start(process->start_state))
         KLOG_PANIC("kernel process start state is invalid");
-    if (flags & create_process_flags::real_time_rr)
+    if (flags & create_process_flags::pin_current_cpu)
+        thd->cpumask = current_cpu_mask();
+    if ((flags & create_process_flags::real_time_rr) || (flags & create_thread_flags::real_time_rr))
     {
         thd->attributes |= thread_attributes::real_time;
         scheduler::add(thd, scheduler::scheduler_class::round_robin);
@@ -1927,18 +1934,29 @@ int fork()
     auto *parent = current_process();
     if (parent->loader_generation.load(std::memory_order_acquire) != 0)
         return EPERM;
-    auto process = copy_process(parent);
-    // copy_process holds process_list_lock while cloning the parent page tables.
-    // Drain the deferred COW shootdown only after that outer uninterruptible
-    // lock is released, or a remote CPU could be unable to acknowledge its IPI.
-    arch::paging::page_table_t::flush_pending_tlb();
-    if (!process)
-        return -1;
-
-    if (process->resource.clone_fork_bindings(parent->resource) != NA_STATUS_OK)
+    process_t *process = nullptr;
+    bool retry = false;
+    do
     {
+        retry = false;
+        process = copy_process(parent, retry);
+        if (retry)
+            thread_yield();
+    } while (retry && !(parent->attributes.load(std::memory_order_acquire) & process_attributes::exiting));
+    // Complete permission changes only after process_list_lock is released.
+    static_cast<mm_info_t *>(parent->mm_info)->flush_tlb();
+    if (!process)
+    {
+        KLOG_WARN("fork address-space clone failed pid={}", parent->pid);
+        return retry ? EAGAIN : EIO;
+    }
+
+    const auto cloned = process->resource.clone_fork_bindings(parent->resource);
+    if (cloned != NA_STATUS_OK)
+    {
+        KLOG_WARN("fork resource clone failed pid={} status={}", parent->pid, cloned);
         delete_process(process);
-        return -1;
+        return EIO;
     }
     process->console_in_handle = parent->console_in_handle;
     process->console_out_handle = parent->console_out_handle;
@@ -1973,7 +1991,6 @@ int fork()
     arch::task::create_thread(thd, (void *)fork_start_func, reinterpret_cast<u64>(regs), 0, 0, 0);
 
     paging.map_kernel_space();
-    paging.load();
 
     if (current()->attributes & thread_attributes::real_time)
     {
@@ -1989,7 +2006,7 @@ int fork()
         scheduler::add(thd, scheduler::scheduler_class::cfs);
     }
 
-    return thd->process->pid;
+    return process->pid;
 }
 
 int execve(handle_t<naos::data_plane::memory_object> interpreter, khandle interpreter_backing,
@@ -2121,7 +2138,7 @@ int execve(handle_t<naos::data_plane::memory_object> interpreter, khandle interp
         uctx::RawSpinLockUninterruptibleContext threads_guard(process->thread_list_lock);
         process->loader_generation.store(generation + 1, std::memory_order_release);
         process->mm_info = new_mm_info;
-        new_mm_info->paging().load();
+        new_mm_info->load();
         process->exec_generation.store(generation + 1, std::memory_order_release);
     }
     process->pending_loader_target = target_handle;
@@ -2358,6 +2375,7 @@ void start_task_idle()
     {
         uctx::UninterruptibleContext icu;
         scheduler::init();
+        static_cast<mm_info_t *>(current_process()->mm_info)->load();
         scheduler::init_cpu();
     }
     enable_preempt();
@@ -2626,14 +2644,14 @@ bool process_has_business_thread_locked(const process_t &process, thread_id tid)
     return false;
 }
 
-thread_t *create_managed_thread(process_t *target, handle_t<image_lease> lease, handle_t<managed_thread_state> state,
+thread_id create_managed_thread(process_t *target, handle_t<image_lease> lease, handle_t<managed_thread_state> state,
                                 void *entry, void *stack_top, void *tcb, u64 start_arg)
 {
     if (target == nullptr || !lease || !state || entry == nullptr || stack_top == nullptr || tcb == nullptr)
-        return nullptr;
+        return 0;
     thread_t *thd = new_thread(target);
     if (thd == nullptr)
-        return nullptr;
+        return 0;
     thd->attributes |= thread_attributes::detached;
     thd->managed_lease = std::move(lease);
     thd->managed_state = std::move(state);
@@ -2650,7 +2668,7 @@ thread_t *create_managed_thread(process_t *target, handle_t<image_lease> lease, 
         retain_process_internal(target);
         delete_thread(thd);
         release_process_internal(target);
-        return nullptr;
+        return 0;
     }
     info->args = reinterpret_cast<void *>(start_arg);
     info->userland_entry = entry;
@@ -2660,8 +2678,11 @@ thread_t *create_managed_thread(process_t *target, handle_t<image_lease> lease, 
                               0);
     if (target->debug_session)
         target->debug_session->excluded_tid.store(thd->tid, std::memory_order_release);
+    const auto tid = thd->tid;
+    thd->managed_state->tid.store(tid, std::memory_order_release);
+    thd->managed_state->state.store(managed_thread_status::running, std::memory_order_release);
     scheduler::add(thd, scheduler::scheduler_class::cfs);
-    return thd;
+    return tid;
 }
 
 handle_t<process_object> pin_observation_process(u64 instance, const process_t *grantor)
@@ -2831,6 +2852,7 @@ i64 wait_process_children(process_t *parent, i64 requested_pid, flag_t flags, i6
 void exit_thread(thread_t *thd, i64 ret)
 {
     KLOG_DEBUG("exit thread {} pid {} code {}", thd->tid, thd->process->pid, ret);
+    uctx::UninterruptibleContext interrupts;
     if (!claim_thread_exit(thd))
         return;
     struct data_t
@@ -2867,7 +2889,6 @@ void exit_thread(thread_t *thd, i64 ret)
                                          reinterpret_cast<u64>(dt->thd->user_stack_bottom));
             }
             dt->thd->user_stack_top = (void *)dt->ret;
-            dt->thd->scheduler->remove(dt->thd);
             transition_thread_state(dt->thd, thread_state::destroy);
             if (dt->thd->managed_state)
                 dt->thd->managed_state->notify_exit(dt->ret);
@@ -3097,7 +3118,7 @@ void notify_signal_waiters(process_t *process, signal_num_t signal_number)
             (thread->signal_block_mask.load(std::memory_order_acquire) & bit) != 0)
             continue;
         thread->signal_wakeup_sequence.fetch_add(1, std::memory_order_release);
-        auto *queue = thread->do_wait_queue_now;
+        auto *queue = thread->do_wait_queue_now.load(std::memory_order_acquire);
         if (queue != nullptr)
             queue->interrupt(thread);
     }
@@ -4012,37 +4033,38 @@ void switch_thread(thread_t *old, thread_t *new_task)
 #endif
     cpu::current().set_task(new_task);
 
-    if (!install_thread_io_leases(new_task))
-        KLOG_PANIC("invalid direct I/O lease during context switch");
-
     // A thread of an exiting process can be scheduled after its address space
     // has been released (mm_info == nullptr); do not reload page tables for it.
-    if (old->process != nullptr && new_task->process != nullptr && old->process != new_task->process &&
-        new_task->process->mm_info != nullptr && old->process->mm_info != new_task->process->mm_info)
-    {
-        ((mm_info_t *)new_task->process->mm_info)->paging().load();
-    }
+    if (new_task->process != nullptr && new_task->process->mm_info != nullptr &&
+        cpu::current().active_mm != new_task->process->mm_info)
+        static_cast<mm_info_t *>(new_task->process->mm_info)->load();
 
     arch::task::update_fs(new_task);
-    sync_debug_registers_for_thread(new_task);
     _switch_task(old->register_info, new_task->register_info);
-#if defined(NAOS_KASAN_SHADOW)
-    memory::kasan::set_thread_switch_stack_top(nullptr);
-#endif
+    scheduler::finish_switch();
+}
+
+void complete_switch_arch()
+{
+    auto *thread = current();
+    if (!install_thread_io_leases(thread))
+        KLOG_PANIC("invalid direct I/O lease during context switch");
+    sync_debug_registers_for_thread(thread);
 }
 
 void transition_thread_state(thread_t *thread, thread_state state)
 {
     if (thread == nullptr)
         return;
-    const auto previous = thread->state;
+    const auto previous = thread->state.load(std::memory_order_relaxed);
     if (previous == state)
         return;
 
     const auto now = timer::get_high_resolution_time_ns();
     const bool local_clock = timer::high_resolution_time_is_cross_cpu_monotonic() ||
                              (cpu::current_is_initialized() && cpu::current().id() == thread->cpuid);
-    if (previous == thread_state::ready && thread->cpuid < cpu::count())
+    const bool queued_metrics = thread->schedule_data != nullptr && thread != cpu::get(thread->cpuid).get_idle_task();
+    if (previous == thread_state::ready && queued_metrics && thread->cpuid < cpu::count())
         cpu::get(thread->cpuid).edit_metrics().runqueue_length.fetch_sub(1, std::memory_order_relaxed);
     if (local_clock)
     {
@@ -4071,7 +4093,7 @@ void transition_thread_state(thread_t *thread, thread_state state)
     thread->state = state;
     if (state == thread_state::ready)
     {
-        if (thread->cpuid < cpu::count())
+        if (queued_metrics && thread->cpuid < cpu::count())
             cpu::get(thread->cpuid).edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
         if (previous == thread_state::stop)
         {
@@ -4079,10 +4101,10 @@ void transition_thread_state(thread_t *thread, thread_state state)
             auto source_cpu = thread->wake_source_cpu.exchange(~u32{0}, std::memory_order_relaxed);
             if (source_cpu == ~u32{0})
                 source_cpu = thread->cpuid;
-            if (cpu::current_is_initialized())
+            if (auto *owner = cpu::get_if_initialized(thread->cpuid))
             {
-                auto &metrics = cpu::current().edit_metrics();
-                if (source_cpu == cpu::current().id())
+                auto &metrics = owner->edit_metrics();
+                if (source_cpu == owner->id())
                     metrics.wakeup_local.fetch_add(1, std::memory_order_relaxed);
                 else
                     metrics.wakeup_remote.fetch_add(1, std::memory_order_relaxed);
@@ -4192,11 +4214,7 @@ void revoke_direct_io_lease(thread_t *thread)
         (void)arch::ACPI::revoke_thread_resources(thread->process->pid, thread->tid);
 }
 
-void set_cpu_mask(thread_t *thd, cpu_mask_t mask)
-{
-    thd->cpumask = mask;
-    thd->attributes |= thread_attributes::need_schedule;
-}
+void set_cpu_mask(thread_t *thd, cpu_mask_t mask) { scheduler::set_cpu_mask(thd, mask); }
 
 void thread_yield()
 {

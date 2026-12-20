@@ -1063,8 +1063,11 @@ void init_pager_worker()
     pager_queue = memory::New<pager_fault_queue>(memory::KernelCommonAllocatorV);
     if (pager_queue == nullptr)
         KLOG_PANIC("Unable to allocate pager fault queue");
-    if (task::create_kernel_process("memory-pager", pager_worker, nullptr, 0) == nullptr)
-        KLOG_PANIC("Unable to create pager fault worker");
+    const auto online = cpu::count();
+    const auto workers = online < 4 ? online : 4;
+    for (u64 worker = 0; worker < workers; ++worker)
+        if (task::create_kernel_process("memory-pager", pager_worker, nullptr, 0) == nullptr)
+            KLOG_PANIC("Unable to create pager fault worker");
 }
 
 } // namespace naos::data_plane

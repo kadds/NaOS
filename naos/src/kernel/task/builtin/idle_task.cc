@@ -247,11 +247,13 @@ void main(void *arg)
     if (cpu::current().is_bsp())
     {
         log::start_workers();
-        auto p = task::create_kernel_process("softirqd", builtin::softirq::main, 0, create_thread_flags::real_time_rr);
+        auto p =
+            task::create_kernel_process("softirqd", builtin::softirq::main, 0,
+                                        create_process_flags::real_time_rr | create_process_flags::pin_current_cpu);
         KLOG_DEBUG("softirqd created tid={}", p->main_thread->tid);
         kassert(p->pid == 1, "BUG check failed.");
         is_init = true;
-        task::create_kernel_process("inputd", builtin::input::main, 0, create_thread_flags::real_time_rr);
+        task::create_kernel_process("inputd", builtin::input::main, 0, create_process_flags::real_time_rr);
         naos::ipc::init_kernel_dispatch_worker();
         naos::data_plane::init_pager_worker();
 
@@ -313,7 +315,7 @@ void main(void *arg)
         }
         /// soft irq process
         auto t = task::create_thread(task::find_pid(1), builtin::softirq::main, nullptr, 0,
-                                     create_thread_flags::real_time_rr);
+                                     create_thread_flags::real_time_rr | create_thread_flags::pin_current_cpu);
         KLOG_DEBUG("softirqd created tid={}", t->tid);
     }
 

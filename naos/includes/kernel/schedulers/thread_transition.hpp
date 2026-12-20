@@ -4,13 +4,12 @@
 
 namespace task::scheduler::detail
 {
-// Run only on the owning CPU with interrupts disabled. Queue adapters keep
+// Run under the owning CPU runqueue lock with interrupts disabled. Queue adapters keep
 // policy-specific ordering in RR/CFS while these transitions own membership.
 inline bool dispatchable(const thread_t *thread)
 {
     if (thread == nullptr || thread->state != thread_state::ready || thread->schedule_data == nullptr ||
-        thread->exit_lifecycle.started() ||
-        (thread->attributes & (thread_attributes::job_control_stopped | thread_attributes::on_migrate)) ||
+        thread->exit_lifecycle.started() || (thread->attributes & thread_attributes::job_control_stopped) ||
         thread->process == nullptr)
         return false;
 
@@ -21,7 +20,20 @@ inline bool dispatchable(const thread_t *thread)
            (!(flags & process_attributes::userspace) || thread->process->mm_info != nullptr);
 }
 
-template <typename Queues> bool update_state(thread_t *thread, thread_state requested, Queues &queues)
+inline bool can_keep_running(const thread_t *thread, cpu::cpu_data_t &owner)
+{
+    return thread != nullptr && thread != owner.get_idle_task() && thread->state == thread_state::running &&
+           !thread->exit_lifecycle.started() &&
+           !(thread->attributes & (thread_attributes::block_to_stop | thread_attributes::job_control_stopped)) &&
+           (thread->cpumask.mask & (1ul << owner.id())) && thread->process != nullptr &&
+           !(thread->process->attributes.load(std::memory_order_acquire) &
+             (process_attributes::destroy | process_attributes::no_thread)) &&
+           (!(thread->process->attributes.load(std::memory_order_relaxed) & process_attributes::userspace) ||
+            thread->process->mm_info != nullptr);
+}
+
+template <typename Queues>
+bool update_state(thread_t *thread, thread_state requested, Queues &queues, cpu::cpu_data_t &owner)
 {
     if (requested != thread_state::ready && requested != thread_state::stop)
         return false;
@@ -66,7 +78,7 @@ template <typename Queues> bool update_state(thread_t *thread, thread_state requ
         return true;
     if ((flags & process_attributes::userspace) && thread->process->mm_info == nullptr)
         return true;
-    if (thread == cpu::current().get_idle_task())
+    if (thread == owner.get_idle_task())
     {
         transition_thread_state(thread, thread_state::ready);
         return true;
@@ -84,9 +96,9 @@ template <typename Queues> bool update_state(thread_t *thread, thread_state requ
     return true;
 }
 
-template <typename Queues> void prepare_switch_out(thread_t *thread, Queues &queues)
+template <typename Queues> void prepare_switch_out(thread_t *thread, Queues &queues, cpu::cpu_data_t &owner)
 {
-    if (thread == cpu::current().get_idle_task())
+    if (thread == owner.get_idle_task())
     {
         transition_thread_state(thread, thread_state::ready);
         return;

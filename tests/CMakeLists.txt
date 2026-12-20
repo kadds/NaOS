@@ -957,6 +957,21 @@ foreach(INITD_CONFIG_CASE valid missing duplicate malformed-utf8 malformed-toml)
 endforeach()
 
 if(NAOS_PACKAGE_SMOKE_ENABLED)
+    add_test(NAME boot_smoke_smp_scheduler
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
+                --build-dir ${CMAKE_BINARY_DIR}
+                --timeout 120
+                --no-gdb
+                --init-script ${PROJECT_SOURCE_DIR}/tests/smp_scheduler_init.sh
+                --expect-qemu-exit
+                --expect-marker "smp-scheduler: PASS cpus=4"
+                --forbid-marker "smp-scheduler: FAIL"
+                --forbid-marker "PANIC:"
+                --forbid-marker "discarding stale RR runnable entry"
+                --forbid-marker "CFS failed"
+                q --iso -n --no-reboot -c 4)
+    set_tests_properties(boot_smoke_smp_scheduler PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+
     add_test(NAME boot_smoke_system_metrics
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/boot_smoke.py
                 --build-dir ${CMAKE_BINARY_DIR}

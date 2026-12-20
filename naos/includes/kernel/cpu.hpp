@@ -9,6 +9,10 @@ namespace task
 {
 struct thread_t;
 } // namespace task
+namespace memory::vm
+{
+class info_t;
+}
 namespace timeclock
 {
 class event_clock;
@@ -18,7 +22,6 @@ class event_source;
 namespace cpu
 {
 typedef void (*call_cpu_func_t)(u64 user_data);
-typedef void (*task_func)(u64);
 
 struct call_cpu_operation_t
 {
@@ -33,12 +36,6 @@ enum class call_cpu_enqueue_result : u8
     queued_needs_ipi,
 };
 
-struct next_schedule_microtask_data_t
-{
-    task_func func;
-    u64 data;
-};
-
 struct load_data_t
 {
     u64 last_sched_time = 0;
@@ -51,7 +48,8 @@ struct load_data_t
     u64 last_load_time = 0;
     u64 calcing_load_fac = 0;
 
-    u64 recent_load_fac = 0;
+    std::atomic<u64> recent_load_fac{0};
+    u64 last_migration_time = 0;
 };
 
 struct cpu_metrics_t
@@ -136,7 +134,7 @@ class cpu_data_t
     std::atomic<task::thread_t *> current_task{nullptr};
     task::thread_t *idle_task = nullptr;
     u32 smp_id;
-    void *schedule_data[2];
+    void *schedule_data[2]{};
     void *tasklet_queue = nullptr;
     load_data_t load_data;
     cpu_metrics_t metrics;
@@ -156,12 +154,16 @@ class cpu_data_t
 
     task::wait_queue_t *soft_irq_wait_queue;
 
-    freelibcxx::linked_list<next_schedule_microtask_data_t> schedule_microtask_queue;
-
   public:
     friend void init();
-    cpu_data_t()
-        : schedule_microtask_queue(memory::KernelCommonAllocatorV) {};
+    cpu_data_t() = default;
+    lock::spinlock_t rq_lock;
+    std::atomic_bool initialized{false};
+    std::atomic_bool scheduler_ready{false};
+    task::thread_t *switch_previous = nullptr;
+    task::thread_t *cleanup_head = nullptr;
+    bool affinity_pending = false;
+    memory::vm::info_t *active_mm = nullptr;
     cpu_data_t(const cpu_data_t &) = delete;
     cpu_data_t &operator=(const cpu_data_t &) = delete;
 
@@ -210,8 +212,6 @@ class cpu_data_t
     bool try_dequeue_call_cpu(call_cpu_operation_t &operation);
 
     task::wait_queue_t *get_soft_irq_wait_queue() { return soft_irq_wait_queue; }
-
-    freelibcxx::linked_list<next_schedule_microtask_data_t> &get_microtask_queue() { return schedule_microtask_queue; }
 };
 cpu_data_t &current();
 bool has_init();

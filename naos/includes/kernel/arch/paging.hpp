@@ -30,6 +30,7 @@ struct flags
         big_page = 128,
         huge_page = 128,
         global = 256,
+        compound_2m = 1ul << 10, ///< Software PTE: 4 KiB view of an owned 2 MiB buddy block.
         no_execute = 0x8000'0000'0000'0000UL,
     };
 };
@@ -66,7 +67,7 @@ struct base_entry
     void set_flags(u64 flags)
     {
         constexpr u64 address_mask = 0x000F'FFFF'FFFF'F000UL;
-        constexpr u64 flag_mask = 0x8000'0000'0000'01FFUL;
+        constexpr u64 flag_mask = 0x8000'0000'0000'05FFUL;
         data = (data & address_mask) | (flags & flag_mask);
     }
     bool is_present() { return data & flags::present; }
@@ -112,7 +113,7 @@ struct base_entry
     void set_addr(void *ptr);
     void set_phy_addr(void *ptr);
 
-    u64 flags() const { return data & 0x8000'0000'0000'01FFUL; }
+    u64 flags() const { return data & 0x8000'0000'0000'05FFUL; }
 };
 
 struct pt_entry : base_entry
@@ -326,6 +327,8 @@ class page_table_t
 
     /// Complete a permission-change TLB shootdown deferred by a VM paging lock.
     static void flush_pending_tlb();
+    bool has_pending_tlb() const { return tlb_flush_pending.load(std::memory_order_acquire); }
+    bool take_pending_tlb() { return tlb_flush_pending.exchange(false, std::memory_order_acq_rel); }
 
     /// Set cache flags on the kernel's fixed physical linear mapping. Large
     /// pages are split as needed; the caller must flush caches and TLBs before
@@ -374,17 +377,21 @@ class page_table_t
 
     /// Change writable/NX leaf permissions without replacing or releasing frames.
     /// Missing pages remain demand-paged and inherit the updated VMA permissions.
-    bool protect_range(void *virt_start, size_t pages, u64 flags);
+    bool protect_range(void *virt_start, size_t pages, u64 flags, bool preserve_cow = false,
+                       bool borrowed_pages = false);
+    // Retain the retired mapping reference until the caller completes shootdown.
+    bool resolve_cow(void *virt_addr, u64 permissions, void *&retired_frame);
 
     /// Remove mappings while retaining leaf frames and page-table pages until
     /// a remote TLB shootdown has completed. Call reclaim_unmapped() only
     /// after the range is inaccessible to faults and all CPUs have flushed.
-    void unmap_deferred_reclaim(void *virt_start, size_t pages);
+    void unmap_deferred_reclaim(void *virt_start, size_t pages, bool release_frames = true);
     void reclaim_unmapped(void *virt_start, size_t pages, bool release_frames);
 
     bool has_flags(void *virt_start, u64 flags = flags::present);
+    bool can_map_big_page(u64 address);
 
-    void clone_readonly_to(void *virt_start, size_t pages, page_table_t *to);
+    bool clone_user_range_to(u64 start, u64 end, page_table_t &to, bool borrowed_pages);
 
     freelibcxx::optional<phy_addr_t> get_map(void *virt_start);
 
@@ -436,6 +443,7 @@ class page_table_t
 
   private:
     pml4t *base_;
+    std::atomic_bool tlb_flush_pending{false};
     bool self_;
 };
 

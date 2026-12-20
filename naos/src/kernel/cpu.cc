@@ -43,13 +43,13 @@ bool cpu_data_t::try_dequeue_call_cpu(call_cpu_operation_t &operation)
     return true;
 }
 
-bool just_init = false;
+std::atomic_bool just_init{false};
 
-bool has_init() { return just_init; }
+bool has_init() { return just_init.load(std::memory_order_acquire); }
 
 bool current_is_initialized()
 {
-    if (!just_init)
+    if (!just_init.load(std::memory_order_acquire))
         return false;
     return arch::cpu::current_user_data() != nullptr;
 }
@@ -72,6 +72,7 @@ void init()
     auto &c = arch::cpu::current();
     KLOG_DEBUG("[CPU{}] exception:{} interrupt:{} kernel:{} data: {}", c.get_id(), log::hex(c.get_exception_rsp()),
                log::hex(c.get_interrupt_rsp()), log::hex(c.get_kernel_rsp()), log::hex(cpu));
+    cpu->initialized.store(true, std::memory_order_release);
 }
 
 u64 count() { return arch::cpu::count(); }
@@ -82,6 +83,7 @@ cpu_data_t *get_if_initialized(u32 id)
 {
     if (id >= count())
         return nullptr;
-    return static_cast<cpu_data_t *>(arch::cpu::get(id).get_user_data());
+    auto *data = static_cast<cpu_data_t *>(arch::cpu::get(id).get_user_data());
+    return data && data->initialized.load(std::memory_order_acquire) ? data : nullptr;
 }
 } // namespace cpu

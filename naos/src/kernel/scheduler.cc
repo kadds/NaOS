@@ -2,6 +2,7 @@
 #include "freelibcxx/hash_map.hpp"
 #include "kernel/cpu.hpp"
 #include "kernel/irq.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/preempt.hpp"
 #include "kernel/schedulers/completely_fair.hpp"
@@ -22,61 +23,191 @@ void timer_tick(timeclock::microsecond_t) noexcept;
 
 std::atomic_bool is_init = false;
 
-task::thread_t *thread_to_reschedule;
-
-std::atomic_bool reschedule_ready;
-lock::spinlock_t reschedule_lock;
+namespace
+{
 irq::registration *reschedule_registration;
+std::atomic<u32> next_initial_cpu{0};
+constexpr bool automatic_migration_enabled = true;
+constexpr u64 migration_cooldown_us = 10000;
 
 irq::request_result reschedule_func(const irq::interrupt_info *, u64) noexcept
 {
-    reschedule_lock.lock();
-    if (!reschedule_ready.load(std::memory_order_acquire))
-    {
-        task::thread_t *thd = thread_to_reschedule;
-        thread_to_reschedule = nullptr;
-        reschedule_ready.store(true, std::memory_order_release);
-        if (thd != nullptr)
-        {
-            thd->scheduler->on_migrate(thd);
-            thd->attributes &= ~(thread_attributes::on_migrate);
-        }
-    }
-    reschedule_lock.unlock();
+    if (auto *cur = current())
+        cur->attributes |= thread_attributes::need_schedule;
     return irq::request_result::ok;
 }
 
-bool reschedule_task_push(thread_t *task, u32 cpuid)
+// Interrupts must remain disabled until the caller releases the queue.
+cpu::cpu_data_t &lock_thread_rq(thread_t *thread)
 {
-    if (task == nullptr || task == current() || task->state != thread_state::ready)
-        return false;
-
-    reschedule_lock.lock();
-    if (!reschedule_ready.load(std::memory_order_acquire))
+    for (;;)
     {
-        reschedule_lock.unlock();
-        return false;
+        const auto id = thread->cpuid.load(std::memory_order_acquire);
+        auto &owner = cpu::get(id);
+        owner.rq_lock.lock();
+        if (thread->cpuid.load(std::memory_order_relaxed) == id)
+            return owner;
+        owner.rq_lock.unlock();
     }
+}
 
-    // KLOG_DEBUG("reschedule task cpu {} to cpu {}", task->cpuid, cpuid);
-    thread_to_reschedule = task;
-    task->attributes |= thread_attributes::on_migrate;
-    reschedule_ready.store(false, std::memory_order_release);
-    reschedule_lock.unlock();
+struct two_rq_guard
+{
+    cpu::cpu_data_t &first;
+    cpu::cpu_data_t &second;
+    two_rq_guard(cpu::cpu_data_t &a, cpu::cpu_data_t &b)
+        : first(a.id() < b.id() ? a : b)
+        , second(a.id() < b.id() ? b : a)
+    {
+        first.rq_lock.lock();
+        if (&first != &second)
+            second.rq_lock.lock();
+    }
+    ~two_rq_guard()
+    {
+        if (&first != &second)
+            second.rq_lock.unlock();
+        first.rq_lock.unlock();
+    }
+};
+
+cpu::cpu_data_t *ready_cpu(u32 id)
+{
+    auto *owner = cpu::get_if_initialized(id);
+    return owner && owner->scheduler_ready.load(std::memory_order_acquire) ? owner : nullptr;
+}
+
+u64 estimated_load(cpu::cpu_data_t &owner)
+{
+    return owner.get_metrics().runqueue_length.load(std::memory_order_relaxed) +
+           (owner.get_task() != owner.get_idle_task() ? 1 : 0);
+}
+
+u32 select_initial_cpu(thread_t *thread)
+{
+    const u32 count = cpu::count();
+    if (count == 1)
+        return 0;
+    const u32 start = next_initial_cpu.fetch_add(1, std::memory_order_relaxed) % count;
+    u32 selected = cpu::current().id();
+    u64 minimum = ~u64{0};
+    for (u32 index = 0; index < count; ++index)
+    {
+        const u32 id = (start + index) % count;
+        if (!(thread->cpumask.mask & (1ul << id)))
+            continue;
+        auto *owner = ready_cpu(id);
+        if (!owner)
+            continue;
+        auto load = estimated_load(*owner);
+        if (load < minimum || (load == minimum && selected == 0 && id != 0))
+        {
+            selected = id;
+            minimum = load;
+        }
+    }
+    return selected;
+}
+
+void request_reschedule(cpu::cpu_data_t &owner)
+{
+    if (owner.id() != cpu::current().id())
+        SMP::reschedule_cpu(owner.id());
+    else if (auto *cur = current())
+        cur->attributes |= thread_attributes::need_schedule;
+}
+
+bool migrate_locked(thread_t *thread, cpu::cpu_data_t &source, cpu::cpu_data_t &destination)
+{
+    if (!thread || thread->cpuid.load(std::memory_order_relaxed) != source.id() ||
+        thread->state != thread_state::ready || thread == source.get_task() || thread->exit_lifecycle.started() ||
+        !(thread->cpumask.mask & (1ul << destination.id())))
+        return false;
+    thread->scheduler->migrate(thread, source, destination);
+    if (!timer::high_resolution_time_is_cross_cpu_monotonic())
+        thread->state_metrics_valid.store(false, std::memory_order_relaxed);
+    source.edit_metrics().migrations_out.fetch_add(1, std::memory_order_relaxed);
+    destination.edit_metrics().migrations_in.fetch_add(1, std::memory_order_relaxed);
+    source.edit_metrics().runqueue_length.fetch_sub(1, std::memory_order_relaxed);
+    destination.edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
+    thread->migrations_out.fetch_add(1, std::memory_order_relaxed);
+    thread->migrations_in.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
-void cancel_reschedule(thread_t *task)
+bool should_preempt(cpu::cpu_data_t &owner, thread_t *thread)
 {
-    reschedule_lock.lock();
-    if (thread_to_reschedule == task)
-    {
-        thread_to_reschedule = nullptr;
-        reschedule_ready.store(true, std::memory_order_release);
-        task->attributes &= ~(thread_attributes::on_migrate);
-    }
-    reschedule_lock.unlock();
+    auto *cur = owner.get_task();
+    if (cur == owner.get_idle_task())
+        return true;
+    if (thread->scheduler == real_time_schedulers)
+        return cur->scheduler != real_time_schedulers;
+    return cur->scheduler == normal_schedulers && thread->cfs_scheduler_data.vtime < cur->cfs_scheduler_data.vtime;
 }
+
+// A running thread which loses its affinity cannot be transferred until it
+// leaves its stack. Find it again under both locks, without retaining a raw
+// candidate pointer across the unlock/relock boundary.
+void migrate_affinity(cpu::cpu_data_t &source)
+{
+    uctx::UninterruptibleContext interrupts;
+    {
+        uctx::RawSpinLockContext guard(source.rq_lock);
+        if (!source.affinity_pending)
+            return;
+        source.affinity_pending = false;
+    }
+    for (u32 id = 0; id < cpu::count(); ++id)
+    {
+        auto *destination = ready_cpu(id);
+        if (!destination || destination == &source)
+            continue;
+        bool reschedule = false;
+        {
+            two_rq_guard guard(source, *destination);
+            for (auto *policy : {real_time_schedulers, normal_schedulers})
+            {
+                while (auto *thread = policy->get_migratable_task(source, id, true))
+                {
+                    if (!migrate_locked(thread, source, *destination))
+                        break;
+                    reschedule |= should_preempt(*destination, thread);
+                }
+            }
+        }
+        if (reschedule)
+            request_reschedule(*destination);
+    }
+}
+
+void drain_cleanup()
+{
+    // Only detach callbacks after their threads are off the CPU's stack.
+    // Queue membership and metadata are cleared before the callback can free
+    // anything; callbacks may acquire arbitrary higher-level locks.
+    for (;;)
+    {
+        thread_t *thread = nullptr;
+        {
+            auto &owner = cpu::current();
+            uctx::RawSpinLockUninterruptibleContext guard(owner.rq_lock);
+            auto **link = &owner.cleanup_head;
+            while (*link && *link == owner.get_task())
+                link = &(*link)->scheduler_cleanup_next;
+            if (!*link)
+                return;
+            thread = *link;
+            *link = thread->scheduler_cleanup_next;
+            thread->scheduler_cleanup_next = nullptr;
+            thread->scheduler->remove(thread, owner);
+        }
+        auto func = thread->scheduler_cleanup;
+        auto data = thread->scheduler_cleanup_data;
+        thread->scheduler_cleanup = nullptr;
+        func(data);
+    }
+}
+} // namespace
 
 void init()
 {
@@ -84,232 +215,183 @@ void init()
     {
         real_time_schedulers = memory::New<round_robin_scheduler>(memory::KernelCommonAllocatorV);
         normal_schedulers = memory::New<completely_fair_scheduler>(memory::KernelCommonAllocatorV);
-
-        is_init = true;
-        reschedule_ready = true;
         reschedule_registration = memory::New<irq::registration>(memory::KernelCommonAllocatorV);
         *reschedule_registration =
             irq::register_handler(irq::hard_vector::IPI_reschedule, irq::hard_handler::bind<&reschedule_func>());
+        is_init.store(true, std::memory_order_release);
     }
     (void)timer::schedule_after(5000, timer::timer_handler::bind<&timer_tick>());
 }
 
 void init_cpu()
 {
-    while (!is_init)
-    {
+    while (!is_init.load(std::memory_order_acquire))
         cpu_pause();
-    }
     real_time_schedulers->init_cpu();
     normal_schedulers->init_cpu();
+    cpu::current().scheduler_ready.store(true, std::memory_order_release);
 }
 
 void add(thread_t *thread, scheduler_class scher)
 {
-    if (scher == scheduler_class::round_robin)
+    uctx::UninterruptibleContext interrupts;
+    auto &owner = cpu::get(select_initial_cpu(thread));
     {
-        thread->scheduler = real_time_schedulers;
-        thread->attributes |= thread_attributes::real_time;
+        uctx::RawSpinLockContext guard(owner.rq_lock);
+        if (scher == scheduler_class::round_robin)
+        {
+            thread->scheduler = real_time_schedulers;
+            thread->attributes |= thread_attributes::real_time;
+        }
+        else
+            thread->scheduler = normal_schedulers;
+        thread->cpuid.store(owner.id(), std::memory_order_release);
+        thread->state_since_ns.store(timer::get_high_resolution_time_ns(), std::memory_order_relaxed);
+        if (owner.id() != cpu::current().id() && !timer::high_resolution_time_is_cross_cpu_monotonic())
+            thread->state_metrics_valid.store(false, std::memory_order_relaxed);
+        thread->scheduler->add(thread, owner);
+        owner.edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
     }
-    else
-    {
-        thread->scheduler = normal_schedulers;
-    }
-
-    thread->scheduler->add(thread);
-}
-
-struct update_state_ipi_param
-{
-    thread_t *thread;
-    thread_state state;
-    bool wait_for_completion;
-    std::atomic_uint32_t *wake_reference;
-    std::atomic_bool completed{false};
-    update_state_ipi_param(thread_t *thread, thread_state state, bool wait_for_completion,
-                           std::atomic_uint32_t *wake_reference = nullptr)
-        : thread(thread)
-        , state(state)
-        , wait_for_completion(wait_for_completion)
-        , wake_reference(wake_reference)
-    {
-    }
-};
-
-void update_state_ipi(u64 data)
-{
-    update_state_ipi_param *p = reinterpret_cast<update_state_ipi_param *>(data);
-    p->thread->scheduler->update_state(p->thread, p->state);
-    // A wake-up must also make the CPU that owns the target reconsider its
-    // current thread.  Merely inserting the target into the run queue leaves
-    // the current thread running until the next scheduler tick, which turns
-    // a same-CPU IPC round trip into a tick-sized delay.
-    if (p->thread != current() && p->state == thread_state::ready)
-        current()->attributes |= thread_attributes::need_schedule;
-    if (p->wake_reference != nullptr)
-        p->wake_reference->fetch_sub(1, std::memory_order_release);
-    if (p->wait_for_completion)
-        p->completed.store(true, std::memory_order_release);
-    else
-        memory::Delete<>(memory::KernelCommonAllocatorV, p);
+    request_reschedule(owner);
 }
 
 void update_state(thread_t *thread, thread_state state)
 {
+    uctx::UninterruptibleContext interrupts;
+    auto &owner = lock_thread_rq(thread);
     if (state == thread_state::ready)
         thread->wake_source_cpu.store(cpu::current().id(), std::memory_order_relaxed);
-    if (thread->cpuid == cpu::current().id())
-    {
-        thread->scheduler->update_state(thread, state);
-    }
-    else
-    {
-        auto *param = memory::New<update_state_ipi_param>(memory::KernelCommonAllocatorV, thread, state, false);
-        SMP::call_cpu(thread->cpuid, update_state_ipi, (u64)param);
-    }
+    if (thread->scheduler != nullptr)
+        thread->scheduler->update_state(thread, state, owner);
+    if (thread->state == thread_state::ready && !(thread->cpumask.mask & (1ul << owner.id())))
+        owner.affinity_pending = true;
+    const bool notify = (state == thread_state::ready && thread != owner.get_task()) ||
+                        (state == thread_state::stop && thread == owner.get_task());
+    owner.rq_lock.unlock();
+    if (notify)
+        request_reschedule(owner);
 }
 
 void update_state_async(thread_t *thread, thread_state state, std::atomic_uint32_t *wake_reference)
 {
-    if (state == thread_state::ready)
-        thread->wake_source_cpu.store(cpu::current().id(), std::memory_order_relaxed);
-    if (thread->cpuid == cpu::current().id())
-    {
-        thread->scheduler->update_state(thread, state);
-        if (thread != current() && state == thread_state::ready)
-            current()->attributes |= thread_attributes::need_schedule;
-        if (wake_reference != nullptr)
-            wake_reference->fetch_sub(1, std::memory_order_release);
-        return;
-    }
-
-    auto *param =
-        memory::New<update_state_ipi_param>(memory::KernelCommonAllocatorV, thread, state, false, wake_reference);
-    if (param == nullptr)
-    {
-        update_state_sync(thread, state);
-        if (wake_reference != nullptr)
-            wake_reference->fetch_sub(1, std::memory_order_release);
-        return;
-    }
-    SMP::call_cpu(thread->cpuid, update_state_ipi, (u64)param);
+    update_state(thread, state);
+    if (wake_reference)
+        wake_reference->fetch_sub(1, std::memory_order_release);
 }
 
-void update_state_sync(thread_t *thread, thread_state state)
-{
-    if (state == thread_state::ready)
-        thread->wake_source_cpu.store(cpu::current().id(), std::memory_order_relaxed);
-    if (thread->cpuid == cpu::current().id())
-    {
-        thread->scheduler->update_state(thread, state);
-    }
-    else
-    {
-        auto *param = memory::New<update_state_ipi_param>(memory::KernelCommonAllocatorV, thread, state, true);
-        SMP::call_cpu(thread->cpuid, update_state_ipi, (u64)param);
-        while (!param->completed.load(std::memory_order_acquire))
-            cpu_pause();
-        memory::Delete<>(memory::KernelCommonAllocatorV, param);
-    }
-}
-
-struct remove_task__ipi_param
-{
-    thread_t *thread;
-    remove_func func;
-    u64 data;
-    remove_task__ipi_param(thread_t *thread, remove_func func, u64 data)
-        : thread(thread)
-        , func(func)
-        , data(data)
-    {
-    }
-};
-
-void remove_task_ipi(u64 data)
-{
-    remove_task__ipi_param *p = (remove_task__ipi_param *)data;
-    remove(p->thread, p->func, p->data);
-    memory::Delete<>(memory::KernelCommonAllocatorV, p);
-}
+void update_state_sync(thread_t *thread, thread_state state) { update_state(thread, state); }
 
 void remove(thread_t *thread, remove_func func, u64 user_data)
 {
-    while (thread->attributes & thread_attributes::on_migrate)
-        cpu_pause();
+    uctx::UninterruptibleContext interrupts;
+    auto &owner = lock_thread_rq(thread);
+    thread->scheduler->update_state(thread, thread_state::stop, owner);
+    thread->scheduler_cleanup = func;
+    thread->scheduler_cleanup_data = user_data;
+    thread->scheduler_cleanup_next = owner.cleanup_head;
+    owner.cleanup_head = thread;
+    owner.rq_lock.unlock();
+    request_reschedule(owner);
+}
 
-    if (thread->cpuid == cpu::current().id())
-    {
-        cpu::next_schedule_microtask_data_t data;
-        data.data = user_data;
-        data.func = func;
-        // The queue belongs to this CPU. Interrupt exclusion is sufficient to
-        // serialize it with scheduler::schedule(); taking a second spinlock
-        // here can self-deadlock when a nested scheduling path observes the
-        // same CPU queue.
-        uctx::UninterruptibleController icu;
-        icu.begin();
-        thread->scheduler->update_state(thread, thread_state::stop);
-        cpu::current().get_microtask_queue().push_back(data);
-    }
+void set_cpu_mask(thread_t *thread, cpu_mask_t mask)
+{
+    uctx::UninterruptibleContext interrupts;
+    // Reject masks with no initialized eligible CPU. A stopped thread can
+    // retain its owner until it next becomes runnable.
+    bool eligible = false;
+    for (u32 id = 0; id < cpu::count(); ++id)
+        if ((mask.mask & (1ul << id)) && ready_cpu(id))
+            eligible = true;
+    if (!eligible)
+        return;
+    auto &owner = lock_thread_rq(thread);
+    if (thread->scheduler && thread->schedule_data)
+        thread->scheduler->set_affinity(thread, mask, owner);
     else
+        thread->cpumask = mask;
+    const bool excluded = !(mask.mask & (1ul << owner.id()));
+    const bool ready = thread->state == thread_state::ready;
+    if (excluded && ready)
+        owner.affinity_pending = true;
+    owner.rq_lock.unlock();
+    if (excluded)
     {
-        SMP::call_cpu(
-            thread->cpuid, remove_task_ipi,
-            (u64)memory::New<remove_task__ipi_param>(memory::KernelCommonAllocatorV, thread, func, user_data));
+        if (ready)
+            migrate_affinity(owner);
+        request_reschedule(owner);
     }
+}
+
+void finish_switch()
+{
+    auto &owner = cpu::current();
+    auto *previous = owner.switch_previous;
+    kassert(previous != nullptr, "finish_switch without a pending switch");
+    if (previous->state == thread_state::ready && !(previous->cpumask.mask & (1ul << owner.id())))
+        owner.affinity_pending = true;
+    owner.switch_previous = nullptr;
+#if defined(NAOS_KASAN_SHADOW)
+    memory::kasan::set_thread_switch_stack_top(nullptr);
+#endif
+    owner.rq_lock.unlock();
+    // Architecture state needs higher-level lease/debug locks. The incoming
+    // thread is now running on its own stack, so the queue lock can be dropped.
+    task::complete_switch_arch();
+    migrate_affinity(owner);
 }
 
 void schedule()
 {
-    if (unlikely(!is_init))
+    if (unlikely(!is_init.load(std::memory_order_acquire)))
         return;
     if (current() && !current()->preempt_data.preemptible())
-    {
         KLOG_PANIC("schedule no preemptible.");
-    }
     task::disable_preempt();
+    {
+        uctx::UninterruptibleContext interrupts;
+        auto &owner = cpu::current();
+        owner.rq_lock.lock();
+        auto *cur = owner.get_task();
+        const auto start = timer::get_high_resolution_time_ns();
+        owner.edit_metrics().schedule_count.fetch_add(1, std::memory_order_relaxed);
+        // Retain the existing preference for normal work after a blocking
+        // operation; otherwise RT always precedes CFS.
+        auto *next = pick_next(owner, *real_time_schedulers, *normal_schedulers);
+        cur->attributes &= ~thread_attributes::need_schedule;
+        if (cur != next)
+        {
+            commit_switch(owner, cur, next);
+            owner.edit_load_data().last_sched_time = timer::get_high_resolution_time();
+            owner.edit_load_data().schedule_times++;
+            owner.switch_previous = cur;
+        }
+        const auto end = timer::get_high_resolution_time_ns();
+        if (end >= start)
+            owner.edit_metrics().scheduler_time_ns.fetch_add(end - start, std::memory_order_relaxed);
+        if (cur != next)
+            task::switch_thread(cur, next); // finish_switch releases the incoming CPU's rq_lock.
+        else
+            owner.rq_lock.unlock();
+    }
+    migrate_affinity(cpu::current());
+    drain_cleanup();
+    task::enable_preempt();
+}
 
-    const bool current_blocked = current() != nullptr && (current()->attributes & thread_attributes::block_to_stop);
-    if (current_blocked)
-    {
-        // A blocking wait/exit has already removed the current normal task
-        // from the runnable set. Let another normal task run before polling
-        // real-time work; otherwise an always-runnable RT queue can starve
-        // the task that is supposed to satisfy the wait.
-        if (!normal_schedulers->schedule())
-            real_time_schedulers->schedule();
-    }
-    else if (!real_time_schedulers->schedule())
-    {
-        normal_schedulers->schedule();
-    }
-    // This is a per-CPU queue.  No other CPU can access it, and interrupt
-    // exclusion prevents an IPI/interrupt on this CPU from interleaving with
-    // the queue mutation.
-    uctx::UninterruptibleController icu;
-    icu.begin();
-    auto &cpu = cpu::current();
-    auto &q = cpu.get_microtask_queue();
-    while (!q.empty())
-    {
-        auto data = q.pop_back();
-        icu.end();
-        data.func(data.data);
-        icu.begin();
-    }
-    icu.end();
-
+// Newly created threads have no suspended schedule() frame to drain cleanup.
+ExportC void scheduler_start_thread()
+{
+    finish_switch();
+    task::disable_preempt();
+    arch::idt::enable();
+    drain_cleanup();
+    arch::idt::disable();
     task::enable_preempt();
 }
 
 void timer_tick(timeclock::microsecond_t) noexcept
 {
-    // Automatic migration currently has to remain opt-in until the scheduler
-    // can transfer a sleeping thread and its wait-queue ownership atomically.
-    // Keeping runnable threads on their creation CPU preserves wakeup
-    // locality and avoids losing a cross-CPU waiter during early boot.
-    constexpr bool automatic_migration_enabled = false;
     (void)timer::schedule_after(5000, timer::timer_handler::bind<&timer_tick>());
     thread_t *thd = current();
     auto &load = cpu::current().edit_load_data();
@@ -347,102 +429,70 @@ void timer_tick(timeclock::microsecond_t) noexcept
 
     uctx::UninterruptibleContext icu;
 
-    if (thd->attributes & thread_attributes::real_time)
-        real_time_schedulers->schedule_tick();
-    else
+    auto &source = cpu::current();
+    bool balance = false;
     {
-        if (real_time_schedulers->scheduleable_task_count() > 0)
+        uctx::RawSpinLockContext guard(source.rq_lock);
+        load.running_task_time += now - load.last_tick_time;
+        load.last_tick_time = now;
+        if (thd->attributes & thread_attributes::real_time)
+            real_time_schedulers->schedule_tick();
+        else
         {
-            thd->attributes |= thread_attributes::need_schedule;
+            if (real_time_schedulers->scheduleable_task_count(source) > 0)
+                thd->attributes |= thread_attributes::need_schedule;
+            normal_schedulers->schedule_tick();
         }
-        normal_schedulers->schedule_tick();
+        if (automatic_migration_enabled && cpu::count() > 1 && now - load.last_load_time >= 10000)
+        {
+            load.last_load_time = now;
+            load.calcing_load_fac +=
+                (real_time_schedulers->scheduleable_task_count(source) +
+                 normal_schedulers->scheduleable_task_count(source) + (thd != source.get_idle_task() ? 1 : 0)) *
+                100;
+            if (++load.load_calc_times >= 5)
+            {
+                load.recent_load_fac.store(load.calcing_load_fac / load.load_calc_times, std::memory_order_relaxed);
+                load.calcing_load_fac = 0;
+                load.load_calc_times = 0;
+                balance = now - load.last_migration_time >= migration_cooldown_us;
+            }
+        }
     }
-
-    if (!automatic_migration_enabled || !migrate_pre_check())
-    {
+    if (!balance)
         return;
-    }
-
-    u64 cpu_count = cpu::count();
-    u64 min_fac = cpu::current().edit_load_data().recent_load_fac;
-    u64 cur_id = cpu::current().id();
-    cpu::cpu_data_t *targe_cpu = nullptr;
-    for (u64 i = 0; i < cpu_count; i++)
+    cpu::cpu_data_t *destination = nullptr;
+    auto minimum = load.recent_load_fac.load(std::memory_order_relaxed);
+    for (u32 id = 0; id < cpu::count(); ++id)
     {
-        if (cur_id == i)
+        auto *candidate = ready_cpu(id);
+        if (!candidate || candidate == &source)
             continue;
-        auto &cpu = cpu::get(i);
-        if (min_fac >= cpu.edit_load_data().recent_load_fac)
+        auto recent = candidate->edit_load_data().recent_load_fac.load(std::memory_order_relaxed);
+        if (minimum > recent && load.recent_load_fac.load(std::memory_order_relaxed) - recent > 100)
         {
-            min_fac = cpu.edit_load_data().recent_load_fac;
-            targe_cpu = &cpu;
+            minimum = recent;
+            destination = candidate;
         }
     }
-
-    if (targe_cpu != nullptr && (cpu::current().edit_load_data().recent_load_fac - min_fac) > 100)
+    if (!destination)
+        return;
+    bool reschedule = false;
     {
-        auto task = real_time_schedulers->get_migratable_task(targe_cpu->id());
-        if (task != nullptr)
+        two_rq_guard guard(source, *destination);
+        if (estimated_load(source) <= estimated_load(*destination) + 1)
+            return;
+        auto *thread = real_time_schedulers->get_migratable_task(source, destination->id(), false);
+        if (!thread)
+            thread = normal_schedulers->get_migratable_task(source, destination->id(), false);
+        if (migrate_locked(thread, source, *destination))
         {
-            if (reschedule_task_push(task, targe_cpu->id()))
-            {
-                if (real_time_schedulers->commit_migrate(task))
-                {
-                    cpu::current().edit_metrics().migrations_out.fetch_add(1, std::memory_order_relaxed);
-                    task->migrations_out.fetch_add(1, std::memory_order_relaxed);
-                    if (task->state == thread_state::ready)
-                        cpu::current().edit_metrics().runqueue_length.fetch_sub(1, std::memory_order_relaxed);
-                    SMP::reschedule_cpu(targe_cpu->id());
-                    return;
-                }
-                cancel_reschedule(task);
-            }
-        }
-
-        task = normal_schedulers->get_migratable_task(targe_cpu->id());
-        if (task != nullptr)
-        {
-            if (reschedule_task_push(task, targe_cpu->id()))
-            {
-                if (normal_schedulers->commit_migrate(task))
-                {
-                    cpu::current().edit_metrics().migrations_out.fetch_add(1, std::memory_order_relaxed);
-                    task->migrations_out.fetch_add(1, std::memory_order_relaxed);
-                    if (task->state == thread_state::ready)
-                        cpu::current().edit_metrics().runqueue_length.fetch_sub(1, std::memory_order_relaxed);
-                    SMP::reschedule_cpu(targe_cpu->id());
-                }
-                else
-                    cancel_reschedule(task);
-            }
+            load.last_migration_time = now;
+            source.edit_metrics().load_balance_count.fetch_add(1, std::memory_order_relaxed);
+            reschedule = should_preempt(*destination, thread);
         }
     }
-
-    return;
-}
-// 10ms allow to reschedule
-constexpr u64 load_calc_time_span = 10000;
-constexpr u64 load_calc_times = 5;
-
-bool migrate_pre_check()
-{
-    auto &cpu = cpu::current();
-    auto &data = cpu.edit_load_data();
-    auto time = timer::get_high_resolution_time();
-    auto dt = time - data.last_load_time;
-    if (dt < load_calc_time_span)
-        return false;
-    data.last_load_time = time;
-
-    data.calcing_load_fac +=
-        (real_time_schedulers->scheduleable_task_count() + normal_schedulers->scheduleable_task_count()) * 100;
-
-    if (++data.load_calc_times >= load_calc_times)
-    {
-        data.recent_load_fac = data.calcing_load_fac / data.load_calc_times;
-        data.load_calc_times = 0;
-        return true;
-    }
-    return false;
+    if (reschedule)
+        request_reschedule(*destination);
 }
 } // namespace task::scheduler

@@ -274,8 +274,11 @@ void init2()
     kasan::initialize_shadow();
 #endif
     global_zones->initialize_runtime_allocators();
-    for (auto &cache : kmalloc_fixed_slab_size)
-        cache.group = New<slab_group>(KernelBuddyAllocatorV, cache.size, cache.name, 8, 0, true);
+    for (u32 index = 0; index < kmalloc_fixed_slab_count; ++index)
+    {
+        auto &cache = kmalloc_fixed_slab_size[index];
+        cache.group = New<slab_group>(KernelBuddyAllocatorV, cache.size, cache.name, 8, 0, true, index);
+    }
     kernel_vm_info->initialize_runtime_vma();
     KernelVirtualAllocatorV = New<KernelVirtualAllocator>(KernelBuddyAllocatorV);
     MemoryAllocatorV = New<MemoryAllocator>(KernelBuddyAllocatorV);

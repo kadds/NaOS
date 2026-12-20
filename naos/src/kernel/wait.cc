@@ -149,6 +149,16 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
                 return wait_result::interrupted;
             return condition() ? wait_result::condition_met : wait_result::interrupted;
         }
+        // The prior predicate check preceded rearming. A producer may have
+        // published work in that interval while wake_requested was still set.
+        // Check again after publishing the blocked state, with no queue lock.
+        if (condition() || process_exit_requested(thd) || context.interrupt_requested.load(std::memory_order_acquire) ||
+            was_interrupted())
+        {
+            scheduler::update_state(thd, thread_state::ready);
+            interrupted_after_wakeup = was_interrupted();
+            break;
+        }
     }
 
     {
@@ -190,11 +200,8 @@ bool wait_queue_t::block_current(freelibcxx::function_ref<bool()> condition, con
     context.wake_sequence = nullptr;
     context.wake_requested = false;
     context.queued = false;
-    context.pending_wake = false;
     context.prev = nullptr;
     context.next = nullptr;
-    context.pending_prev = nullptr;
-    context.pending_next = nullptr;
     {
         uctx::RawSpinLockUninterruptibleContext ctx(lock);
         enqueue_locked(&context);
@@ -224,37 +231,17 @@ bool wait_queue_t::block_current(freelibcxx::function_ref<bool()> condition, con
 
 u64 wait_queue_t::do_wake_up(u64 count)
 {
-    const u64 requested = count;
-    {
-        uctx::RawSpinLockUninterruptibleContext ctx(lock);
-        for (auto *context = head; context != nullptr && count != 0; context = context->next)
-        {
-            // One deferred scheduler transition is enough: after it runs the
-            // waiter rechecks its predicate before parking again. Repeating
-            // ready transitions while it remains in the blocked set adds
-            // competing run-queue operations without carrying new state.
-            if (!context->wake_requested)
-            {
-                context->wake_requested = true;
-                context->thd->wait_queue_wake_refs.fetch_add(1, std::memory_order_relaxed);
-                queue_pending_locked(context);
-                count--;
-            }
-        }
-    }
-
+    uctx::RawSpinLockUninterruptibleContext guard(lock);
     u64 woken = 0;
-    while (woken < requested)
+    for (auto *context = head; context != nullptr && woken < count;)
     {
-        thread_t *thread = nullptr;
+        auto *next = context->next;
+        if (!context->wake_requested)
         {
-            uctx::RawSpinLockUninterruptibleContext ctx(lock);
-            thread = pop_pending_locked();
+            wake_locked(context);
+            ++woken;
         }
-        if (thread == nullptr)
-            break;
-        scheduler::update_state_async(thread, thread_state::ready, &thread->wait_queue_wake_refs);
-        woken++;
+        context = next;
     }
     return woken;
 }
@@ -263,39 +250,17 @@ bool wait_queue_t::interrupt(thread_t *thread)
 {
     if (thread == nullptr)
         return false;
-    bool found = false;
+    uctx::RawSpinLockUninterruptibleContext guard(lock);
+    for (auto *context = head; context != nullptr; context = context->next)
     {
-        uctx::RawSpinLockUninterruptibleContext ctx(lock);
-        for (auto *context = head; context != nullptr; context = context->next)
-        {
-            if (context->thd != thread)
-                continue;
-            context->interrupt_requested.store(true, std::memory_order_release);
-            found = true;
-            if (!context->wake_requested)
-            {
-                context->wake_requested = true;
-                thread->wait_queue_wake_refs.fetch_add(1, std::memory_order_relaxed);
-                queue_pending_locked(context);
-            }
-            break;
-        }
+        if (context->thd != thread)
+            continue;
+        context->interrupt_requested.store(true, std::memory_order_release);
+        if (!context->wake_requested)
+            wake_locked(context);
+        return true;
     }
-    if (!found)
-        return false;
-
-    for (;;)
-    {
-        thread_t *wake = nullptr;
-        {
-            uctx::RawSpinLockUninterruptibleContext ctx(lock);
-            wake = pop_pending_locked();
-        }
-        if (wake == nullptr)
-            break;
-        scheduler::update_state_async(wake, thread_state::ready, &wake->wait_queue_wake_refs);
-    }
-    return true;
+    return false;
 }
 
 u64 wait_queue_t::do_wake_up_matching(const void *key_domain, const void *key_address, u64 count)
@@ -315,36 +280,22 @@ u64 wait_queue_t::do_wake_up_matching_range(const void *key_domain, const void *
     if (begin >= end)
         return 0;
 
-    const u64 requested = count;
+    uctx::RawSpinLockUninterruptibleContext guard(lock);
+    u64 woken = 0;
+    for (auto *context = head; context != nullptr && woken < count;)
     {
-        uctx::RawSpinLockUninterruptibleContext ctx(lock);
-        for (auto *context = head; context != nullptr && count != 0; context = context->next)
+        auto *next = context->next;
+        const u64 address = reinterpret_cast<u64>(context->key_address);
+        if (context->key_domain == key_domain && address >= begin && address < end && !context->wake_requested)
         {
-            const u64 address = reinterpret_cast<u64>(context->key_address);
-            if (context->key_domain != key_domain || address < begin || address >= end || context->wake_requested)
-                continue;
-            context->wake_requested = true;
-            if (context->wake_sequence != nullptr)
+            if (context->wake_sequence)
                 context->wake_sequence->fetch_add(1, std::memory_order_release);
-            context->thd->wait_queue_wake_refs.fetch_add(1, std::memory_order_relaxed);
-            queue_pending_locked(context);
-            count--;
+            wake_locked(context);
+            ++woken;
         }
+        context = next;
     }
 
-    u64 woken = 0;
-    while (woken < requested)
-    {
-        thread_t *thread = nullptr;
-        {
-            uctx::RawSpinLockUninterruptibleContext ctx(lock);
-            thread = pop_pending_locked();
-        }
-        if (thread == nullptr)
-            break;
-        scheduler::update_state_async(thread, thread_state::ready, &thread->wait_queue_wake_refs);
-        woken++;
-    }
     return woken;
 }
 
@@ -480,60 +431,24 @@ void wait_queue_t::unlink_locked(wait_context_t *context)
     context->queued = false;
     context->prev = nullptr;
     context->next = nullptr;
-    if (context->pending_wake)
-    {
-        context->thd->wait_queue_wake_refs.fetch_sub(1, std::memory_order_relaxed);
-        if (context->pending_prev != nullptr)
-            context->pending_prev->pending_next = context->pending_next;
-        else
-            pending_head = context->pending_next;
-        if (context->pending_next != nullptr)
-            context->pending_next->pending_prev = context->pending_prev;
-        else
-            pending_tail = context->pending_prev;
-        context->pending_wake = false;
-        context->pending_prev = nullptr;
-        context->pending_next = nullptr;
-    }
 }
 
-void wait_queue_t::queue_pending_locked(wait_context_t *context)
+void wait_queue_t::wake_locked(wait_context_t *context)
 {
-    if (context->pending_wake)
-        return;
-    context->pending_wake = true;
-    context->pending_prev = pending_tail;
-    context->pending_next = nullptr;
-    if (pending_tail != nullptr)
-        pending_tail->pending_next = context;
-    else
-        pending_head = context;
-    pending_tail = context;
-}
-
-thread_t *wait_queue_t::pop_pending_locked()
-{
-    auto *context = pending_head;
-    if (context == nullptr)
-        return nullptr;
-    pending_head = context->pending_next;
-    if (pending_head != nullptr)
-        pending_head->pending_prev = nullptr;
-    else
-        pending_tail = nullptr;
-    context->pending_wake = false;
-    context->pending_prev = nullptr;
-    context->pending_next = nullptr;
     auto *thread = context->thd;
+    context->wake_requested = true;
+    thread->wait_queue_wake_refs.fetch_add(1, std::memory_order_relaxed);
     if (context == &thread->async_wait_context)
     {
-        // An instruction spanning pages can fault on a different page after
-        // it is woken. Retire its old registration before it runs again.
+        // A newly resumed instruction may fault on a different page. Remove
+        // the old registration before the thread becomes runnable.
         unlink_locked(context);
         if (thread->do_wait_queue_now == this)
             thread->do_wait_queue_now = nullptr;
     }
-    return thread;
+    // The scheduler owns a leaf runqueue lock. Complete the wake before
+    // releasing the wait queue so it cannot arrive at a later wait instance.
+    scheduler::update_state_async(thread, thread_state::ready, &thread->wait_queue_wake_refs);
 }
 
 } // namespace task

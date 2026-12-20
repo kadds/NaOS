@@ -1204,10 +1204,10 @@ struct managed_thread_handler
             return method_result::error(EFAULT);
         }
 
-        auto *thd = task::create_managed_thread(&target, obj.lease, obj.state, reinterpret_cast<void *>(obj.entry),
-                                                reinterpret_cast<void *>(obj.stack_top),
-                                                reinterpret_cast<void *>(obj.thread_pointer), obj.start_arg);
-        if (thd == nullptr)
+        auto tid = task::create_managed_thread(&target, obj.lease, obj.state, reinterpret_cast<void *>(obj.entry),
+                                               reinterpret_cast<void *>(obj.stack_top),
+                                               reinterpret_cast<void *>(obj.thread_pointer), obj.start_arg);
+        if (tid == 0)
         {
             rollback_handles();
             return method_result::error(ENOMEM);
@@ -1218,9 +1218,7 @@ struct managed_thread_handler
         obj.bpf_object = {};
         obj.event_reader = {};
         obj.result_channel = {};
-        obj.state->tid.store(thd->tid, std::memory_order_release);
-        obj.state->state.store(task::managed_thread_status::running, std::memory_order_release);
-        reply.tid = thd->tid;
+        reply.tid = tid;
         return method_result::success();
     }
 

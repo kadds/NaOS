@@ -3,159 +3,110 @@
 #include "kernel/common.hpp"
 #include <atomic>
 
-/// locks aren't disable interrupt, use it by 'ucontext::guard'
+/// Locks do not disable interrupts; use ucontext guards where needed.
 namespace lock
 {
-constexpr int stack_frame_count = 3;
-///\brief Not nestable, unfair spinlock
 struct spinlock_t
 {
   private:
-    std::atomic_bool lock_m;
-#ifdef _DEBUG
-    stack_frame_t frames[stack_frame_count];
-    std::atomic_uint64_t wait_times;
-    u64 tid = 0;
-    u64 pid = 0;
-#endif
+    std::atomic<u32> next{0};
+    std::atomic<u32> serving{0};
+
   public:
-    NAOS_ALWAYS_INLINE spinlock_t()
-        : lock_m(false)
-    {
-    }
+    spinlock_t() = default;
     spinlock_t(const spinlock_t &) = delete;
     spinlock_t &operator=(const spinlock_t &) = delete;
+
     void lock()
     {
-        bool target = false;
-        do
-        {
+        const auto ticket = next.fetch_add(1, std::memory_order_relaxed);
+        while (serving.load(std::memory_order_acquire) != ticket)
             cpu_pause();
-            target = false;
-#ifdef _DEBUG
-            wait_times++;
-#endif
-        } while (!lock_m.compare_exchange_strong(target, true));
-#ifdef _DEBUG
-        // get_stackframes(2, frames, stack_frame_count);
-        get_task_id(pid, tid);
-        wait_times = 0;
-#endif
     }
 
     bool try_lock()
     {
-        bool target = false;
-        return lock_m.compare_exchange_strong(target, true);
+        auto ticket = serving.load(std::memory_order_acquire);
+        return next.compare_exchange_strong(ticket, ticket + 1, std::memory_order_acquire, std::memory_order_relaxed);
     }
 
-    void unlock() { lock_m.store(false); }
+    void unlock() { serving.store(serving.load(std::memory_order_relaxed) + 1, std::memory_order_release); }
 };
 
-/// read write lock
+/// Writer-preferring read/write lock. Pending writers and readers share a
+/// single atomic word so reader admission cannot race writer registration.
 struct rw_lock_t
 {
   private:
-    std::atomic_uint64_t lock_m = ATOMIC_FLAG_INIT;
-    static_assert(sizeof(lock_m) == 8);
-#ifdef _DEBUG
-    stack_frame_t frames[stack_frame_count];
-    std::atomic_uint64_t wait_times;
-    u64 tid = 0;
-    u64 pid = 0;
-#endif
+    static constexpr u64 reader_mask = 0xffffffffUL;
+    static constexpr u64 writer_waiting = 1UL << 32;
+    static constexpr u64 writer_active = 1UL << 63;
+    std::atomic<u64> state{0};
+    spinlock_t writers;
 
   public:
-    NAOS_ALWAYS_INLINE rw_lock_t() = default;
+    rw_lock_t() = default;
     rw_lock_t(const rw_lock_t &) = delete;
     rw_lock_t &operator=(const rw_lock_t &) = delete;
 
-    void lock_read()
-    {
-        u64 exp;
-        do
-        {
-            // while (lock_m == 0x8000000000000000UL)
-            cpu_pause();
-#ifdef _DEBUG
-            wait_times++;
-#endif
-
-            exp = lock_m & 0x7FFFFFFFFFFFFFFFUL;
-        } while (!lock_m.compare_exchange_strong(exp, exp + 1));
-#ifdef _DEBUG
-        // get_stackframes(2, frames, stack_frame_count);
-        get_task_id(pid, tid);
-        wait_times = 0;
-#endif
-    }
-
-    void lock_write()
-    {
-        u64 exp;
-        do
-        {
-            // while (lock_m != 0)
-            cpu_pause();
-#ifdef _DEBUG
-            wait_times++;
-#endif
-            exp = 0;
-        } while (!lock_m.compare_exchange_strong(exp, 0x8000000000000000UL));
-#ifdef _DEBUG
-        // get_stackframes(2, frames, stack_frame_count);
-        get_task_id(pid, tid);
-        wait_times = 0;
-#endif
-    }
-
     bool try_lock_read()
     {
-        u64 val = lock_m.load(std::memory_order_acquire);
-        if (val == 0x8000000000000000UL)
-            return false;
-        u64 exp = val & 0x7FFFFFFFFFFFFFFFUL;
-        return lock_m.compare_exchange_strong(exp, exp + 1);
+        auto value = state.load(std::memory_order_relaxed);
+        return value < reader_mask &&
+               state.compare_exchange_strong(value, value + 1, std::memory_order_acquire, std::memory_order_relaxed);
+    }
+
+    void lock_read()
+    {
+        while (!try_lock_read())
+            cpu_pause();
     }
 
     bool try_lock_write()
     {
-        u64 exp;
-        if (lock_m.load(std::memory_order_acquire) != 0)
+        if (!writers.try_lock())
             return false;
-        exp = 0;
-        return lock_m.compare_exchange_strong(exp, 0x8000000000000000UL);
+        u64 value = 0;
+        if (state.compare_exchange_strong(value, writer_active, std::memory_order_acquire, std::memory_order_relaxed))
+            return true;
+        writers.unlock();
+        return false;
+    }
+
+    void lock_write()
+    {
+        state.fetch_add(writer_waiting, std::memory_order_relaxed);
+        writers.lock();
+        for (;;)
+        {
+            auto value = state.load(std::memory_order_relaxed);
+            if ((value & (reader_mask | writer_active)) == 0 &&
+                state.compare_exchange_weak(value, (value - writer_waiting) | writer_active, std::memory_order_acquire,
+                                            std::memory_order_relaxed))
+                return;
+            cpu_pause();
+        }
     }
 
     void unlock_read()
     {
-        u64 exp;
-        do
-        {
+        const auto previous = state.fetch_sub(1, std::memory_order_release);
 #ifdef _DEBUG
-            if (lock_m & 0x8000000000000000UL)
-            {
-                /// TODO: state is invalid.
-            }
+        if ((previous & reader_mask) == 0 || (previous & writer_active) != 0)
+            __builtin_trap();
 #endif
-            exp = lock_m.load(std::memory_order_acquire) & 0x7FFFFFFFFFFFFFFFUL;
-        } while (!lock_m.compare_exchange_strong(exp, exp - 1));
+        (void)previous;
     }
 
     void unlock_write()
     {
-        u64 exp;
-        do
-        {
+        const auto previous = state.fetch_and(~writer_active, std::memory_order_release);
 #ifdef _DEBUG
-            if (lock_m == 0)
-            {
-                /// TODO: state is invalid.
-            }
+        if ((previous & writer_active) == 0 || (previous & reader_mask) != 0)
+            __builtin_trap();
 #endif
-            exp = 0x8000000000000000UL;
-        } while (!lock_m.compare_exchange_strong(exp, 0));
+        (void)previous;
+        writers.unlock();
     }
 };
-
 } // namespace lock

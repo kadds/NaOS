@@ -1,5 +1,6 @@
 #include "kernel/acpi/fixed_hardware.hpp"
 #include "kernel/acpi/event_enable.hpp"
+#include "kernel/log.hpp"
 
 #include "kernel/arch/acpi/acpi.hpp"
 #include "kernel/arch/io.hpp"
@@ -1105,6 +1106,8 @@ sci_operation_result fixed_hardware::commit_sleep(task::process_t *caller, u64 b
         return sci_operation_result::success;
     }
 
+    log::drain_sinks();
+
     const u64 control_mask = 0x1c00 | (1u << 13);
     bool written = false;
     bool write_attempted = false;
@@ -1201,6 +1204,7 @@ sci_operation_result fixed_hardware::commit_reset(task::process_t *caller, u64 b
         notify_readiness();
         return sci_operation_result::success;
     }
+    log::drain_sinks();
     const bool written = write_register(inventory_.reset, inventory_.reset_value);
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);

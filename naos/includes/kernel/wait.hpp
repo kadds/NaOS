@@ -63,11 +63,8 @@ struct wait_context_t
     bool wake_requested = false;
     std::atomic_bool interrupt_requested{false};
     bool queued = false;
-    bool pending_wake = false;
     wait_context_t *prev = nullptr;
     wait_context_t *next = nullptr;
-    wait_context_t *pending_prev = nullptr;
-    wait_context_t *pending_next = nullptr;
     wait_context_t(thread_t *thd, freelibcxx::function_ref<bool()> condition, const void *key_domain = nullptr,
                    const void *key_address = nullptr, std::atomic_uint64_t *wake_sequence = nullptr)
         : thd(thd)
@@ -90,8 +87,6 @@ struct wait_queue_t
     lock::spinlock_t lock;
     wait_context_t *head = nullptr;
     wait_context_t *tail = nullptr;
-    wait_context_t *pending_head = nullptr;
-    wait_context_t *pending_tail = nullptr;
     wait_queue_subscription_t *subscription_head = nullptr;
     wait_queue_subscription_t *subscription_tail = nullptr;
 
@@ -160,8 +155,7 @@ struct wait_queue_t
   private:
     void enqueue_locked(wait_context_t *context);
     void unlink_locked(wait_context_t *context);
-    void queue_pending_locked(wait_context_t *context);
-    thread_t *pop_pending_locked();
+    void wake_locked(wait_context_t *context);
 };
 
 } // namespace task

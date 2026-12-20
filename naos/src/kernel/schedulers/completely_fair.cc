@@ -14,13 +14,6 @@ using thread_time_cf_t = cfs_thread_metadata;
 
 namespace
 {
-void record_scheduler_time(u64 start_ns)
-{
-    const auto end_ns = timer::get_high_resolution_time_ns();
-    if (end_ns >= start_ns)
-        cpu::current().edit_metrics().scheduler_time_ns.fetch_add(end_ns - start_ns, std::memory_order_relaxed);
-}
-
 u8 node_height(const thread_time_cf_t *node) { return node == nullptr ? 0 : node->height; }
 
 void update_node_metadata(thread_time_cf_t *node)
@@ -143,37 +136,18 @@ thread_time_cf_t *find_min(thread_time_cf_t *root)
     return root;
 }
 
-thread_t *find_migratable(thread_time_cf_t *node, thread_t *current, u32 destination_cpu)
+thread_t *find_migratable(thread_time_cf_t *node, cpu::cpu_data_t &source, u32 destination, bool affinity_only)
 {
-    // Ready-tree nodes are runnable threads and the current thread has already
-    // been removed from the tree. The subtree OR skips every range that cannot
-    // run on this destination while preserving vruntime/tid order.
-    const u64 destination_mask = 1ul << destination_cpu;
+    const u64 destination_mask = 1ul << destination;
     if (node == nullptr || (node->subtree_affinity_mask & destination_mask) == 0)
         return nullptr;
-    if (node->left != nullptr && (node->left->subtree_affinity_mask & destination_mask) != 0)
-        if (auto *candidate = find_migratable(node->left, current, destination_cpu); candidate != nullptr)
-            return candidate;
-    if (node->thread != current && node->thread->state == thread_state::ready &&
-        (node->thread->cpumask.mask & destination_mask))
+    if (auto *candidate = find_migratable(node->left, source, destination, affinity_only))
+        return candidate;
+    if (node->thread != source.get_task() && detail::dispatchable(node->thread) &&
+        (node->thread->cpumask.mask & destination_mask) &&
+        (!affinity_only || !(node->thread->cpumask.mask & (1ul << source.id()))))
         return node->thread;
-    if (node->right != nullptr && (node->right->subtree_affinity_mask & destination_mask) != 0)
-        return find_migratable(node->right, current, destination_cpu);
-    return nullptr;
-}
-
-bool can_keep_running(thread_t *thread, const thread_t *idle)
-{
-    if (thread == nullptr || thread == idle || thread->state != thread_state::running ||
-        thread->exit_lifecycle.started() || thread->schedule_data != &thread->cfs_scheduler_data ||
-        (thread->attributes &
-         (thread_attributes::block_to_stop | thread_attributes::on_migrate | thread_attributes::job_control_stopped)) ||
-        thread->process == nullptr)
-        return false;
-
-    const auto flags = thread->process->attributes.load(std::memory_order_acquire);
-    return (flags & (process_attributes::destroy | process_attributes::no_thread)) == 0 &&
-           (!(flags & process_attributes::userspace) || thread->process->mm_info != nullptr);
+    return find_migratable(node->right, source, destination, affinity_only);
 }
 } // namespace
 
@@ -272,52 +246,38 @@ struct cpu_task_list_cf_t
 {
     cfs_ready_tree runable_list;
     cfs_blocked_list block_list;
-    u64 min_vruntime;
+    i64 min_vruntime = 0;
 };
-
-cpu_task_list_cf_t *get_cpu_task_list()
-{
-    return (cpu_task_list_cf_t *)cpu::current().get_schedule_data((int)completely_fair_scheduler::clazz);
-}
-
-thread_time_cf_t *get_schedule_data(thread_t *thd) { return (thread_time_cf_t *)thd->schedule_data; }
-
-void completely_fair_scheduler::init_cpu()
-{
-    auto task_list = memory::New<cpu_task_list_cf_t>(memory::KernelCommonAllocatorV);
-    cpu::current().set_schedule_data((int)clazz, task_list);
-    auto *idle = cpu::current().get_idle_task();
-    idle->cfs_scheduler_data = thread_time_cf_t{};
-    idle->cfs_scheduler_data.thread = idle;
-    task_list->min_vruntime = 0;
-    auto &data = cpu::current().edit_load_data();
-    data.last_sched_time = timer::get_high_resolution_time();
-    data.last_tick_time = timer::get_high_resolution_time();
-
-    idle->schedule_data = &idle->cfs_scheduler_data;
-    idle->scheduler = this;
-}
-
-void completely_fair_scheduler::destroy_cpu()
-{
-    memory::Delete<>(memory::KernelCommonAllocatorV,
-                     (cpu_task_list_cf_t *)cpu::current().get_schedule_data((int)clazz));
-}
-
-void completely_fair_scheduler::add(thread_t *thread)
-{
-    auto task_list = get_cpu_task_list();
-    thread->cfs_scheduler_data = thread_time_cf_t{};
-    thread->cfs_scheduler_data.thread = thread;
-    thread->cpuid = cpu::current().id();
-    thread->schedule_data = &thread->cfs_scheduler_data;
-    uctx::UninterruptibleContext icu;
-    if (!task_list->runable_list.insert(thread))
-        KLOG_PANIC("CFS failed to add thread to ready tree: tid={}", thread->tid);
-}
 
 namespace
 {
+constexpr i64 wakeup_credit = 100;
+constexpr i64 max_vtime_credit = 200;
+constexpr i64 max_vtime_lag = 1000;
+
+cpu_task_list_cf_t &get_cpu_task_list(cpu::cpu_data_t &owner)
+{
+    return *static_cast<cpu_task_list_cf_t *>(owner.get_schedule_data((int)completely_fair_scheduler::clazz));
+}
+
+thread_time_cf_t *get_schedule_data(thread_t *thd) { return &thd->cfs_scheduler_data; }
+
+void update_min_vruntime(cpu::cpu_data_t &owner)
+{
+    auto &rq = get_cpu_task_list(owner);
+    auto *cur = owner.get_task();
+    auto *first = rq.runable_list.front();
+    bool running = cur != nullptr && cur != owner.get_idle_task() && cur->state == thread_state::running &&
+                   cur->schedule_data == &cur->cfs_scheduler_data;
+    if (!running && first == nullptr)
+        return;
+    i64 value = running ? get_schedule_data(cur)->vtime : get_schedule_data(first)->vtime;
+    if (first != nullptr && get_schedule_data(first)->vtime < value)
+        value = get_schedule_data(first)->vtime;
+    if (value > rq.min_vruntime)
+        rq.min_vruntime = value;
+}
+
 struct cfs_queues
 {
     cpu_task_list_cf_t &cpu;
@@ -336,191 +296,140 @@ struct cfs_queues
 };
 } // namespace
 
-void completely_fair_scheduler::remove(thread_t *thread)
+void completely_fair_scheduler::init_cpu()
 {
-    uctx::UninterruptibleContext guard;
-    cfs_queues queues{*get_cpu_task_list()};
+    auto &owner = cpu::current();
+    owner.set_schedule_data((int)clazz, memory::New<cpu_task_list_cf_t>(memory::KernelCommonAllocatorV));
+    auto *idle = owner.get_idle_task();
+    idle->cfs_scheduler_data = {};
+    idle->cfs_scheduler_data.thread = idle;
+    idle->schedule_data = &idle->cfs_scheduler_data;
+    idle->scheduler = this;
+    owner.edit_load_data().last_sched_time = timer::get_high_resolution_time();
+    owner.edit_load_data().last_tick_time = timer::get_high_resolution_time();
+}
+
+void completely_fair_scheduler::destroy_cpu()
+{
+    memory::Delete<>(memory::KernelCommonAllocatorV, &get_cpu_task_list(cpu::current()));
+}
+
+void completely_fair_scheduler::add(thread_t *thread, cpu::cpu_data_t &owner)
+{
+    auto &rq = get_cpu_task_list(owner);
+    update_min_vruntime(owner);
+    thread->cfs_scheduler_data = {};
+    thread->cfs_scheduler_data.thread = thread;
+    thread->cfs_scheduler_data.vtime = rq.min_vruntime;
+    thread->schedule_data = &thread->cfs_scheduler_data;
+    cfs_queues{rq}.add_ready(thread);
+}
+
+void completely_fair_scheduler::remove(thread_t *thread, cpu::cpu_data_t &owner)
+{
+    cfs_queues queues{get_cpu_task_list(owner)};
     queues.remove_ready(thread);
     queues.remove_blocked(thread);
-    thread->cfs_scheduler_data = thread_time_cf_t{};
+    thread->cfs_scheduler_data = {};
     thread->schedule_data = nullptr;
+    update_min_vruntime(owner);
 }
 
-void completely_fair_scheduler::update_state(thread_t *thread, thread_state state)
+void completely_fair_scheduler::update_state(thread_t *thread, thread_state state, cpu::cpu_data_t &owner)
 {
-    uctx::UninterruptibleContext guard;
-    cfs_queues queues{*get_cpu_task_list()};
-    if (!detail::update_state(thread, state, queues))
-        KLOG_PANIC("Invalid CFS transition: {} -> {}", static_cast<u64>(thread->state), static_cast<u64>(state));
+    auto &rq = get_cpu_task_list(owner);
+    update_min_vruntime(owner);
+    if (state == thread_state::ready && thread->state == thread_state::stop)
+    {
+        auto &vtime = thread->cfs_scheduler_data.vtime;
+        if (vtime < rq.min_vruntime - wakeup_credit)
+            vtime = rq.min_vruntime - wakeup_credit;
+    }
+    cfs_queues queues{rq};
+    if (!detail::update_state(thread, state, queues, owner))
+        KLOG_PANIC("Invalid CFS transition: {} -> {}", static_cast<u64>(thread->state.load()), static_cast<u64>(state));
+    update_min_vruntime(owner);
 }
 
-void completely_fair_scheduler::prepare_switch_out(thread_t *thread)
+void completely_fair_scheduler::prepare_switch_out(thread_t *thread, cpu::cpu_data_t &owner)
 {
-    uctx::UninterruptibleContext guard;
-    cfs_queues queues{*get_cpu_task_list()};
-    detail::prepare_switch_out(thread, queues);
+    cfs_queues queues{get_cpu_task_list(owner)};
+    detail::prepare_switch_out(thread, queues, owner);
+    update_min_vruntime(owner);
 }
 
-void completely_fair_scheduler::on_migrate(thread_t *thread)
+thread_t *completely_fair_scheduler::pick_next(cpu::cpu_data_t &owner)
 {
-    auto task_list = get_cpu_task_list();
-    uctx::UninterruptibleContext icu;
-    auto dt = &thread->cfs_scheduler_data;
-    dt->vtime_delta = 100;
-    dt->vtime = 0;
-    if (thread->cpuid != cpu::current().id())
-    {
-        if (!timer::high_resolution_time_is_cross_cpu_monotonic())
-            thread->state_metrics_valid.store(false, std::memory_order_relaxed);
-        cpu::current().edit_metrics().migrations_in.fetch_add(1, std::memory_order_relaxed);
-        if (thread->state == thread_state::ready)
-            cpu::current().edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
-        thread->migrations_in.fetch_add(1, std::memory_order_relaxed);
-    }
-    thread->cpuid = cpu::current().id();
-    if (thread->state == thread_state::ready)
-    {
-        if (!task_list->runable_list.insert(thread))
-            KLOG_PANIC("CFS migrated thread already present in ready tree: tid={}", thread->tid);
-    }
-    else if (thread->state == thread_state::stop)
-    {
-        if (!task_list->block_list.push_back(thread))
-            KLOG_PANIC("CFS migrated thread already present in blocked list: tid={}", thread->tid);
-    }
-    else
-        KLOG_PANIC("Unknown thread state when migrate(CFS). state: {}", (u64)thread->state);
+    auto &rq = get_cpu_task_list(owner);
+    update_min_vruntime(owner);
+    auto *best = find_migratable(rq.runable_list.root, owner, owner.id(), false);
+    auto *cur = owner.get_task();
+    if (cur->scheduler == this && detail::can_keep_running(cur, owner) &&
+        (best == nullptr || !key_before(get_schedule_data(best), get_schedule_data(cur))))
+        return cur;
+    return best;
 }
 
-thread_t *completely_fair_scheduler::pick_available_task()
+void completely_fair_scheduler::take_ready(thread_t *thread, cpu::cpu_data_t &owner)
 {
-    auto task_list = get_cpu_task_list();
-
-    while (!task_list->runable_list.empty() && !detail::dispatchable(task_list->runable_list.front()))
-        task_list->runable_list.remove(task_list->runable_list.front());
-    if (task_list->runable_list.empty())
-        return cpu::current().get_idle_task();
-    auto *thd = task_list->runable_list.front();
-    if (thd == nullptr)
-        KLOG_PANIC("CFS runnable entry has a null thread pointer");
-    const auto *schedule_data = thd->schedule_data;
-    if (schedule_data == nullptr || reinterpret_cast<u64>(schedule_data) == ~u64{0})
-    {
-        KLOG_PANIC("CFS runnable entry has invalid scheduler data: thread={} data={} process={} tid={} state={} "
-                   "cpuid={} current={}",
-                   reinterpret_cast<u64>(thd), reinterpret_cast<u64>(schedule_data),
-                   reinterpret_cast<u64>(thd->process), static_cast<u64>(thd->tid), static_cast<u64>(thd->state),
-                   static_cast<u64>(thd->cpuid), reinterpret_cast<u64>(current()));
-    }
-    task_list->runable_list.remove(thd);
-    if (!task_list->runable_list.empty() && detail::dispatchable(task_list->runable_list.front()))
-    {
-        kassert(get_schedule_data(thd)->vtime <= get_schedule_data(task_list->runable_list.front())->vtime,
-                "CFS running list check failed!");
-    }
-    return thd;
-}
-
-bool completely_fair_scheduler::schedule()
-{
-    thread_t *cur = current();
-    auto &cpu = cpu::current();
-    cpu.edit_metrics().schedule_count.fetch_add(1, std::memory_order_relaxed);
-    u64 scheduler_start_ns = timer::get_high_resolution_time_ns();
-    bool has_task = false;
-    while (cur->attributes & task::thread_attributes::need_schedule)
-    {
-        uctx::UninterruptibleContext icu;
-
-        auto *task_list = get_cpu_task_list();
-        auto *idle = cpu.get_idle_task();
-        if (cur->scheduler == this && can_keep_running(cur, idle))
-        {
-            auto *best = task_list->runable_list.front();
-            // If the first entry is stale/undispatchable, use the normal path
-            // to discard it before deciding whether the current thread wins.
-            // With an empty tree, current is the only runnable task.
-            if (best == nullptr ||
-                (detail::dispatchable(best) && !key_before(get_schedule_data(best), get_schedule_data(cur))))
-            {
-                cur->attributes &= ~task::thread_attributes::need_schedule;
-                continue;
-            }
-        }
-
-        cur->scheduler->prepare_switch_out(cur);
-
-        cur->attributes &= ~task::thread_attributes::need_schedule; ///< clean flags
-
-        thread_t *next = pick_available_task();
-
-        if (cur != next)
-        {
-            cpu.edit_load_data().last_sched_time = timer::get_high_resolution_time();
-            cpu.edit_load_data().schedule_times++;
-            task::transition_thread_state(next, task::thread_state::running);
-            has_task = true;
-            record_scheduler_time(scheduler_start_ns);
-            task::switch_thread(cur, next);
-            scheduler_start_ns = timer::get_high_resolution_time_ns();
-        }
-        else
-        {
-            task::transition_thread_state(cur, task::thread_state::running);
-        }
-    }
-
-    record_scheduler_time(scheduler_start_ns);
-    return has_task;
+    if (!get_cpu_task_list(owner).runable_list.remove(thread))
+        KLOG_PANIC("CFS failed to remove selected thread: tid={}", thread->tid);
 }
 
 void completely_fair_scheduler::schedule_tick()
 {
-    auto cur = current();
-    auto task_list = get_cpu_task_list();
-    uctx::UninterruptibleContext icu;
-
-    auto scher_data = get_schedule_data(cur);
-    auto &cpu = cpu::current();
-    auto ctime = timer::get_high_resolution_time();
-    cpu.edit_load_data().running_task_time += ctime - cpu.edit_load_data().last_tick_time;
-    cpu.edit_load_data().last_tick_time = ctime;
-
-    scher_data->vtime += scher_data->vtime_delta;
-
-    u64 delta = timer::get_high_resolution_time() - cpu.edit_load_data().last_sched_time;
-    if (delta >= sched_min_granularity_us)
+    auto &owner = cpu::current();
+    auto *cur = owner.get_task();
+    auto &rq = get_cpu_task_list(owner);
+    auto *data = get_schedule_data(cur);
+    if (cur != owner.get_idle_task())
+        data->vtime += data->vtime_delta;
+    update_min_vruntime(owner);
+    if (timer::get_high_resolution_time() - owner.edit_load_data().last_sched_time >= sched_min_granularity_us)
     {
-        if (!task_list->runable_list.empty())
-        {
-            uctx::UninterruptibleContext icu;
-            auto next = task_list->runable_list.front();
-
-            if (cur == cpu::current().get_idle_task() || get_schedule_data(next)->vtime <= scher_data->vtime)
-                cur->attributes |= thread_attributes::need_schedule;
-        }
+        auto *next = rq.runable_list.front();
+        if (next && (cur == owner.get_idle_task() || get_schedule_data(next)->vtime <= data->vtime))
+            cur->attributes |= thread_attributes::need_schedule;
     }
 }
 
-u64 completely_fair_scheduler::scheduleable_task_count() { return get_cpu_task_list()->runable_list.size(); }
-
-thread_t *completely_fair_scheduler::get_migratable_task(u32 cpuid)
+u64 completely_fair_scheduler::scheduleable_task_count(cpu::cpu_data_t &owner)
 {
-    auto list = get_cpu_task_list();
-    if (list->runable_list.empty())
-        return nullptr;
-    uctx::UninterruptibleContext icu;
-    return find_migratable(list->runable_list.root, current(), cpuid);
+    return get_cpu_task_list(owner).runable_list.size();
 }
 
-bool completely_fair_scheduler::commit_migrate(thread_t *thd)
+thread_t *completely_fair_scheduler::get_migratable_task(cpu::cpu_data_t &source, u32 destination, bool affinity_only)
 {
-    auto list = get_cpu_task_list();
-    uctx::UninterruptibleContext icu;
+    return find_migratable(get_cpu_task_list(source).runable_list.root, source, destination, affinity_only);
+}
 
-    // The embedded scheduler node moves by identity, so migration removes it
-    // in O(log n) before the destination changes its ordering key.
-    return list->runable_list.remove(thd);
+void completely_fair_scheduler::migrate(thread_t *thread, cpu::cpu_data_t &source, cpu::cpu_data_t &destination)
+{
+    auto &src = get_cpu_task_list(source);
+    auto &dst = get_cpu_task_list(destination);
+    update_min_vruntime(source);
+    update_min_vruntime(destination);
+    auto &vtime = thread->cfs_scheduler_data.vtime;
+    i64 delta = vtime - src.min_vruntime;
+    if (delta < -max_vtime_credit)
+        delta = -max_vtime_credit;
+    if (delta > max_vtime_lag)
+        delta = max_vtime_lag;
+    take_ready(thread, source);
+    thread->cpuid.store(destination.id(), std::memory_order_release);
+    vtime = dst.min_vruntime + delta;
+    cfs_queues{dst}.add_ready(thread);
+    update_min_vruntime(source);
+    update_min_vruntime(destination);
+}
+
+void completely_fair_scheduler::set_affinity(thread_t *thread, cpu_mask_t mask, cpu::cpu_data_t &owner)
+{
+    auto &ready = get_cpu_task_list(owner).runable_list;
+    const bool queued = ready.remove(thread);
+    thread->cpumask = mask;
+    if (queued && !ready.insert(thread))
+        KLOG_PANIC("CFS failed to refresh affinity: tid={}", thread->tid);
 }
 
 completely_fair_scheduler::completely_fair_scheduler()
@@ -528,5 +437,4 @@ completely_fair_scheduler::completely_fair_scheduler()
     , sched_wakeup_granularity_us(1)
 {
 }
-
 } // namespace task::scheduler

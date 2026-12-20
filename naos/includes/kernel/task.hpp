@@ -9,8 +9,8 @@
 #include "kernel/mutex.hpp"
 #include "kernel/task/debug_session.hpp"
 #include "kernel/task/image_lease.hpp"
-#include "kernel/task/profile_session.hpp"
 #include "kernel/task/process_start_lifecycle.hpp"
+#include "kernel/task/profile_session.hpp"
 #include "kernel/task/thread_lifecycle.hpp"
 #include "kernel/time.hpp"
 #include "lock.hpp"
@@ -67,6 +67,15 @@ struct process_group_t;
 
 namespace scheduler
 {
+struct rr_thread_metadata
+{
+    i64 rest_span = 0;
+    thread_t *previous = nullptr;
+    thread_t *next = nullptr;
+    bool queued = false;
+    bool blocked = false;
+};
+
 struct cfs_thread_metadata
 {
     i64 vtime = 0;
@@ -302,7 +311,7 @@ class process_object final : public kobject
 // Kernel-only pin for lease validation. Never install this unfiltered into a resource table.
 handle_t<process_object> pin_observation_process(u64 instance, const process_t *grantor = nullptr);
 bool process_has_business_thread_locked(const process_t &process, thread_id tid);
-thread_t *create_managed_thread(process_t *target, handle_t<image_lease> lease, handle_t<managed_thread_state> state,
+thread_id create_managed_thread(process_t *target, handle_t<image_lease> lease, handle_t<managed_thread_state> state,
                                 void *entry, void *stack_top, void *tcb, u64 start_arg);
 
 struct process_snapshot_entry
@@ -359,7 +368,6 @@ enum attributes : flag_t
     detached = 8,
     main = 16,
     real_time = 32,
-    on_migrate = 128,
     job_control_stopped = 256,
     exit_pending = 512, ///< Exported status bit; the exit lifecycle owns the internal state.
     exit_wakeup_pending = 1UL << 11,
@@ -384,14 +392,20 @@ struct preempt_t
 
 struct cpu_mask_t
 {
-    u64 mask;
-    cpu_mask_t(u64 mask)
-        : mask(mask)
+    std::atomic<u64> mask{~u64{0}};
+    cpu_mask_t() = default;
+    cpu_mask_t(u64 value)
+        : mask(value)
     {
     }
-    cpu_mask_t()
-        : mask(0xFFFFFFFFFFFFFFFFUL)
+    cpu_mask_t(const cpu_mask_t &other)
+        : mask(other.mask.load(std::memory_order_relaxed))
     {
+    }
+    cpu_mask_t &operator=(const cpu_mask_t &other)
+    {
+        mask.store(other.mask.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
     }
 };
 
@@ -415,7 +429,7 @@ struct thread_t
         u32 port_count = 0;
     };
 
-    volatile thread_state state;
+    std::atomic<thread_state> state;
     std::atomic_ulong attributes;
     thread_id tid;
     char name[32]{};
@@ -423,6 +437,10 @@ struct thread_t
     scheduler::scheduler *scheduler;
     void *schedule_data;
     scheduler::cfs_thread_metadata cfs_scheduler_data;
+    scheduler::rr_thread_metadata rr_scheduler_data;
+    void (*scheduler_cleanup)(u64) = nullptr;
+    u64 scheduler_cleanup_data = 0;
+    thread_t *scheduler_cleanup_next = nullptr;
     ::arch::task::register_info_t *register_info;
     /// The kernel context RSP value
     void *kernel_stack_top;
@@ -453,7 +471,7 @@ struct thread_t
     /// bound thread, the default value is 0.
     i8 dynamic_priority = 0;
     /// run in cpu core
-    u32 cpuid = 0;
+    std::atomic<u32> cpuid{0};
     cpu_mask_t cpumask;
     statistics_t statistics;
     std::atomic_uint64_t runnable_time_ns{0};
@@ -485,7 +503,7 @@ struct thread_t
     std::atomic_uint64_t signal_wakeup_sequence{0};
     signal_restore_state signal_restore[signal_frame_capacity]{};
     u32 signal_depth = 0;
-    wait_queue_t *do_wait_queue_now = nullptr;
+    std::atomic<wait_queue_t *> do_wait_queue_now{nullptr};
     wait_context_t async_wait_context;
     std::atomic_uint32_t wait_queue_wake_refs{0};
     /// Timer used to wake a thread blocked in sleep().
@@ -526,6 +544,7 @@ bool has_init();
 void sync_current_kernel_space();
 void start_task_idle();
 void switch_thread(thread_t *old, thread_t *new_task);
+void complete_switch_arch();
 void transition_thread_state(thread_t *thread, thread_state state);
 
 /// Install or revoke the kernel-internal direct-I/O lease associated with a
@@ -544,6 +563,8 @@ enum create_thread_flags : flag_t
     noreturn = 4,
 
     real_time_rr = 4096,
+    pin_current_cpu = 8192,
+    detached = 16384,
 };
 } // namespace create_thread_flags
 
@@ -554,6 +575,7 @@ enum create_process_flags : flag_t
     noreturn = 1UL,
     binary_file = 1UL << 1,
     real_time_rr = 1UL << 2,
+    pin_current_cpu = 8192,
     deferred_start = 1UL << 3,
     interpreter_first = 1UL << 4,
 
@@ -610,7 +632,7 @@ struct process_args_deleter
 using process_args_ptr = std::unique_ptr<process_args_t, process_args_deleter>;
 
 thread_t *create_thread(process_t *process, thread_start_func start_func, void *userland_entry, void *arg, flag_t flags,
-                        void *tcb = nullptr);
+                        void *tcb = nullptr, thread_id *created_tid = nullptr);
 NoReturn void enter_userland(thread_t *thread, u64 stack_offset, void *entry, u64 args, void *tcb = nullptr);
 NoReturn void enter_userland_start(thread_start_info_t *info);
 

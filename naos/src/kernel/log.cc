@@ -44,6 +44,7 @@ struct filter_entry
 struct worker_state
 {
     u64 cursor = 1;
+    std::atomic<u64> completed_sequence{0};
     u64 retry_after = 0;
     u64 gap_offset = 0;
     u64 gap_length = 0;
@@ -794,10 +795,12 @@ bool write_sink(sink_id sink, const record &item)
 
     if (sink == sink_id::serial)
     {
-        if (serial_ready)
-            serial_device.write(reinterpret_cast<const byte *>(data), length);
-        else
+        if (!serial_ready)
             return false;
+        emergency_lock.lock();
+        if (!panic_active.load(std::memory_order_acquire))
+            serial_device.write(reinterpret_cast<const byte *>(data), length);
+        emergency_lock.unlock();
     }
     else if (sink == sink_id::console)
     {
@@ -910,7 +913,10 @@ bool write_gap(sink_id sink, worker_state &worker)
     {
         if (!serial_ready)
             return false;
-        serial_device.write(reinterpret_cast<const byte *>(worker.rendered), worker.gap_length);
+        emergency_lock.lock();
+        if (!panic_active.load(std::memory_order_acquire))
+            serial_device.write(reinterpret_cast<const byte *>(worker.rendered), worker.gap_length);
+        emergency_lock.unlock();
         worker.gap_offset = worker.gap_length;
         return true;
     }
@@ -937,6 +943,8 @@ void worker_entry(task::thread_start_info_t *info)
         bool failed = false;
         for (;;)
         {
+            if (panic_active.load(std::memory_order_acquire))
+                break;
             // Do not let a boot-time backlog of log records postpone a
             // framebuffer refresh indefinitely. The timer coalesces requests;
             // this worker services one as soon as the current record ends.
@@ -962,7 +970,11 @@ void worker_entry(task::thread_start_info_t *info)
             u64 last = 0;
             const next_result result = next_for_worker(sink, worker.cursor, item, first, last);
             if (result == next_result::none)
+            {
+                if (worker.cursor > 0)
+                    worker.completed_sequence.store(worker.cursor - 1, std::memory_order_release);
                 break;
+            }
             progressed = true;
             if (result == next_result::gap)
             {
@@ -974,6 +986,8 @@ void worker_entry(task::thread_start_info_t *info)
                     break;
                 }
                 worker.gap_pending = false;
+                if (worker.cursor > 0)
+                    worker.completed_sequence.store(worker.cursor - 1, std::memory_order_release);
             }
             else
             {
@@ -985,6 +999,8 @@ void worker_entry(task::thread_start_info_t *info)
                     break;
                 }
                 worker.retry_after = 0;
+                if (worker.cursor > 0)
+                    worker.completed_sequence.store(worker.cursor - 1, std::memory_order_release);
             }
         }
         if (failed)
@@ -1107,6 +1123,28 @@ void flush_sinks()
         if (workers[index].wait == nullptr)
             continue;
         workers[index].wait->do_wake_up();
+    }
+}
+
+void drain_sinks(u64 timeout_us)
+{
+    if (!workers_started.load(std::memory_order_acquire) || panic_active.load(std::memory_order_acquire))
+        return;
+    const u64 target = committed_sequence.load(std::memory_order_acquire);
+    if (target == 0)
+        return;
+    flush_sinks();
+    const auto &serial_worker = workers[static_cast<u8>(sink_id::serial)];
+    if (serial_worker.wait == nullptr || !serial_ready)
+        return;
+    const u64 start = timer::get_high_resolution_time();
+    while (serial_worker.completed_sequence.load(std::memory_order_acquire) < target &&
+           !panic_active.load(std::memory_order_acquire))
+    {
+        if (timer::get_high_resolution_time() - start >= timeout_us)
+            break;
+        flush_sinks();
+        task::thread_yield();
     }
 }
 

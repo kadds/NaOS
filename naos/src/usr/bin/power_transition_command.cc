@@ -1,11 +1,13 @@
 #include "power_transition_command.hpp"
 
 #include <cstdint>
+#include <fcntl.h>
 #include <naos/generated/system/PlatformPowerControl.hpp>
 #include <naos/libnao.hpp>
 #include <naos/service_directory.hpp>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 int run_power_transition_command(bool reboot, int argc, char **argv)
 {
@@ -41,6 +43,14 @@ int run_power_transition_command(bool reboot, int argc, char **argv)
         return 1;
     }
     nao::handle client(raw_client);
+
+    // Best-effort root filesystem flush before submitting the hardware power transition.
+    const int root_fd = open("/", O_RDONLY | O_DIRECTORY);
+    if (root_fd >= 0)
+    {
+        (void)fsync(root_fd);
+        (void)close(root_fd);
+    }
 
     na_submit_frame_t request{};
     request.struct_size = sizeof(request);

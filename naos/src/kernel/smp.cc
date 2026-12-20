@@ -31,8 +31,38 @@ namespace
 constexpr u32 max_call_operations_per_softirq_batch = 16;
 constexpr u32 max_msi_drain_polls = 1'000'000;
 constexpr u32 cache_line_size = 64;
-std::atomic<u64> requested_tlb_flush_generation{0};
-std::atomic<u64> acknowledged_tlb_flush_generation[arch::cpu::max_cpu_support]{};
+// Requests to one CPU are coalesced while pending. A full reload can
+// acknowledge any combination of page-range requests without losing one.
+struct alignas(cache_line_size) tlb_request_slot
+{
+    lock::spinlock_t lock;
+    u64 requested = 0;
+    std::atomic<u64> acknowledged{0};
+    u64 address = 0;
+    u64 pages = 0;
+};
+tlb_request_slot tlb_requests[arch::cpu::max_cpu_support]{};
+constexpr u64 max_invlpg_pages = 32;
+
+void invalidate_tlb(u64 address, u64 pages)
+{
+    if (pages == 0 || pages > max_invlpg_pages)
+        arch::paging::page_table_t::reload();
+    else
+        for (u64 i = 0; i < pages; ++i)
+            __asm__ __volatile__("invlpg (%0)" : : "r"(address + i * memory::page_size) : "memory");
+}
+
+void service_tlb_requests()
+{
+    auto &slot = tlb_requests[cpu::current().id()];
+    uctx::RawSpinLockUninterruptibleContext guard(slot.lock);
+    if (slot.acknowledged.load(std::memory_order_relaxed) == slot.requested)
+        return;
+    invalidate_tlb(slot.address, slot.pages);
+    slot.acknowledged.store(slot.requested, std::memory_order_release);
+}
+
 std::atomic<u64> requested_debug_sync_generation{0};
 std::atomic<u64> acknowledged_debug_sync_generation[arch::cpu::max_cpu_support]{};
 std::atomic_bool panic_stop_ready{false};
@@ -111,9 +141,7 @@ NoReturn NAOS_KASAN_NOSAN __attribute__((noinline)) void stop_cpu_for_fatal_ipi(
 irq::request_result flush_tlb_irq(const irq::interrupt_info *, u64) noexcept
 {
     const u32 id = cpu::current().id();
-    const auto generation = requested_tlb_flush_generation.load(std::memory_order_acquire);
-    arch::paging::page_table_t::reload();
-    acknowledged_tlb_flush_generation[id].store(generation, std::memory_order_release);
+    service_tlb_requests();
     const auto debug_gen = requested_debug_sync_generation.load(std::memory_order_acquire);
     if (acknowledged_debug_sync_generation[id].load(std::memory_order_relaxed) < debug_gen)
     {
@@ -185,25 +213,50 @@ NAOS_KASAN_NOSAN bool panic_stop_requested() noexcept
     return panic_stop_requested_flag.load(std::memory_order_acquire);
 }
 
-void flush_all_tlb()
+void flush_tlb(u64 mask, u64 address, u64 pages)
 {
+    // Pin the issuing CPU throughout this operation. When faults on two CPUs
+    // request shootdowns with interrupts disabled, each can acknowledge the
+    // other's pending request directly, without enabling nested IRQ delivery.
+    uctx::UninterruptibleContext interrupts;
     const u32 current_id = cpu::current().id();
-    const auto cpu_total = cpu::count();
-    memory::record_tlb_shootdown(cpu_total > 0 ? cpu_total - 1 : 0);
-    const u64 generation = requested_tlb_flush_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-    arch::APIC::local_post_IPI_all_notself(irq::hard_vector::IPI_tlb);
-
-    // Do not release a physical mapping until every other CPU has processed
-    // the TLB IPI. A stale translation is still an active access even after
-    // the source page table has been edited.
+    u64 generations[arch::cpu::max_cpu_support]{};
+    u64 remote_count = 0;
+    if (mask & (1ul << current_id))
+        invalidate_tlb(address, pages);
     for (u32 id = 0; id < cpu::count(); ++id)
     {
-        if (id == current_id)
+        if (id == current_id || !(mask & (1ul << id)))
             continue;
-        while (acknowledged_tlb_flush_generation[id].load(std::memory_order_acquire) < generation)
+        auto &slot = tlb_requests[id];
+        {
+            uctx::RawSpinLockContext guard(slot.lock);
+            if (slot.requested != slot.acknowledged.load(std::memory_order_acquire))
+                slot.pages = 0;
+            else
+            {
+                slot.address = address;
+                slot.pages = pages;
+            }
+            generations[id] = ++slot.requested;
+        }
+        ++remote_count;
+        arch::APIC::local_post_IPI_mask(irq::hard_vector::IPI_tlb, arch::cpu::get(id).get_apic_id());
+    }
+    memory::record_tlb_shootdown(remote_count);
+    for (u32 id = 0; id < cpu::count(); ++id)
+    {
+        if (generations[id] == 0)
+            continue;
+        while (tlb_requests[id].acknowledged.load(std::memory_order_acquire) < generations[id])
+        {
+            service_tlb_requests();
             cpu_pause();
+        }
     }
 }
+
+void flush_all_tlb() { flush_tlb(~u64{0}, 0, 0); }
 
 void sync_all_debug_registers()
 {

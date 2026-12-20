@@ -36,6 +36,13 @@ call_code:
     movq %rax, %es
 
     cld
+	testb $3, 0xa8(%rsp)
+	je no_sse_exc
+	pushf
+	cli
+	callq save_sse_context
+	popf
+ no_sse_exc:
     movq %rsp, %rdi
 	movq 0x80(%rsp), %rdx
     callq *%rdx
@@ -44,6 +51,8 @@ return_code:
 	je need_preempt
     movq %rsp, %rdi
     callq userland_return
+	cli
+	callq load_sse_context
 	jmp endjmp
  need_preempt:
 	# Do not preempt on the way out of an exception that interrupted an

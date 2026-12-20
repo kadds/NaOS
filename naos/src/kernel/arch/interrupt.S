@@ -46,6 +46,7 @@ return_code_interrupt:
     movq %rsp, %rdi
     callq userland_return
 
+	cli
 	callq load_sse_context
 	jmp endjmp
  need_preempt:

@@ -92,6 +92,11 @@ _from_rip:
 
 .globl _kernel_thread
 _kernel_thread:
+    # Finish the switch on the new stack before restoring its entry registers.
+    movq %rsp, %r12
+    andq $-16, %rsp
+    callq scheduler_start_thread
+    movq %r12, %rsp
     popq %r15
 	popq %r14
 	popq %r13

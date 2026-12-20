@@ -185,7 +185,7 @@ class vm_allocator
     const vm_t *executable_at_locked(u64 address);
     list_t &get_list() { return list; }
     lock::rw_lock_t &get_lock() { return list_lock; }
-    bool clone(info_t *info, vm_allocator &to, flag_t flag);
+    bool clone_locked(info_t *info, vm_allocator &to, flag_t flag, bool &retry);
 
   private:
     friend class info_t;
@@ -244,8 +244,7 @@ class info_t
 
     bool unmap(u64 addr, u64 size);
     /// Change permissions on a page-aligned range within one VMA without replacing frames.
-    bool protect(u64 addr, u64 size, flag_t access_flags, bool jit_authorized = false,
-                 na_status_t *failure = nullptr);
+    bool protect(u64 addr, u64 size, flag_t access_flags, bool jit_authorized = false, na_status_t *failure = nullptr);
     /// Same protection operation, atomically scoped to the persistent token
     /// owning the MemoryObject mapping containing this range.
     bool protect_reserved(u64 token, u64 addr, u64 size, flag_t access_flags);
@@ -256,18 +255,15 @@ class info_t
     /// Pages remain demand-zero and are materialized by the normal fault path.
     bool commit(u64 addr, u64 size);
 
-    bool share_to(process_id from_id, process_id to_id, info_t *info);
+    bool share_to(process_id from_id, process_id to_id, info_t *info, bool &retry);
     /// Remove direct physical MemoryObject mappings after the owning process
     /// has stopped, then synchronize TLBs before their resource leases revoke.
     void revoke_physical_mappings();
-    void remove_fork_disallowed_mappings();
-    /// Re-establish this address space's shared-page memory-object mappings
-    /// after fork() made them read-only/COW.  The frames belong to the
-    /// memory object, so neither process may privatize them.
-    void restore_shared_memory_mappings();
     bool copy_at(u64 vir);
 
-    void load() { paging_.load(); }
+    void load();
+    void flush_tlb(u64 address = 0, u64 pages = 0);
+    void flush_pending_tlb();
 
     /// Replace the boot-only VMA list with one backed by the runtime allocator.
     void initialize_runtime_vma();
@@ -290,7 +286,6 @@ class info_t
     bool expand_memory_object(u64 alignment_page, u64 access_address, vm_t *item);
     bool protect_impl(u64 token, u64 addr, u64 size, flag_t access_flags, bool jit_authorized = false,
                       na_status_t *failure = nullptr);
-    void restore_fork_disallowed_mappings();
 
   private:
     memory::vm::vm_allocator vma_;
@@ -298,6 +293,7 @@ class info_t
 
     const vm_t *heap_vm_;
     u64 heap_top_;
+    std::atomic<u64> active_cpu_mask{0};
     lock::spinlock_t paging_spin_;
     lock::spinlock_t status_cache_lock_;
     std::atomic_uint32_t deferred_unmap_count_{0};

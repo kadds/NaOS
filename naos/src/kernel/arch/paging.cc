@@ -93,12 +93,21 @@ void base_entry::set_phy_addr(void *ptr)
     data = (data & ~0xF'FFFF'FFFF'F000UL) | (((u64)ptr) & 0xF'FFFF'FFFF'F000UL);
 }
 
+// Splitting a user large page preserves a reference to the original buddy
+// block for each 4 KiB mapping. A subpage is never passed to the buddy free.
+void *leaf_reference_frame(const base_entry &entry)
+{
+    auto *frame = entry.get_addr();
+    if (entry.flags() & flags::compound_2m)
+        return memory::align_down(frame, frame_size::size_2mb);
+    return frame;
+}
+
 inline int get_bits(u64 addr, u8 start_bit, u8 bit_count) { return (addr >> start_bit) & ((1 << (bit_count + 1)) - 1); }
 
 lock::spinlock_t share_spin;
-std::atomic_bool tlb_flush_pending{false};
 
-void flush_tlb_permission_changes(u64 old_flags, u64 new_flags)
+void flush_tlb_permission_changes(u64 old_flags, u64 new_flags, std::atomic_bool &tlb_flush_pending)
 {
     constexpr u64 permission_bits = flags::present | flags::writable | flags::user_mode | flags::no_execute;
     if ((old_flags ^ new_flags) & permission_bits)
@@ -113,7 +122,7 @@ void flush_tlb_permission_changes(u64 old_flags, u64 new_flags)
 
 template <typename PageTable, typename PageEntry>
     requires page_table<PageTable>
-bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions)
+bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions, std::atomic_bool &tlb_flush_pending)
 {
     if (actions & action_flags::shared_kernel)
     {
@@ -123,7 +132,7 @@ bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions)
         const u64 old_flags = entry.flags();
         const u64 new_flags = old_flags | flags;
         entry.set_flags(new_flags);
-        flush_tlb_permission_changes(old_flags, new_flags);
+        flush_tlb_permission_changes(old_flags, new_flags, tlb_flush_pending);
         return false;
     }
     auto readonly_flags = flags & ~flags::writable;
@@ -137,7 +146,7 @@ bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions)
     {
         const u64 old_flags = entry.flags();
         entry.set_flags(flags);
-        flush_tlb_permission_changes(old_flags, flags);
+        flush_tlb_permission_changes(old_flags, flags, tlb_flush_pending);
         return false;
     }
 
@@ -190,7 +199,7 @@ bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions)
                     if (next[i].is_big_page())
                         KLOG_PANIC("Large-page COW clone is unsupported");
                 }
-                memory::page *page = memory::global_zones->get_page(next[i].get_addr());
+                memory::page *page = memory::global_zones->get_page(leaf_reference_frame(next[i]));
                 page->add_ref_count();
                 next[i].set_flags(next[i].flags() & ~flags::writable);
                 (*p)[i] = next[i];
@@ -282,6 +291,42 @@ bool split_big_page(pd_entry &entry)
 
     entry.set_next(table);
     entry.set_flags(flags::present | flags::writable);
+    return true;
+}
+
+// Turn a user 2 MiB mapping into ordinary PTEs without copying data or
+// changing its virtual address. Owned mappings retain one reference per
+// subpage to the compound buddy allocation until it is no longer mapped.
+bool split_user_big_page(pd_entry &entry, bool borrowed)
+{
+    if (!entry.is_present() || !entry.is_big_page() || !entry.is_user_mode())
+        return false;
+    const auto physical = memory::align_down(reinterpret_cast<u64>(entry.get_phy_addr().get()), frame_size::size_2mb);
+    auto *head = memory::global_zones->get_page(memory::pa2va(phy_addr_t::from(physical)));
+    if (!borrowed && (head == nullptr || !head->has_flags(memory::page::buddy_used) || head->get_buddy_order() != 9 ||
+                      head->get_ref_count() == 0))
+        return false;
+    auto *table = try_new_page_table<pt>();
+    if (table == nullptr)
+        return false;
+    const u64 old_flags = entry.flags();
+    u64 permissions = old_flags & ~flags::big_page;
+    if (entry.data & (1ull << 12))
+        permissions |= flags::attribute_ext;
+    if (!borrowed)
+    {
+        permissions |= flags::compound_2m;
+        head->add_ref_count(big_pages - 1);
+    }
+    for (u64 index = 0; index < big_pages; ++index)
+    {
+        auto &leaf = (*table)[index];
+        leaf.set_phy_addr(reinterpret_cast<void *>(physical + index * frame_size::size_4kb));
+        leaf.set_flags(permissions);
+    }
+    page_table2page(*table)->set_page_table_counter(big_pages);
+    entry.set_next(table);
+    entry.set_flags(flags::present | flags::writable | flags::user_mode);
     return true;
 }
 
@@ -453,16 +498,14 @@ void page_table_t::reload()
 
 void page_table_t::flush_tlb()
 {
-    // Take pending changes before the reload and broadcast. A later update
-    // may set the flag again and must remain pending for its own caller.
-    tlb_flush_pending.exchange(false, std::memory_order_acq_rel);
-    reload();
+    if (memory::kernel_vm_info)
+        memory::kernel_vm_info->paging().take_pending_tlb();
     ::SMP::flush_all_tlb();
 }
 
 void page_table_t::flush_pending_tlb()
 {
-    if (tlb_flush_pending.exchange(false, std::memory_order_acq_rel))
+    if (memory::kernel_vm_info && memory::kernel_vm_info->paging().take_pending_tlb())
         ::SMP::flush_all_tlb();
 }
 
@@ -571,14 +614,14 @@ void page_table_t::map(void *virt_start, size_t pages, u64 flags, u64 actions, m
             {
                 error_map();
             }
-            auto page = memory::global_zones->get_page(old_addr);
+            auto page = memory::global_zones->get_page(leaf_reference_frame(pe));
             if (page->get_ref_count() >= 1)
             {
                 // if (page->get_ref_count() != 1)
                 // {
                 target_addr = memory::KernelBuddyAllocatorV->allocate_category(memory::page_size, 0, category);
                 memcpy(target_addr, old_addr, frame_size::size_4kb);
-                memory::KernelBuddyAllocatorV->deallocate(old_addr);
+                memory::KernelBuddyAllocatorV->deallocate(leaf_reference_frame(pe));
                 // }
             }
             else
@@ -758,9 +801,9 @@ void page_table_t::unmap_preserve_page_tables(void *virt_start, size_t pages, bo
     unmap_impl(virt_start, pages, release_frames, false, false, true);
 }
 
-void page_table_t::unmap_deferred_reclaim(void *virt_start, size_t pages)
+void page_table_t::unmap_deferred_reclaim(void *virt_start, size_t pages, bool release_frames)
 {
-    unmap_impl(virt_start, pages, false, true, false, false);
+    unmap_impl(virt_start, pages, release_frames, true, false, false);
 }
 
 void page_table_t::reclaim_unmapped(void *virt_start, size_t pages, bool release_frames)
@@ -854,6 +897,12 @@ void page_table_t::unmap_impl(void *virt_start, size_t pages, bool release_frame
         }
         if (!skip)
         {
+            if (pde->is_big_page())
+            {
+                if (!split_user_big_page(*pde, !release_frames))
+                    error_unmap();
+                tlb_flush_pending.store(true, std::memory_order_release);
+            }
             pte = &(*pde)[pte_index];
             const bool deferred_leaf = (pte->data & deferred_unmap_marker) != 0;
             if ((reclaim_deferred && deferred_leaf) || (!reclaim_deferred && pte->is_present()))
@@ -903,7 +952,7 @@ void page_table_t::unmap_impl(void *virt_start, size_t pages, bool release_frame
                 else
                 {
                     if (release_frames && memory::global_zones->which(leaf_physical) != nullptr)
-                        memory::KernelBuddyAllocatorV->deallocate(pte->get_addr());
+                        memory::KernelBuddyAllocatorV->deallocate(leaf_reference_frame(*pte));
                     pte->set_flags(0);
 
                     auto pde_page = page_table2page(pde->next());
@@ -973,11 +1022,11 @@ void page_table_t::unmap_impl(void *virt_start, size_t pages, bool release_frame
 // return need add counter
 template <typename PageTable>
     requires page_table<PageTable>
-bool ensure_single(PageTable &base, int index, u64 flags, u64 actions)
+bool ensure_single(PageTable &base, int index, u64 flags, u64 actions, std::atomic_bool &tlb_flush_pending)
 {
     // NX is a leaf permission. Setting it on an intermediate entry also
     // disables executable siblings that share the same page-table subtree.
-    flags &= ~flags::no_execute;
+    flags &= ~(flags::no_execute | flags::compound_2m);
     auto &entry = base[index];
     using Entry = std::remove_cvref_t<decltype(entry)>;
     using NextPageTable = std::remove_reference_t<decltype(entry.next())>;
@@ -1001,14 +1050,14 @@ bool ensure_single(PageTable &base, int index, u64 flags, u64 actions)
             const u64 old_flags = entry.flags();
             const u64 new_flags = old_flags & ~flags::no_execute;
             entry.set_flags(new_flags);
-            flush_tlb_permission_changes(old_flags, new_flags);
+            flush_tlb_permission_changes(old_flags, new_flags, tlb_flush_pending);
         }
         if (actions & action_flags::shared_kernel)
         {
             const u64 old_flags = entry.flags();
             const u64 new_flags = old_flags | flags;
             entry.set_flags(new_flags);
-            flush_tlb_permission_changes(old_flags, new_flags);
+            flush_tlb_permission_changes(old_flags, new_flags, tlb_flush_pending);
             return false;
         }
         if ((entry.flags() | flags) != entry.flags() && actions & (action_flags::cow | action_flags::override))
@@ -1017,7 +1066,7 @@ bool ensure_single(PageTable &base, int index, u64 flags, u64 actions)
         }
         flags &= ~(flags::accessed | flags::dirty | flags::no_execute);
 
-        return share_page_entry(base, entry, flags, actions);
+        return share_page_entry(base, entry, flags, actions, tlb_flush_pending);
     }
     else
     {
@@ -1038,26 +1087,83 @@ void page_table_t::ensure(int pml4e_index, int pdpe_index, int pde_index, u64 fl
 {
     if (pml4e_index >= 256)
         actions |= action_flags::shared_kernel;
+    else
+    {
+        actions |= action_flags::copy_all;
+        flags |= flags::writable;
+    }
     ensure(pml4e_index, pdpe_index, flags, actions);
-    ensure_single((*base_)[pml4e_index][pdpe_index].next(), pde_index, flags, actions);
+    ensure_single((*base_)[pml4e_index][pdpe_index].next(), pde_index, flags, actions, tlb_flush_pending);
 }
 
 void page_table_t::ensure(int pml4e_index, int pdpe_index, u64 flags, u64 actions)
 {
     if (pml4e_index >= 256)
         actions |= action_flags::shared_kernel;
+    else
+    {
+        actions |= action_flags::copy_all;
+        flags |= flags::writable;
+    }
     ensure(pml4e_index, flags, actions);
-    ensure_single((*base_)[pml4e_index].next(), pdpe_index, flags, actions);
+    ensure_single((*base_)[pml4e_index].next(), pdpe_index, flags, actions, tlb_flush_pending);
 }
 
 void page_table_t::ensure(int pml4e_index, u64 flags, u64 actions)
 {
     if (pml4e_index >= 256)
         actions |= action_flags::shared_kernel;
-    ensure_single(*base_, pml4e_index, flags, actions);
+    else
+    {
+        actions |= action_flags::copy_all;
+        flags |= flags::writable;
+    }
+    ensure_single(*base_, pml4e_index, flags, actions, tlb_flush_pending);
 }
 
-bool page_table_t::protect_range(void *virt_start, size_t pages, u64 permissions)
+bool page_table_t::resolve_cow(void *virt_addr, u64 permissions, void *&retired_frame)
+{
+    retired_frame = nullptr;
+    auto [pml4_index, pdpt_index, pd_index, pt_index] = from_virt_addr(reinterpret_cast<u64>(virt_addr)).unpack();
+    auto &pml4e = (*base_)[pml4_index];
+    if (!pml4e.is_present())
+        return false;
+    auto &pdpe = pml4e[pdpt_index];
+    if (!pdpe.is_present() || pdpe.is_big_page())
+        return false;
+    auto &pde = pdpe[pd_index];
+    if (!pde.is_present())
+        return false;
+    if (pde.is_big_page())
+    {
+        if (!split_user_big_page(pde, false))
+            return false;
+        tlb_flush_pending.store(true, std::memory_order_release);
+    }
+    if (!pde[pt_index].is_present())
+        return false;
+    constexpr auto writable = flags::writable;
+    if ((pml4e.flags() & pdpe.flags() & pde.flags() & pde[pt_index].flags() & writable) != 0)
+        return true; // Another thread already resolved the same fault.
+
+    ensure(pml4_index, pdpt_index, pd_index, permissions | flags::present,
+           action_flags::cow | action_flags::override | action_flags::copy_all);
+    auto &leaf = (*base_)[pml4_index][pdpt_index][pd_index][pt_index];
+    auto *old_frame = leaf.get_addr();
+    if ((leaf.flags() & flags::compound_2m) || memory::global_zones->get_page_reference(leaf_reference_frame(leaf)) > 1)
+    {
+        auto *new_frame = memory::KernelBuddyAllocatorV->allocate_category(
+            memory::page_size, 0, memory::physical_page_category::user_anonymous);
+        memcpy(new_frame, old_frame, memory::page_size);
+        retired_frame = leaf_reference_frame(leaf);
+        leaf.set_addr(new_frame);
+    }
+    leaf.set_flags(permissions | flags::present);
+    return true;
+}
+
+bool page_table_t::protect_range(void *virt_start, size_t pages, u64 permissions, bool preserve_cow,
+                                 bool borrowed_pages)
 {
     const u64 start = reinterpret_cast<u64>(virt_start);
     if ((start & (frame_size::size_4kb - 1)) != 0 || pages == 0 ||
@@ -1081,29 +1187,42 @@ bool page_table_t::protect_range(void *virt_start, size_t pages, u64 permissions
         if (!pde.is_present())
             continue;
         if (pde.is_big_page())
-            return false;
+        {
+            if (!split_user_big_page(pde, borrowed_pages))
+                return false;
+            tlb_flush_pending.store(true, std::memory_order_release);
+        }
         auto &pte = pde[pte_index];
         if (!pte.is_present())
             continue;
 
-        // Upper-level entries must not suppress permissions granted at the
-        // leaf. Restrict access at the PTE, where different VMAs can share a
-        // page-table branch.
-        const auto loosen_parent = [](base_entry &entry) {
-            entry.set_flags((entry.flags() | flags::writable) & ~flags::no_execute);
-        };
-        loosen_parent(pml4e);
-        loosen_parent(pdpe);
-        loosen_parent(pde);
+        if (pml4e_index < 256)
+            ensure(pml4e_index, pdpe_index, pde_index, pte.flags() | flags::writable,
+                   action_flags::cow | action_flags::override | action_flags::copy_all);
+        auto &leaf = (*base_)[pml4e_index][pdpe_index][pde_index][pte_index];
 
-        u64 leaf_flags = pte.flags() & ~(flags::writable | flags::no_execute);
-        if ((permissions & flags::writable) != 0)
+        u64 leaf_flags = leaf.flags() & ~(flags::writable | flags::no_execute);
+        if ((permissions & flags::writable) != 0 &&
+            (!preserve_cow || memory::global_zones->get_page_reference(leaf_reference_frame(leaf)) == 1))
             leaf_flags |= flags::writable;
         if ((permissions & flags::no_execute) != 0)
             leaf_flags |= flags::no_execute;
-        pte.set_flags(leaf_flags);
+        leaf.set_flags(leaf_flags);
     }
     return true;
+}
+
+bool page_table_t::can_map_big_page(u64 address)
+{
+    auto [l4, l3, l2, l1] = from_virt_addr(address).unpack();
+    (void)l1;
+    auto &pml4e = (*base_)[l4];
+    if (!pml4e.is_present())
+        return true;
+    auto &pdpe = pml4e[l3];
+    if (!pdpe.is_present())
+        return true;
+    return !pdpe.is_big_page() && !pdpe[l2].is_present();
 }
 
 bool page_table_t::has_flags(void *virt_start, u64 flags)
@@ -1163,7 +1282,9 @@ freelibcxx::optional<phy_addr_t> page_table_t::get_map(void *virt_start)
     }
     if (pdpe.is_big_page())
     {
-        return pdpe.get_phy_addr();
+        return phy_addr_t::from(
+            memory::align_down(reinterpret_cast<u64>(pdpe.get_phy_addr().get()), frame_size::size_1gb) +
+            (p & (frame_size::size_1gb - 1)));
     }
     auto &pde = pdpe[pde_index];
     if (!pde.is_present())
@@ -1172,7 +1293,9 @@ freelibcxx::optional<phy_addr_t> page_table_t::get_map(void *virt_start)
     }
     if (pde.is_big_page())
     {
-        return pde.get_phy_addr();
+        return phy_addr_t::from(
+            memory::align_down(reinterpret_cast<u64>(pde.get_phy_addr().get()), frame_size::size_2mb) +
+            (p & (frame_size::size_2mb - 1)));
     }
     auto &pte = pde[pte_index];
     if (!pte.is_present())
@@ -1242,38 +1365,57 @@ user_mapping_statistics page_table_t::user_mappings(u64 start, u64 end)
     return result;
 }
 
-void page_table_t::clone_readonly_to(void *virt_start, size_t pages, page_table_t *to)
+bool page_table_t::clone_user_range_to(u64 start, u64 end, page_table_t &to, bool borrowed_pages)
 {
-    auto p = reinterpret_cast<uintptr_t>(virt_start);
-    auto index = from_virt_addr(p);
-    auto [pml4e_index, pdpe_index, pde_index, pte_index] = index.unpack();
-
-    // One PML4 entry covers 512 GB of 4K pages; advance both the page cursor
-    // and the PML4 index together, and never index past the PML4 itself.
-    constexpr size_t pages_per_pml4e = huge_pages * 512;
-    auto to_page = page_table2page(*to->base_);
-    for (size_t i = 0; i < pages && pml4e_index < 512; i += pages_per_pml4e, pml4e_index++)
+    // Keep the page-table hierarchy private to each address space. Sharing
+    // intermediate tables lets another fork/exit retire a table while a CPU
+    // can still have a paging-structure cache entry for it. Share only the
+    // owned leaf frames and write-protect them for COW.
+    for (u64 address = start; address < end;)
     {
-        // clone pml4e
-        auto &src = (*base_)[pml4e_index];
-        auto &dst = (*to->base_)[pml4e_index];
-        if (!src.is_present())
+        auto [l4, l3, l2, l1] = from_virt_addr(address).unpack();
+        auto &pml4e = (*base_)[l4];
+        if (!pml4e.is_present())
         {
+            address = memory::align_down(address, 1ul << 39) + (1ul << 39);
             continue;
         }
-        auto addr = src.get_addr();
-
-        memory::global_zones->page_add_reference(addr);
-        const u64 old_flags = src.flags();
-        auto flags = old_flags & ~flags::writable;
-
-        src.set_flags(flags);
-        flush_tlb_permission_changes(old_flags, flags);
-
-        dst = src;
-        to_page->add_page_table_counter();
+        auto &pdpe = pml4e[l3];
+        if (!pdpe.is_present())
+        {
+            address = memory::align_down(address, 1ul << 30) + (1ul << 30);
+            continue;
+        }
+        if (pdpe.is_big_page())
+            return false;
+        auto &pde = pdpe[l2];
+        if (!pde.is_present())
+        {
+            address = memory::align_down(address, 1ul << 21) + (1ul << 21);
+            continue;
+        }
+        if (pde.is_big_page())
+        {
+            if (!split_user_big_page(pde, borrowed_pages))
+                return false;
+            tlb_flush_pending.store(true, std::memory_order_release);
+        }
+        auto &pte = pde[l1];
+        if (pte.is_present())
+        {
+            auto permissions = pte.flags();
+            if (!borrowed_pages)
+            {
+                memory::global_zones->page_add_reference(leaf_reference_frame(pte));
+                permissions &= ~flags::writable;
+                pte.set_flags(permissions);
+                tlb_flush_pending.store(true, std::memory_order_release);
+            }
+            to.map_to(reinterpret_cast<void *>(address), 1, pte.get_phy_addr(), permissions, 0);
+        }
+        address += memory::page_size;
     }
-    kassert(counter(*to->base_) == to_page->page_table_counter(), "counter not match");
+    return true;
 }
 
 } // namespace arch::paging

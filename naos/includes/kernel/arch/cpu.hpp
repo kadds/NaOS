@@ -18,7 +18,7 @@ struct cpu_t
     cpuid_t id;
     /// kernel stack pointer
     byte *volatile kernel_rsp;
-    void *user_data = nullptr;
+    std::atomic<void *> user_data{nullptr};
 
     /// The interrupt context RSP value
     byte *interrupt_rsp;
@@ -90,8 +90,8 @@ struct cpu_t
 
     bool is_bsp();
 
-    void *get_user_data() { return user_data; }
-    void set_user_data(void *ud) { user_data = ud; }
+    void *get_user_data() { return user_data.load(std::memory_order_acquire); }
+    void set_user_data(void *ud) { user_data.store(ud, std::memory_order_release); }
     void set_apic_id(u64 id) { apic_id = id; }
 
 }; // storeage in gs

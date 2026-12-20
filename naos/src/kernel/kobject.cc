@@ -63,42 +63,35 @@ bool kobject::add_readiness_watcher(readiness_sink *sink, u64 token)
                 return true;
         }
     }
-    readiness_allocation_lock_.lock();
+    uctx::LockGuard_t<kobject_detail::readiness_allocation_lock> allocation_guard(readiness_allocation_lock_);
     u64 required_capacity = 0;
     {
         uctx::RawSpinLockUninterruptibleContext guard(readiness_lock_);
         for (auto &current : readiness_watchers_)
-        {
             if (current.sink == sink && current.token == token)
-            {
-                readiness_allocation_lock_.unlock();
                 return true;
-            }
+        if (readiness_watchers_.size() < readiness_watchers_.capacity())
+        {
+            readiness_watchers_.push_back(readiness_watcher{sink, token});
+            return true;
         }
         required_capacity = readiness_watchers_.size() + 1;
     }
-    readiness_watchers_.ensure(required_capacity);
-    const bool capacity_ready = readiness_watchers_.capacity() >= required_capacity;
+    // Prepare storage privately. Growing the live vector outside its lock
+    // races both notification and watcher removal on other CPUs.
+    freelibcxx::vector<readiness_watcher> prepared(memory::KernelCommonAllocatorV);
+    if (!prepared.ensure(required_capacity))
+        return false;
+    freelibcxx::vector<readiness_watcher> retired(memory::KernelCommonAllocatorV);
     {
         uctx::RawSpinLockUninterruptibleContext guard(readiness_lock_);
-        // A concurrent add may have installed the same watcher while this
-        // thread was preparing capacity.  Do not duplicate it.
-        for (auto &current : readiness_watchers_)
-        {
-            if (current.sink == sink && current.token == token)
-            {
-                readiness_allocation_lock_.unlock();
-                return true;
-            }
-        }
-        if (!capacity_ready)
-        {
-            readiness_allocation_lock_.unlock();
-            return false;
-        }
-        readiness_watchers_.push_back(readiness_watcher{sink, token});
+        for (const auto &current : readiness_watchers_)
+            prepared.push_back(current);
+        prepared.push_back(readiness_watcher{sink, token});
+        retired = std::move(readiness_watchers_);
+        readiness_watchers_ = std::move(prepared);
     }
-    readiness_allocation_lock_.unlock();
+
     return true;
 }
 

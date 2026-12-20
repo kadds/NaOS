@@ -953,7 +953,7 @@ void *futex_waiter(void *raw_context)
     {
         const na_time_clock_t timeout{0, 50'000'000};
         const int status = _s_futex(const_cast<int *>(&context->gate), 2, 0, &timeout);
-        if (status != 0 && status != EAGAIN && status != ETIMEDOUT)
+        if (status != 0 && status != -EAGAIN && status != -ETIMEDOUT)
         {
             context->result = status;
             return nullptr;
@@ -997,6 +997,353 @@ bool futex_smoke()
     }
     smoke_log(ok ? "smoke: futex wake-without-value-change ok\n" : "smoke: futex wake-without-value-change failed\n");
     return ok;
+}
+
+struct smp_futex_group
+{
+    int generation = 0;
+    std::atomic<unsigned> arrived{0};
+    std::atomic<bool> failed{false};
+};
+
+constexpr unsigned smp_futex_rounds = 64;
+
+void *smp_futex_worker(void *opaque)
+{
+    auto &group = *static_cast<smp_futex_group *>(opaque);
+    for (unsigned round = 0; round < smp_futex_rounds; ++round)
+    {
+        group.arrived.fetch_add(1, std::memory_order_release);
+        while (__atomic_load_n(&group.generation, __ATOMIC_ACQUIRE) == static_cast<int>(round))
+        {
+            const na_time_clock_t timeout{2, 0};
+            const int result = _s_futex(&group.generation, 2, round, &timeout);
+            if (result != 0 && result != -EAGAIN)
+            {
+                smoke_printf("smp-scheduler: futex round=%u result=%d\n", round, result);
+                group.failed.store(true, std::memory_order_release);
+                return nullptr;
+            }
+        }
+        // Exercise capability admission, channel send/receive, and reclamation
+        // concurrently with peer wakeups and scheduler migrations.
+        na_handle_t sender = NA_HANDLE_INVALID, receiver = NA_HANDLE_INVALID;
+        auto result = _na_channel_create(nullptr, &sender, &receiver);
+        if (result == NA_STATUS_OK)
+        {
+            na_channel_send_frame_t send{};
+            send.struct_size = sizeof(send);
+            na_channel_receive_frame_t receive{};
+            receive.struct_size = sizeof(receive);
+            result = _na_channel_send(sender, &send);
+            if (result == NA_STATUS_OK)
+                result = _na_channel_receive(receiver, &receive);
+            (void)_na_handle_close(sender);
+            (void)_na_handle_close(receiver);
+        }
+        if (result != NA_STATUS_OK)
+        {
+            smoke_printf("smp-scheduler: channel round=%u result=%d\n", round, static_cast<int>(result));
+            group.failed.store(true, std::memory_order_release);
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+int smp_scheduler_smoke()
+{
+    na_handle_t system = NA_HANDLE_INVALID, buffer = NA_HANDLE_INVALID;
+    na_memory_map_frame_t mapping{};
+    auto cleanup = [&] {
+        if (mapping.address != 0)
+        {
+            na_memory_unmap_frame_t unmap{};
+            unmap.struct_size = sizeof(unmap);
+            unmap.address = mapping.address;
+            unmap.length = mapping.length;
+            (void)_na_memory_unmap(&unmap);
+        }
+        if (buffer != NA_HANDLE_INVALID)
+            (void)_na_handle_close(buffer);
+        if (system != NA_HANDLE_INVALID)
+            (void)_na_handle_close(system);
+    };
+    auto fail = [&](const char *reason) {
+        smoke_printf("smp-scheduler: FAIL %s\n", reason);
+        cleanup();
+        return 1;
+    };
+    na_system_status_t status{};
+    status.struct_size = sizeof(status);
+    status.version = NA_SYSTEM_STATUS_API_VERSION;
+    if (naos_system_status_open(&system) != 0 || naos_system_status_get(system, &status) != 0 ||
+        status.cpu_count == 0 || status.cpu_count > 32)
+        return fail("CPU topology");
+    const uint64_t bytes = std::max<uint64_t>(4096, status.cpu_count * sizeof(na_cpu_status_t));
+    if (_na_memory_create(bytes, 0, &buffer) != NA_STATUS_OK)
+        return fail("snapshot allocation");
+    mapping.struct_size = sizeof(mapping);
+    mapping.flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_SHARED;
+    mapping.length = bytes;
+    mapping.object = buffer;
+    if (_na_memory_map(&mapping) != NA_STATUS_OK)
+        return fail("snapshot mapping");
+    auto *records = reinterpret_cast<const na_cpu_status_t *>(mapping.address + mapping.data_offset);
+    auto snapshot = [&] {
+        na_system_cpu_list_t list{};
+        list.struct_size = sizeof(list);
+        list.version = NA_SYSTEM_CPU_LIST_API_VERSION;
+        return naos_system_status_cpus_get(system, buffer, bytes, &list) == 0 && list.count == status.cpu_count;
+    };
+    if (!snapshot())
+        return fail("initial CPU snapshot");
+    uint64_t before[32]{};
+    for (unsigned i = 0; i < status.cpu_count; ++i)
+        before[i] = records[i].user_time_ns;
+    pthread_t workers[64]{};
+    const unsigned worker_count = static_cast<unsigned>(status.cpu_count) * 2;
+    std::atomic<bool> stop{false};
+    unsigned created = 0;
+    for (; created < worker_count; ++created)
+        if (pthread_create(&workers[created], nullptr, system_metrics_cpu_load_worker, &stop) != 0)
+            break;
+    usleep(500'000);
+    stop.store(true, std::memory_order_release);
+    bool joined = true;
+    for (unsigned i = 0; i < created; ++i)
+        joined &= pthread_join(workers[i], nullptr) == 0;
+    if (created != worker_count || !joined || !snapshot())
+        return fail("CPU load workers");
+    uint64_t migrations = 0;
+    for (unsigned i = 0; i < status.cpu_count; ++i)
+    {
+        const auto &cpu = records[i];
+        smoke_printf(
+            "smp-scheduler: cpu=%llu user_delta=%llu switches=%llu migrations_in=%llu migrations_out=%llu\n",
+            static_cast<unsigned long long>(cpu.cpu_id), static_cast<unsigned long long>(cpu.user_time_ns - before[i]),
+            static_cast<unsigned long long>(cpu.context_switches), static_cast<unsigned long long>(cpu.migrations_in),
+            static_cast<unsigned long long>(cpu.migrations_out));
+        if (cpu.user_time_ns <= before[i] || cpu.context_switches == 0)
+            return fail("CPU did not execute user work");
+        migrations += cpu.migrations_in;
+    }
+    for (unsigned batch = 0; batch < 4; ++batch)
+    {
+        smp_futex_group group;
+        created = 0;
+        for (; created < worker_count; ++created)
+            if (pthread_create(&workers[created], nullptr, smp_futex_worker, &group) != 0)
+                break;
+        for (unsigned round = 0; round < smp_futex_rounds && !group.failed.load(std::memory_order_acquire); ++round)
+        {
+            unsigned attempts = 0;
+            while (group.arrived.load(std::memory_order_acquire) < created * (round + 1) && attempts++ < 2000 &&
+                   !group.failed.load(std::memory_order_acquire))
+                usleep(1000);
+            if (attempts >= 2000)
+            {
+                smoke_printf("smp-scheduler: arrival timeout round=%u arrivals=%u expected=%u\n", round,
+                             group.arrived.load(), created * (round + 1));
+                group.failed.store(true, std::memory_order_release);
+                break;
+            }
+            __atomic_store_n(&group.generation, static_cast<int>(round + 1), __ATOMIC_RELEASE);
+            (void)_s_futex(&group.generation, 1, created, nullptr);
+        }
+        __atomic_store_n(&group.generation, static_cast<int>(smp_futex_rounds), __ATOMIC_RELEASE);
+        (void)_s_futex(&group.generation, 1, created, nullptr);
+        joined = true;
+        for (unsigned i = 0; i < created; ++i)
+            joined &= pthread_join(workers[i], nullptr) == 0;
+        if (created != worker_count || !joined || group.failed.load(std::memory_order_acquire))
+        {
+            smoke_printf("smp-scheduler: batch=%u created=%u joined=%d arrivals=%u\n", batch, created, joined,
+                         group.arrived.load());
+            return fail("concurrent futex/IPC/thread lifecycle");
+        }
+    }
+    for (unsigned batch = 0; batch < 4; ++batch)
+    {
+        pid_t children[8]{};
+        unsigned count = 0;
+        for (; count < 8; ++count)
+        {
+            const auto pid = fork();
+            if (pid == 0)
+            {
+                char program[] = "/bin/busybox";
+                char command[] = "true";
+                char *args[] = {program, command, nullptr};
+                execv(program, args);
+                smoke_printf("smp-scheduler: exec failed errno=%d\n", errno);
+                _exit(127);
+            }
+            if (pid < 0)
+            {
+                smoke_printf("smp-scheduler: fork batch=%u child=%u errno=%d\n", batch, count, errno);
+                break;
+            }
+            children[count] = pid;
+        }
+        bool passed = count == 8;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            int child_status = 0;
+            const auto waited = waitpid(children[i], &child_status, 0);
+            if (waited != children[i] || !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0)
+            {
+                smoke_printf("smp-scheduler: wait child=%d waited=%d status=%d errno=%d\n", children[i], waited,
+                             child_status, errno);
+                passed = false;
+            }
+        }
+        if (!passed)
+            return fail("concurrent fork/exec/exit");
+    }
+    if (!snapshot())
+        return fail("final CPU snapshot");
+    migrations = 0;
+    for (unsigned i = 0; i < status.cpu_count; ++i)
+        migrations += records[i].migrations_in;
+    if (status.cpu_count > 1 && migrations == 0)
+        return fail("automatic migration did not occur");
+    // Every softirq daemon must retain its creation CPU, including after
+    // automatic migrations under load. Query the production observation API.
+    bool found_softirq = false;
+    uint64_t pinned_mask = 0;
+    uint64_t cursor = 0;
+    do
+    {
+        na_system_process_list_t list{};
+        list.struct_size = sizeof(list);
+        list.version = NA_SYSTEM_PROCESS_LIST_API_VERSION;
+        list.after_pid = cursor;
+        if (naos_system_status_list_processes(system, &list) != 0)
+            return fail("process snapshot");
+        for (uint32_t i = 0; i < list.count; ++i)
+        {
+            na_process_status_t process{};
+            process.struct_size = sizeof(process);
+            process.version = NA_PROCESS_STATUS_API_VERSION;
+            auto *names = reinterpret_cast<void *>(mapping.address + mapping.data_offset);
+            if (naos_process_status_get(list.entries[i].handle, &process, buffer, names, bytes) != 0 || !process.name ||
+                strcmp(process.name, "softirqd") != 0)
+                continue;
+            found_softirq = true;
+            na_process_thread_list_t threads{};
+            threads.struct_size = sizeof(threads);
+            threads.version = NA_PROCESS_THREAD_LIST_API_VERSION;
+            if (naos_process_thread_list_get(list.entries[i].handle, buffer, names, bytes, &threads) != 0 ||
+                threads.count != status.cpu_count)
+                break;
+            for (uint32_t j = 0; j < threads.count; ++j)
+            {
+                const auto &thread = threads.entries[j];
+                if (thread.cpu_id >= status.cpu_count || thread.cpu_affinity_mask != (1ull << thread.cpu_id) ||
+                    thread.migrations_in != 0 || thread.migrations_out != 0)
+                    break;
+                pinned_mask |= 1ull << thread.cpu_id;
+            }
+            break;
+        }
+        cursor = list.next_after_pid;
+        naos_system_process_list_close(&list);
+    } while (!found_softirq && cursor != 0);
+    if (!found_softirq || pinned_mask != ((1ull << status.cpu_count) - 1))
+        return fail("per-CPU softirqd affinity");
+
+    // Exercise 2 MiB anonymous big-page mapping, fork COW splitting, and unmap.
+    {
+        constexpr uint64_t large_page_size = 2 * 1024 * 1024;
+        na_memory_map_frame_t large_map{};
+        large_map.struct_size = sizeof(large_map);
+        large_map.object = NA_HANDLE_INVALID;
+        large_map.hint = large_page_size;
+        large_map.length = large_page_size;
+        large_map.flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE;
+        if (_na_memory_map(&large_map) != NA_STATUS_OK || (large_map.address & (large_page_size - 1)) != 0)
+            return fail("2MiB anonymous mapping");
+        auto *base = reinterpret_cast<volatile uint64_t *>(large_map.address);
+        constexpr uint64_t offsets[] = {0, 4096 / sizeof(uint64_t), (large_page_size / 2) / sizeof(uint64_t),
+                                        (large_page_size - 4096) / sizeof(uint64_t)};
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
+            base[offsets[i]] = 0x5a5a0000ull + i;
+
+        const pid_t child = fork();
+        if (child < 0)
+        {
+            na_memory_unmap_frame_t unmap{};
+            unmap.struct_size = sizeof(unmap);
+            unmap.address = large_map.address;
+            unmap.length = large_map.length;
+            (void)_na_memory_unmap(&unmap);
+            return fail("2MiB COW fork");
+        }
+        if (child == 0)
+        {
+            for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
+            {
+                if (base[offsets[i]] != 0x5a5a0000ull + i)
+                    _exit(2);
+                base[offsets[i]] = 0xa5a50000ull + i;
+            }
+            for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
+            {
+                if (base[offsets[i]] != 0xa5a50000ull + i)
+                    _exit(3);
+            }
+            _exit(0);
+        }
+        int child_status = 0;
+        const pid_t waited = waitpid(child, &child_status, 0);
+        bool cow_ok = waited == child && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
+        if (cow_ok)
+        {
+            for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
+            {
+                if (base[offsets[i]] != 0x5a5a0000ull + i)
+                    cow_ok = false;
+                base[offsets[i]] = 0xc3c30000ull + i;
+                if (base[offsets[i]] != 0xc3c30000ull + i)
+                    cow_ok = false;
+            }
+        }
+        na_memory_unmap_frame_t unmap{};
+        unmap.struct_size = sizeof(unmap);
+        unmap.address = large_map.address;
+        unmap.length = large_map.length;
+        const auto unmap_status = _na_memory_unmap(&unmap);
+        if (!cow_ok || unmap_status != NA_STATUS_OK)
+            return fail("2MiB big-page COW");
+    }
+
+    na_system_status_t after{};
+    after.struct_size = sizeof(after);
+    after.version = NA_SYSTEM_STATUS_API_VERSION;
+    if (naos_system_status_get(system, &after) != 0 || after.tlb_shootdowns <= status.tlb_shootdowns ||
+        after.tlb_shootdown_cpus < status.tlb_shootdown_cpus || after.cow_faults <= status.cow_faults)
+        return fail("VM counters");
+    const auto shootdowns = after.tlb_shootdowns - status.tlb_shootdowns;
+    const auto remote_cpus = after.tlb_shootdown_cpus - status.tlb_shootdown_cpus;
+    if (status.cpu_count > 1 && remote_cpus >= shootdowns * (status.cpu_count - 1))
+        return fail("TLB shootdowns reached every remote CPU");
+    uint64_t cached_slots = 0;
+    for (uint64_t i = 0; i < after.slab_cache_count; ++i)
+    {
+        const auto &cache = after.slab_caches[i];
+        if (cache.active_objects > cache.total_objects || cache.per_cpu_cache_objects > cache.total_objects)
+            return fail("slab accounting");
+        cached_slots += cache.per_cpu_cache_objects;
+    }
+    smoke_printf("smp-scheduler: softirqd_mask=%llx tlb_shootdowns=%llu remote_cpus=%llu cached_slots=%llu\n",
+                 static_cast<unsigned long long>(pinned_mask), static_cast<unsigned long long>(shootdowns),
+                 static_cast<unsigned long long>(remote_cpus), static_cast<unsigned long long>(cached_slots));
+    smoke_printf("smp-scheduler: PASS cpus=%llu workers=%u migrations=%llu\n",
+                 static_cast<unsigned long long>(status.cpu_count), worker_count,
+                 static_cast<unsigned long long>(migrations));
+    cleanup();
+    return 0;
 }
 
 struct exec_sibling_context
@@ -4419,6 +4766,8 @@ extern "C" int main(int argc, char **argv)
         smoke_log(tls_status == 0 ? "smoke: mlibc TLS smoke ok\n" : "smoke: mlibc TLS smoke failed\n");
         return tls_status;
     }
+    if (argc == 2 && strcmp(argv[1], "--smp-scheduler") == 0)
+        return smp_scheduler_smoke();
     if (argc == 2 && strcmp(argv[1], "--futex") == 0)
         return futex_smoke() ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--exec-multithread") == 0)

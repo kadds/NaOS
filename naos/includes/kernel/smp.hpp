@@ -9,6 +9,8 @@ void init();
 
 /// tlb shutdown
 void flush_all_tlb();
+/// Invalidate a page range on the selected CPUs; zero pages means a full reload.
+void flush_tlb(u64 mask, u64 address, u64 pages);
 
 /// Synchronize x86-64 hardware debug registers (DR0-DR3/DR7) on all CPUs.
 void sync_all_debug_registers();

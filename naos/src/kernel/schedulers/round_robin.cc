@@ -1,294 +1,188 @@
 #include "kernel/schedulers/round_robin.hpp"
 #include "kernel/cpu.hpp"
-#include "kernel/mm/list_node_cache.hpp"
 #include "kernel/schedulers/thread_transition.hpp"
 #include "kernel/timer.hpp"
-#include "kernel/ucontext.hpp"
 
 KLOG_MODULE(sched);
 namespace task::scheduler
 {
 namespace
 {
-void record_scheduler_time(u64 start_ns)
+struct rr_list
 {
-    const auto end_ns = timer::get_high_resolution_time_ns();
-    if (end_ns >= start_ns)
-        cpu::current().edit_metrics().scheduler_time_ns.fetch_add(end_ns - start_ns, std::memory_order_relaxed);
-}
-} // namespace
+    thread_t *head = nullptr;
+    thread_t *tail = nullptr;
+    u64 count = 0;
 
-struct thread_data_rr_t
-{
-    i64 rest_span;
-};
-
-struct cpu_task_rr_t
-{
-    using thread_list_t = freelibcxx::linked_list<task::thread_t *>;
-
-    thread_list_t runable_list;
-    thread_list_t block_threads;
-
-    cpu_task_rr_t()
-        : runable_list(memory::KernelCommonAllocatorV)
-        , block_threads(memory::KernelCommonAllocatorV)
+    void append(thread_t *thread)
     {
+        auto &node = thread->rr_scheduler_data;
+        node.previous = tail;
+        node.next = nullptr;
+        if (tail)
+            tail->rr_scheduler_data.next = thread;
+        else
+            head = thread;
+        tail = thread;
+        ++count;
+    }
+
+    void remove(thread_t *thread)
+    {
+        auto &node = thread->rr_scheduler_data;
+        if (node.previous)
+            node.previous->rr_scheduler_data.next = node.next;
+        else
+            head = node.next;
+        if (node.next)
+            node.next->rr_scheduler_data.previous = node.previous;
+        else
+            tail = node.previous;
+        node.previous = node.next = nullptr;
+        --count;
     }
 };
 
-i64 calc_span(thread_t *);
-void round_robin_scheduler::add(thread_t *thread)
-{
-    auto l = reinterpret_cast<cpu_task_rr_t *>(cpu::current().get_schedule_data(static_cast<int>(clazz)));
-
-    auto rr = memory::New<thread_data_rr_t>(memory::KernelCommonAllocatorV);
-
-    rr->rest_span = calc_span(thread);
-    thread->cpuid = cpu::current().id();
-    thread->schedule_data = rr;
-    uctx::UninterruptibleContext icu;
-
-    l->runable_list.push_back(thread);
-}
-
-namespace
-{
 struct rr_queues
 {
-    cpu_task_rr_t &cpu;
+    rr_list ready;
+    rr_list blocked;
+
     bool remove_ready(thread_t *thread)
     {
-        bool removed = false;
-        for (auto it = cpu.runable_list.begin(); it != cpu.runable_list.end();)
-        {
-            if (*it == thread)
-            {
-                it = cpu.runable_list.remove(it);
-                removed = true;
-            }
-            else
-                ++it;
-        }
-        return removed;
+        if (!thread->rr_scheduler_data.queued)
+            return false;
+        ready.remove(thread);
+        thread->rr_scheduler_data.queued = false;
+        return true;
     }
+
     void remove_blocked(thread_t *thread)
     {
-        for (auto it = cpu.block_threads.begin(); it != cpu.block_threads.end();)
-            if (*it == thread)
-                it = cpu.block_threads.remove(it);
-            else
-                ++it;
+        if (thread->rr_scheduler_data.blocked)
+        {
+            blocked.remove(thread);
+            thread->rr_scheduler_data.blocked = false;
+        }
     }
-    void add_ready(thread_t *thread) { cpu.runable_list.push_back(thread); }
+
+    void add_ready(thread_t *thread)
+    {
+        kassert(!thread->rr_scheduler_data.queued && !thread->rr_scheduler_data.blocked, "duplicate RR ready entry");
+        ready.append(thread);
+        thread->rr_scheduler_data.queued = true;
+    }
+
     void add_blocked(thread_t *thread)
     {
-        if (cpu.block_threads.find(thread) == cpu.block_threads.end())
-            cpu.block_threads.push_back(thread);
+        kassert(!thread->rr_scheduler_data.queued && !thread->rr_scheduler_data.blocked, "duplicate RR blocked entry");
+        blocked.append(thread);
+        thread->rr_scheduler_data.blocked = true;
     }
 };
-rr_queues get_queues()
-{
-    return {*reinterpret_cast<cpu_task_rr_t *>(
-        cpu::current().get_schedule_data(static_cast<int>(scheduler_class::round_robin)))};
-}
-} // namespace
 
-void round_robin_scheduler::remove(thread_t *thread)
+rr_queues &get_queues(cpu::cpu_data_t &owner)
 {
-    uctx::UninterruptibleContext guard;
-    auto queues = get_queues();
-    queues.remove_ready(thread);
-    queues.remove_blocked(thread);
-    auto *data = static_cast<thread_data_rr_t *>(thread->schedule_data);
-    thread->schedule_data = nullptr;
-    if (data != nullptr)
-        memory::Delete<>(memory::KernelCommonAllocatorV, data);
-}
-
-void round_robin_scheduler::update_state(thread_t *thread, thread_state state)
-{
-    uctx::UninterruptibleContext guard;
-    auto queues = get_queues();
-    if (!detail::update_state(thread, state, queues))
-        KLOG_PANIC("Invalid RR transition: {} -> {}", static_cast<u64>(thread->state), static_cast<u64>(state));
-}
-
-void round_robin_scheduler::prepare_switch_out(thread_t *thread)
-{
-    uctx::UninterruptibleContext guard;
-    auto queues = get_queues();
-    detail::prepare_switch_out(thread, queues);
+    return *static_cast<rr_queues *>(owner.get_schedule_data(static_cast<int>(scheduler_class::round_robin)));
 }
 
 i64 calc_span(thread_t *thread) { return ((u64)thread->static_priority + 1000) / 100; }
+} // namespace
 
-void round_robin_scheduler::on_migrate(thread_t *thread)
+void round_robin_scheduler::add(thread_t *thread, cpu::cpu_data_t &owner)
 {
-    auto l = reinterpret_cast<cpu_task_rr_t *>(cpu::current().get_schedule_data(static_cast<int>(clazz)));
-
-    auto rr = memory::New<thread_data_rr_t>(memory::KernelCommonAllocatorV);
-    rr->rest_span = calc_span(thread);
-    if (thread->cpuid != cpu::current().id())
-    {
-        if (!timer::high_resolution_time_is_cross_cpu_monotonic())
-            thread->state_metrics_valid.store(false, std::memory_order_relaxed);
-        cpu::current().edit_metrics().migrations_in.fetch_add(1, std::memory_order_relaxed);
-        if (thread->state == thread_state::ready)
-            cpu::current().edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
-        thread->migrations_in.fetch_add(1, std::memory_order_relaxed);
-    }
-    thread->cpuid = cpu::current().id();
-    thread->schedule_data = rr;
-
-    uctx::UninterruptibleContext icu;
-    if (thread->state == thread_state::ready)
-        l->runable_list.push_back(thread);
-    else if (thread->state == thread_state::stop)
-        l->block_threads.push_back(thread);
-    else
-        KLOG_PANIC("Unknown thread state when migrate(RR). state: {}", (u64)thread->state);
+    thread->rr_scheduler_data = {};
+    thread->rr_scheduler_data.rest_span = calc_span(thread);
+    thread->schedule_data = &thread->rr_scheduler_data;
+    get_queues(owner).add_ready(thread);
 }
 
-bool round_robin_scheduler::schedule()
+void round_robin_scheduler::remove(thread_t *thread, cpu::cpu_data_t &owner)
 {
-    auto cur = current();
-    bool has_task = false;
-    auto &cpu = cpu::current();
-    cpu.edit_metrics().schedule_count.fetch_add(1, std::memory_order_relaxed);
-    u64 scheduler_start_ns = timer::get_high_resolution_time_ns();
-    auto l = reinterpret_cast<cpu_task_rr_t *>(cpu::current().get_schedule_data(static_cast<int>(clazz)));
-    while (cur->attributes & thread_attributes::need_schedule)
-    {
-        uctx::UninterruptibleContext guard;
-        while (!l->runable_list.empty())
-        {
-            auto *candidate = l->runable_list.front();
-            const bool dispatchable = detail::dispatchable(candidate);
-            if (dispatchable)
-                break;
-
-            KLOG_WARN("discarding stale RR runnable entry thread={} process={} tid={} state={}",
-                      reinterpret_cast<u64>(candidate),
-                      candidate == nullptr ? 0 : reinterpret_cast<u64>(candidate->process),
-                      candidate == nullptr ? 0 : static_cast<u64>(candidate->tid),
-                      candidate == nullptr ? 0 : static_cast<u64>(candidate->state));
-            l->runable_list.pop_front();
-        }
-        if (!l->runable_list.empty())
-        {
-            has_task = true;
-            cur->scheduler->prepare_switch_out(cur);
-
-            if (cur->scheduler == this && cur->state == thread_state::ready && !cur->exit_lifecycle.started())
-            {
-                auto *rr = static_cast<thread_data_rr_t *>(cur->schedule_data);
-                if (rr->rest_span <= 0)
-                    rr->rest_span = calc_span(cur);
-            }
-            auto *next = l->runable_list.pop_front();
-            cur->attributes &= ~thread_attributes::need_schedule;
-            task::transition_thread_state(next, thread_state::running);
-            cpu.edit_load_data().last_sched_time = timer::get_high_resolution_time();
-            cpu.edit_load_data().schedule_times++;
-            record_scheduler_time(scheduler_start_ns);
-            task::switch_thread(cur, next);
-            scheduler_start_ns = timer::get_high_resolution_time_ns();
-            continue;
-        }
-        if (cur->scheduler == this)
-        {
-            auto rr = (thread_data_rr_t *)cur->schedule_data;
-            if (rr->rest_span <= 0)
-            {
-                rr->rest_span = calc_span(cur);
-            }
-            if (cur->attributes & thread_attributes::block_to_stop)
-            {
-                record_scheduler_time(scheduler_start_ns);
-                return false;
-            }
-            cur->attributes &= ~thread_attributes::need_schedule;
-            record_scheduler_time(scheduler_start_ns);
-            return true;
-        }
-        else
-        {
-            record_scheduler_time(scheduler_start_ns);
-            return false;
-        }
-    }
-
-    record_scheduler_time(scheduler_start_ns);
-    return has_task;
+    auto &queues = get_queues(owner);
+    queues.remove_ready(thread);
+    queues.remove_blocked(thread);
+    thread->rr_scheduler_data = {};
+    thread->schedule_data = nullptr;
 }
 
-void round_robin_scheduler::schedule_tick()
+void round_robin_scheduler::update_state(thread_t *thread, thread_state state, cpu::cpu_data_t &owner)
 {
-    auto cur = current();
-    auto rr = (thread_data_rr_t *)cur->schedule_data;
-    auto &cpu = cpu::current();
-    auto ctime = timer::get_high_resolution_time();
-    cpu.edit_load_data().running_task_time += ctime - cpu.edit_load_data().last_tick_time;
-    cpu.edit_load_data().last_tick_time = ctime;
-
-    if (--rr->rest_span <= 0)
-    {
-        cpu.edit_metrics().time_slice_expirations.fetch_add(1, std::memory_order_relaxed);
-        cur->attributes |= thread_attributes::need_schedule;
-    }
+    if (!detail::update_state(thread, state, get_queues(owner), owner))
+        KLOG_PANIC("Invalid RR transition: {} -> {}", static_cast<u64>(thread->state.load()), static_cast<u64>(state));
 }
 
-u64 round_robin_scheduler::scheduleable_task_count()
+void round_robin_scheduler::prepare_switch_out(thread_t *thread, cpu::cpu_data_t &owner)
 {
-    auto l = reinterpret_cast<cpu_task_rr_t *>(cpu::current().get_schedule_data(static_cast<int>(clazz)));
-    return l->runable_list.size();
+    detail::prepare_switch_out(thread, get_queues(owner), owner);
+    if (thread->rr_scheduler_data.rest_span <= 0)
+        thread->rr_scheduler_data.rest_span = calc_span(thread);
 }
 
-thread_t *round_robin_scheduler::get_migratable_task(u32 cpuid)
+thread_t *round_robin_scheduler::pick_next(cpu::cpu_data_t &owner)
 {
-    auto l = reinterpret_cast<cpu_task_rr_t *>(cpu::current().get_schedule_data(static_cast<int>(clazz)));
-    if (l->runable_list.empty())
-        return nullptr;
-    uctx::UninterruptibleContext icu;
-    for (auto thd : l->runable_list)
+    auto *current = owner.get_task();
+    for (auto *thread = get_queues(owner).ready.head; thread; thread = thread->rr_scheduler_data.next)
+        if (detail::dispatchable(thread) && (thread->cpumask.mask & (1ul << owner.id())))
+            return thread;
+    if (current->scheduler == this && detail::can_keep_running(current, owner))
     {
-        if (thd != current() && thd->state == thread_state::ready && (thd->cpumask.mask & (1ul << cpuid)))
-            return thd;
+        if (current->rr_scheduler_data.rest_span <= 0)
+            current->rr_scheduler_data.rest_span = calc_span(current);
+        return current;
     }
     return nullptr;
 }
 
-bool round_robin_scheduler::commit_migrate(thread_t *thd)
+void round_robin_scheduler::take_ready(thread_t *thread, cpu::cpu_data_t &owner)
 {
-    auto l = reinterpret_cast<cpu_task_rr_t *>(cpu::current().get_schedule_data(static_cast<int>(clazz)));
-    uctx::UninterruptibleContext icu;
-    auto it = l->runable_list.find(thd);
-    if (it == l->runable_list.end())
-        return false;
+    if (!get_queues(owner).remove_ready(thread))
+        KLOG_PANIC("RR missing selected thread: tid={}", thread->tid);
+}
 
-    auto scher_data = (thread_data_rr_t *)thd->schedule_data;
-    thd->schedule_data = nullptr;
-    memory::Delete<>(memory::KernelCommonAllocatorV, scher_data);
+void round_robin_scheduler::schedule_tick()
+{
+    auto *cur = current();
+    if (--cur->rr_scheduler_data.rest_span <= 0)
+    {
+        cpu::current().edit_metrics().time_slice_expirations.fetch_add(1, std::memory_order_relaxed);
+        cur->attributes |= thread_attributes::need_schedule;
+    }
+}
 
-    l->runable_list.remove(it);
-    return true;
+u64 round_robin_scheduler::scheduleable_task_count(cpu::cpu_data_t &owner) { return get_queues(owner).ready.count; }
+
+thread_t *round_robin_scheduler::get_migratable_task(cpu::cpu_data_t &source, u32 destination, bool affinity_only)
+{
+    for (auto *thread = get_queues(source).ready.head; thread; thread = thread->rr_scheduler_data.next)
+        if (detail::dispatchable(thread) && thread != source.get_task() &&
+            (thread->cpumask.mask & (1ul << destination)) &&
+            (!affinity_only || !(thread->cpumask.mask & (1ul << source.id()))))
+            return thread;
+    return nullptr;
+}
+
+void round_robin_scheduler::migrate(thread_t *thread, cpu::cpu_data_t &source, cpu::cpu_data_t &destination)
+{
+    take_ready(thread, source);
+    thread->cpuid.store(destination.id(), std::memory_order_release);
+    get_queues(destination).add_ready(thread);
+}
+
+void round_robin_scheduler::set_affinity(thread_t *thread, cpu_mask_t mask, cpu::cpu_data_t &)
+{
+    thread->cpumask = mask;
 }
 
 void round_robin_scheduler::init_cpu()
 {
-    cpu::current().set_schedule_data(static_cast<int>(clazz),
-                                     memory::New<cpu_task_rr_t>(memory::KernelCommonAllocatorV));
-    auto &data = cpu::current().edit_load_data();
-    data.last_sched_time = timer::get_high_resolution_time();
-    data.last_tick_time = timer::get_high_resolution_time();
+    cpu::current().set_schedule_data(static_cast<int>(clazz), memory::New<rr_queues>(memory::KernelCommonAllocatorV));
 }
 
 void round_robin_scheduler::destroy_cpu()
 {
-    memory::Delete<>(memory::KernelCommonAllocatorV, (cpu_task_rr_t *)cpu::current().get_schedule_data((int)clazz));
+    memory::Delete<>(memory::KernelCommonAllocatorV, &get_queues(cpu::current()));
 }
 
-round_robin_scheduler::round_robin_scheduler() {}
-
+round_robin_scheduler::round_robin_scheduler() = default;
 } // namespace task::scheduler

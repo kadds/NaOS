@@ -20,6 +20,10 @@ struct slab
 {
     using bitmap_t = freelibcxx::bit_set_inplace<512>;
     bitmap_t bitmap; // max 512 element
+#if !defined(NAOS_KASAN_SHADOW)
+    // A slot can remain reserved in the central bitmap while held in a CPU magazine.
+    std::atomic<u64> live_bits[8]{};
+#endif
     u32 rest;
     u32 color_offset;
     slab *prev;
@@ -67,11 +71,17 @@ class slab_group
     u64 free_count = 0;
     u64 allocation_failure_count = 0;
     slab *free_head, *used_head;
+#if !defined(NAOS_KASAN_SHADOW)
+    u32 magazine_index;
+    void set_slot_live(void *ptr, bool live);
+#endif
 
   private:
     slab *new_memory_node();
     void delete_memory_node(slab *s);
     void free_impl(void *ptr, page *owner_page);
+    void *alloc_locked();
+    void free_locked(void *ptr, page *owner_page);
     u64 slot_alignment_value() const
     {
 #if defined(NAOS_KASAN_SHADOW)
@@ -98,7 +108,8 @@ class slab_group
     }
 
   public:
-    slab_group(u64 size, const char *name, u64 align, u64 flags, bool static_name = false);
+    slab_group(u64 size, const char *name, u64 align, u64 flags, bool static_name = false,
+               u32 magazine_index = ~u32{0});
 
     const freelibcxx::string &get_name() const { return name; }
     u64 get_size() const { return size; }
