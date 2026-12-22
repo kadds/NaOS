@@ -657,7 +657,9 @@ impl ProtocolCatalog for SystemProtocolCatalog {
             || match protocol {
                 "SystemStatus" => matches!(
                     right,
-                    "system_status_inspect" | "system_status_process_list"
+                    "system_status_inspect"
+                    | "system_status_process_list"
+                    | "system_status_process_control"
                 ),
                 "SystemInfo" => matches!(right, "system_info_inspect" | "system_info_publish"),
                 "Framebuffer" => right == "display_writer",

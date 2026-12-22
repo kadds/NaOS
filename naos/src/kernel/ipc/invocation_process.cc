@@ -73,9 +73,13 @@ void fill_process_status(naos::system::Process::ProcessStatus &encoded, task::pr
     encoded.voluntary_context_switches = accounting.voluntary_context_switches;
     encoded.involuntary_context_switches = accounting.involuntary_context_switches;
     encoded.ipc_calls = task::process_ipc_calls(process);
+    encoded.running_threads = accounting.running_threads;
+    encoded.sleeping_threads = accounting.sleeping_threads;
+    encoded.zombie_threads = accounting.zombie_threads;
     encoded.validity = NA_PROCESS_STATUS_VALIDITY_HAS_SAMPLE_TIME | NA_PROCESS_STATUS_VALIDITY_HAS_INSTANCE_ID |
                        NA_PROCESS_STATUS_VALIDITY_HAS_START_TIME | NA_PROCESS_STATUS_VALIDITY_HAS_CAPABILITY_COUNT |
-                       NA_PROCESS_STATUS_VALIDITY_HAS_CONTEXT_SWITCHES | NA_PROCESS_STATUS_VALIDITY_HAS_IPC_CALLS;
+                       NA_PROCESS_STATUS_VALIDITY_HAS_CONTEXT_SWITCHES | NA_PROCESS_STATUS_VALIDITY_HAS_IPC_CALLS |
+                       NA_PROCESS_STATUS_VALIDITY_HAS_THREAD_STATE_COUNTS;
 }
 
 void fill_thread_status(naos::system::Process::ThreadStatus &encoded, const task::thread_snapshot_entry &thread)
@@ -135,6 +139,7 @@ struct process_kernel_handler
     task::process_object &view;
     task::process_t *target;
     task::process_t *caller;
+    u64 protocol_rights;
     void *dispatch_context;
     bool (*defer_process_wait)(void *, task::wait_queue_t &);
     void (*cancel_process_wait)(void *);
@@ -296,7 +301,8 @@ struct process_kernel_handler
                                              const capability::transfer_record_list &,
                                              capability::transfer_record_list &)
     {
-        if (caller == nullptr || target->parent_pid != caller->pid)
+        const bool is_admin = (protocol_rights & NA_PROCESS_RIGHT_SCHED_ELEVATE) != 0;
+        if (caller == nullptr || (!is_admin && target->parent_pid != caller->pid))
             return kernel_dispatch::method_result::error(EACCES);
         if (request.mode != 1 && request.mode != 2)
             return kernel_dispatch::method_result::error(EINVAL);
@@ -546,11 +552,53 @@ struct process_kernel_handler
             return kernel_dispatch::method_result::error(EACCES);
         return open_profile_session(state, view, *caller, request, response, out_resources);
     }
+
+    kernel_dispatch::method_result set_cpu_affinity(const naos::system::Process::set_cpu_affinity_request &request,
+                                                    naos::system::Process::set_cpu_affinity_response &response,
+                                                    const capability::transfer_record_list &,
+                                                    capability::transfer_record_list &)
+    {
+        u64 effective_mask = 0;
+        const auto err = task::set_process_cpu_affinity(target, request.tid, request.cpu_mask, effective_mask);
+        if (err != 0)
+            return kernel_dispatch::method_result::error(err);
+        response.effective_mask = effective_mask;
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result get_cpu_affinity(const naos::system::Process::get_cpu_affinity_request &request,
+                                                    naos::system::Process::get_cpu_affinity_response &response,
+                                                    const capability::transfer_record_list &,
+                                                    capability::transfer_record_list &)
+    {
+        u64 cpu_mask = 0;
+        u64 online_mask = 0;
+        const auto err = task::get_process_cpu_affinity(target, request.tid, cpu_mask, online_mask);
+        if (err != 0)
+            return kernel_dispatch::method_result::error(err);
+        response.cpu_mask = cpu_mask;
+        response.online_mask = online_mask;
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result set_nice(const naos::system::Process::set_nice_request &request,
+                                            naos::system::Process::set_nice_response &response,
+                                            const capability::transfer_record_list &,
+                                            capability::transfer_record_list &)
+    {
+        const bool allow_elevate = (protocol_rights & NA_PROCESS_RIGHT_SCHED_ELEVATE) != 0;
+        i32 effective_nice = 0;
+        const auto err = task::set_process_nice(target, request.tid, request.nice, allow_elevate, effective_nice);
+        if (err != 0)
+            return kernel_dispatch::method_result::error(err);
+        response.effective_nice = effective_nice;
+        return kernel_dispatch::method_result::success();
+    }
 };
 
 na_status_t publish_process_call(invocation_state &state, task::process_object &process, u64 method_id,
                                  const freelibcxx::vector<byte> &request, capability::transfer_record_list &resources,
-                                 task::process_t *caller, void *dispatch_context,
+                                 task::process_t *caller, u64 protocol_rights, void *dispatch_context,
                                  bool (*defer_process_wait)(void *, task::wait_queue_t &),
                                  void (*cancel_process_wait)(void *))
 {
@@ -564,7 +612,7 @@ na_status_t publish_process_call(invocation_state &state, task::process_object &
         method_id != system::Process::method_prepare_thread && method_id != system::Process::method_open_profile)
         return state.complete_reply(empty_bytes(), empty_resources(), EACCES) ? NA_STATUS_OK : NA_STATUS_PEER_CLOSED;
     process_kernel_handler handler{
-        state, process, target, caller, dispatch_context, defer_process_wait, cancel_process_wait};
+        state, process, target, caller, protocol_rights, dispatch_context, defer_process_wait, cancel_process_wait};
     return naos::system::Process::ProcessKernelDispatcher::dispatch(handler, state, method_id, request, resources);
 }
 
@@ -575,8 +623,8 @@ namespace
 na_status_t dispatch_process_object(kernel_dispatch::kernel_view_context &context, task::process_object &process)
 {
     return publish_process_call(context.state, process, context.method_id, context.request, context.resources,
-                                context.caller, context.dispatch_context, context.defer_process_wait,
-                                context.cancel_process_wait);
+                                context.caller, context.target.meta.protocol_rights, context.dispatch_context,
+                                context.defer_process_wait, context.cancel_process_wait);
 }
 
 constexpr kernel_dispatch::kernel_view_route process_kernel_view_route_entries[] = {

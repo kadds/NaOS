@@ -1707,6 +1707,11 @@ na_status_t wait_for_condition(task::wait_queue_t &queue, freelibcxx::function_r
         }
         const auto result = queue.do_wait_result(ready_or_expired, nullptr, nullptr, nullptr, false, nullptr,
                                                  task::block_reason::wait_set);
+        if (result == task::wait_result::interrupted)
+        {
+            disarm_deadline();
+            return NA_STATUS_INTERRUPTED;
+        }
         if (result == task::wait_result::process_exit)
         {
             disarm_deadline();

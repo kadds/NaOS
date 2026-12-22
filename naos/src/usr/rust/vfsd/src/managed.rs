@@ -20,6 +20,7 @@ use tokio::time::Instant;
 const DISPLAY_RIGHT_WRITER: u64 = 1 << 3;
 const SYSTEM_STATUS_RIGHT_INSPECT: u64 = 1 << 27;
 const SYSTEM_STATUS_RIGHT_PROCESS_LIST: u64 = 1 << 42;
+const SYSTEM_STATUS_RIGHT_PROCESS_CONTROL: u64 = 1 << 44;
 const SYSTEM_INFO_RIGHT_INSPECT: u64 = 1 << 40;
 const SYSTEM_INFO_RIGHT_PUBLISH: u64 = 1 << 41;
 
@@ -1189,6 +1190,7 @@ fn grant_right(protocol: &str, right: &str) -> Option<u64> {
         ("Framebuffer", "display_writer") => DISPLAY_RIGHT_WRITER,
         ("SystemStatus", "system_status_inspect") => SYSTEM_STATUS_RIGHT_INSPECT,
         ("SystemStatus", "system_status_process_list") => SYSTEM_STATUS_RIGHT_PROCESS_LIST,
+        ("SystemStatus", "system_status_process_control") => SYSTEM_STATUS_RIGHT_PROCESS_CONTROL,
         ("SystemInfo", "system_info_inspect") => SYSTEM_INFO_RIGHT_INSPECT,
         ("SystemInfo", "system_info_publish") => SYSTEM_INFO_RIGHT_PUBLISH,
         ("TerminalManager", "terminal_console_master") => sys::TERMINAL_RIGHT_CONSOLE_MASTER,

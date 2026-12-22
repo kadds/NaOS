@@ -18,6 +18,7 @@ pub const STATUS_INVALID_MESSAGE: Status = 6;
 pub const STATUS_BUFFER_TOO_SMALL: Status = 7;
 pub const STATUS_WOULD_BLOCK: Status = 8;
 pub const STATUS_WAIT_TIMED_OUT: Status = 9;
+pub const STATUS_INTERRUPTED: Status = 17;
 pub const STATUS_RESOURCE_EXHAUSTED: Status = 10;
 pub const STATUS_FAULT: Status = 11;
 pub const STATUS_OBJECT_REVOKED: Status = 12;

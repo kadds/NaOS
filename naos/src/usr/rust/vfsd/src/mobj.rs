@@ -17,3 +17,21 @@ pub fn create_and_fill_read_only(bytes: &[u8]) -> Result<OwnedHandle, Errno> {
         servicekit::memory::MemoryError::Io => Errno::EIo,
     })
 }
+
+pub fn write_all(buffer: &OwnedHandle, bytes: &[u8]) -> Result<(), Errno> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "naos")]
+    {
+        let mut mapped =
+            servicekit::memory::map_write(buffer, bytes.len()).map_err(|_| Errno::EInval)?;
+        mapped.as_mut_slice().copy_from_slice(bytes);
+        Ok(())
+    }
+    #[cfg(not(target_os = "naos"))]
+    {
+        let _ = (buffer, bytes);
+        Err(Errno::EInval)
+    }
+}

@@ -13,3 +13,9 @@ id = 1
 name = "kernel_log"
 role = "kernel_log"
 auto_open = true
+
+[[ports]]
+id = 2
+name = "console1"
+role = "tty"
+auto_open = false

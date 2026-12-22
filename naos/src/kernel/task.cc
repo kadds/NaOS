@@ -653,7 +653,9 @@ inline thread_t *new_thread(process_t *p)
     thd->register_info = arch::task::new_register(p->attributes & process_attributes::userspace);
     thd->tid = id;
     thd->attributes = 0;
-    thd->cpumask.mask = cpumask_none;
+    thd->cpumask.mask = p->default_cpumask.load(std::memory_order_acquire);
+    thd->dynamic_priority = p->default_nice.load(std::memory_order_acquire);
+    thd->cfs_scheduler_data.vtime_delta = scheduler::cfs_vtime_delta_for_nice(thd->dynamic_priority);
     p->thread_count.fetch_add(1, std::memory_order_release);
 
     void *stack = new_kernel_stack();
@@ -1065,8 +1067,8 @@ void init()
         system_status_meta.revision = naos::system::SystemStatus::revision;
         system_status_meta.features = naos::system::SystemStatus::features;
         system_status_meta.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
-        system_status_meta.protocol_rights =
-            NA_SYSTEM_STATUS_RIGHT_INSPECT | NA_SYSTEM_STATUS_RIGHT_PROCESS_LIST | NA_PROTOCOL_RIGHT_INVOKE;
+        system_status_meta.protocol_rights = NA_SYSTEM_STATUS_RIGHT_INSPECT | NA_SYSTEM_STATUS_RIGHT_PROCESS_LIST |
+                                             NA_SYSTEM_STATUS_RIGHT_PROCESS_CONTROL | NA_PROTOCOL_RIGHT_INVOKE;
         if (service::register_kernel_service(service::system_status_uri, sizeof(service::system_status_uri) - 1,
                                              handle_t<kobject>(system_status_handle.get_control()),
                                              system_status_meta) != 0)
@@ -1685,6 +1687,18 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     memory::KernelCommonAllocatorV->deallocate(header);
 
     /// create thread
+    if (parent != nullptr && (parent->attributes.load(std::memory_order_acquire) & process_attributes::userspace) != 0)
+    {
+        auto *source_thread = parent == current_process() ? current() : parent->main_thread;
+        process->default_cpumask.store(source_thread != nullptr
+                                           ? source_thread->cpumask.mask.load(std::memory_order_acquire)
+                                           : parent->default_cpumask.load(std::memory_order_acquire),
+                                       std::memory_order_release);
+        process->default_nice.store(source_thread != nullptr ? source_thread->dynamic_priority
+                                                             : parent->default_nice.load(std::memory_order_acquire),
+                                    std::memory_order_release);
+    }
+
     thread_t *thd = new_thread(process);
     if (!thd)
     {
@@ -1968,13 +1982,15 @@ int fork()
     auto &paging = mm_info->paging();
 
     /// create thread
+    process->default_cpumask.store(current_thread->cpumask.mask.load(std::memory_order_acquire),
+                                   std::memory_order_release);
+    process->default_nice.store(current_thread->dynamic_priority, std::memory_order_release);
     thread_t *thd = new_thread(process);
     if (!thd)
         return -1;
     process->main_thread = thd;
     thd->attributes |= thread_attributes::main;
     transition_thread_state(thd, thread_state::ready);
-    thd->cpumask.mask = cpumask_none;
 
     thd->user_stack_top = current_thread->user_stack_top;
     thd->user_stack_bottom = current_thread->user_stack_bottom;
@@ -3620,6 +3636,248 @@ i64 open_process_snapshot(process_id after_pid, u64 limit, freelibcxx::vector<pr
     return 0;
 }
 
+i64 open_process_control_handle(process_id pid, khandle &out)
+{
+    if (global_process_map == nullptr || pid == 0)
+        return ENOENT;
+
+    process_t *selected = nullptr;
+    {
+        uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
+        auto candidate = global_process_map->get(pid).value_or(nullptr);
+        if (candidate == nullptr || candidate->reaped())
+            return ENOENT;
+        selected = candidate;
+        retain_process_internal(selected);
+    }
+    auto object = handle_t<process_object>::make(selected);
+    release_process_internal(selected);
+    if (!object)
+        return ENOMEM;
+    out = std::move(object);
+    return 0;
+}
+
+i64 snapshot_all_processes(freelibcxx::vector<process_snapshot_entry> &entries)
+{
+    entries.clear();
+    if (global_process_map == nullptr)
+        return 0;
+
+    freelibcxx::vector<process_t *> pinned(memory::KernelCommonAllocatorV);
+    {
+        uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
+        const u64 count = global_process_map->size();
+        if (count == 0)
+            return 0;
+        pinned.ensure(count);
+        if (pinned.capacity() < count)
+            return ENOMEM;
+        for (auto item : *global_process_map)
+        {
+            auto *candidate = item.value;
+            if (candidate == nullptr || candidate->reaped())
+                continue;
+            retain_process_internal(candidate);
+            pinned.push_back(candidate);
+        }
+    }
+
+    // Insertion-sort by PID for deterministic snapshot order.
+    for (u64 i = 1; i < pinned.size(); ++i)
+    {
+        auto *val = pinned[i];
+        u64 pos = i;
+        while (pos > 0 && pinned[pos - 1]->pid > val->pid)
+        {
+            pinned[pos] = pinned[pos - 1];
+            --pos;
+        }
+        pinned[pos] = val;
+    }
+
+    entries.ensure(pinned.size());
+    if (entries.capacity() < pinned.size())
+    {
+        for (auto *p : pinned)
+            release_process_internal(p);
+        return ENOMEM;
+    }
+
+    for (u64 i = 0; i < pinned.size(); ++i)
+    {
+        auto object = handle_t<process_object>::make(pinned[i]);
+        if (!object)
+        {
+            for (u64 j = i; j < pinned.size(); ++j)
+                release_process_internal(pinned[j]);
+            entries.clear();
+            return ENOMEM;
+        }
+        entries.push_back(process_snapshot_entry{pinned[i]->pid, std::move(object)});
+        release_process_internal(pinned[i]);
+    }
+    return 0;
+}
+
+i64 set_process_cpu_affinity(process_t *target, thread_id tid, u64 cpu_mask, u64 &effective_mask)
+{
+    effective_mask = 0;
+    if (target == nullptr)
+        return ENOENT;
+    const u64 online = scheduler::online_cpu_mask();
+    const u64 masked = cpu_mask & online;
+    if (masked == 0)
+        return EINVAL;
+
+    const auto attrs = target->attributes.load(std::memory_order_acquire);
+    if ((attrs & (process_attributes::destroy | process_attributes::no_thread)) != 0 || target->thread_list == nullptr)
+        return ENOENT;
+
+    freelibcxx::vector<thread_t *> matched(memory::KernelCommonAllocatorV);
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(target->thread_list_lock);
+        const auto &threads = *(thread_list_t *)target->thread_list;
+        if (tid == 0)
+        {
+            target->default_cpumask.store(masked, std::memory_order_release);
+            for (auto *thread : threads)
+            {
+                if (thread != nullptr && thread->state != thread_state::destroy)
+                    matched.push_back(thread);
+            }
+        }
+        else
+        {
+            for (auto *thread : threads)
+            {
+                if (thread != nullptr && thread->tid == tid && thread->state != thread_state::destroy)
+                {
+                    matched.push_back(thread);
+                    break;
+                }
+            }
+            if (matched.empty())
+                return ENOENT;
+        }
+        for (auto *thread : matched)
+            scheduler::set_cpu_mask(thread, cpu_mask_t{masked});
+    }
+    effective_mask = masked;
+    return 0;
+}
+
+i64 get_process_cpu_affinity(process_t *target, thread_id tid, u64 &cpu_mask, u64 &online_mask)
+{
+    online_mask = scheduler::online_cpu_mask();
+    cpu_mask = 0;
+    if (target == nullptr)
+        return ENOENT;
+
+    const auto attrs = target->attributes.load(std::memory_order_acquire);
+    if ((attrs & (process_attributes::destroy | process_attributes::no_thread)) != 0 || target->thread_list == nullptr)
+    {
+        if (tid == 0)
+        {
+            cpu_mask = target->default_cpumask.load(std::memory_order_acquire) & online_mask;
+            return 0;
+        }
+        return ENOENT;
+    }
+
+    uctx::RawSpinLockUninterruptibleContext guard(target->thread_list_lock);
+    const auto &threads = *(thread_list_t *)target->thread_list;
+    if (tid == 0)
+    {
+        if (target->main_thread != nullptr && target->main_thread->state != thread_state::destroy)
+        {
+            cpu_mask = target->main_thread->cpumask.mask.load(std::memory_order_acquire) & online_mask;
+            return 0;
+        }
+        for (auto *thread : threads)
+        {
+            if (thread != nullptr && thread->state != thread_state::destroy)
+            {
+                cpu_mask = thread->cpumask.mask.load(std::memory_order_acquire) & online_mask;
+                return 0;
+            }
+        }
+        cpu_mask = target->default_cpumask.load(std::memory_order_acquire) & online_mask;
+        return 0;
+    }
+    for (auto *thread : threads)
+    {
+        if (thread != nullptr && thread->tid == tid && thread->state != thread_state::destroy)
+        {
+            cpu_mask = thread->cpumask.mask.load(std::memory_order_acquire) & online_mask;
+            return 0;
+        }
+    }
+    return ENOENT;
+}
+
+i64 set_process_nice(process_t *target, thread_id tid, i32 nice, bool allow_elevate, i32 &effective_nice)
+{
+    effective_nice = 0;
+    if (target == nullptr)
+        return ENOENT;
+    if (nice < -20 || nice > 19)
+        return EINVAL;
+    const i8 new_nice = static_cast<i8>(nice);
+
+    const auto attrs = target->attributes.load(std::memory_order_acquire);
+    if ((attrs & (process_attributes::destroy | process_attributes::no_thread)) != 0 || target->thread_list == nullptr)
+        return ENOENT;
+
+    uctx::RawSpinLockUninterruptibleContext guard(target->thread_list_lock);
+    const auto &threads = *(thread_list_t *)target->thread_list;
+    if (tid == 0)
+    {
+        if (!allow_elevate)
+        {
+            if (new_nice < target->default_nice.load(std::memory_order_acquire))
+                return EACCES;
+            for (auto *thread : threads)
+            {
+                if (thread != nullptr && thread->state != thread_state::destroy &&
+                    (thread->attributes.load(std::memory_order_acquire) & thread_attributes::real_time) == 0 &&
+                    new_nice < thread->dynamic_priority)
+                    return EACCES;
+            }
+        }
+        target->default_nice.store(new_nice, std::memory_order_release);
+        bool updated_any = false;
+        bool saw_live = false;
+        for (auto *thread : threads)
+        {
+            if (thread == nullptr || thread->state == thread_state::destroy)
+                continue;
+            saw_live = true;
+            if (scheduler::set_nice(thread, new_nice) == 0)
+                updated_any = true;
+        }
+        if (saw_live && !updated_any)
+            return ENOTSUP;
+        effective_nice = new_nice;
+        return 0;
+    }
+
+    for (auto *thread : threads)
+    {
+        if (thread != nullptr && thread->tid == tid && thread->state != thread_state::destroy)
+        {
+            if (!allow_elevate && new_nice < thread->dynamic_priority)
+                return EACCES;
+            const auto err = scheduler::set_nice(thread, new_nice);
+            if (err != 0)
+                return err;
+            effective_nice = new_nice;
+            return 0;
+        }
+    }
+    return ENOENT;
+}
+
 thread_t *find_tid(process_t *process, thread_id tid)
 {
     if (process == nullptr || process->thread_list == nullptr)
@@ -3820,13 +4078,30 @@ void get_process_memory_accounting(const process_t *process, memory_accounting_t
         accounting.voluntary_context_switches = process->statistics.voluntary_context_switches;
         accounting.involuntary_context_switches = process->statistics.involuntary_context_switches;
         const auto &threads = *(thread_list_t *)process->thread_list;
+        bool have_primary = false;
         for (auto *thread : threads)
         {
             accounting.thread_count++;
             if (thread->kernel_stack_top != nullptr)
                 accounting.kernel_stack_pages += memory::kernel_stack_page_count;
-            if (thread->state != thread_state::destroy)
+            const auto st = thread->state.load(std::memory_order_acquire);
+            if (st != thread_state::destroy)
                 accounting.live_thread_count++;
+            if (st == thread_state::running || st == thread_state::ready)
+                accounting.running_threads++;
+            else if (st == thread_state::stop)
+                accounting.sleeping_threads++;
+            else if (st == thread_state::destroy)
+                accounting.zombie_threads++;
+            if (!have_primary || thread == process->main_thread)
+            {
+                have_primary = true;
+                accounting.primary_cpu_affinity_mask = thread->cpumask.mask.load(std::memory_order_relaxed);
+                accounting.primary_nice = thread->dynamic_priority;
+                accounting.primary_wait_reason = static_cast<u64>(thread->wait_reason.load(std::memory_order_relaxed));
+                accounting.primary_cpu_id = thread->cpuid.load(std::memory_order_relaxed);
+                accounting.primary_static_priority = thread->static_priority;
+            }
             // A thread in DESTROY remains in the list until its reaper owns
             // the exit transition. The reaper merges its totals and removes
             // it under this same lock, so include it here until that atomic

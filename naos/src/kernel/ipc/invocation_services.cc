@@ -22,6 +22,7 @@
 #include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/pci/topology_lifecycle.hpp"
+#include "kernel/scheduler.hpp"
 #include "kernel/service_directory.hpp"
 #include "kernel/service_directory_policy.hpp"
 #include "kernel/system_info.hpp"
@@ -780,6 +781,131 @@ struct system_status_kernel_handler
         return kernel_dispatch::method_result::success();
     }
 
+    kernel_dispatch::method_result
+    read_process_snapshot(const naos::system::SystemStatus::read_process_snapshot_request &request,
+                          naos::system::SystemStatus::read_process_snapshot_response &response,
+                          capability::transfer_record_list &resources, capability::transfer_record_list &)
+    {
+        u64 region_offset = 0;
+        auto *region =
+            request_region_object(resources, request.buffer.value, NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_WRITE, 0,
+                                  request.size, region_offset);
+        if (region == nullptr || !region->writable(region_offset, request.size))
+            return kernel_dispatch::method_result::error(EINVAL);
+
+        freelibcxx::vector<task::process_snapshot_entry> entries(memory::KernelCommonAllocatorV);
+        const auto snap_err = task::snapshot_all_processes(entries);
+        if (snap_err != 0)
+            return kernel_dispatch::method_result::error(snap_err);
+
+        const u64 sample_seq = status_sample_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        const u64 sample_time_ns = timer::get_high_resolution_time_ns();
+        const u64 clock_domain = timer::high_resolution_time_is_cross_cpu_monotonic() ? 1 : 2 + cpu::current().id();
+        response.required_bytes =
+            static_cast<u64>(entries.size()) * sizeof(naos::system::SystemStatus::SystemProcessSnapshotRecord);
+        response.sample_sequence = sample_seq;
+        response.sample_time_ns = sample_time_ns;
+        response.clock_domain = clock_domain;
+        if (request.size < response.required_bytes)
+            return kernel_dispatch::method_result::success();
+
+        for (u64 index = 0; index < entries.size(); ++index)
+        {
+            auto proc_obj = entries[index].object.as<task::process_object>();
+            auto *process = proc_obj ? proc_obj->process() : nullptr;
+            naos::system::SystemStatus::SystemProcessSnapshotRecord record{};
+            task::memory_accounting_t accounting;
+            task::get_process_memory_accounting(process, accounting);
+
+            auto &encoded = record.status;
+            encoded.sample_sequence = sample_seq;
+            encoded.sample_time_ns = sample_time_ns;
+            encoded.sample_time_us = sample_time_ns / 1000;
+            encoded.clock_domain = clock_domain;
+            encoded.page_size = memory::page_size;
+            encoded.pid = process == nullptr ? 0 : process->pid;
+            encoded.parent_pid = process == nullptr ? 0 : process->parent_pid;
+            encoded.thread_count = accounting.thread_count;
+            encoded.live_thread_count = accounting.live_thread_count;
+            encoded.vma_count = accounting.vma_count;
+            encoded.virtual_pages = accounting.virtual_pages;
+            encoded.mapped_pages = accounting.mapped_pages;
+            encoded.rss_pages = accounting.rss_pages;
+            encoded.private_pages = accounting.private_pages;
+            encoded.shared_pages = accounting.shared_pages;
+            encoded.committed_pages = accounting.committed_pages;
+            encoded.anonymous_pages = accounting.anonymous_pages;
+            encoded.file_cache_pages = accounting.file_cache_pages;
+            encoded.kernel_stack_pages = accounting.kernel_stack_pages;
+            encoded.user_stack_pages = accounting.user_stack_pages;
+            encoded.page_faults = accounting.page_faults;
+            encoded.peak_rss_pages = accounting.peak_rss_pages;
+            encoded.user_time_us = accounting.user_time_us;
+            encoded.system_time_us = accounting.system_time_us;
+            encoded.instance_id = process == nullptr ? 0 : process->pid;
+            encoded.start_time_ns = process == nullptr ? 0 : process->start_time_ns;
+            encoded.capability_count = process == nullptr ? 0 : process->resource.active_native_count();
+            encoded.context_switches = accounting.context_switches;
+            encoded.voluntary_context_switches = accounting.voluntary_context_switches;
+            encoded.involuntary_context_switches = accounting.involuntary_context_switches;
+            encoded.ipc_calls = task::process_ipc_calls(process);
+            encoded.running_threads = accounting.running_threads;
+            encoded.sleeping_threads = accounting.sleeping_threads;
+            encoded.zombie_threads = accounting.zombie_threads;
+            encoded.validity =
+                NA_PROCESS_STATUS_VALIDITY_HAS_SAMPLE_TIME | NA_PROCESS_STATUS_VALIDITY_HAS_INSTANCE_ID |
+                NA_PROCESS_STATUS_VALIDITY_HAS_START_TIME | NA_PROCESS_STATUS_VALIDITY_HAS_CAPABILITY_COUNT |
+                NA_PROCESS_STATUS_VALIDITY_HAS_CONTEXT_SWITCHES | NA_PROCESS_STATUS_VALIDITY_HAS_IPC_CALLS |
+                NA_PROCESS_STATUS_VALIDITY_HAS_THREAD_STATE_COUNTS;
+
+            if (process != nullptr)
+            {
+                u64 name_len = 0;
+                while (name_len < sizeof(process->name) && process->name[name_len] != '\0')
+                    ++name_len;
+                const u64 copy_len = name_len < sizeof(record.name) - 1 ? name_len : sizeof(record.name) - 1;
+                memcpy(record.name.data(), process->name, copy_len);
+                record.name[copy_len] = 0;
+                encoded.name_bytes = copy_len + 1;
+                encoded.name_required_bytes = name_len + 1;
+            }
+            record.cpu_affinity_mask = accounting.primary_cpu_affinity_mask;
+            record.nice = accounting.primary_nice;
+            record.primary_wait_reason = accounting.primary_wait_reason;
+            record.last_cpu_id = accounting.primary_cpu_id;
+            record.static_priority = accounting.primary_static_priority;
+
+            u64 written = 0;
+            const auto offset = region_offset + index * sizeof(record);
+            const auto write_status =
+                region->write(offset, reinterpret_cast<const byte *>(&record), sizeof(record), written);
+            if (write_status != NA_STATUS_OK || written != sizeof(record))
+                return kernel_dispatch::method_result::error(EINVAL);
+        }
+        response.count = entries.size();
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result
+    open_process_control(const naos::system::SystemStatus::open_process_control_request &request,
+                         naos::system::SystemStatus::open_process_control_response &response,
+                         const capability::transfer_record_list &, capability::transfer_record_list &response_resources)
+    {
+        khandle object;
+        const auto err = task::open_process_control_handle(request.pid, object);
+        if (err != 0)
+            return kernel_dispatch::method_result::error(err);
+        response.process.value = 0;
+        const auto process_meta = kernel_view_metadata(
+            NA_SCOPE_PROCESS, naos::system::Process::protocol_uuid, NA_RIGHT_TRANSFER | NA_RIGHT_INSPECT,
+            NA_PROCESS_RIGHT_INSPECT | NA_PROCESS_RIGHT_TERMINATE | NA_PROCESS_RIGHT_SCHED_CONTROL |
+                NA_PROCESS_RIGHT_SCHED_ELEVATE,
+            naos::system::Process::revision, naos::system::Process::features);
+        response_resources.push_back(capability::transfer_record(
+            NA_HANDLE_INVALID, true, capability::transferred_resource(std::move(object), process_meta)));
+        return kernel_dispatch::method_result::success();
+    }
+
     kernel_dispatch::method_result get(const naos::system::SystemStatus::get_request &,
                                        naos::system::SystemStatus::get_response &response,
                                        const capability::transfer_record_list &, capability::transfer_record_list &)
@@ -894,6 +1020,9 @@ struct system_status_kernel_handler
         if (response.value.slab_cache_count != 0)
             response.value.flags |= NA_SYSTEM_STATUS_FLAG_HAS_SLAB_STATS;
         response.value.cpu_count = cpu::count();
+        task::scheduler::get_load_average(response.value.load_avg_1m, response.value.load_avg_5m,
+                                          response.value.load_avg_15m);
+        response.value.flags |= NA_SYSTEM_STATUS_FLAG_HAS_LOAD_AVERAGE;
         const bool shared_clock_domain = timer::high_resolution_time_is_cross_cpu_monotonic();
         for (u32 index = 0; index < response.value.cpu_count; ++index)
         {

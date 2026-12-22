@@ -228,6 +228,36 @@ impl Topology {
             .collect()
     }
 
+    /// Reconstruct the absolute mount path for an active mount by walking its
+    /// parent chain up to `ROOT_MOUNT_ID`.
+    pub fn mount_path(&self, mount_id: u64) -> Option<Vec<u8>> {
+        let mut components: Vec<&[u8]> = Vec::new();
+        let mut cursor = mount_id;
+        let mut guard = 0usize;
+        while let Some(record) = self.mounts.get(&cursor) {
+            if record.parent.is_none() {
+                break;
+            }
+            if !record.mountpoint_name.is_empty() {
+                components.push(&record.mountpoint_name);
+            }
+            cursor = record.parent?;
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        if components.is_empty() {
+            return Some(b"/".to_vec());
+        }
+        let mut path = Vec::new();
+        for comp in components.into_iter().rev() {
+            path.push(b'/');
+            path.extend_from_slice(comp);
+        }
+        Some(path)
+    }
+
     pub fn root(&self) -> &MountRecord {
         self.mounts
             .get(&ROOT_MOUNT_ID)

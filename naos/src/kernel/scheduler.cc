@@ -1,6 +1,7 @@
 #include "kernel/scheduler.hpp"
 #include "freelibcxx/hash_map.hpp"
 #include "kernel/cpu.hpp"
+#include "kernel/errno.hpp"
 #include "kernel/irq.hpp"
 #include "kernel/mm/kasan.hpp"
 #include "kernel/mm/new.hpp"
@@ -323,6 +324,90 @@ void set_cpu_mask(thread_t *thread, cpu_mask_t mask)
     }
 }
 
+u64 online_cpu_mask()
+{
+    u64 mask = 0;
+    const u32 count = cpu::count();
+    for (u32 id = 0; id < count && id < 64; ++id)
+    {
+        if (ready_cpu(id))
+            mask |= (1ull << id);
+    }
+    return mask;
+}
+
+i64 set_nice(thread_t *thread, i8 nice)
+{
+    if (thread == nullptr)
+        return ENOENT;
+    if (nice < -20 || nice > 19)
+        return EINVAL;
+    if ((thread->attributes.load(std::memory_order_acquire) & thread_attributes::real_time) != 0)
+        return ENOTSUP;
+    uctx::UninterruptibleContext interrupts;
+    auto &owner = lock_thread_rq(thread);
+    const i8 old_nice = thread->dynamic_priority;
+    thread->dynamic_priority = nice;
+    if (thread->schedule_data == &thread->cfs_scheduler_data)
+        thread->cfs_scheduler_data.vtime_delta = cfs_vtime_delta_for_nice(nice);
+    const bool raised = nice < old_nice && thread->state == thread_state::ready;
+    owner.rq_lock.unlock();
+    if (raised)
+        request_reschedule(owner);
+    return 0;
+}
+
+namespace
+{
+constexpr u64 load_fixed_1 = 2048;
+constexpr u64 load_exp_1 = 1884;  // e^(-5/60) * 2048
+constexpr u64 load_exp_5 = 2014;  // e^(-5/300) * 2048
+constexpr u64 load_exp_15 = 2037; // e^(-5/900) * 2048
+constexpr u64 load_sample_interval_us = 5000000;
+
+std::atomic<u64> load_avg_1m_fixed{0};
+std::atomic<u64> load_avg_5m_fixed{0};
+std::atomic<u64> load_avg_15m_fixed{0};
+std::atomic<u64> last_load_avg_sample_us{0};
+
+void sample_load_average_if_due(timeclock::microsecond_t now)
+{
+    if (!cpu::current().is_bsp())
+        return;
+    const u64 prev = last_load_avg_sample_us.load(std::memory_order_relaxed);
+    if (prev != 0 && now < prev + load_sample_interval_us)
+        return;
+    last_load_avg_sample_us.store(now, std::memory_order_relaxed);
+
+    u64 active = 0;
+    const u32 count = cpu::count();
+    for (u32 id = 0; id < count; ++id)
+    {
+        if (auto *owner = ready_cpu(id))
+            active += estimated_load(*owner);
+    }
+    const u64 active_fixed = active * load_fixed_1;
+    auto update_ewma = [active_fixed](std::atomic<u64> &slot, u64 exp) {
+        const u64 cur = slot.load(std::memory_order_relaxed);
+        const u64 next = (cur * exp + active_fixed * (load_fixed_1 - exp)) / load_fixed_1;
+        slot.store(next, std::memory_order_relaxed);
+    };
+    update_ewma(load_avg_1m_fixed, load_exp_1);
+    update_ewma(load_avg_5m_fixed, load_exp_5);
+    update_ewma(load_avg_15m_fixed, load_exp_15);
+}
+} // namespace
+
+void get_load_average(u64 &avg1, u64 &avg5, u64 &avg15)
+{
+    auto to_milli = [](const std::atomic<u64> &slot) -> u64 {
+        return (slot.load(std::memory_order_relaxed) * 1000 + load_fixed_1 / 2) / load_fixed_1;
+    };
+    avg1 = to_milli(load_avg_1m_fixed);
+    avg5 = to_milli(load_avg_5m_fixed);
+    avg15 = to_milli(load_avg_15m_fixed);
+}
+
 void finish_switch()
 {
     auto &owner = cpu::current();
@@ -396,6 +481,7 @@ void timer_tick(timeclock::microsecond_t) noexcept
     thread_t *thd = current();
     auto &load = cpu::current().edit_load_data();
     const auto now = timer::get_high_resolution_time();
+    sample_load_average_if_due(now);
     const auto delta = load.last_account_time == 0 ? 0 : now - load.last_account_time;
     load.last_account_time = now;
     auto &metrics = cpu::current().edit_metrics();

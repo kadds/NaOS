@@ -692,6 +692,9 @@ def run_qemu(args: argparse.Namespace, paths: BuildPaths) -> QemuResult:
     finally:
         if trace_log is not None:
             trace_log.close()
+        managed_vcon = getattr(args, "_managed_vcon_socket", None)
+        if managed_vcon is not None:
+            Path(managed_vcon).unlink(missing_ok=True)
 
 
 def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> None:
@@ -732,16 +735,34 @@ def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> No
         klog_path = paths.build_dir / "virtio_klog.log"
         klog_path.parent.mkdir(parents=True, exist_ok=True)
         args.qemu_netdev = [*getattr(args, "qemu_netdev", ()), "user,id=naos-net0"]
+        if getattr(args, "no_vcon_socket", False):
+            vcon_socket_path = None
+        else:
+            custom_vcon = getattr(args, "vcon_socket", None)
+            vcon_socket_path = (
+                Path(custom_vcon).expanduser().resolve() if custom_vcon is not None else paths.vcon_socket
+            )
+            vcon_socket_path.parent.mkdir(parents=True, exist_ok=True)
+        args._managed_vcon_socket = vcon_socket_path
+        extra_chardevs: list[str] = []
+        extra_console_devices: list[str] = []
         if getattr(args, "nographic", False):
-            vcon0_chardev = "null,id=naos-vcon0"
+            if vcon_socket_path is not None:
+                vcon0_chardev = f"socket,id=naos-vcon0,path={vcon_socket_path},server=on,wait=off"
+            else:
+                vcon0_chardev = "null,id=naos-vcon0"
             klog_chardev = f"file,id=naos-klog,path={klog_path}"
+            extra_chardevs.extend([vcon0_chardev, klog_chardev])
         else:
             vcon0_chardev = "vc,id=naos-vcon0"
             klog_chardev = f"vc,id=naos-klog,logfile={klog_path},logappend=off"
+            extra_chardevs.extend([vcon0_chardev, klog_chardev])
+            if vcon_socket_path is not None:
+                extra_chardevs.append(f"socket,id=naos-vcon1,path={vcon_socket_path},server=on,wait=off")
+                extra_console_devices.append("virtconsole,nr=2,name=console1,chardev=naos-vcon1")
         args.qemu_chardev = [
             *getattr(args, "qemu_chardev", ()),
-            vcon0_chardev,
-            klog_chardev,
+            *extra_chardevs,
         ]
         args.qemu_device = [
             *args.qemu_device,
@@ -750,6 +771,7 @@ def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> No
             "virtio-serial-pci,max_ports=4,addr=05.0,disable-legacy=on,iommu_platform=on",
             "virtconsole,nr=0,name=console0,chardev=naos-vcon0",
             "virtserialport,nr=1,name=kernel_log,chardev=naos-klog",
+            *extra_console_devices,
             "virtio-keyboard-pci,addr=06.0,disable-legacy=on,iommu_platform=on",
         ]
     if not any(device.split(",", 1)[0] == "amd-iommu" for device in args.qemu_device):
@@ -853,6 +875,17 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     gdb_group.add_argument("--no-gdb", action="store_true", help="do not start a GDB server")
     parser.add_argument("--qemu-debug", action="store_true", help="write QEMU debug output into the build dir")
     parser.add_argument("--monitor", help="QEMU monitor Unix socket path")
+    vcon_group = parser.add_mutually_exclusive_group()
+    vcon_group.add_argument(
+        "--vcon-socket",
+        type=Path,
+        help="Unix socket path for the automated VirtioConsole shell (default: <build-dir>/vcon.sock)",
+    )
+    vcon_group.add_argument(
+        "--no-vcon-socket",
+        action="store_true",
+        help="disable the default Unix socket backend on the VirtioConsole shell",
+    )
     parser.add_argument("--qemu-start-time-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--no-reboot", action="store_true", help="keep QEMU stopped after guest shutdown or reset")
     parser.add_argument("--timeout", type=positive_timeout, help="stop QEMU after this many seconds")

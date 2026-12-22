@@ -519,8 +519,24 @@ TEST_CASE("CFS anchors new and woken threads at the CPU virtual time", "[schedul
     third.scheduler = &fixture.cfs;
     third.tid = 3;
     fixture.cfs.add(&third, cpu);
-    REQUIRE(third.cfs_scheduler_data.vtime == 5100);
+    REQUIRE(third.cfs_scheduler_data.vtime == 6024);
     fixture.cfs.remove(&third, cpu);
+}
+
+TEST_CASE("CFS nice weights map [-20, 19] monotonically to vtime_delta", "[scheduler][cfs]")
+{
+    const u64 delta_m20 = task::scheduler::cfs_vtime_delta_for_nice(-20);
+    const u64 delta_0 = task::scheduler::cfs_vtime_delta_for_nice(0);
+    const u64 delta_p10 = task::scheduler::cfs_vtime_delta_for_nice(10);
+    const u64 delta_p19 = task::scheduler::cfs_vtime_delta_for_nice(19);
+    REQUIRE(delta_m20 == 11);
+    REQUIRE(delta_0 == 1024);
+    REQUIRE(delta_p10 > delta_0 * 8);
+    REQUIRE(delta_p19 > delta_p10 * 5);
+    for (i8 n = -19; n <= 19; ++n)
+    {
+        REQUIRE(task::scheduler::cfs_vtime_delta_for_nice(n) >= task::scheduler::cfs_vtime_delta_for_nice(n - 1));
+    }
 }
 
 TEST_CASE("CFS migration re-anchors vruntime to destination min_vruntime with clamped delta", "[scheduler][cfs]")
@@ -555,19 +571,19 @@ TEST_CASE("CFS migration re-anchors vruntime to destination min_vruntime with cl
     target_runner.cfs_scheduler_data.vtime = 20000;
     {
         uctx::RawSpinLockUninterruptibleContext guard(target_cpu.rq_lock);
-        fixture.cfs.schedule_tick(); // destination min_vruntime advances to 20100
+        fixture.cfs.schedule_tick(); // destination min_vruntime advances to 21024
     }
 
     // Keep host_cpu pointed at target_cpu so target_cpu.id() returns 1 while source_cpu.id() returns 0.
-    // Give source thread a large lag relative to source min_vruntime (0) so it clamps to max_vtime_lag (1000).
+    // Give source thread a large lag relative to source min_vruntime (0) so it clamps to max_vtime_lag (10240).
     {
         uctx::RawSpinLockUninterruptibleContext source_guard(source_cpu.rq_lock);
         uctx::RawSpinLockUninterruptibleContext target_guard(target_cpu.rq_lock);
-        fixture.second.cfs_scheduler_data.vtime = 5000;
+        fixture.second.cfs_scheduler_data.vtime = 50000;
         fixture.cfs.migrate(&fixture.second, source_cpu, target_cpu);
     }
     REQUIRE(fixture.second.cpuid == 1);
-    REQUIRE(fixture.second.cfs_scheduler_data.vtime == 21100);
+    REQUIRE(fixture.second.cfs_scheduler_data.vtime == 31264);
 
     {
         uctx::RawSpinLockUninterruptibleContext guard(target_cpu.rq_lock);

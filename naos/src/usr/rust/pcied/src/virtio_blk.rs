@@ -685,6 +685,40 @@ impl factory_idl::BlockDeviceFactoryServiceKitHandler<Server> for DriverState {
         }))
     }
 
+    async fn get_metrics<'s>(
+        &'s mut self,
+        _server: &mut Server,
+        _request: factory_idl::get_metrics_request,
+    ) -> Result<RpcMethodReply<factory_idl::get_metrics_response, Self::Resource>, RpcOutcome> {
+        if self.block.offline {
+            return Err(service_outcome(ERR_ENODEV));
+        }
+        let m = self
+            .block
+            .metrics
+            .snapshot(self.block.medium_info().media_generation);
+        Ok(RpcMethodReply::new(factory_idl::get_metrics_response {
+            value: factory_idl::BlockMediumMetrics {
+                media_generation: m.media_generation,
+                read_ops: m.read_ops,
+                read_bytes: m.read_bytes,
+                read_time_ns: m.read_time_ns,
+                write_ops: m.write_ops,
+                write_bytes: m.write_bytes,
+                write_time_ns: m.write_time_ns,
+                discard_ops: m.discard_ops,
+                discard_bytes: m.discard_bytes,
+                discard_time_ns: m.discard_time_ns,
+                flush_ops: m.flush_ops,
+                flush_time_ns: m.flush_time_ns,
+                errors: m.errors,
+                inflight_requests: m.inflight_requests,
+                queue_depth: m.queue_depth,
+                busy_time_ns: m.busy_time_ns,
+            },
+        }))
+    }
+
     async fn acquire<'s>(
         &'s mut self,
         server: &mut Server,

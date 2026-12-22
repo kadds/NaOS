@@ -124,6 +124,38 @@ The service applies policy and asks the kernel to commit the typed platform tran
 This is why the guest-power-off path must stay enabled: a run that is finished would
 otherwise idle until the launcher's `--timeout` limit.
 
+### VirtioConsole (`vcon`) Shell Automation
+
+For interactive debugging and multi-case userland automated testing, standard Q35
+launches expose a build-local VirtioConsole Unix socket at
+`<build-dir>/vcon.sock` (`server=on,wait=off`):
+
+- In headless (`-n`) runs, `virtconsole` port `nr=0` (`console0`) binds directly
+  to `<build-dir>/vcon.sock`.
+- In graphical runs, `console0` stays on the GTK `vc` tab for manual use while
+  port `nr=2` (`console1`, configured in `run/cfg/virtio-console.toml`) exposes
+  `<build-dir>/vcon.sock` in parallel.
+- Pass `--vcon-socket PATH` to override the socket path or `--no-vcon-socket` to
+  disable the socket backend.
+
+Inside the guest, `gettyd` watches `VirtioConsole` host-connection state:
+connecting allocates a `ttyd` PTY and spawns `/bin/sh`, and disconnecting tears
+down the session with `SIGHUP` so the next connection gets a clean shell. On the
+host, `util/vcon.py` provides both a CLI (`wait-ready`, `exec [--klog]`,
+`attach`) and an importable `VconClient` for Python tests:
+
+```bash
+python3 util/vcon.py --build-dir build-debug wait-ready
+python3 util/vcon.py --build-dir build-debug exec --klog "/bin/ps"
+python3 util/vcon.py --build-dir build-debug attach
+```
+
+Commands are framed with echo-immune `echo`-builtin markers so stdout and exit
+codes are captured accurately without modifying or repacking the disk image.
+Prefer `vcon` over `--init-script` whenever a test runs after normal boot and
+`gettyd` is available; keep `--init-script` for `initd` hook tests, custom
+topologies without `virtio-serial`, and early boot-failure tests.
+
 ## Extension Boundaries
 
 Keep hardware- and CPU-specific code in `naos/src/kernel/arch`, reusable kernel facilities in their subsystem directories, and user-facing functionality under `naos/src/usr`. Kernel code must remain freestanding and avoid hosted-library, exception, and RTTI assumptions. Userland code should use mlibc rather than directly depending on host Linux APIs.

@@ -98,6 +98,7 @@ connect = [
   { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke"] },
   { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_inspect"] },
+  { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog", rights = ["invoke", "pci_block_catalog_list", "pci_block_catalog_open"] },
   { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl", rights = ["invoke"] },
   { uri = "naos://system/dev/null", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/dev/zero", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
@@ -112,7 +113,7 @@ connect = [
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
-  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list"] },
+  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list", "system_status_process_control"] },
   { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
   { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
 ]
@@ -335,6 +336,7 @@ connect = [
   { uri = "naos://system/pci/console", protocol = "VirtioDeviceAccess", rights = ["invoke"] },
   { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_inspect"] },
+  { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog", rights = ["invoke", "pci_block_catalog_list", "pci_block_catalog_open"] },
   { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl", rights = ["invoke"] },
   { uri = "naos://system/dev/null", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/dev/zero", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
@@ -349,7 +351,7 @@ connect = [
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
-  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list"] },
+  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list", "system_status_process_control"] },
   { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
   { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
 ]

@@ -74,6 +74,10 @@ void update_state(thread_t *thread, thread_state state);
 void update_state_async(thread_t *thread, thread_state state, std::atomic_uint32_t *wake_reference = nullptr);
 void update_state_sync(thread_t *thread, thread_state state);
 void set_cpu_mask(thread_t *thread, cpu_mask_t mask);
+u64 online_cpu_mask();
+u64 cfs_vtime_delta_for_nice(i8 nice);
+i64 set_nice(thread_t *thread, i8 nice);
+void get_load_average(u64 &avg1, u64 &avg5, u64 &avg15);
 ExportC void finish_switch();
 
 ExportC void schedule();

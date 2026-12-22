@@ -63,6 +63,10 @@ class BuildPaths:
         return self.build_dir / "qemu-trace.log"
 
     @property
+    def vcon_socket(self) -> Path:
+        return self.build_dir / "vcon.sock"
+
+    @property
     def boot_lock(self) -> Path:
         return self.build_dir / "boot.lock"
 

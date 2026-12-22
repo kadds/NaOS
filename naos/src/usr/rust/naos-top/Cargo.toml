@@ -1,0 +1,13 @@
+[package]
+name = "naos-top"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+naos-obs = { path = "../naos-obs" }
+naos-tui = { path = "../naos-tui" }
+ratatui = { version = "0.29", default-features = false }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-runtime = { path = "../naos-runtime", features = ["cli"] }
+naos-sys = { path = "../naos-sys" }

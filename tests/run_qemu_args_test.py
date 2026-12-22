@@ -495,6 +495,38 @@ def main() -> int:
             run.disk.entry_exists = original_entry_exists
             run.disk.remove_file = original_remove_file
 
+    # Default Q35 profile exposes a build-local VirtioConsole Unix socket in
+    # both headless and graphical modes unless --no-vcon-socket is requested.
+    with tempfile.TemporaryDirectory() as directory:
+        vcon_paths = build_paths(pathlib.Path(directory))
+        original_subprocess_run = run.subprocess.run
+        try:
+            run.subprocess.run = lambda _cmd, **_kw: None
+
+            headless = options(nographic=True)
+            run.prepare_qemu_root_profile(headless, vcon_paths)
+            assert (
+                f"socket,id=naos-vcon0,path={vcon_paths.vcon_socket},server=on,wait=off"
+                in headless.qemu_chardev
+            )
+            assert "virtconsole,nr=0,name=console0,chardev=naos-vcon0" in headless.qemu_device
+
+            disabled = options(nographic=True, no_vcon_socket=True)
+            run.prepare_qemu_root_profile(disabled, vcon_paths)
+            assert "null,id=naos-vcon0" in disabled.qemu_chardev
+
+            custom_sock = vcon_paths.build_dir / "custom-vcon.sock"
+            graphical = options(nographic=False, vcon_socket=custom_sock)
+            run.prepare_qemu_root_profile(graphical, vcon_paths)
+            assert "vc,id=naos-vcon0" in graphical.qemu_chardev
+            assert (
+                f"socket,id=naos-vcon1,path={custom_sock},server=on,wait=off"
+                in graphical.qemu_chardev
+            )
+            assert "virtconsole,nr=2,name=console1,chardev=naos-vcon1" in graphical.qemu_device
+        finally:
+            run.subprocess.run = original_subprocess_run
+
     return 0
 
 

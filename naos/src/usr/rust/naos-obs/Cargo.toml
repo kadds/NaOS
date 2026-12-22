@@ -1,0 +1,14 @@
+[package]
+name = "naos-obs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+naos-idl = { path = "../naos-idl", features = ["alloc"] }
+naos-symbols = { path = "../naos-symbols" }
+naos-sys = { path = "../naos-sys" }
+servicekit = { path = "../servicekit" }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-memory = { path = "../naos-memory" }
+naos-runtime = { path = "../naos-runtime" }

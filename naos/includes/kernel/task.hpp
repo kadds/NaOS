@@ -79,7 +79,7 @@ struct rr_thread_metadata
 struct cfs_thread_metadata
 {
     i64 vtime = 0;
-    u64 vtime_delta = 100;
+    u64 vtime_delta = 1024;
     thread_t *thread = nullptr;
     cfs_thread_metadata *left = nullptr;
     cfs_thread_metadata *right = nullptr;
@@ -152,6 +152,14 @@ struct memory_accounting_t
     u64 context_switches = 0;
     u64 voluntary_context_switches = 0;
     u64 involuntary_context_switches = 0;
+    u64 running_threads = 0;
+    u64 sleeping_threads = 0;
+    u64 zombie_threads = 0;
+    u64 primary_cpu_affinity_mask = 0;
+    i64 primary_nice = 0;
+    u64 primary_wait_reason = 0;
+    u64 primary_cpu_id = 0;
+    u64 primary_static_priority = 0;
 };
 
 /// The process struct
@@ -233,6 +241,9 @@ struct process_t
     /// IPC calls from threads that have exited; live-thread counts are
     /// aggregated from each thread's local counter on snapshot.
     u64 ipc_calls = 0;
+    /// Default scheduling attributes inherited by newly created threads.
+    std::atomic<u64> default_cpumask{0xFFFFFFFFFFFFFFFFULL};
+    std::atomic<i8> default_nice{0};
 
     thread_t *main_thread;
     u64 ret_val;
@@ -705,6 +716,11 @@ process_t *find_pid(process_id pid);
 /// them; `next_pid` is zero when the page is complete.
 i64 open_process_snapshot(process_id after_pid, u64 limit, freelibcxx::vector<process_snapshot_entry> &entries,
                           process_id &next_pid);
+i64 open_process_control_handle(process_id pid, khandle &out);
+i64 snapshot_all_processes(freelibcxx::vector<process_snapshot_entry> &entries);
+i64 set_process_cpu_affinity(process_t *target, thread_id tid, u64 cpu_mask, u64 &effective_mask);
+i64 get_process_cpu_affinity(process_t *target, thread_id tid, u64 &cpu_mask, u64 &online_mask);
+i64 set_process_nice(process_t *target, thread_id tid, i32 nice, bool allow_elevate, i32 &effective_nice);
 
 i64 open_thread_snapshot(process_t *process, thread_id after_tid, u64 limit,
                          freelibcxx::vector<thread_snapshot_entry> &entries, thread_id &next_tid);

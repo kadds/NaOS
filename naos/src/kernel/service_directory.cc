@@ -1674,8 +1674,6 @@ i64 directory::unregister_service(const char *uri, u64 uri_size, process_id owne
 i64 directory::list_services(const char *prefix, u64 prefix_size, u64 offset, u64 requested_bytes,
                              freelibcxx::vector<byte> &records, u64 &next, u64 &count) const
 {
-    if (view_parent_)
-        return EACCES;
     if ((prefix == nullptr && prefix_size != 0) || prefix_size > 255 || requested_bytes > NA_CHANNEL_MAX_MESSAGE_BYTES)
         return EINVAL;
 
@@ -1685,6 +1683,61 @@ i64 directory::list_services(const char *prefix, u64 prefix_size, u64 offset, u6
         prefix_size--;
     if (prefix_size != 0 && !valid_uri(prefix, prefix_size))
         return EINVAL;
+
+    if (view_parent_)
+    {
+        if (!typed_view_)
+            return EACCES;
+        records.ensure(requested_bytes);
+        if (records.capacity() < requested_bytes)
+            return ENOMEM;
+        records.clear();
+        next = 0;
+        count = 0;
+        u64 matching_index = 0;
+        bool output_full = false;
+        for (u64 i = 0; i < view_grants_.size() && !output_full; ++i)
+        {
+            const auto &uri = view_grants_[i].uri;
+            bool duplicate = false;
+            for (u64 j = 0; j < i; ++j)
+            {
+                if (view_grants_[j].uri.size() == uri.size() &&
+                    memcmp(view_grants_[j].uri.data(), uri.data(), static_cast<size_t>(uri.size())) == 0)
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate)
+                continue;
+            const bool prefix_matches =
+                prefix_size == 0 ||
+                (uri.size() >= prefix_size && memcmp(uri.data(), prefix, static_cast<size_t>(prefix_size)) == 0 &&
+                 (uri.size() == prefix_size || uri.data()[prefix_size] == '/'));
+            if (!prefix_matches)
+                continue;
+            if (matching_index < offset)
+            {
+                matching_index++;
+                continue;
+            }
+            if (uri.size() + 1 > requested_bytes - records.size())
+            {
+                output_full = true;
+                break;
+            }
+            for (u64 k = 0; k < uri.size(); k++)
+                records.push_back(static_cast<byte>(uri.data()[k]));
+            records.push_back(static_cast<byte>(0));
+            matching_index++;
+            next = matching_index;
+            count++;
+        }
+        if (offset > matching_index && count == 0)
+            return EINVAL;
+        return 0;
+    }
 
     // Reserve output storage before taking the registry lock. The locked
     // section only copies bytes into this buffer and cannot grow it.

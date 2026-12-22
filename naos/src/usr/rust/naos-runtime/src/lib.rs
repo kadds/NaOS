@@ -349,6 +349,23 @@ impl Bootstrap {
         &self.stderr_stream
     }
 
+    /// Return the raw handle for POSIX fd `fd` before `init_cli()` moves the
+    /// inherited table into `std`.
+    pub fn inherited_fd_handle(&self, fd: u32) -> sys::Handle {
+        #[cfg(feature = "cli")]
+        if let Some(inherited) = &self.inherited_fds {
+            if let Some(item) = inherited.iter().find(|item| item.fd == fd) {
+                return item.handle;
+            }
+        }
+        match fd {
+            0 => self.stdin_stream.raw(),
+            1 => self.stdout_stream.raw(),
+            2 => self.stderr_stream.raw(),
+            _ => sys::HANDLE_INVALID,
+        }
+    }
+
     /// MOVEs the root directory handle out of the bootstrap frame, handing
     /// single ownership to the caller (e.g. `std::os::naos::init_fs`). The
     /// stored handle becomes invalid so `Drop` never closes it twice.

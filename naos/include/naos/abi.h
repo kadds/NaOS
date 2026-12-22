@@ -361,6 +361,8 @@ enum
     NA_PROCESS_RIGHT_LOAD_MODULE = ((uint64_t)1 << 7),
     NA_PROCESS_RIGHT_PROFILE = ((uint64_t)1 << 8),
     NA_PROCESS_RIGHT_PROFILE_KERNEL = ((uint64_t)1 << 9),
+    NA_PROCESS_RIGHT_SCHED_CONTROL = ((uint64_t)1 << 10),
+    NA_PROCESS_RIGHT_SCHED_ELEVATE = ((uint64_t)1 << 11),
 };
 
 enum

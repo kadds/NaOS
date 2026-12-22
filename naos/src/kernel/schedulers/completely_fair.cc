@@ -251,9 +251,22 @@ struct cpu_task_list_cf_t
 
 namespace
 {
-constexpr i64 wakeup_credit = 100;
-constexpr i64 max_vtime_credit = 200;
-constexpr i64 max_vtime_lag = 1000;
+constexpr u64 nice_0_vtime_delta = 1024;
+constexpr u64 nice_0_weight = 1024;
+constexpr i64 wakeup_credit = 1024;
+constexpr i64 max_vtime_credit = 2048;
+constexpr i64 max_vtime_lag = 10240;
+
+constexpr u32 nice_to_weight[40] = {
+    /* -20 */ 88761, 71755, 56483, 46273, 36291,
+    /* -15 */ 29154, 23254, 18705, 14949, 11916,
+    /* -10 */ 9548,  7620,  6100,  4904,  3906,
+    /*  -5 */ 3121,  2501,  1991,  1586,  1277,
+    /*   0 */ 1024,  820,   655,   526,   423,
+    /*   5 */ 335,   272,   215,   172,   137,
+    /*  10 */ 110,   87,    70,    56,    45,
+    /*  15 */ 36,    29,    23,    18,    15,
+};
 
 cpu_task_list_cf_t &get_cpu_task_list(cpu::cpu_data_t &owner)
 {
@@ -319,6 +332,7 @@ void completely_fair_scheduler::add(thread_t *thread, cpu::cpu_data_t &owner)
     auto &rq = get_cpu_task_list(owner);
     update_min_vruntime(owner);
     thread->cfs_scheduler_data = {};
+    thread->cfs_scheduler_data.vtime_delta = cfs_vtime_delta_for_nice(thread->dynamic_priority);
     thread->cfs_scheduler_data.thread = thread;
     thread->cfs_scheduler_data.vtime = rq.min_vruntime;
     thread->schedule_data = &thread->cfs_scheduler_data;
@@ -436,5 +450,17 @@ completely_fair_scheduler::completely_fair_scheduler()
     : sched_min_granularity_us(2000)
     , sched_wakeup_granularity_us(1)
 {
+}
+
+u64 cfs_vtime_delta_for_nice(i8 nice)
+{
+    i32 clamped = static_cast<i32>(nice);
+    if (clamped < -20)
+        clamped = -20;
+    if (clamped > 19)
+        clamped = 19;
+    const u64 weight = nice_to_weight[clamped + 20];
+    const u64 delta = (nice_0_vtime_delta * nice_0_weight) / weight;
+    return delta == 0 ? 1 : delta;
 }
 } // namespace task::scheduler

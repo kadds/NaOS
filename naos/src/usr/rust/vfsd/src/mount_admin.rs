@@ -1305,6 +1305,179 @@ impl vfs::VfsHandler for VfsAdminService<'_> {
             },
         }))
     }
+
+    fn list_mounts<'s>(
+        &'s mut self,
+        request: vfs::list_mounts_request,
+        request_resources: &mut ReceivedResources,
+    ) -> Result<MethodReply<'s, vfs::list_mounts_response>, FailInvocation> {
+        let buffer = request_resources
+            .get(request.buffer)
+            .ok_or_else(|| fail(Errno::EInval))?;
+        let active_mounts = self.topology.active_mount_ids();
+        let mut summaries = Vec::with_capacity(active_mounts.len());
+        for mount_id in active_mounts {
+            let Some(record) = self.topology.mount(mount_id) else {
+                continue;
+            };
+            let path_bytes = self
+                .topology
+                .mount_path(mount_id)
+                .unwrap_or_else(|| b"/".to_vec());
+            let mut path = [0_u8; 128];
+            let path_len = path_bytes.len().min(path.len());
+            path[..path_len].copy_from_slice(&path_bytes[..path_len]);
+            let fs_name: &[u8] = if mount_id == ROOT_MOUNT_ID {
+                b"ramfs"
+            } else if path_bytes.starts_with(b"/tmp") {
+                b"tmpfs"
+            } else {
+                b"external"
+            };
+            let mut fs_type = [0_u8; 32];
+            let fs_type_len = fs_name.len().min(fs_type.len());
+            fs_type[..fs_type_len].copy_from_slice(&fs_name[..fs_type_len]);
+            summaries.push(vfs::MountSummary {
+                mount_id,
+                flags: record.flags,
+                backend_generation: record.backend_generation,
+                device_id: record.device_id,
+                path_len: path_len as u64,
+                path,
+                fs_type_len: fs_type_len as u64,
+                fs_type,
+            });
+        }
+
+        let record_size = 208usize; // 6*u64 + 128 + 32
+        let required_bytes = (summaries.len() * record_size) as u64;
+        let namespace_generation = self.topology.namespace_generation();
+        if request.size < required_bytes {
+            return Ok(MethodReply::new(vfs::list_mounts_response {
+                count: 0,
+                required_bytes,
+                namespace_generation,
+            }));
+        }
+        if required_bytes > 0 {
+            let mut out = vec![0_u8; required_bytes as usize];
+            let mut encoder = naos_idl::Encoder::new(&mut out);
+            for summary in &summaries {
+                summary.encode(&mut encoder).map_err(|_| fail(Errno::EInval))?;
+            }
+            crate::mobj::write_all(buffer, &out).map_err(fail)?;
+        }
+        Ok(MethodReply::new(vfs::list_mounts_response {
+            count: summaries.len() as u64,
+            required_bytes,
+            namespace_generation,
+        }))
+    }
+
+    fn read_process_io_snapshot<'s>(
+        &'s mut self,
+        request: vfs::read_process_io_snapshot_request,
+        request_resources: &mut ReceivedResources,
+    ) -> Result<MethodReply<'s, vfs::read_process_io_snapshot_response>, FailInvocation> {
+        let buffer = request_resources
+            .get(request.buffer)
+            .ok_or_else(|| fail(Errno::EInval))?;
+        let mut totals: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut cursor = 0_u64;
+        loop {
+            let entries = self.process_io.entries_after(cursor, 64);
+            let page_len = entries.len();
+            let last_pid = entries.last().map(|(pid, _)| *pid).unwrap_or(0);
+            for (pid, bytes) in entries {
+                let slot = totals.entry(pid).or_insert((0, 0));
+                slot.0 = slot.0.saturating_add(bytes.read_bytes);
+                slot.1 = slot.1.saturating_add(bytes.write_bytes);
+            }
+            if page_len < 64 || last_pid == 0 {
+                break;
+            }
+            cursor = last_pid;
+        }
+
+        let owner_deadline_us =
+            servicekit::monotonic_ticks().saturating_add(PROCESS_IO_QUERY_BUDGET_US);
+        if self.external_workers {
+            let active_mounts = self.topology.active_mount_ids();
+            for mount in active_mounts {
+                if mount == ROOT_MOUNT_ID {
+                    continue;
+                }
+                let Some(ticket) = control_mount_ticket_for_mount(mount) else {
+                    continue;
+                };
+                let Some(control) = self.mount_controls.get(&ticket) else {
+                    continue;
+                };
+                let endpoint =
+                    ManuallyDrop::new(unsafe { ProtocolClientEndpoint::from_raw(control.get()) });
+                let mut after_pid = 0_u64;
+                loop {
+                    let mut request_wire = [0_u8; 32];
+                    let Ok(mut invocation) = mc_wire::submit_list_process_io(
+                        &endpoint,
+                        &mc_wire::list_process_io_request { after_pid },
+                        ResourceTransferBuilder::new(),
+                        &mut request_wire,
+                        0,
+                    ) else {
+                        break;
+                    };
+                    if !wait_process_io_invocation(&invocation, owner_deadline_us) {
+                        break;
+                    }
+                    let mut response_wire = [0_u8; 2048];
+                    let Ok(page) = mc_wire::take_list_process_io(&mut invocation, &mut response_wire)
+                    else {
+                        break;
+                    };
+                    for entry in page.value.entries {
+                        let slot = totals.entry(entry.pid).or_insert((0, 0));
+                        slot.0 = slot.0.saturating_add(entry.read_bytes);
+                        slot.1 = slot.1.saturating_add(entry.write_bytes);
+                    }
+                    if page.value.next_after_pid == 0 {
+                        break;
+                    }
+                    after_pid = page.value.next_after_pid;
+                }
+            }
+        }
+
+        let record_size = 24usize; // 3 * u64
+        let required_bytes = (totals.len() * record_size) as u64;
+        let sample_time_ns = servicekit::monotonic_ticks().saturating_mul(1_000);
+        if request.size < required_bytes {
+            return Ok(MethodReply::new(vfs::read_process_io_snapshot_response {
+                count: 0,
+                required_bytes,
+                sample_time_ns,
+            }));
+        }
+        if required_bytes > 0 {
+            let mut out = vec![0_u8; required_bytes as usize];
+            let mut encoder = naos_idl::Encoder::new(&mut out);
+            for (&pid, &(read_bytes, write_bytes)) in &totals {
+                vfs::ProcessIoSnapshotEntry {
+                    pid,
+                    read_bytes,
+                    write_bytes,
+                }
+                .encode(&mut encoder)
+                .map_err(|_| fail(Errno::EInval))?;
+            }
+            crate::mobj::write_all(buffer, &out).map_err(fail)?;
+        }
+        Ok(MethodReply::new(vfs::read_process_io_snapshot_response {
+            count: totals.len() as u64,
+            required_bytes,
+            sample_time_ns,
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------

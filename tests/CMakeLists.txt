@@ -180,6 +180,8 @@ add_test(NAME idl_output_location_test
 
 add_test(NAME run_qemu_args_test
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/run_qemu_args_test.py)
+add_test(NAME vcon_client_test
+    COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/vcon_client_test.py)
 add_test(NAME naos_rust_build_helper_test
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/naos_rust_build_test.py)
 add_test(NAME fstool_disk_smoke

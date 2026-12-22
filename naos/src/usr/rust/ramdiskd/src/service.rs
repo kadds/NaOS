@@ -723,6 +723,40 @@ impl factory_idl::BlockDeviceFactoryServiceKitHandler<&Request> for SharedProtoc
     ) -> Result<RpcMethodReply<factory_idl::acquire_response, Self::Resource>, RpcOutcome> {
         Err(service_outcome(ERR_EACCES))
     }
+
+    async fn get_metrics<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        _value: factory_idl::get_metrics_request,
+    ) -> Result<RpcMethodReply<factory_idl::get_metrics_response, Self::Resource>, RpcOutcome> {
+        if request.target.is_some() || !request.bulk.is_empty() {
+            return Err(service_outcome(ERR_EINVAL));
+        }
+        let m = self
+            .shared
+            .metrics
+            .snapshot(self.shared.disk.medium_info().media_generation);
+        Ok(RpcMethodReply::new(factory_idl::get_metrics_response {
+            value: factory_idl::BlockMediumMetrics {
+                media_generation: m.media_generation,
+                read_ops: m.read_ops,
+                read_bytes: m.read_bytes,
+                read_time_ns: m.read_time_ns,
+                write_ops: m.write_ops,
+                write_bytes: m.write_bytes,
+                write_time_ns: m.write_time_ns,
+                discard_ops: m.discard_ops,
+                discard_bytes: m.discard_bytes,
+                discard_time_ns: m.discard_time_ns,
+                flush_ops: m.flush_ops,
+                flush_time_ns: m.flush_time_ns,
+                errors: m.errors,
+                inflight_requests: m.inflight_requests,
+                queue_depth: m.queue_depth,
+                busy_time_ns: m.busy_time_ns,
+            },
+        }))
+    }
 }
 
 impl device_idl::BlockDeviceServiceKitHandler<&Request> for SharedProtocol<'_> {
@@ -848,6 +882,40 @@ impl factory_idl::BlockDeviceFactoryServiceKitHandler<ExclusiveContext<'_>>
         }
         Ok(RpcMethodReply::new(factory_idl::get_info_response {
             value: self.shared.disk.medium_info(),
+        }))
+    }
+
+    async fn get_metrics<'s>(
+        &'s mut self,
+        context: &mut ExclusiveContext<'_>,
+        _value: factory_idl::get_metrics_request,
+    ) -> Result<RpcMethodReply<factory_idl::get_metrics_response, Self::Resource>, RpcOutcome> {
+        if context.request.target.is_some() || !context.request.bulk.is_empty() {
+            return Err(service_outcome(ERR_EINVAL));
+        }
+        let m = self
+            .shared
+            .metrics
+            .snapshot(self.shared.disk.medium_info().media_generation);
+        Ok(RpcMethodReply::new(factory_idl::get_metrics_response {
+            value: factory_idl::BlockMediumMetrics {
+                media_generation: m.media_generation,
+                read_ops: m.read_ops,
+                read_bytes: m.read_bytes,
+                read_time_ns: m.read_time_ns,
+                write_ops: m.write_ops,
+                write_bytes: m.write_bytes,
+                write_time_ns: m.write_time_ns,
+                discard_ops: m.discard_ops,
+                discard_bytes: m.discard_bytes,
+                discard_time_ns: m.discard_time_ns,
+                flush_ops: m.flush_ops,
+                flush_time_ns: m.flush_time_ns,
+                errors: m.errors,
+                inflight_requests: m.inflight_requests,
+                queue_depth: m.queue_depth,
+                busy_time_ns: m.busy_time_ns,
+            },
         }))
     }
 

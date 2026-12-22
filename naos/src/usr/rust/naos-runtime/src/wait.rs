@@ -90,17 +90,22 @@ impl BlockingWaiter {
         let mut returned = [sys::EpollEvent::default(); 1];
         let mut actual = 0;
         if status == sys::STATUS_OK {
-            status = unsafe {
-                sys::_na_epoll_wait(
-                    self.epoll,
-                    returned.as_mut_ptr(),
-                    returned.len() as u64,
-                    &mut actual,
-                    deadline.as_ref().map_or(core::ptr::null(), |value| {
-                        value as *const sys::TimeClock as *const u8
-                    }),
-                )
-            };
+            loop {
+                status = unsafe {
+                    sys::_na_epoll_wait(
+                        self.epoll,
+                        returned.as_mut_ptr(),
+                        returned.len() as u64,
+                        &mut actual,
+                        deadline.as_ref().map_or(core::ptr::null(), |value| {
+                            value as *const sys::TimeClock as *const u8
+                        }),
+                    )
+                };
+                if status != sys::STATUS_INTERRUPTED {
+                    break;
+                }
+            }
         }
 
         // Do this before returning on every path. The caller may close the

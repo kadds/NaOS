@@ -174,6 +174,11 @@ i64 write_msg(message_queue_t *queue, msg_type type, const byte *buffer, u64 len
             const auto result = queue->sender_wait_queue.do_wait_result(
                 [queue] { return queue->msg_count < queue->maximum_msg_count || queue->close; }, nullptr, nullptr,
                 nullptr, false, nullptr, task::block_reason::ipc_send);
+            if (result == task::wait_result::interrupted)
+            {
+                destroy_message_pack(msg);
+                return -1;
+            }
             if (result == task::wait_result::process_exit)
             {
                 destroy_message_pack(msg);
@@ -265,6 +270,8 @@ i64 read_msg(message_queue_t *queue, msg_type type, byte *buffer, u64 length, fl
                 [wait] { return wait_reader_condition(wait); }, nullptr, nullptr, nullptr, false, nullptr,
                 task::block_reason::ipc_receive);
             memory::Delete<>(memory::KernelCommonAllocatorV, wait);
+            if (result == task::wait_result::interrupted)
+                return -1;
             if (result == task::wait_result::process_exit)
                 task::do_exit_thread(0);
         }

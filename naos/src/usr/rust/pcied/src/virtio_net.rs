@@ -38,6 +38,7 @@ struct NetInfo {
 
 enum CtrlCommand {
     GetInfo(oneshot::Sender<NetInfo>),
+    GetMetrics(oneshot::Sender<net_idl::NetworkDeviceMetrics>),
     Receive {
         flags: u64,
         reply: oneshot::Sender<Result<Vec<u8>, i64>>,
@@ -150,6 +151,20 @@ impl net_idl::NetworkDeviceServiceKitHandler<&Request> for NetworkClient {
             count: frame.len() as u64,
         }))
     }
+
+    async fn get_metrics<'s>(
+        &'s mut self,
+        _request: &mut &Request,
+        _value: net_idl::get_metrics_request,
+    ) -> Result<RpcMethodReply<net_idl::get_metrics_response, Self::Resource>, RpcOutcome> {
+        let (reply, result) = oneshot::channel();
+        self.ctrl_sender
+            .send(CtrlCommand::GetMetrics(reply))
+            .await
+            .map_err(|_| failure(EIO))?;
+        let value = result.await.map_err(|_| failure(EIO))?;
+        Ok(RpcMethodReply::new(net_idl::get_metrics_response { value }))
+    }
 }
 
 fn read_net_info(session: &Session) -> Result<NetInfo, String> {
@@ -237,6 +252,7 @@ async fn net_task(
 ) -> Result<(), String> {
     let mut rx_ready: VecDeque<Vec<u8>> = VecDeque::new();
     let mut rx_waiters: VecDeque<oneshot::Sender<Result<Vec<u8>, i64>>> = VecDeque::new();
+    let mut metrics = net_idl::NetworkDeviceMetrics::default();
 
     loop {
         if !session.transport.running() {
@@ -263,6 +279,8 @@ async fn net_task(
                 return Err("net TX DMA fault".into());
             }
             tx_pool.finish(head, |_, (sent, reply)| {
+                metrics.tx_packets = metrics.tx_packets.saturating_add(1);
+                metrics.tx_bytes = metrics.tx_bytes.saturating_add(sent);
                 if !reply.is_closed() {
                     let _ = reply.send(Ok(sent));
                 }
@@ -301,8 +319,11 @@ async fn net_task(
                 }
             });
             if !read_ok {
+                metrics.rx_errors = metrics.rx_errors.saturating_add(1);
                 return Err("net RX volatile read failed".into());
             }
+            metrics.rx_packets = metrics.rx_packets.saturating_add(1);
+            metrics.rx_bytes = metrics.rx_bytes.saturating_add(payload_len as u64);
             let mut pending_frame = Some(frame);
             while let Some(waiter) = rx_waiters.pop_front() {
                 if !waiter.is_closed() {
@@ -345,6 +366,11 @@ async fn net_task(
                         if let Ok(info) = read_net_info(session) {
                             let _ = reply.send(info);
                         }
+                    }
+                    CtrlCommand::GetMetrics(reply) => {
+                        let mut snapshot = metrics;
+                        snapshot.queue_depth = rx_ready.len() as u64;
+                        let _ = reply.send(snapshot);
                     }
                     CtrlCommand::Receive { flags, reply } => {
                         if reply.is_closed() {

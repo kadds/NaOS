@@ -142,8 +142,8 @@ require that adapter's native test.
 Do not use Python tests that read, scan, or parse C++ source code. Test C++ behavior with real C++ tests, compilation, and appropriate emulator execution instead.
 
 All generated emulator state is owned by the selected build directory:
-`<build-dir>/kernel_out.log`, `<build-dir>/qemu.log`, `<build-dir>/iso`,
-`<build-dir>/image`, and `<build-dir>/boot.lock`. `util/run.py` acquires the
+`<build-dir>/kernel_out.log`, `<build-dir>/qemu.log`, `<build-dir>/vcon.sock`,
+`<build-dir>/iso`, `<build-dir>/image`, and `<build-dir>/boot.lock`. `util/run.py` acquires the
 build-local lock before preparing images or starting QEMU. After a run, agents
 must inspect the build-local `kernel_out.log` directly for boot markers and
 errors. Do not invoke `qemu-system-*` directly or run QEMU in the foreground. If QEMU validations need to run in
@@ -152,6 +152,26 @@ parallel, configure a separate build directory for each run and use distinct
 Prefer code inspection and deterministic reproduction when diagnosing issues;
 avoid repeatedly adding ad-hoc debug logs unless existing evidence is
 insufficient.
+
+### VirtioConsole (`vcon`) Debugging and Automated Testing
+
+Standard Q35 QEMU launches always expose a build-local VirtioConsole Unix socket
+at `<build-dir>/vcon.sock` (bridged by `gettyd` to a `ttyd` PTY and `/bin/sh`):
+headless (`-n`) binds `console0` (`nr=0`) to `vcon.sock`, while graphical runs
+keep `console0` on the GTK `vc` tab and attach `console1` (`nr=2`) to
+`vcon.sock`. Use `--vcon-socket PATH` to override or `--no-vcon-socket` to
+disable it.
+
+Prefer `util/vcon.py` over temporary `/etc/init.sh` hooks for AI debugging and
+routine userland/service automated tests: boot QEMU once in the background, then
+run commands via `python3 util/vcon.py --build-dir <dir> exec [--klog] "<cmd>"`
+(or import `VconClient` from `util/vcon.py` in Python test suites) to capture
+exact stdout, exit codes, and `kernel_out.log` deltas without repacking images
+or rebooting. Disconnecting the socket lets `gettyd` tear down the shell cleanly
+with `SIGHUP` and spawn a fresh session on the next connection. Reserve
+`/etc/init.sh` (`--init-script`) for tests that specifically validate `initd`'s
+hook contract, custom hardware topologies without `virtio-serial`/`gettyd`, or
+early boot-failure paths where `gettyd` never starts.
 
 Keep tests and smoke runners out of `init`: normal init must only start and supervise
 system services and the interactive shell. Put manual test invocations in the

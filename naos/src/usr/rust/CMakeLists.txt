@@ -43,6 +43,7 @@ set(NAOS_FIFOD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/fifod)
 set(NAOS_UDSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/udsd)
 set(NAOS_TMPFSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/tmpfsd)
 set(NAOS_GETTYD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/gettyd)
+set(NAOS_TOP_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/naos-top)
 set(NAOS_LD_NAOS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/loader-cargo-target)
 set(NAOS_SHARED_TARGET_JSON ${NAOS_RUST_ROOT}/targets/x86_64-unknown-naos-shared.json)
 set(NAOS_LD_NAOS_LINK_SCRIPT ${NAOS_RUST_ROOT}/ld-naos/link.ld)
@@ -59,6 +60,7 @@ set(NAOS_FIFOD_INSTALL ${ROOT_FS_DIR}/bin/sys/fifod)
 set(NAOS_UDSD_INSTALL ${ROOT_FS_DIR}/bin/sys/udsd)
 set(NAOS_TMPFSD_INSTALL ${ROOT_FS_DIR}/bin/sys/tmpfsd)
 set(NAOS_GETTYD_INSTALL ${ROOT_FS_DIR}/bin/sys/gettyd)
+set(NAOS_TOP_INSTALL ${ROOT_FS_DIR}/bin/naos-top)
 set(NAOS_SERVICES_MANIFEST "${NAOS_RUST_ROOT}/initd-config/services.toml" CACHE FILEPATH
     "Service manifest to package as the boot configset")
 set(NAOS_CONFIGSET_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/services.toml)
@@ -259,6 +261,7 @@ set(NAOS_RUST_BYPRODUCTS
     ${NAOS_INITD_BINARY}
     ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_FIFOD_BINARY}
     ${NAOS_UDSD_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY}
+    ${NAOS_TOP_BINARY}
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_VIRTIOIOD_BINARY}
     ${NAOS_RUST_MAP})
 if(NAOS_PACKAGE_SMOKE_ENABLED)
@@ -309,6 +312,7 @@ add_custom_command(
             --package udsd
             --package tmpfsd
             --package gettyd
+            --package naos-top
             --package platformd
             --package pcied
             ${NAOS_PLATFORMD_CARGO_FEATURE_ARGS}
@@ -675,5 +679,21 @@ add_naos_special_service(fifod ${NAOS_FIFOD_BINARY} ${NAOS_FIFOD_INSTALL})
 add_naos_special_service(udsd ${NAOS_UDSD_BINARY} ${NAOS_UDSD_INSTALL})
 add_naos_special_service(tmpfsd ${NAOS_TMPFSD_BINARY} ${NAOS_TMPFSD_INSTALL})
 add_naos_special_service(gettyd ${NAOS_GETTYD_BINARY} ${NAOS_GETTYD_INSTALL})
+
+add_custom_command(
+    OUTPUT ${NAOS_TOP_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_TOP_BINARY} ${NAOS_TOP_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E create_symlink naos-top ${ROOT_FS_DIR}/bin/top
+    COMMAND ${CMAKE_COMMAND} -E create_symlink naos-top ${ROOT_FS_DIR}/bin/mpstat
+    COMMAND ${CMAKE_COMMAND} -E create_symlink naos-top ${ROOT_FS_DIR}/bin/vmstat
+    COMMAND ${CMAKE_COMMAND} -E create_symlink naos-top ${ROOT_FS_DIR}/bin/slabtop
+    COMMAND ${CMAKE_COMMAND} -E create_symlink naos-top ${ROOT_FS_DIR}/bin/svcls
+    COMMAND ${CMAKE_COMMAND} -E create_symlink naos-top ${ROOT_FS_DIR}/bin/svctop
+    COMMAND ${CMAKE_COMMAND} -E create_symlink naos-top ${ROOT_FS_DIR}/bin/iostat
+    COMMAND ${CMAKE_COMMAND} -E create_symlink naos-top ${ROOT_FS_DIR}/bin/iotop
+    DEPENDS naos_rust_build ${NAOS_TOP_BINARY} ${NAOS_RUST_BUILD_CONFIG}
+    VERBATIM)
+add_custom_target(naos-top ALL DEPENDS ${NAOS_TOP_INSTALL})
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../coreutils-build.cmake)
