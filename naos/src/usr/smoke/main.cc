@@ -4718,6 +4718,187 @@ int run_smoke_suite()
 
 int64_t dlopen_smoke_seal(na_handle_t handle) { return seal_memory_object(handle); }
 
+namespace
+{
+uint64_t tickless_monotonic_ns()
+{
+    struct timespec value{};
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0)
+        return 0;
+    return static_cast<uint64_t>(value.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(value.tv_nsec);
+}
+
+uint64_t tickless_realtime_us(const struct timespec &value)
+{
+    return static_cast<uint64_t>(value.tv_sec) * 1'000'000ULL + static_cast<uint64_t>(value.tv_nsec) / 1000ULL;
+}
+
+int tickless_clock_smoke()
+{
+    bool failed = false;
+    constexpr uint64_t realtime_reads = 1'000'000;
+    struct timespec previous{};
+    if (clock_gettime(CLOCK_REALTIME, &previous) != 0)
+    {
+        smoke_printf("tickless: realtime initial read failed\n");
+        return 1;
+    }
+    const uint64_t mono_start_us = tickless_monotonic_ns() / 1000ULL;
+    const uint64_t offset_start_us = tickless_realtime_us(previous) - mono_start_us;
+    uint64_t changes = 0;
+    uint64_t min_positive_delta_ns = ~uint64_t{0};
+    for (uint64_t i = 0; i < realtime_reads; ++i)
+    {
+        struct timespec current{};
+        if (clock_gettime(CLOCK_REALTIME, &current) != 0 || current.tv_nsec < 0 || current.tv_nsec >= 1'000'000'000L ||
+            current.tv_sec < previous.tv_sec ||
+            (current.tv_sec == previous.tv_sec && current.tv_nsec < previous.tv_nsec))
+        {
+            smoke_printf("tickless: realtime monotonicity failure at read=%llu\n", static_cast<unsigned long long>(i));
+            failed = true;
+            break;
+        }
+        const int64_t delta_ns =
+            (current.tv_sec - previous.tv_sec) * 1'000'000'000LL + (current.tv_nsec - previous.tv_nsec);
+        if (delta_ns > 0)
+        {
+            ++changes;
+            if (static_cast<uint64_t>(delta_ns) < min_positive_delta_ns)
+                min_positive_delta_ns = static_cast<uint64_t>(delta_ns);
+        }
+        previous = current;
+    }
+    const uint64_t mono_end_us = tickless_monotonic_ns() / 1000ULL;
+    const uint64_t offset_end_us = tickless_realtime_us(previous) - mono_end_us;
+    const uint64_t offset_drift_us =
+        offset_end_us >= offset_start_us ? offset_end_us - offset_start_us : offset_start_us - offset_end_us;
+    smoke_printf("tickless: realtime reads=%llu changes=%llu min_delta_ns=%llu offset_drift_us=%llu\n",
+                 static_cast<unsigned long long>(realtime_reads), static_cast<unsigned long long>(changes),
+                 static_cast<unsigned long long>(min_positive_delta_ns),
+                 static_cast<unsigned long long>(offset_drift_us));
+    if (changes == 0 || min_positive_delta_ns >= 1'000'000ULL || offset_drift_us > 100ULL)
+        failed = true;
+
+    struct sleep_case
+    {
+        uint64_t ns;
+        uint64_t iterations;
+    };
+    constexpr sleep_case cases[] = {{100'000ULL, 1000}, {1'000'000ULL, 200}, {10'000'000ULL, 50}, {100'000'000ULL, 5}};
+    for (const auto &test : cases)
+    {
+        const struct timespec request{static_cast<time_t>(test.ns / 1'000'000'000ULL),
+                                      static_cast<long>(test.ns % 1'000'000'000ULL)};
+        uint64_t early = 0;
+        uint64_t max_latency_ns = 0;
+        for (uint64_t i = 0; i < test.iterations; ++i)
+        {
+            const uint64_t start = tickless_monotonic_ns();
+            if (nanosleep(&request, nullptr) != 0)
+            {
+                smoke_printf("tickless: nanosleep failed ns=%llu\n", static_cast<unsigned long long>(test.ns));
+                failed = true;
+                break;
+            }
+            const uint64_t elapsed = tickless_monotonic_ns() - start;
+            if (elapsed < test.ns)
+                ++early;
+            if (elapsed > test.ns && elapsed - test.ns > max_latency_ns)
+                max_latency_ns = elapsed - test.ns;
+        }
+        smoke_printf("tickless: nanosleep ns=%llu iterations=%llu early=%llu max_latency_ns=%llu\n",
+                     static_cast<unsigned long long>(test.ns), static_cast<unsigned long long>(test.iterations),
+                     static_cast<unsigned long long>(early), static_cast<unsigned long long>(max_latency_ns));
+        if (early != 0)
+            failed = true;
+    }
+
+    for (const auto &test : cases)
+    {
+        const na_time_clock_t timeout{static_cast<int64_t>(test.ns / 1'000'000'000ULL),
+                                      static_cast<int64_t>(test.ns % 1'000'000'000ULL)};
+        uint64_t early = 0;
+        uint64_t max_latency_ns = 0;
+        for (uint64_t i = 0; i < test.iterations; ++i)
+        {
+            int word = 0;
+            const uint64_t start = tickless_monotonic_ns();
+            const int status = _s_futex(&word, 2, 0, &timeout);
+            const uint64_t elapsed = tickless_monotonic_ns() - start;
+            if (status != -ETIMEDOUT)
+            {
+                smoke_printf("tickless: futex timeout failed ns=%llu status=%d\n",
+                             static_cast<unsigned long long>(test.ns), status);
+                failed = true;
+                break;
+            }
+            if (elapsed < test.ns)
+                ++early;
+            if (elapsed > test.ns && elapsed - test.ns > max_latency_ns)
+                max_latency_ns = elapsed - test.ns;
+        }
+        smoke_printf("tickless: futex ns=%llu iterations=%llu early=%llu max_latency_ns=%llu\n",
+                     static_cast<unsigned long long>(test.ns), static_cast<unsigned long long>(test.iterations),
+                     static_cast<unsigned long long>(early), static_cast<unsigned long long>(max_latency_ns));
+        if (early != 0)
+            failed = true;
+    }
+    smoke_printf("tickless: %s\n", failed ? "FAIL" : "PASS");
+    return failed ? 1 : 0;
+}
+struct spin_worker_state
+{
+    std::atomic<bool> stop{false};
+};
+
+void *spin_worker(void *opaque)
+{
+    auto &state = *static_cast<spin_worker_state *>(opaque);
+    while (!state.stop.load(std::memory_order_relaxed))
+        asm volatile("" ::: "memory");
+    return nullptr;
+}
+
+int busy_spin_smoke()
+{
+    const auto fail_spin = [](const char *what, int error) {
+        smoke_printf("spin: FAIL %s errno=%d\n", what, error);
+        return 1;
+    };
+    struct timespec first_delay{16, 0};
+    struct timespec second_delay{14, 0};
+    spin_worker_state first;
+    spin_worker_state second;
+    pthread_t first_thread{};
+    pthread_t second_thread{};
+    smoke_printf("spin: phase1 start\n");
+    if (pthread_create(&first_thread, nullptr, spin_worker, &first) != 0)
+        return fail_spin("first thread create", EIO);
+    if (nanosleep(&first_delay, nullptr) != 0)
+        return fail_spin("first delay", errno);
+    smoke_printf("spin: phase2 start\n");
+    if (pthread_create(&second_thread, nullptr, spin_worker, &second) != 0)
+    {
+        first.stop.store(true, std::memory_order_relaxed);
+        (void)pthread_join(first_thread, nullptr);
+        return fail_spin("second thread create", EIO);
+    }
+    if (nanosleep(&second_delay, nullptr) != 0)
+    {
+        first.stop.store(true, std::memory_order_relaxed);
+        second.stop.store(true, std::memory_order_relaxed);
+        (void)pthread_join(first_thread, nullptr);
+        (void)pthread_join(second_thread, nullptr);
+        return fail_spin("second delay", errno);
+    }
+    first.stop.store(true, std::memory_order_relaxed);
+    second.stop.store(true, std::memory_order_relaxed);
+    const bool joined = pthread_join(first_thread, nullptr) == 0 && pthread_join(second_thread, nullptr) == 0;
+    smoke_printf("spin: %s\n", joined ? "PASS" : "FAIL");
+    return joined ? 0 : 1;
+}
+} // namespace
+
 extern "C" int main(int argc, char **argv)
 {
     // A smoke reports a verdict and nothing else: the /etc/init.sh that invoked
@@ -4738,6 +4919,10 @@ extern "C" int main(int argc, char **argv)
         return service_directory_scope_smoke();
     if (argc == 2 && strcmp(argv[1], "--system-metrics") == 0)
         return system_metrics_smoke();
+    if (argc == 2 && strcmp(argv[1], "--tickless") == 0)
+        return tickless_clock_smoke();
+    if (argc == 2 && strcmp(argv[1], "--spin") == 0)
+        return busy_spin_smoke();
 #if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
     if (argc == 2 && strcmp(argv[1], "--rawchannel-orphan-cycle") == 0)
         return rawchannel_orphan_cycle_smoke();

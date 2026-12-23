@@ -45,16 +45,16 @@ bool cpu_data_t::try_dequeue_call_cpu(call_cpu_operation_t &operation)
 
 std::atomic_bool just_init{false};
 
-bool has_init() { return just_init.load(std::memory_order_acquire); }
+NAOS_KASAN_NOSAN bool has_init() { return just_init.load(std::memory_order_acquire); }
 
-bool current_is_initialized()
+NAOS_KASAN_NOSAN bool current_is_initialized()
 {
     if (!just_init.load(std::memory_order_acquire))
         return false;
     return arch::cpu::current_user_data() != nullptr;
 }
 
-cpu_data_t &current() { return *(cpu_data_t *)arch::cpu::current_user_data(); }
+NAOS_KASAN_NOSAN cpu_data_t &current() { return *(cpu_data_t *)arch::cpu::current_user_data(); }
 
 void init()
 {

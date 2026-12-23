@@ -390,19 +390,22 @@ void completely_fair_scheduler::take_ready(thread_t *thread, cpu::cpu_data_t &ow
         KLOG_PANIC("CFS failed to remove selected thread: tid={}", thread->tid);
 }
 
-void completely_fair_scheduler::schedule_tick()
+void completely_fair_scheduler::schedule_tick(u64 now_ns)
 {
     auto &owner = cpu::current();
+    detail::account_current_execution(owner, now_ns);
     auto *cur = owner.get_task();
     auto &rq = get_cpu_task_list(owner);
     auto *data = get_schedule_data(cur);
-    if (cur != owner.get_idle_task())
-        data->vtime += data->vtime_delta;
+    (void)data;
     update_min_vruntime(owner);
-    if (timer::get_high_resolution_time() - owner.edit_load_data().last_sched_time >= sched_min_granularity_us)
+    const u64 now_us = now_ns / timeclock::nanoseconds_per_microsecond;
+    if (now_us >= owner.edit_load_data().last_sched_time &&
+        now_us - owner.edit_load_data().last_sched_time >= sched_min_granularity_us)
     {
         auto *next = rq.runable_list.front();
-        if (next && (cur == owner.get_idle_task() || get_schedule_data(next)->vtime <= data->vtime))
+        if (next != nullptr &&
+            (cur == owner.get_idle_task() || get_schedule_data(next)->vtime <= get_schedule_data(cur)->vtime))
             cur->attributes |= thread_attributes::need_schedule;
     }
 }

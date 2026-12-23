@@ -1,5 +1,6 @@
 #include "invocation_handlers.hpp"
 #include "invocation_region_support.hpp"
+#include "kernel/accounting.hpp"
 #include "kernel/arch/acpi/acpi.hpp"
 #include "kernel/arch/cpu.hpp"
 #include "kernel/arch/cpu_info.hpp"
@@ -114,29 +115,35 @@ bool read_kernel_build_id(u8 *output, u32 capacity, u32 &written)
 naos::system::SystemStatus::CpuStatus snapshot_cpu_status(u32 index, bool shared_clock_domain)
 {
     const auto &metrics = cpu::get(index).get_metrics();
+    const auto times = accounting::snapshot_cpu_time(cpu::get(index));
     naos::system::SystemStatus::CpuStatus sample{};
     sample.cpu_id = index;
     sample.sample_time_ns = metrics.sample_time_ns.load(std::memory_order_relaxed);
+    if (accounting::full_boundary_enabled() || sample.sample_time_ns == 0)
+        sample.sample_time_ns = timer::get_high_resolution_time_ns();
     sample.clock_domain = shared_clock_domain ? 1 : 2 + index;
-    sample.user_time_ns = metrics.user_time_ns.load(std::memory_order_relaxed);
-    sample.kernel_time_ns = metrics.kernel_time_ns.load(std::memory_order_relaxed);
-    sample.irq_time_ns = metrics.irq_time_ns.load(std::memory_order_relaxed);
-    sample.idle_time_ns = metrics.idle_time_ns.load(std::memory_order_relaxed);
+    sample.user_time_ns = times.user_ns;
+    sample.kernel_time_ns = times.kernel_ns;
+    sample.irq_time_ns = times.irq_ns;
+    sample.idle_time_ns = times.idle_ns;
     sample.scheduler_time_ns = metrics.scheduler_time_ns.load(std::memory_order_relaxed);
     // Timer ticks classify an entire interval from the interrupted context.
     // Move any measured scheduler subinterval that landed in an idle/user
     // bucket back into kernel time, preserving total accounted CPU time.
     if (sample.scheduler_time_ns > sample.kernel_time_ns)
     {
-        const u64 missing_kernel_ns = sample.scheduler_time_ns - sample.kernel_time_ns;
+        u64 missing_kernel_ns = sample.scheduler_time_ns - sample.kernel_time_ns;
         const u64 from_idle_ns = sample.idle_time_ns < missing_kernel_ns ? sample.idle_time_ns : missing_kernel_ns;
-        const u64 remaining_ns = missing_kernel_ns - from_idle_ns;
-        if (sample.user_time_ns >= remaining_ns)
-        {
-            sample.idle_time_ns -= from_idle_ns;
-            sample.user_time_ns -= remaining_ns;
-            sample.kernel_time_ns += missing_kernel_ns;
-        }
+        sample.idle_time_ns -= from_idle_ns;
+        missing_kernel_ns -= from_idle_ns;
+        const u64 from_user_ns = sample.user_time_ns < missing_kernel_ns ? sample.user_time_ns : missing_kernel_ns;
+        sample.user_time_ns -= from_user_ns;
+        missing_kernel_ns -= from_user_ns;
+        const u64 from_irq_ns = sample.irq_time_ns < missing_kernel_ns ? sample.irq_time_ns : missing_kernel_ns;
+        sample.irq_time_ns -= from_irq_ns;
+        missing_kernel_ns -= from_irq_ns;
+        if (missing_kernel_ns == 0)
+            sample.kernel_time_ns = sample.scheduler_time_ns;
     }
     sample.context_switches = metrics.context_switches.load(std::memory_order_relaxed);
     sample.preemptions = metrics.preemptions.load(std::memory_order_relaxed);
@@ -175,7 +182,8 @@ naos::system::SystemStatus::CpuStatus snapshot_cpu_status(u32 index, bool shared
     // The per-CPU clock buckets are not valid until a timer interval has
     // actually been accounted. Scheduler time is only advertised when the
     // sampled kernel bucket can contain it, as required by the ABI contract.
-    const bool cpu_time_available = metrics.accounted_time_intervals.load(std::memory_order_relaxed) != 0;
+    const bool cpu_time_available =
+        times.valid || metrics.accounted_time_intervals.load(std::memory_order_relaxed) != 0;
     if (cpu_time_available)
         sample.validity |= NA_CPU_STATUS_VALIDITY_HAS_CPU_TIME;
     if (cpu_time_available && sample.schedule_count != 0 && sample.scheduler_time_ns <= sample.kernel_time_ns)

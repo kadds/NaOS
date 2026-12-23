@@ -27,6 +27,10 @@ std::atomic_bool fault_report_busy{false};
 std::atomic_bool fault_units_quarantined[max_hardware_units]{};
 std::atomic_bool fault_poll_active{false};
 fault_quiesce_ops fault_poll_quiesce_ops{};
+u64 fault_poll_last_event_us = 0;
+u64 fault_poll_interval_us = 1'000;
+constexpr u64 fault_poll_quiet_backoff_us = 1'000'000;
+constexpr u64 fault_poll_slow_interval_us = 100'000;
 constexpr u32 max_event_records = event_log_bytes / sizeof(command_entry);
 event_record event_record_scratch[max_event_records]{};
 
@@ -176,12 +180,13 @@ void quarantine_overflowed_requester(const void *context, const dma_fault_source
 
 bool provider_fault_polling_active() { return fault_poll_active.load(std::memory_order_acquire); }
 
-void amd_vi_fault_poll_tick(timeclock::microsecond_t) noexcept
+void amd_vi_fault_poll_tick(timeclock::microsecond_t now_us) noexcept
 {
     if (!fault_poll_active.load(std::memory_order_acquire))
         return;
 
     bool events_remain = false;
+    bool activity = false;
     const u32 unit_count = kernel_unit_count();
     for (u32 unit_index = 0; unit_index < unit_count; ++unit_index)
     {
@@ -189,6 +194,8 @@ void amd_vi_fault_poll_tick(timeclock::microsecond_t) noexcept
         const bool more =
             drain_provider_fault_events(provider_kind::amd_vi, unit_index, fault_poll_quiesce_ops, false, report);
         events_remain = report.retry || more || events_remain;
+        activity = activity || report.retry || more || report.record_count != 0 || report.event_log_overflow ||
+                   report.unexpected_record_count != 0 || report.source_overflow_count != 0;
         if (report.retry)
             continue;
         if (!report.drain_succeeded || report.event_log_overflow || report.unexpected_record_count != 0 ||
@@ -201,8 +208,19 @@ void amd_vi_fault_poll_tick(timeclock::microsecond_t) noexcept
 
     if (!fault_poll_active.load(std::memory_order_acquire))
         return;
-    const auto next_poll =
-        timer::schedule_after(events_remain ? 1 : 1'000, timer::timer_handler::bind<&amd_vi_fault_poll_tick>());
+    if (activity || events_remain)
+    {
+        fault_poll_interval_us = 1'000;
+        fault_poll_last_event_us = now_us;
+    }
+    else if (fault_poll_interval_us < fault_poll_slow_interval_us && now_us >= fault_poll_last_event_us &&
+             now_us - fault_poll_last_event_us >= fault_poll_quiet_backoff_us)
+    {
+        fault_poll_interval_us = fault_poll_slow_interval_us;
+    }
+    const u64 next_interval_us = events_remain ? 1 : fault_poll_interval_us;
+    const auto next_poll = timer::schedule_after(static_cast<timeclock::microsecond_t>(next_interval_us),
+                                                 timer::timer_handler::bind<&amd_vi_fault_poll_tick>());
     if (next_poll == timer::invalid_watcher_id)
     {
         fault_poll_active.store(false, std::memory_order_release);
@@ -219,11 +237,15 @@ bool start_amd_vi_fault_polling(const fault_quiesce_ops &quiesce_ops)
         return true;
 
     fault_poll_quiesce_ops = quiesce_ops;
+    fault_poll_interval_us = 1'000;
+    fault_poll_last_event_us = timer::get_high_resolution_time();
     fault_poll_active.store(true, std::memory_order_release);
     const auto watcher = timer::schedule_after(1'000, timer::timer_handler::bind<&amd_vi_fault_poll_tick>());
     if (watcher != timer::invalid_watcher_id)
     {
-        KLOG_INFO("ACPI: AMD-Vi DMA provider ready; fault polling active interval_us=1000");
+        KLOG_INFO("ACPI: AMD-Vi DMA provider ready; fault polling active interval_us=1000 quiet_backoff_us={} "
+                  "slow_interval_us={}",
+                  fault_poll_quiet_backoff_us, fault_poll_slow_interval_us);
         return true;
     }
 

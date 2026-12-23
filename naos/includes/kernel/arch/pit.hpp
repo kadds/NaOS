@@ -1,4 +1,5 @@
 #pragma once
+#include "kernel/lock.hpp"
 
 #include "../time/event_clock.hpp"
 #include "../types.hpp"
@@ -25,6 +26,7 @@ class clock final : public ::timeclock::event_clock
     u64 last_tick_ = 0;
     u16 last_count_ = 0;
     bool started_ = false;
+    lock::spinlock_t lock_;
 };
 
 clock *make_event_clock() noexcept;

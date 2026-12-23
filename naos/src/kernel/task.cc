@@ -1,4 +1,5 @@
 #include "kernel/task.hpp"
+#include "kernel/accounting.hpp"
 #include "kernel/acpi/fixed_hardware.hpp"
 #include "kernel/acpi/resource_authority.hpp"
 #include "kernel/arch/acpi/acpi.hpp"
@@ -704,8 +705,8 @@ void delete_thread_claimed(thread_t *thd)
     {
         uctx::RawSpinLockUninterruptibleContext icu(process->thread_list_lock);
 
-        process->statistics.user_time += thd->statistics.user_time;
-        process->statistics.sys_time += thd->statistics.sys_time;
+        process->statistics.user_time += accounting::thread_user_time_us(thd);
+        process->statistics.sys_time += accounting::thread_sys_time_us(thd);
         process->statistics.iowait_time += thd->statistics.iowait_time;
         process->statistics.intr_time += thd->statistics.intr_time;
         process->statistics.soft_intr_time += thd->statistics.soft_intr_time;
@@ -3903,10 +3904,8 @@ i64 open_thread_snapshot(process_t *process, thread_id after_tid, u64 limit,
     if (entries.capacity() < limit)
         return ENOMEM;
 
-    const auto sample_time_ns = timer::get_high_resolution_time_ns();
-    const auto clock_domain = timer::high_resolution_time_is_cross_cpu_monotonic()
-                                  ? 1
-                                  : 2 + (cpu::current_is_initialized() ? cpu::current().id() : 0);
+    u64 sample_time_ns = 0;
+    u64 clock_domain = 0;
     auto make_snapshot = [&](thread_t *selected) {
         thread_snapshot_entry snapshot;
         snapshot.sample_time_ns = sample_time_ns;
@@ -3917,8 +3916,8 @@ i64 open_thread_snapshot(process_t *process, thread_id after_tid, u64 limit,
         snapshot.cpu_id = selected->cpuid;
         snapshot.static_priority = selected->static_priority;
         snapshot.dynamic_priority = selected->dynamic_priority;
-        snapshot.user_time_us = selected->statistics.user_time;
-        snapshot.system_time_us = selected->statistics.sys_time;
+        snapshot.user_time_us = accounting::thread_user_time_us(selected);
+        snapshot.system_time_us = accounting::thread_sys_time_us(selected);
         snapshot.cpu_affinity_mask = selected->cpumask.mask;
         snapshot.runnable_time_ns = selected->runnable_time_ns.load(std::memory_order_relaxed);
         snapshot.blocked_time_ns = selected->blocked_time_ns.load(std::memory_order_relaxed);
@@ -3961,6 +3960,10 @@ i64 open_thread_snapshot(process_t *process, thread_id after_tid, u64 limit,
     thread_id last_selected_tid = 0;
     {
         uctx::RawSpinLockUninterruptibleContext guard(process->thread_list_lock);
+        sample_time_ns = timer::get_high_resolution_time_ns();
+        clock_domain = timer::high_resolution_time_is_cross_cpu_monotonic()
+                           ? 1
+                           : 2 + (cpu::current_is_initialized() ? cpu::current().id() : 0);
         auto &list = *(thread_list_t *)process->thread_list;
         auto sift_down = [&entries](u64 root, u64 count) {
             while (root < count / 2)
@@ -4106,8 +4109,8 @@ void get_process_memory_accounting(const process_t *process, memory_accounting_t
             // the exit transition. The reaper merges its totals and removes
             // it under this same lock, so include it here until that atomic
             // handoff to avoid a snapshot gap for exited-but-unjoined threads.
-            accounting.user_time_us += thread->statistics.user_time;
-            accounting.system_time_us += thread->statistics.sys_time;
+            accounting.user_time_us += accounting::thread_user_time_us(thread);
+            accounting.system_time_us += accounting::thread_sys_time_us(thread);
             accounting.voluntary_context_switches += thread->voluntary_switches.load(std::memory_order_relaxed);
             accounting.involuntary_context_switches += thread->involuntary_switches.load(std::memory_order_relaxed);
         }
@@ -4306,6 +4309,7 @@ void switch_thread(thread_t *old, thread_t *new_task)
 #if defined(NAOS_KASAN_SHADOW)
     memory::kasan::set_thread_switch_stack_top(old->kernel_stack_top);
 #endif
+    accounting::thread_switch_hook(new_task);
     cpu::current().set_task(new_task);
 
     // A thread of an exiting process can be scheduled after its address space

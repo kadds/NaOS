@@ -160,6 +160,7 @@ def main() -> int:
     parser.add_argument("--gdb-port")
     parser.add_argument("--no-gdb", action="store_true")
     parser.add_argument("--nographic", action="store_true", help="run QEMU without opening a display")
+    parser.add_argument("--cores", type=int)
     parser.add_argument("--uefi", action="store_true")
     parser.add_argument("--intel-iommu", action="store_true")
     parser.add_argument("--intel-iommu-ir", action="store_true")
@@ -227,6 +228,8 @@ def main() -> int:
         command.append("--no-gdb")
     if args.nographic:
         command.append("--nographic")
+    if args.cores is not None:
+        command.extend(["-c", str(args.cores)])
     if args.uefi:
         command.append("--uefi")
     if args.intel_iommu:

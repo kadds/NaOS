@@ -2286,8 +2286,10 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
         &'s mut self,
         _: file::materialize_request,
     ) -> Result<MethodReply<'s, file::materialize_response>, FailInvocation> {
-        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Read)
-            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
+        // Snapshotting an executable or mapping backing is loader/page-cache
+        // materialization, not a caller read against the file stream; do not
+        // attribute the entire binary image to the process's wait4 I/O totals.
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Read);
         self.readable()?;
         let description = self.description()?;
         let generation = self.content_versions.current(&description.path)?;

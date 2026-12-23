@@ -233,6 +233,10 @@ class clock final : public timeclock::event_clock
     health_counters health() const noexcept;
     bool take_retry_warning() noexcept;
     bool started() const noexcept { return page_ != nullptr; }
+    /// Floor estimate of the TSC frequency implied by the last stable pvclock
+    /// sample, in Hertz.  Returns zero when no sample is available.
+    u64 tsc_frequency_hz() const noexcept;
+    bool stable_bit_available() const noexcept { return stable_bit_; }
 
   private:
     policy selection_;
@@ -241,6 +245,7 @@ class clock final : public timeclock::event_clock
     pvclock_sample cached_sample_{};
     u64 last_returned_ns_ = 0;
     bool cross_cpu_monotonic_ = false;
+    bool stable_bit_ = false;
     std::atomic_uint64_t stable_samples_{0};
     std::atomic_uint64_t seqlock_retries_{0};
     std::atomic_uint64_t cached_fallbacks_{0};

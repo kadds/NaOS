@@ -28,6 +28,7 @@ u32 read_register_mm(u64 address) noexcept
 
 bool clock::start_cpu() noexcept
 {
+    uctx::RawSpinLockUninterruptibleContext lock_guard(lock_);
     if (started_)
         return true;
     if (!arch::ACPI::has_init())
@@ -70,6 +71,7 @@ bool clock::start_cpu() noexcept
 
 timeclock::nanosecond_t clock::now_ns() noexcept
 {
+    uctx::RawSpinLockUninterruptibleContext lock_guard(lock_);
     if (!started_ || read_register_ == nullptr)
         return 0;
     const u32 ticks_raw = read_register_(address_);

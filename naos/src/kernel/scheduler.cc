@@ -1,5 +1,6 @@
 #include "kernel/scheduler.hpp"
 #include "freelibcxx/hash_map.hpp"
+#include "kernel/accounting.hpp"
 #include "kernel/cpu.hpp"
 #include "kernel/errno.hpp"
 #include "kernel/irq.hpp"
@@ -8,7 +9,10 @@
 #include "kernel/preempt.hpp"
 #include "kernel/schedulers/completely_fair.hpp"
 #include "kernel/schedulers/round_robin.hpp"
+#include "kernel/schedulers/thread_transition.hpp"
 #include "kernel/smp.hpp"
+#include "kernel/task/profile_session.hpp"
+#include "kernel/time/unsigned_math.hpp"
 #include "kernel/timer.hpp"
 #include "kernel/types.hpp"
 #include "kernel/ucontext.hpp"
@@ -19,8 +23,6 @@ namespace task::scheduler
 
 scheduler *real_time_schedulers;
 scheduler *normal_schedulers;
-
-void timer_tick(timeclock::microsecond_t) noexcept;
 
 std::atomic_bool is_init = false;
 
@@ -133,6 +135,11 @@ bool migrate_locked(thread_t *thread, cpu::cpu_data_t &source, cpu::cpu_data_t &
     destination.edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
     thread->migrations_out.fetch_add(1, std::memory_order_relaxed);
     thread->migrations_in.fetch_add(1, std::memory_order_relaxed);
+    if (accounting::full_boundary_enabled())
+        detail::account_current_execution(destination, timer::get_high_resolution_time_ns());
+    timer::request_tick_restart(destination, thread->scheduler == real_time_schedulers
+                                                 ? timer::tick_restart_reason::rt_ready
+                                                 : timer::tick_restart_reason::migrate_in);
     return true;
 }
 
@@ -221,7 +228,6 @@ void init()
             irq::register_handler(irq::hard_vector::IPI_reschedule, irq::hard_handler::bind<&reschedule_func>());
         is_init.store(true, std::memory_order_release);
     }
-    (void)timer::schedule_after(5000, timer::timer_handler::bind<&timer_tick>());
 }
 
 void init_cpu()
@@ -230,7 +236,10 @@ void init_cpu()
         cpu_pause();
     real_time_schedulers->init_cpu();
     normal_schedulers->init_cpu();
-    cpu::current().scheduler_ready.store(true, std::memory_order_release);
+    auto &owner = cpu::current();
+    owner.edit_load_data().last_exec_account_ns = timer::get_high_resolution_time_ns();
+    owner.scheduler_ready.store(true, std::memory_order_release);
+    timer::start_scheduler_tick_cpu();
 }
 
 void add(thread_t *thread, scheduler_class scher)
@@ -252,6 +261,9 @@ void add(thread_t *thread, scheduler_class scher)
             thread->state_metrics_valid.store(false, std::memory_order_relaxed);
         thread->scheduler->add(thread, owner);
         owner.edit_metrics().runqueue_length.fetch_add(1, std::memory_order_relaxed);
+        timer::request_tick_restart(owner, thread->scheduler == real_time_schedulers
+                                               ? timer::tick_restart_reason::rt_ready
+                                               : timer::tick_restart_reason::wakeup);
     }
     request_reschedule(owner);
 }
@@ -268,6 +280,10 @@ void update_state(thread_t *thread, thread_state state)
         owner.affinity_pending = true;
     const bool notify = (state == thread_state::ready && thread != owner.get_task()) ||
                         (state == thread_state::stop && thread == owner.get_task());
+    if (state == thread_state::ready && thread->state == thread_state::ready && thread != owner.get_task())
+        timer::request_tick_restart(owner, thread->scheduler == real_time_schedulers
+                                               ? timer::tick_restart_reason::rt_ready
+                                               : timer::tick_restart_reason::wakeup);
     owner.rq_lock.unlock();
     if (notify)
         request_reschedule(owner);
@@ -313,8 +329,10 @@ void set_cpu_mask(thread_t *thread, cpu_mask_t mask)
         thread->cpumask = mask;
     const bool excluded = !(mask.mask & (1ul << owner.id()));
     const bool ready = thread->state == thread_state::ready;
-    if (excluded && ready)
+    if (excluded)
         owner.affinity_pending = true;
+    if (excluded)
+        timer::request_tick_restart(owner, timer::tick_restart_reason::affinity);
     owner.rq_lock.unlock();
     if (excluded)
     {
@@ -349,7 +367,10 @@ i64 set_nice(thread_t *thread, i8 nice)
     const i8 old_nice = thread->dynamic_priority;
     thread->dynamic_priority = nice;
     if (thread->schedule_data == &thread->cfs_scheduler_data)
+    {
         thread->cfs_scheduler_data.vtime_delta = cfs_vtime_delta_for_nice(nice);
+        thread->cfs_scheduler_data.vtime_remainder = 0;
+    }
     const bool raised = nice < old_nice && thread->state == thread_state::ready;
     owner.rq_lock.unlock();
     if (raised)
@@ -372,12 +393,25 @@ std::atomic<u64> last_load_avg_sample_us{0};
 
 void sample_load_average_if_due(timeclock::microsecond_t now)
 {
-    if (!cpu::current().is_bsp())
+    if (now == 0)
         return;
     const u64 prev = last_load_avg_sample_us.load(std::memory_order_relaxed);
-    if (prev != 0 && now < prev + load_sample_interval_us)
+    if (prev != 0 && (now <= prev || now < prev + load_sample_interval_us))
         return;
-    last_load_avg_sample_us.store(now, std::memory_order_relaxed);
+    u64 expected = prev;
+    if (!last_load_avg_sample_us.compare_exchange_strong(expected, now, std::memory_order_acq_rel,
+                                                         std::memory_order_relaxed))
+        return;
+
+    u64 periods = 1;
+    if (prev != 0)
+    {
+        periods = (now - prev) / load_sample_interval_us;
+        if (periods == 0)
+            periods = 1;
+        if (periods > 4096)
+            periods = 4096;
+    }
 
     u64 active = 0;
     const u32 count = cpu::count();
@@ -387,10 +421,13 @@ void sample_load_average_if_due(timeclock::microsecond_t now)
             active += estimated_load(*owner);
     }
     const u64 active_fixed = active * load_fixed_1;
-    auto update_ewma = [active_fixed](std::atomic<u64> &slot, u64 exp) {
-        const u64 cur = slot.load(std::memory_order_relaxed);
-        const u64 next = (cur * exp + active_fixed * (load_fixed_1 - exp)) / load_fixed_1;
-        slot.store(next, std::memory_order_relaxed);
+    auto update_ewma = [active_fixed, periods](std::atomic<u64> &slot, u64 exp) {
+        for (u64 iteration = 0; iteration < periods; ++iteration)
+        {
+            const u64 cur = slot.load(std::memory_order_relaxed);
+            const u64 next = (cur * exp + active_fixed * (load_fixed_1 - exp)) / load_fixed_1;
+            slot.store(next, std::memory_order_relaxed);
+        }
     };
     update_ewma(load_avg_1m_fixed, load_exp_1);
     update_ewma(load_avg_5m_fixed, load_exp_5);
@@ -400,6 +437,7 @@ void sample_load_average_if_due(timeclock::microsecond_t now)
 
 void get_load_average(u64 &avg1, u64 &avg5, u64 &avg15)
 {
+    sample_load_average_if_due(timer::get_high_resolution_time());
     auto to_milli = [](const std::atomic<u64> &slot) -> u64 {
         return (slot.load(std::memory_order_relaxed) * 1000 + load_fixed_1 / 2) / load_fixed_1;
     };
@@ -423,6 +461,8 @@ void finish_switch()
     // Architecture state needs higher-level lease/debug locks. The incoming
     // thread is now running on its own stack, so the queue lock can be dropped.
     task::complete_switch_arch();
+    if (task::profile_sampling_active())
+        task::profile_update_current_cpu_slot();
     migrate_affinity(owner);
 }
 
@@ -440,14 +480,37 @@ void schedule()
         auto *cur = owner.get_task();
         const auto start = timer::get_high_resolution_time_ns();
         owner.edit_metrics().schedule_count.fetch_add(1, std::memory_order_relaxed);
+        detail::account_current_execution(owner, start);
         // Retain the existing preference for normal work after a blocking
         // operation; otherwise RT always precedes CFS.
         auto *next = pick_next(owner, *real_time_schedulers, *normal_schedulers);
+        if (cur != next)
+            owner.edit_load_data().last_account_time = start / timeclock::nanoseconds_per_microsecond;
         cur->attributes &= ~thread_attributes::need_schedule;
+
+        const bool next_is_idle = next == owner.get_idle_task();
+        const u64 ready_rt = real_time_schedulers->scheduleable_task_count(owner);
+        const u64 ready_cfs = normal_schedulers->scheduleable_task_count(owner);
+        const bool next_from_ready = next != cur && !next_is_idle;
+        u64 other_ready = ready_rt + ready_cfs;
+        if (next_from_ready && other_ready != 0)
+            --other_ready;
+        const bool cur_requeued = cur != next && cur != owner.get_idle_task() &&
+                                  !(cur->attributes & thread_attributes::block_to_stop) &&
+                                  !cur->exit_lifecycle.started();
+        if (cur_requeued)
+            ++other_ready;
+        const bool can_busy_stop =
+            !next_is_idle && other_ready == 0 && !owner.affinity_pending && owner.cleanup_head == nullptr;
+        const bool next_is_user =
+            !next_is_idle && next->process != nullptr &&
+            (next->process->attributes.load(std::memory_order_relaxed) & process_attributes::userspace) != 0;
+        timer::restore_tick_locked(owner, next_is_idle, can_busy_stop, start, next_is_user);
+
         if (cur != next)
         {
             commit_switch(owner, cur, next);
-            owner.edit_load_data().last_sched_time = timer::get_high_resolution_time();
+            owner.edit_load_data().last_sched_time = start / timeclock::nanoseconds_per_microsecond;
             owner.edit_load_data().schedule_times++;
             owner.switch_previous = cur;
         }
@@ -475,86 +538,101 @@ ExportC void scheduler_start_thread()
     task::enable_preempt();
 }
 
-void timer_tick(timeclock::microsecond_t) noexcept
+void tick_from_timer(u64 now_ns, bool interrupted_user, bool have_context) noexcept
 {
-    (void)timer::schedule_after(5000, timer::timer_handler::bind<&timer_tick>());
-    thread_t *thd = current();
-    auto &load = cpu::current().edit_load_data();
-    const auto now = timer::get_high_resolution_time();
-    sample_load_average_if_due(now);
-    const auto delta = load.last_account_time == 0 ? 0 : now - load.last_account_time;
-    load.last_account_time = now;
-    auto &metrics = cpu::current().edit_metrics();
-    const auto now_ns = timer::get_high_resolution_time_ns();
-    const auto previous_account_ns = metrics.last_account_time_ns.exchange(now_ns, std::memory_order_relaxed);
-    if (previous_account_ns != 0 && now_ns >= previous_account_ns)
+    auto *thd = current();
+    auto &owner = cpu::current();
+    const u64 now_us = now_ns / timeclock::nanoseconds_per_microsecond;
+    sample_load_average_if_due(now_us);
+    auto &load = owner.edit_load_data();
+    auto &metrics = owner.edit_metrics();
+
+    const bool idle_task = thd == owner.get_idle_task();
+    cpu::account_state sample_state;
+    if (idle_task)
+        sample_state = cpu::account_state::idle;
+    else if (have_context)
+        sample_state = interrupted_user ? cpu::account_state::user : cpu::account_state::kernel;
+    else
     {
-        const auto interval_ns = now_ns - previous_account_ns;
-        const auto measured_irq_ns = metrics.pending_irq_time_ns.exchange(0, std::memory_order_relaxed);
-        const auto irq_ns = measured_irq_ns < interval_ns ? measured_irq_ns : interval_ns;
-        metrics.irq_time_ns.fetch_add(irq_ns, std::memory_order_relaxed);
-        const auto non_irq_ns = interval_ns - irq_ns;
-        if (thd == cpu::current().get_idle_task())
-            metrics.idle_time_ns.fetch_add(non_irq_ns, std::memory_order_relaxed);
-        else if (cpu::current().timer_was_kernel_space())
-            metrics.kernel_time_ns.fetch_add(non_irq_ns, std::memory_order_relaxed);
-        else
-            metrics.user_time_ns.fetch_add(non_irq_ns, std::memory_order_relaxed);
-        if (interval_ns != 0)
-            metrics.accounted_time_intervals.fetch_add(1, std::memory_order_relaxed);
+        sample_state = owner.get_accounting().get_state();
+        if (sample_state == cpu::account_state::idle || sample_state == cpu::account_state::irq)
+            sample_state = cpu::account_state::kernel;
+    }
+
+    if (!accounting::full_boundary_enabled())
+    {
+        const u64 previous_account_us = load.last_account_time;
+        load.last_account_time = now_us;
+        if (previous_account_us != 0 && now_us > previous_account_us && thd != nullptr && thd->process != nullptr &&
+            (thd->process->attributes.load(std::memory_order_relaxed) & process_attributes::userspace) != 0 &&
+            sample_state != cpu::account_state::idle)
+        {
+            const u64 delta = now_us - previous_account_us;
+            if (sample_state == cpu::account_state::user)
+                thd->statistics.user_time += delta;
+            else
+                thd->statistics.sys_time += delta;
+        }
+        accounting::account_tick(owner, sample_state, now_ns);
     }
     metrics.sample_time_ns.store(now_ns, std::memory_order_relaxed);
-    if (delta != 0 && thd != nullptr && thd->process != nullptr &&
-        (thd->process->attributes.load() & process_attributes::userspace) != 0)
-    {
-        if (cpu::current().timer_was_kernel_space())
-            thd->statistics.sys_time += delta;
-        else
-            thd->statistics.user_time += delta;
-    }
 
-    uctx::UninterruptibleContext icu;
-
-    auto &source = cpu::current();
     bool balance = false;
     {
-        uctx::RawSpinLockContext guard(source.rq_lock);
-        load.running_task_time += now - load.last_tick_time;
-        load.last_tick_time = now;
+        uctx::RawSpinLockUninterruptibleContext guard(owner.rq_lock);
+        detail::account_current_execution(owner, now_ns);
+        load.running_task_time += now_us > load.last_tick_time ? now_us - load.last_tick_time : 0;
+        load.last_tick_time = now_us;
         if (thd->attributes & thread_attributes::real_time)
-            real_time_schedulers->schedule_tick();
+            real_time_schedulers->schedule_tick(now_ns);
         else
         {
-            if (real_time_schedulers->scheduleable_task_count(source) > 0)
+            if (real_time_schedulers->scheduleable_task_count(owner) > 0)
                 thd->attributes |= thread_attributes::need_schedule;
-            normal_schedulers->schedule_tick();
+            normal_schedulers->schedule_tick(now_ns);
         }
-        if (automatic_migration_enabled && cpu::count() > 1 && now - load.last_load_time >= 10000)
+        if (automatic_migration_enabled && cpu::count() > 1)
         {
-            load.last_load_time = now;
-            load.calcing_load_fac +=
-                (real_time_schedulers->scheduleable_task_count(source) +
-                 normal_schedulers->scheduleable_task_count(source) + (thd != source.get_idle_task() ? 1 : 0)) *
-                100;
-            if (++load.load_calc_times >= 5)
+            if (load.last_load_time == 0)
+                load.last_load_time = now_us;
+            if (now_us >= load.last_load_time + 10000)
             {
-                load.recent_load_fac.store(load.calcing_load_fac / load.load_calc_times, std::memory_order_relaxed);
-                load.calcing_load_fac = 0;
-                load.load_calc_times = 0;
-                balance = now - load.last_migration_time >= migration_cooldown_us;
+                u64 windows = (now_us - load.last_load_time) / 10000;
+                if (windows == 0)
+                    windows = 1;
+                if (windows > 100000)
+                    windows = 100000;
+                load.last_load_time += windows * 10000;
+                const u64 current_load =
+                    (real_time_schedulers->scheduleable_task_count(owner) +
+                     normal_schedulers->scheduleable_task_count(owner) + (thd != owner.get_idle_task() ? 1 : 0)) *
+                    100;
+                load.calcing_load_fac += current_load * windows;
+                load.load_calc_times += windows;
+                if (load.load_calc_times >= 5)
+                {
+                    load.recent_load_fac.store(load.calcing_load_fac / load.load_calc_times, std::memory_order_relaxed);
+                    load.calcing_load_fac = 0;
+                    load.load_calc_times = 0;
+                    balance = now_us - load.last_migration_time >= migration_cooldown_us;
+                }
             }
         }
     }
     if (!balance)
         return;
     cpu::cpu_data_t *destination = nullptr;
+    auto &source = owner;
     auto minimum = load.recent_load_fac.load(std::memory_order_relaxed);
     for (u32 id = 0; id < cpu::count(); ++id)
     {
         auto *candidate = ready_cpu(id);
         if (!candidate || candidate == &source)
             continue;
-        auto recent = candidate->edit_load_data().recent_load_fac.load(std::memory_order_relaxed);
+        auto recent = estimated_load(*candidate) == 0
+                          ? 0
+                          : candidate->edit_load_data().recent_load_fac.load(std::memory_order_relaxed);
         if (minimum > recent && load.recent_load_fac.load(std::memory_order_relaxed) - recent > 100)
         {
             minimum = recent;
@@ -573,12 +651,52 @@ void timer_tick(timeclock::microsecond_t) noexcept
             thread = normal_schedulers->get_migratable_task(source, destination->id(), false);
         if (migrate_locked(thread, source, *destination))
         {
-            load.last_migration_time = now;
+            load.last_migration_time = now_us;
             source.edit_metrics().load_balance_count.fetch_add(1, std::memory_order_relaxed);
             reschedule = should_preempt(*destination, thread);
         }
     }
     if (reschedule)
         request_reschedule(*destination);
+}
+
+void housekeeping_from_timer(u64 now_ns) noexcept
+{
+    auto &owner = cpu::current();
+    auto *thd = current();
+    const u64 now_us = now_ns / timeclock::nanoseconds_per_microsecond;
+    sample_load_average_if_due(now_us);
+    if (!accounting::full_boundary_enabled())
+    {
+        auto state = owner.get_accounting().get_state();
+        if (thd == owner.get_idle_task())
+            state = cpu::account_state::idle;
+        else if (state == cpu::account_state::idle || state == cpu::account_state::irq)
+            state = cpu::account_state::kernel;
+        accounting::account_tick(owner, state, now_ns);
+    }
+
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(owner.rq_lock);
+        detail::account_current_execution(owner, now_ns);
+        const u64 rt_ready = real_time_schedulers->scheduleable_task_count(owner);
+        const u64 cfs_ready = normal_schedulers->scheduleable_task_count(owner);
+        const bool current_idle = thd == owner.get_idle_task();
+        const bool has_ready = rt_ready + cfs_ready > 0 || owner.affinity_pending ||
+                               (thd != nullptr && (thd->attributes & thread_attributes::need_schedule));
+        if (has_ready)
+        {
+            timer::resume_tick_for_housekeeping_locked(owner, now_ns);
+            if (rt_ready + cfs_ready > 0 && thd != nullptr)
+                thd->attributes |= thread_attributes::need_schedule;
+        }
+        else if (thd != nullptr && !current_idle)
+        {
+            if (thd->attributes & thread_attributes::real_time)
+                real_time_schedulers->schedule_tick(now_ns);
+            else
+                normal_schedulers->schedule_tick(now_ns);
+        }
+    }
 }
 } // namespace task::scheduler

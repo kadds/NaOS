@@ -224,8 +224,13 @@ struct scheduler_fixture
 TEST_CASE("RR expires a time slice without duplicating the outgoing runnable", "[scheduler]")
 {
     scheduler_fixture fixture(true);
+    u64 now_ns = 100'000'000;
+    fixture.cpu.edit_load_data().last_exec_account_ns = now_ns;
     for (int tick = 0; tick < 100 && !(fixture.first.attributes & task::thread_attributes::need_schedule); ++tick)
-        fixture.backend.schedule_tick();
+    {
+        now_ns += 5'000'000;
+        fixture.backend.schedule_tick(now_ns);
+    }
     REQUIRE(fixture.first.attributes & task::thread_attributes::need_schedule);
     fixture.schedule();
     REQUIRE(fixture.cpu.get_task() == &fixture.second);
@@ -510,7 +515,9 @@ TEST_CASE("CFS anchors new and woken threads at the CPU virtual time", "[schedul
     uctx::RawSpinLockUninterruptibleContext guard(cpu.rq_lock);
     fixture.cfs.update_state(&fixture.second, task::thread_state::stop, cpu);
     fixture.first.cfs_scheduler_data.vtime = 5000;
-    fixture.cfs.schedule_tick();
+    const u64 now_ns = 100'000'000;
+    cpu.edit_load_data().last_exec_account_ns = now_ns - 5'000'000;
+    fixture.cfs.schedule_tick(now_ns);
     fixture.cfs.update_state(&fixture.second, task::thread_state::ready, cpu);
     REQUIRE(fixture.second.cfs_scheduler_data.vtime == 5000);
     task::thread_t third;
@@ -571,7 +578,9 @@ TEST_CASE("CFS migration re-anchors vruntime to destination min_vruntime with cl
     target_runner.cfs_scheduler_data.vtime = 20000;
     {
         uctx::RawSpinLockUninterruptibleContext guard(target_cpu.rq_lock);
-        fixture.cfs.schedule_tick(); // destination min_vruntime advances to 21024
+        const u64 now_ns = 100'000'000;
+        target_cpu.edit_load_data().last_exec_account_ns = now_ns - 5'000'000;
+        fixture.cfs.schedule_tick(now_ns); // destination min_vruntime advances to 21024
     }
 
     // Keep host_cpu pointed at target_cpu so target_cpu.id() returns 1 while source_cpu.id() returns 0.

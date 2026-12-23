@@ -77,7 +77,12 @@ class event_loop
         {
             na_epoll_event_t returned{};
             std::uint64_t actual = 0;
-            status = wait(epoll, &returned, 1, actual, deadline);
+            for (;;)
+            {
+                status = wait(epoll, &returned, 1, actual, deadline);
+                if (status != NA_STATUS_INTERRUPTED)
+                    break;
+            }
             if (status == NA_STATUS_OK && (actual == 0 || (returned.events & NA_EPOLL_EVENT_READABLE) == 0))
                 status = NA_STATUS_WOULD_BLOCK;
         }

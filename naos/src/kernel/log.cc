@@ -17,6 +17,7 @@
 #include "kernel/terminal.hpp"
 #include "kernel/timer.hpp"
 #include "kernel/ucontext.hpp"
+#include "kernel/wait.hpp"
 
 namespace log
 {
@@ -76,6 +77,8 @@ std::atomic<u64> committed_sequence{0};
 std::atomic<u64> emergency_sequence{0};
 std::atomic_bool panic_active{false};
 std::atomic_bool workers_started{false};
+task::wait_queue_t klog_readers_wait_queue_storage;
+std::atomic_bool timer_summary_pending{false};
 static_assert(std::atomic_bool::is_always_lock_free);
 u64 next_sequence = 1;
 u64 runtime_head = 0;
@@ -522,6 +525,7 @@ void commit_record(record &result)
     core_lock.lock();
     commit_record_locked(result);
     core_lock.unlock();
+    klog_readers_wait_queue_storage.do_wake_up();
 }
 
 NAOS_KASAN_NOSAN __attribute__((noinline)) void emergency_write(const char *data, u64 length)
@@ -925,6 +929,8 @@ bool write_gap(sink_id sink, worker_state &worker)
 
 bool has_pending(sink_id sink, const worker_state &worker)
 {
+    if (timer_summary_pending.load(std::memory_order_acquire))
+        return true;
     if (sink == sink_id::console && worker.console_flush_pending.load(std::memory_order_acquire))
         return true;
     const u64 committed = committed_sequence.load(std::memory_order_acquire);
@@ -1005,6 +1011,11 @@ void worker_entry(task::thread_start_info_t *info)
         }
         if (failed)
             progressed = false;
+        if (!failed && timer_summary_pending.exchange(false, std::memory_order_acq_rel))
+        {
+            timer::emit_diagnostics_log();
+            progressed = true;
+        }
         if (!failed && sink == sink_id::console &&
             worker.console_flush_pending.exchange(false, std::memory_order_acq_rel))
         {
@@ -1154,6 +1165,12 @@ void request_console_flush()
     worker.console_flush_pending.store(true, std::memory_order_release);
     if (worker.wait != nullptr)
         worker.wait->do_wake_up();
+}
+
+void request_timer_summary()
+{
+    timer_summary_pending.store(true, std::memory_order_release);
+    wake_workers();
 }
 
 void detail::emit_runtime_message(level severity, module source, const char *file, u32 line, bool raw,
@@ -1401,6 +1418,8 @@ void detail::emit_panic_message(module source, const char *file, u32 line, bool 
     write_panic(buffer, panic_rendered);
     (void)regs;
 }
+
+task::wait_queue_t &klog_readers_wait_queue() noexcept { return klog_readers_wait_queue_storage; }
 
 i64 read_records(u64 &cursor, char *buffer, u64 capacity)
 {

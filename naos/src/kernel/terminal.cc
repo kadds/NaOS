@@ -480,6 +480,11 @@ void flush_terminal(timeclock::microsecond_t) noexcept;
 
 void schedule_flush_timer() noexcept
 {
+    {
+        uctx::RawSpinLockUninterruptibleContext icu(flush_timer_lock);
+        if (panic_mode || flush_timer_watcher != timer::invalid_watcher_id)
+            return;
+    }
     const auto watcher = timer::schedule_after(1000000 / 60, timer::timer_handler::bind<&flush_terminal>());
     if (watcher == timer::invalid_watcher_id)
         return;
@@ -487,7 +492,7 @@ void schedule_flush_timer() noexcept
     bool cancel_watcher = false;
     {
         uctx::RawSpinLockUninterruptibleContext icu(flush_timer_lock);
-        if (panic_mode)
+        if (panic_mode || flush_timer_watcher != timer::invalid_watcher_id)
             cancel_watcher = true;
         else
             flush_timer_watcher = watcher;
@@ -501,11 +506,12 @@ void flush_terminal(timeclock::microsecond_t) noexcept
     bool stopped = false;
     {
         uctx::RawSpinLockUninterruptibleContext icu(flush_timer_lock);
+        flush_timer_watcher = timer::invalid_watcher_id;
         stopped = panic_mode;
     }
     if (!stopped && !framebuffer_user_writer.load(std::memory_order_acquire))
         log::request_console_flush();
-    schedule_flush_timer();
+    // No reschedule: a new dirty write schedules the next coalesced window.
 }
 
 terminal_manager::terminal_manager(int nums, const fb::framebuffer_backend &backend)
@@ -517,7 +523,6 @@ terminal_manager::terminal_manager(int nums, const fb::framebuffer_backend &back
         terms_.push_back(1000);
     }
     switch_term(0);
-    schedule_flush_timer();
 }
 
 bool terminal_manager::switch_term(int index)
@@ -648,20 +653,32 @@ void terminal_manager::flush_active_terminal()
 
 void terminal_manager::push_string(int index, freelibcxx::const_string_view str)
 {
-    uctx::RawSpinLockUninterruptibleContext icu(manager_lock_);
-    if (valid_index(index))
+    bool wrote = false;
     {
-        terms_[index].push_string(str);
+        uctx::RawSpinLockUninterruptibleContext icu(manager_lock_);
+        if (valid_index(index))
+        {
+            terms_[index].push_string(str);
+            wrote = true;
+        }
     }
+    if (wrote)
+        schedule_flush_timer();
 }
 
 void terminal_manager::commit_changes(int index)
 {
-    uctx::RawSpinLockUninterruptibleContext icu(manager_lock_);
-    if (valid_index(index))
+    bool committed = false;
     {
-        terms_[index].commit_changes();
+        uctx::RawSpinLockUninterruptibleContext icu(manager_lock_);
+        if (valid_index(index))
+        {
+            terms_[index].commit_changes();
+            committed = true;
+        }
     }
+    if (committed)
+        schedule_flush_timer();
 }
 
 int terminal_manager::term_index() const
@@ -810,7 +827,10 @@ void write_to(freelibcxx::const_string_view sv, int index)
     else
     {
         if (early_terminal != nullptr)
+        {
             early_terminal->push_string(sv);
+            schedule_flush_timer();
+        }
     }
 }
 

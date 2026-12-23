@@ -4,6 +4,7 @@
 #include "kernel/arch/klib.hpp"
 #include "kernel/common.hpp"
 #include "kernel/mm/memory.hpp"
+#include "kernel/time/unsigned_math.hpp"
 
 namespace arch::kvm_pvclock
 {
@@ -136,6 +137,7 @@ bool clock::start_cpu() noexcept
         return false;
     }
 
+    stable_bit_ = features.stable_bit;
     cross_cpu_monotonic_ = features.cross_cpu_monotonic && (sample.flags & 1u) != 0;
     increment_saturated(stable_samples_);
     if ((sample.flags & 2u) != 0)
@@ -211,6 +213,34 @@ health_counters clock::health() const noexcept
 }
 
 bool clock::take_retry_warning() noexcept { return retry_warning_pending_.exchange(false, std::memory_order_acq_rel); }
+
+u64 clock::tsc_frequency_hz() const noexcept
+{
+    if (!valid_sample(cached_sample_))
+        return 0;
+    const i32 exponent = 32 - static_cast<i32>(cached_sample_.tsc_shift);
+    const u64 nanoseconds_per_second = 1'000'000'000ULL;
+    if (exponent >= 0)
+    {
+        if (exponent >= 128)
+            return 0;
+        timeclock::unsigned_math::wide_u128 numerator{};
+        const u128 value = static_cast<u128>(nanoseconds_per_second) << exponent;
+        numerator.low = static_cast<u64>(value);
+        numerator.high = static_cast<u64>(value >> 64);
+        u64 quotient = 0;
+        u64 remainder = 0;
+        if (!timeclock::unsigned_math::try_divide(numerator, cached_sample_.tsc_to_system_mul, quotient, remainder))
+            return 0;
+        return quotient;
+    }
+
+    const u32 shift = static_cast<u32>(-exponent);
+    if (shift >= 64 || cached_sample_.tsc_to_system_mul > (static_cast<u64>(-1) >> shift))
+        return 0;
+    const u64 denominator = static_cast<u64>(cached_sample_.tsc_to_system_mul) << shift;
+    return denominator == 0 ? 0 : nanoseconds_per_second / denominator;
+}
 
 clock *make_event_clock(policy selection) noexcept
 {

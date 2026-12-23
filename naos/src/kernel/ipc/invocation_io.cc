@@ -434,6 +434,7 @@ template <typename Stream> struct stream_kernel_handler
     Stream &stream;
     const char *process_name;
     khandle stream_owner;
+    kernel_dispatch::kernel_view_context *view_context = nullptr;
 
     na_status_t invalid_request()
     {
@@ -454,9 +455,9 @@ template <typename Stream> struct stream_kernel_handler
             return kernel_dispatch::method_result::error(EINVAL);
         i64 error = 0;
         constexpr bool is_pipe = std::is_same_v<Stream, dev::pipe::stream_endpoint>;
+        constexpr bool is_klog = std::is_same_v<Stream, dev::tty::klog_stream>;
         const u64 transfer_flags = is_pipe ? request.flags | 1 : request.flags;
-        const u64 count =
-            fill_region_from_stream(stream, *region, region_offset, request.size, error, transfer_flags, state);
+        u64 count = fill_region_from_stream(stream, *region, region_offset, request.size, error, transfer_flags, state);
         if constexpr (is_pipe)
         {
             if (error == EAGAIN && count == 0 && (request.flags & 1) == 0)
@@ -465,6 +466,24 @@ template <typename Stream> struct stream_kernel_handler
                                                region_offset, request.size, 0, request.flags, true, process_name))
                     return kernel_dispatch::method_result::deferred_reply();
                 return kernel_dispatch::method_result::error(ENOMEM);
+            }
+        }
+        if constexpr (is_klog)
+        {
+            if (error == 0 && count == 0 && (request.flags & 1) == 0 && view_context != nullptr &&
+                view_context->defer_process_wait != nullptr)
+            {
+                if (!view_context->defer_process_wait(view_context->dispatch_context, log::klog_readers_wait_queue()))
+                    return state.execution_interrupted() ? kernel_dispatch::method_result::interrupted()
+                                                         : kernel_dispatch::method_result::error(ENOMEM);
+                i64 retry_error = 0;
+                count = fill_region_from_stream(stream, *region, region_offset, request.size, retry_error,
+                                                transfer_flags, state);
+                error = retry_error;
+                if (count == 0 && error == 0)
+                    return kernel_dispatch::method_result::deferred_reply();
+                if (view_context->cancel_process_wait != nullptr)
+                    view_context->cancel_process_wait(view_context->dispatch_context);
             }
         }
         if (count != 0)
@@ -524,9 +543,9 @@ template <typename Stream> struct stream_kernel_handler
             return kernel_dispatch::method_result::error(EINVAL);
         i64 error = 0;
         constexpr bool is_pipe = std::is_same_v<Stream, dev::pipe::stream_endpoint>;
+        constexpr bool is_klog = std::is_same_v<Stream, dev::tty::klog_stream>;
         const u64 transfer_flags = is_pipe ? request.flags | 1 : request.flags;
-        const u64 count =
-            fill_region_from_stream(stream, *region, region_offset, request.size, error, transfer_flags, state);
+        u64 count = fill_region_from_stream(stream, *region, region_offset, request.size, error, transfer_flags, state);
         if constexpr (is_pipe)
         {
             if (error == EAGAIN && count == 0 && (request.flags & 1) == 0)
@@ -535,6 +554,24 @@ template <typename Stream> struct stream_kernel_handler
                                                region_offset, request.size, 0, request.flags, true, process_name))
                     return kernel_dispatch::method_result::deferred_reply();
                 return kernel_dispatch::method_result::error(ENOMEM);
+            }
+        }
+        if constexpr (is_klog)
+        {
+            if (error == 0 && count == 0 && (request.flags & 1) == 0 && view_context != nullptr &&
+                view_context->defer_process_wait != nullptr)
+            {
+                if (!view_context->defer_process_wait(view_context->dispatch_context, log::klog_readers_wait_queue()))
+                    return state.execution_interrupted() ? kernel_dispatch::method_result::interrupted()
+                                                         : kernel_dispatch::method_result::error(ENOMEM);
+                i64 retry_error = 0;
+                count = fill_region_from_stream(stream, *region, region_offset, request.size, retry_error,
+                                                transfer_flags, state);
+                error = retry_error;
+                if (count == 0 && error == 0)
+                    return kernel_dispatch::method_result::deferred_reply();
+                if (view_context->cancel_process_wait != nullptr)
+                    view_context->cancel_process_wait(view_context->dispatch_context);
             }
         }
         if (count != 0)
@@ -585,11 +622,12 @@ template <typename Stream> struct stream_kernel_handler
 template <typename Stream>
 na_status_t publish_stream_call(invocation_state &state, Stream &stream, u64 method_id,
                                 const freelibcxx::vector<byte> &request, capability::transfer_record_list &resources,
-                                task::process_t *caller, khandle stream_owner = khandle{})
+                                task::process_t *caller, khandle stream_owner = khandle{},
+                                kernel_dispatch::kernel_view_context *view_context = nullptr)
 {
     state.mark_dispatched();
     const char *process_name = caller == nullptr || caller->name[0] == '\0' ? "process" : caller->name;
-    stream_kernel_handler<Stream> handler{state, stream, process_name, std::move(stream_owner)};
+    stream_kernel_handler<Stream> handler{state, stream, process_name, std::move(stream_owner), view_context};
     return naos::system::Stream::StreamKernelDispatcher::dispatch(handler, state, method_id, request, resources);
 }
 
@@ -1090,7 +1128,7 @@ na_status_t dispatch_console_stream(kernel_dispatch::kernel_view_context &contex
 na_status_t dispatch_klog_stream(kernel_dispatch::kernel_view_context &context, dev::tty::klog_stream &object)
 {
     return publish_stream_call(context.state, object, context.method_id, context.request, context.resources,
-                               context.caller);
+                               context.caller, khandle{}, &context);
 }
 
 na_status_t dispatch_pipe_stream(kernel_dispatch::kernel_view_context &context, dev::pipe::stream_endpoint &object)

@@ -162,6 +162,45 @@ detected_zone_counts detect_zones(const kernel_start_args *args, memory_range *z
             start = align_up(start, large_page_size);
             if (zone_count + 1 > max_zones_range_count)
                 break;
+            const auto trim_for_modules = [&](phy_addr_t begin, phy_addr_t finish) {
+                while (begin < finish)
+                {
+                    const u64 span = finish - begin;
+                    const u64 pages = span / (page_size + sizeof(page));
+                    if (pages <= 1)
+                        return begin;
+                    const phy_addr_t array_begin = finish - (pages - 1) * sizeof(page);
+                    bool overlap = false;
+                    phy_addr_t trim_to = finish;
+                    const auto consider_reserved = [&](phy_addr_t reserved_begin, phy_addr_t reserved_end) {
+                        if (reserved_begin < finish && reserved_end > array_begin)
+                        {
+                            overlap = true;
+                            if (reserved_begin > begin && reserved_begin < trim_to)
+                                trim_to = reserved_begin;
+                        }
+                    };
+                    consider_reserved(align_down(phy_addr_t::from(args->kernel_base), page_size),
+                                      align_up(phy_addr_t::from(args->kernel_base + args->kernel_size), page_size));
+                    consider_reserved(align_down(phy_addr_t::from(args->data_base), page_size),
+                                      align_up(phy_addr_t::from(args->data_base + args->data_size), page_size));
+                    for (u64 module_index = 0; module_index < args->boot_module_count; ++module_index)
+                    {
+                        const auto &module = args->boot_modules[module_index];
+                        if (module.size == 0)
+                            continue;
+                        consider_reserved(align_down(phy_addr_t::from(module.start), page_size),
+                                          align_up(phy_addr_t::from(module.start + module.size), page_size));
+                    }
+                    if (!overlap)
+                        return finish;
+                    if (trim_to <= begin || trim_to >= finish)
+                        return begin;
+                    finish = trim_to;
+                }
+                return finish;
+            };
+            end = trim_for_modules(start, end);
             const i64 length = end - start;
             if (length <= static_cast<i64>(memory::page_size) * 2)
                 continue;

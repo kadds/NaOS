@@ -43,17 +43,16 @@ freelibcxx::optional<freelibcxx::string> get(const char *key)
 
 bool get_bool(const char *key, bool default_value)
 {
-    bool res = false;
     auto value = get(key);
     if (!value.has_value())
     {
         return default_value;
     }
-    if (*value == "on" || *value == "true")
-    {
-        res = true;
-    }
-    return res;
+    if (*value == "on" || *value == "true" || *value == "1" || *value == "yes")
+        return true;
+    if (*value == "off" || *value == "false" || *value == "0" || *value == "no")
+        return false;
+    return default_value;
 }
 
 i64 get_int(const char *key, i64 default_value)

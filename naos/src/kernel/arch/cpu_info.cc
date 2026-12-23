@@ -402,7 +402,11 @@ void trace_debug_info()
     {
         KLOG_INFO("TSC CPUID.15H unavailable (max basic leaf {})", log::hex(max_basic_number));
     }
-    KLOG_INFO("TSC invariant {}", has_feature(feature::constant_tsc) ? "yes" : "no");
+    KLOG_INFO("TSC invariant {} constant {} nonstop {} tsc-deadline {} arat {} monitor-mwait {} hypervisor {}",
+              has_feature(feature::constant_tsc) ? "yes" : "no", has_feature(feature::constant_tsc) ? "yes" : "no",
+              has_feature(feature::nostop_tsc) ? "yes" : "no", has_feature(feature::tsc_deadline) ? "yes" : "no",
+              has_feature(feature::arat) ? "yes" : "no", has_feature(feature::monitor_mwait) ? "yes" : "no",
+              has_feature(feature::hypervisor) ? "yes" : "no");
 
     if (max_basic_number >= 0x16)
     {
@@ -454,6 +458,14 @@ bool has_feature(feature f)
             ret_cpu_feature(0x80000007, edx, 8);
         case feature::nostop_tsc:
             ret_cpu_feature(0x80000007, edx, 8);
+        case feature::tsc_deadline:
+            ret_cpu_feature(0x1, ecx, 24);
+        case feature::arat:
+            ret_cpu_feature(0x6, eax, 2);
+        case feature::monitor_mwait:
+            ret_cpu_feature(0x1, ecx, 3);
+        case feature::hypervisor:
+            ret_cpu_feature(0x1, ecx, 31);
         case feature::sse:
             ret_cpu_feature(0x1, edx, 25);
         case feature::sse2:

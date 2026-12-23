@@ -1,4 +1,5 @@
 #pragma once
+#include "kernel/lock.hpp"
 
 #include "kernel/common.hpp"
 #include "kernel/time/event_clock.hpp"
@@ -26,6 +27,7 @@ class clock final : public ::timeclock::event_clock
     timeclock::wrapping_counter counter_;
     bool bit32_mode_ = false;
     bool started_ = false;
+    lock::spinlock_t lock_;
 };
 
 clock *make_event_clock() noexcept;

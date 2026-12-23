@@ -98,8 +98,6 @@ ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void do_irq(c
 {
     irq::irq_context_guard irq_depth_guard;
     ::task::disable_preempt();
-    if (regs->vector == irq::hard_vector::local_apic_timer)
-        ::task::sample_profile_on_timer_irq(regs);
     if (regs->vector == irq::hard_vector::interrupt_drain)
     {
         // This reserved vector has a dedicated path: EOI first, then inspect
@@ -118,7 +116,37 @@ ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void do_irq(c
     kassert(!idt::is_enable(), "Should never enable interrupt");
     // void *intr_stack = cpu::current().get_interrupt_rsp();
 
-    if (likely(global_soft_irq_func))
+    bool fast_timer = false;
+    if (regs->vector == irq::hard_vector::local_apic_timer)
+    {
+        if (::cpu::current_is_initialized())
+            ::cpu::current().edit_metrics().timer_irqs.fetch_add(1, std::memory_order_relaxed);
+        if (::cpu::current().consume_timer_due())
+        {
+            fast_timer = true;
+            const bool was_in_soft = cpu::current().in_soft_irq();
+            if (!was_in_soft)
+                cpu::current().enter_soft_irq();
+            timer::handle_due_fast(regs);
+            if (likely(global_soft_irq_func) && cpu::current().has_irq_pending())
+            {
+                // Continuation work from a full callback budget still uses
+                // the existing bounded soft-IRQ drain.
+                global_soft_irq_func(regs, 0);
+                irq::detail::drain_soft_interrupts_at_exit_barrier([] { idt::disable(); },
+                                                                   [] { return cpu::current().has_irq_pending(); },
+                                                                   [regs] { global_soft_irq_func(regs, 0); });
+            }
+            if (!was_in_soft)
+                cpu::current().exit_soft_irq();
+        }
+        else
+        {
+            timer::note_spurious_timer_irq();
+        }
+    }
+
+    if (likely(global_soft_irq_func) && !fast_timer)
     {
         // kassert(intr_stack ==
         //             (void *)((get_stack() + memory::interrupt_stack_size - 1) & ~(memory::interrupt_stack_size - 1)),
@@ -139,7 +167,14 @@ ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void do_irq(c
         }
     }
     if (::cpu::current_is_initialized())
-        ::cpu::current().edit_metrics().end_irq(timer::get_high_resolution_time_ns());
+    {
+        auto &current_cpu = ::cpu::current();
+        u64 exit_ns = current_cpu.get_timer_irq_exit_ns();
+        if (exit_ns == 0)
+            exit_ns = timer::get_high_resolution_time_ns();
+        current_cpu.edit_metrics().end_irq(exit_ns);
+        current_cpu.set_timer_irq_exit_ns(0);
+    }
     ::task::enable_preempt();
 }
 
@@ -147,7 +182,13 @@ ExportC _ctx_interrupt_ NAOS_KASAN_NOSAN __attribute__((noinline)) void __do_irq
 {
     const bool metrics_active = ::cpu::current_is_initialized();
     if (metrics_active)
-        ::cpu::current().edit_metrics().begin_irq(timer::get_high_resolution_time_ns());
+    {
+        auto &current_cpu = ::cpu::current();
+        const u64 now_ns = timer::get_high_resolution_time_ns();
+        current_cpu.edit_metrics().begin_irq(now_ns);
+        current_cpu.set_timer_irq_entry_ns(now_ns);
+        current_cpu.set_timer_irq_exit_ns(0);
+    }
     irq::irq_context_guard irq_depth_guard;
     kassert(!idt::is_enable(), "Should never enable interrupt");
 

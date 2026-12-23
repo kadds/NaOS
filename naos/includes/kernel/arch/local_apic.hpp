@@ -40,6 +40,17 @@ u64 local_ID();
 bool local_apic_enabled();
 bool local_x2apic_enabled();
 
+enum class lapic_timer_mode : u8
+{
+    oneshot,
+    tsc_deadline,
+};
+
+/// Select the timer programming path used for every CPU.  Called once by the
+/// BSP after clock selection and before any event source is constructed.
+void set_timer_mode(lapic_timer_mode mode) noexcept;
+lapic_timer_mode get_timer_mode() noexcept;
+
 class event_source final : public ::timeclock::event_source
 {
   public:
@@ -62,11 +73,46 @@ class event_source final : public ::timeclock::event_source
     static constexpr u32 maximum_counter = 0xFFFF'FFFF;
 
     irq::request_result on_interrupt(const irq::interrupt_info *, u64) noexcept;
+    void write_divide_once() noexcept;
     void program_counter(u32 ticks) noexcept;
+    void write_lvt(bool masked, bool tsc_deadline) noexcept;
     void refresh_frequency() noexcept;
     bool calibrate_frequency(::timeclock::event_clock &clock) noexcept;
 
     u64 bus_frequency_ = 0;
+    u32 cpu_id_ = 0;
+    bool divide_configured_ = false;
+    std::atomic_uint64_t generation_{0};
+    std::atomic_uint64_t armed_generation_{0};
+    std::atomic_bool armed_{false};
+    std::atomic_bool started_{false};
+    irq::registration irq_registration_;
+};
+
+/// TSC-deadline timer event source.  It writes only IA32_TSC_DEADLINE in the
+/// arm/cancel path and keeps the LVT timer unmasked in TSC-deadline mode.
+class tsc_deadline_event_source final : public ::timeclock::event_source
+{
+  public:
+    tsc_deadline_event_source() noexcept = default;
+    ~tsc_deadline_event_source() override { stop_cpu(); }
+
+    bool calibrate(::timeclock::event_clock &reference) noexcept override
+    {
+        (void)reference;
+        return true;
+    }
+    bool start_cpu() noexcept override;
+    void stop_cpu() noexcept override;
+    ::timeclock::arm_result arm(const ::timeclock::deadline_request &request) noexcept override;
+    void cancel(u64 generation) noexcept override;
+    bool is_armed() const noexcept override { return armed_.load(std::memory_order_acquire); }
+    u64 armed_generation() const noexcept override { return armed_generation_.load(std::memory_order_acquire); }
+    const char *name() const noexcept override { return "local-apic"; }
+
+  private:
+    irq::request_result on_interrupt(const irq::interrupt_info *, u64) noexcept;
+
     u32 cpu_id_ = 0;
     std::atomic_uint64_t generation_{0};
     std::atomic_uint64_t armed_generation_{0};
@@ -75,6 +121,6 @@ class event_source final : public ::timeclock::event_source
     irq::registration irq_registration_;
 };
 
-event_source *make_event_source() noexcept;
+::timeclock::event_source *make_event_source() noexcept;
 
 } // namespace arch::APIC

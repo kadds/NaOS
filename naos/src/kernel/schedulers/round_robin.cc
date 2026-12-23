@@ -86,13 +86,17 @@ rr_queues &get_queues(cpu::cpu_data_t &owner)
     return *static_cast<rr_queues *>(owner.get_schedule_data(static_cast<int>(scheduler_class::round_robin)));
 }
 
-i64 calc_span(thread_t *thread) { return ((u64)thread->static_priority + 1000) / 100; }
+constexpr u64 tick_period_ns = 5'000'000;
+i64 calc_span_ns(thread_t *thread)
+{
+    return static_cast<i64>(((u64)thread->static_priority + 1000) / 100 * tick_period_ns);
+}
 } // namespace
 
 void round_robin_scheduler::add(thread_t *thread, cpu::cpu_data_t &owner)
 {
     thread->rr_scheduler_data = {};
-    thread->rr_scheduler_data.rest_span = calc_span(thread);
+    thread->rr_scheduler_data.rest_span_ns = calc_span_ns(thread);
     thread->schedule_data = &thread->rr_scheduler_data;
     get_queues(owner).add_ready(thread);
 }
@@ -115,8 +119,8 @@ void round_robin_scheduler::update_state(thread_t *thread, thread_state state, c
 void round_robin_scheduler::prepare_switch_out(thread_t *thread, cpu::cpu_data_t &owner)
 {
     detail::prepare_switch_out(thread, get_queues(owner), owner);
-    if (thread->rr_scheduler_data.rest_span <= 0)
-        thread->rr_scheduler_data.rest_span = calc_span(thread);
+    if (thread->rr_scheduler_data.rest_span_ns <= 0)
+        thread->rr_scheduler_data.rest_span_ns = calc_span_ns(thread);
 }
 
 thread_t *round_robin_scheduler::pick_next(cpu::cpu_data_t &owner)
@@ -127,8 +131,8 @@ thread_t *round_robin_scheduler::pick_next(cpu::cpu_data_t &owner)
             return thread;
     if (current->scheduler == this && detail::can_keep_running(current, owner))
     {
-        if (current->rr_scheduler_data.rest_span <= 0)
-            current->rr_scheduler_data.rest_span = calc_span(current);
+        if (current->rr_scheduler_data.rest_span_ns <= 0)
+            current->rr_scheduler_data.rest_span_ns = calc_span_ns(current);
         return current;
     }
     return nullptr;
@@ -140,10 +144,11 @@ void round_robin_scheduler::take_ready(thread_t *thread, cpu::cpu_data_t &owner)
         KLOG_PANIC("RR missing selected thread: tid={}", thread->tid);
 }
 
-void round_robin_scheduler::schedule_tick()
+void round_robin_scheduler::schedule_tick(u64 now_ns)
 {
+    detail::account_current_execution(cpu::current(), now_ns);
     auto *cur = current();
-    if (--cur->rr_scheduler_data.rest_span <= 0)
+    if (cur->rr_scheduler_data.rest_span_ns <= 0 && !(cur->attributes & thread_attributes::need_schedule))
     {
         cpu::current().edit_metrics().time_slice_expirations.fetch_add(1, std::memory_order_relaxed);
         cur->attributes |= thread_attributes::need_schedule;

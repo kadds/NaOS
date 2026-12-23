@@ -16,7 +16,10 @@ extern "C" [[gnu::noinline]] unsigned observation_fixture(unsigned value) { retu
 extern "C" [[gnu::noinline]] uint64_t perf_workload_inner(uint64_t seed)
 {
     uint64_t acc = seed;
-    for (unsigned i = 0; i < 4000; ++i)
+    // Keep user work substantial relative to the per-iteration waitpid/
+    // clock_gettime probes so timer-based profile sampling reliably captures
+    // both user and syscall/kernel stacks in full-nohz runs.
+    for (unsigned i = 0; i < 65536; ++i)
     {
         acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
         asm volatile("" : "+r"(acc));
@@ -278,7 +281,8 @@ bool perf_record_cli()
         if (naos_native_spawn_stdio_deferred(&child, &deferred, path, args, environ, 0, 1, 1))
             return false;
         handle process_handle(deferred), root, control;
-        if (nao::observation::open(root) || grant_profile(root, child, 10'000'000'000ULL, grant_profile_user, control) ||
+        if (nao::observation::open(root) ||
+            grant_profile(root, child, 10'000'000'000ULL, grant_profile_user, control) ||
             naos_native_start_process(process_handle.get()))
             return false;
         int status = 0;
@@ -308,9 +312,8 @@ bool perf_record_cli()
         char elf[] = "/bin/naos-smoke-suite";
         char opt_comm[] = "--comm";
         char comm[] = "naos-smoke-suite";
-        char *args[] = {path,  cmd,   opt_p,   pid_buf, opt_e,    ev_uk,    opt_f,    hz,       opt_cg,
-                        dwarf, opt_d, dur,     opt_o,   out,      opt_elf,  elf,      opt_comm, comm,
-                        nullptr};
+        char *args[] = {path,  cmd, opt_p, pid_buf, opt_e,   ev_uk, opt_f,    hz,   opt_cg, dwarf,
+                        opt_d, dur, opt_o, out,     opt_elf, elf,   opt_comm, comm, nullptr};
 
         pid_t child = -1;
         na_handle_t deferred = NA_HANDLE_INVALID;

@@ -14,7 +14,7 @@ class round_robin_scheduler : public scheduler
     void prepare_switch_out(thread_t *thread, cpu::cpu_data_t &owner = cpu::current()) override;
     thread_t *pick_next(cpu::cpu_data_t &owner) override;
     void take_ready(thread_t *thread, cpu::cpu_data_t &owner) override;
-    void schedule_tick() override;
+    void schedule_tick(u64 now_ns) override;
     u64 scheduleable_task_count(cpu::cpu_data_t &owner = cpu::current()) override;
     thread_t *get_migratable_task(cpu::cpu_data_t &source, u32 destination, bool affinity_only) override;
     void migrate(thread_t *thread, cpu::cpu_data_t &source, cpu::cpu_data_t &destination) override;

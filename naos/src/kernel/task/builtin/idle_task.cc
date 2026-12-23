@@ -2,6 +2,7 @@
 #include "kernel/arch/idt.hpp"
 #include "kernel/boot_launch_control.hpp"
 #include "kernel/boot_managed.hpp"
+#include "kernel/cpu_idle.hpp"
 #include "kernel/ipc/channel.hpp"
 #include "kernel/ipc/invocation.hpp"
 #include "kernel/kernel.hpp"
@@ -320,14 +321,29 @@ void main(void *arg)
     }
 
     task::thread_yield();
-    while (1)
+    for (;;)
     {
         kassert(arch::idt::is_enable(), "Bug check failed.");
-        // BSP's scheduler timer wakes this HLT loop every 5 ms. Poll retries
-        // here so allocation and process creation stay out of timer context.
+        // BSP retries failed orphan-channel collector creation only after the
+        // one-shot backoff timer requested it; there is no periodic wakeup.
         if (cpu::current().is_bsp())
             naos::ipc::retry_orphaned_channel_collector();
-        cpu_halt();
+        auto &owner = cpu::current();
+        auto *current_thread = task::current();
+        if ((current_thread->attributes & thread_attributes::need_schedule) || owner.affinity_pending)
+        {
+            task::thread_yield();
+            continue;
+        }
+        u64 expected_idle_ns = ~u64{0};
+        const auto deadline_ns = timer::next_deadline_ns();
+        if (deadline_ns != ~u64{0})
+        {
+            const auto now_ns = timer::get_high_resolution_time_ns();
+            expected_idle_ns = deadline_ns > now_ns ? deadline_ns - now_ns : 0;
+        }
+        cpu_idle::idle_enter(expected_idle_ns);
+        cpu_idle::idle_exit();
     }
 }
 } // namespace task::builtin::idle

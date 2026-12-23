@@ -13,7 +13,10 @@ namespace
 constexpr io_port channel_0_port = 0x40;
 constexpr io_port command_port = 0x43;
 constexpr u64 input_frequency_hz = 1'193'182;
-constexpr u64 sampling_hz = 1'000;
+// Keep the counter in its full 16-bit range (~54.9 ms per wrap) so the
+// 5 ms off-mode tick can always observe every wrap. Programming a 1 ms
+// period makes the clock lose wraps between tick samples.
+constexpr u64 full_range_divisor = 0xFFFF;
 
 u16 read_counter() noexcept
 {
@@ -26,13 +29,13 @@ u16 read_counter() noexcept
 
 bool clock::start_cpu() noexcept
 {
+    uctx::RawSpinLockUninterruptibleContext lock_guard(lock_);
     if (started_)
         return true;
-    divisor_ = input_frequency_hz / sampling_hz;
+    divisor_ = full_range_divisor;
     if (divisor_ == 0 || divisor_ > 0xFFFF)
         return false;
     {
-        uctx::UninterruptibleContext context;
         io_out8(command_port, 0b0011'0100);
         io_out8(channel_0_port, static_cast<u8>(divisor_));
         io_out8(channel_0_port, static_cast<u8>(divisor_ >> 8));
@@ -46,6 +49,7 @@ bool clock::start_cpu() noexcept
 
 void clock::stop_cpu() noexcept
 {
+    uctx::RawSpinLockUninterruptibleContext lock_guard(lock_);
     if (!started_)
         return;
     disable_all();
@@ -54,13 +58,10 @@ void clock::stop_cpu() noexcept
 
 timeclock::nanosecond_t clock::now_ns() noexcept
 {
+    uctx::RawSpinLockUninterruptibleContext lock_guard(lock_);
     if (!started_)
         return 0;
-    u16 current = 0;
-    {
-        uctx::UninterruptibleContext context;
-        current = read_counter();
-    }
+    u16 current = read_counter();
 
     // Mode 2 counts down and wraps at the programmed divisor.  Reading the
     // counter is enough; the event_source is independent of this clock.

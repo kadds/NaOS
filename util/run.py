@@ -277,7 +277,7 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
         "-serial",
         f"file:{paths.serial_log}",
         "-cpu",
-        "host" if use_kvm else "Haswell-v4,pdpe1gb",
+        "host,migratable=off,+invtsc" if use_kvm else "Haswell-v4,pdpe1gb",
         "-smp",
         smp_config,
         "-m",

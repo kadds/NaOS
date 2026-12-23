@@ -572,7 +572,10 @@ impl control::MountControlHandler for MountServer {
         _request: control::get_process_io_request,
     ) -> Result<MethodReply<'s, control::get_process_io_response>, FailInvocation> {
         Ok(MethodReply::new(control::get_process_io_response {
-            value: control::ProcessIoMetrics::default(),
+            value: control::ProcessIoMetrics {
+                backend_generation: self.generation,
+                ..Default::default()
+            },
         }))
     }
 
@@ -581,7 +584,10 @@ impl control::MountControlHandler for MountServer {
         _request: control::take_process_io_request,
     ) -> Result<MethodReply<'s, control::take_process_io_response>, FailInvocation> {
         Ok(MethodReply::new(control::take_process_io_response {
-            value: control::ProcessIoMetrics::default(),
+            value: control::ProcessIoMetrics {
+                backend_generation: self.generation,
+                ..Default::default()
+            },
         }))
     }
 

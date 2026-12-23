@@ -6,6 +6,11 @@
 #include <atomic>
 #include <type_traits>
 
+namespace task
+{
+struct wait_queue_t;
+} // namespace task
+
 namespace log
 {
 enum class level : u8;
@@ -201,6 +206,8 @@ void start_workers();
 void flush_sinks();
 void drain_sinks(u64 timeout_us = 250'000);
 void request_console_flush();
+/// Ask a log worker to emit the periodic tickless-clock summary line.
+void request_timer_summary();
 NoReturn void keep_panic(const regs_t *regs = nullptr);
 
 template <typename T> void *hex(T value)
@@ -336,6 +343,8 @@ assert_runtime(const char *expression, const char *file, u32 line,
 /// Read formatted plain-text records from the runtime retention ring starting
 /// at `cursor`, advancing `cursor` past each record written into `buffer`.
 i64 read_records(u64 &cursor, char *buffer, u64 capacity);
+/// Wait queue notified whenever a new runtime log record is committed.
+task::wait_queue_t &klog_readers_wait_queue() noexcept;
 } // namespace log
 
 #define KLOG_MODULE(name) constexpr ::log::module klog_module = ::log::module::name

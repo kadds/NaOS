@@ -36,9 +36,19 @@ call_code_interrupt:
 	je no_sse
 	callq save_sse_context
 no_sse:
+.globl naos_account_irq_enter_site
+naos_account_irq_enter_site:
+    callq naos_account_irq_enter
+.globl naos_account_irq_enter_site_end
+naos_account_irq_enter_site_end:
     movq %rsp, %rdi
 	movq 0x80(%rsp), %rdx
     callq *%rdx
+.globl naos_account_irq_exit_site
+naos_account_irq_exit_site:
+    callq naos_account_irq_exit
+.globl naos_account_irq_exit_site_end
+naos_account_irq_exit_site_end:
 
 return_code_interrupt:
 	testb $3, 0xa8(%rsp)

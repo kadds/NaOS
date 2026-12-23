@@ -69,7 +69,7 @@ namespace scheduler
 {
 struct rr_thread_metadata
 {
-    i64 rest_span = 0;
+    i64 rest_span_ns = 0;
     thread_t *previous = nullptr;
     thread_t *next = nullptr;
     bool queued = false;
@@ -80,6 +80,7 @@ struct cfs_thread_metadata
 {
     i64 vtime = 0;
     u64 vtime_delta = 1024;
+    u64 vtime_remainder = 0;
     thread_t *thread = nullptr;
     cfs_thread_metadata *left = nullptr;
     cfs_thread_metadata *right = nullptr;
@@ -499,6 +500,10 @@ struct thread_t
     std::atomic_uint64_t preemptions{0};
     std::atomic_uint64_t migrations_in{0};
     std::atomic_uint64_t migrations_out{0};
+    /// Full-nohz boundary accounting accumulates raw TSC cycles here; reads
+    /// convert to microseconds with the shared TSC frequency.
+    std::atomic_uint64_t user_cycles{0};
+    std::atomic_uint64_t sys_cycles{0};
     std::atomic<block_reason> wait_reason{block_reason::none};
     std::atomic_bool state_metrics_valid{true};
     preempt_t preempt_data;

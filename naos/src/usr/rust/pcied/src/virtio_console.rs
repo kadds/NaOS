@@ -910,7 +910,9 @@ mod naos_driver {
                 return;
             };
             if reply.count == 0 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                // Blocking klog reads resume only when a record is committed;
+                // yield defensively instead of polling on a timer.
+                tokio::task::yield_now().await;
                 continue;
             }
             let Some(data) = copy_from_memory(&buf, reply.count as usize) else {

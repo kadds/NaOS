@@ -43,9 +43,19 @@ call_code:
 	callq save_sse_context
 	popf
  no_sse_exc:
+.globl naos_account_exception_enter_site
+naos_account_exception_enter_site:
+    callq naos_account_exception_enter
+.globl naos_account_exception_enter_site_end
+naos_account_exception_enter_site_end:
     movq %rsp, %rdi
 	movq 0x80(%rsp), %rdx
     callq *%rdx
+.globl naos_account_exception_exit_site
+naos_account_exception_exit_site:
+    callq naos_account_exception_exit
+.globl naos_account_exception_exit_site_end
+naos_account_exception_exit_site_end:
 return_code:
 	testb $3, 0xa8(%rsp)
 	je need_preempt

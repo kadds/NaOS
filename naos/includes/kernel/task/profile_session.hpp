@@ -55,8 +55,8 @@ struct profile_session_state
 
     kobject *owner_object = nullptr;
 
-    profile_session_state(handle_t<image_lease> l, u64 pid, u64 exec_gen, u64 map_gen, u32 hz, u64 deadline,
-                          u8 modes, u32 stack_bytes, u16 kframes);
+    profile_session_state(handle_t<image_lease> l, u64 pid, u64 exec_gen, u64 map_gen, u32 hz, u64 deadline, u8 modes,
+                          u32 stack_bytes, u16 kframes);
     ~profile_session_state()
     {
         if (ring != nullptr && ring_deleter != nullptr)
@@ -102,6 +102,18 @@ struct profile_session_state
 
 void profile_register_active() noexcept;
 void profile_unregister_active() noexcept;
-void sample_profile_on_timer_irq(const regs_t *regs) noexcept;
+bool profile_sampling_active() noexcept;
+/// Called by the timer fast path in hard IRQ context with the interrupted
+/// register frame.  Samples the current process session when due, advances
+/// its absolute next-sample deadline, and returns the next deadline for this
+/// CPU (0 when no session covers this CPU).
+u64 profile_timer_sample(const regs_t *regs, u64 now_ns) noexcept;
+/// Recompute this CPU's timer sampling deadline from the currently running
+/// thread.  Used on thread switches and on session changes via IPI.
+void profile_update_current_cpu_slot() noexcept;
+void profile_notify_sessions_changed() noexcept;
+/// Remove `session` from `process` if it is still the active session and
+/// return true. The caller owns stopping/unregistering it afterward.
+bool detach_process_profile_session(process_t &process, profile_session_state *session) noexcept;
 void stop_process_profile_session(process_t &process, u8 terminal_state, u8 reason, bool discard_queue = false);
 } // namespace task

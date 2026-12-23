@@ -1,6 +1,7 @@
 #pragma once
 #include "freelibcxx/linked_list.hpp"
 #include "kernel/common.hpp"
+#include "kernel/mm/kasan.hpp"
 #include "kernel/mm/page.hpp"
 #include "lock.hpp"
 #include "wait.hpp"
@@ -23,6 +24,37 @@ namespace cpu
 {
 typedef void (*call_cpu_func_t)(u64 user_data);
 
+enum class account_state : u8
+{
+    idle = 0,
+    user = 1,
+    kernel = 2,
+    irq = 3,
+};
+
+/// Per-CPU CPU-time state machine.  Tick modes store nanoseconds in `stamp`;
+/// full nohz boundary accounting stores raw TSC cycles in the same field.
+struct cpu_accounting_t
+{
+    std::atomic<u32> state{static_cast<u32>(account_state::idle)};
+    std::atomic_uint64_t stamp{0};
+    u32 irq_depth = 0;
+    u8 irq_saved_state[16]{};
+    u32 exception_depth = 0;
+    u8 exception_saved_state[16]{};
+
+    NAOS_KASAN_NOSAN account_state get_state() const noexcept
+    {
+        return static_cast<account_state>(state.load(std::memory_order_relaxed));
+    }
+    NAOS_KASAN_NOSAN void set_state(account_state value) noexcept
+    {
+        state.store(static_cast<u32>(value), std::memory_order_relaxed);
+    }
+    NAOS_KASAN_NOSAN u64 get_stamp() const noexcept { return stamp.load(std::memory_order_relaxed); }
+    NAOS_KASAN_NOSAN void set_stamp(u64 value) noexcept { stamp.store(value, std::memory_order_relaxed); }
+};
+
 struct call_cpu_operation_t
 {
     call_cpu_func_t func = nullptr;
@@ -41,6 +73,7 @@ struct load_data_t
     u64 last_sched_time = 0;
     u64 last_tick_time = 0;
     u64 last_account_time = 0;
+    u64 last_exec_account_ns = 0;
     u64 running_task_time = 0;
     u64 schedule_times = 0;
 
@@ -91,6 +124,31 @@ struct cpu_metrics_t
     std::atomic_uint64_t ipc_capabilities_transferred{0};
     std::atomic_uint64_t ipc_failures{0};
     std::atomic_uint64_t ipc_timeouts{0};
+    // Tickless clock observability counters.
+    std::atomic_uint64_t timer_irqs{0};
+    std::atomic_uint64_t timer_irqs_spurious{0};
+    std::atomic_uint64_t early_fires{0};
+    std::atomic_uint64_t rearm_skipped{0};
+    std::atomic_uint64_t callbacks_run{0};
+    std::atomic_uint64_t tick_stops{0};
+    std::atomic_uint64_t tick_restarts{0};
+    std::atomic_uint64_t housekeeping_ticks{0};
+    std::atomic_uint64_t arm_count{0};
+    std::atomic_uint64_t arm_skipped{0};
+    std::atomic_uint64_t apic_reg_reads{0};
+    std::atomic_uint64_t apic_reg_writes{0};
+    std::atomic_uint64_t tsc_deadline_writes{0};
+    std::atomic_uint64_t sampler_hits{0};
+    std::atomic_uint64_t acct_boundary_events{0};
+    std::atomic_uint64_t nohz_idle_ns{0};
+    std::atomic_uint64_t nohz_busy_ns{0};
+    std::atomic_uint64_t tick_restart_reason[6]{};
+    // Full-nohz raw TSC cycle buckets; converted to ns only on read.
+    std::atomic_uint64_t user_cycles{0};
+    std::atomic_uint64_t kernel_cycles{0};
+    std::atomic_uint64_t irq_cycles{0};
+    std::atomic_uint64_t idle_cycles{0};
+    std::atomic_uint64_t accounted_cycle_intervals{0};
     u32 irq_depth = 0;
     u64 irq_start_ns = 0;
 
@@ -143,8 +201,10 @@ class cpu_data_t
 
     timeclock::event_clock *event_clock = nullptr;
     timeclock::event_source *event_source = nullptr;
-    bool timer_kernel_space = false;
     void *clock_queue = nullptr;
+    std::atomic_bool timer_due{false};
+    u64 timer_irq_entry_ns = 0;
+    u64 timer_irq_exit_ns = 0;
 
     call_cpu_operation_t call_cpu_queue[call_cpu_queue_capacity]{};
     u32 call_cpu_queue_head = 0;
@@ -155,6 +215,7 @@ class cpu_data_t
     task::wait_queue_t *soft_irq_wait_queue;
 
   public:
+    cpu_accounting_t accounting;
     friend void init();
     cpu_data_t() = default;
     lock::spinlock_t rq_lock;
@@ -171,7 +232,7 @@ class cpu_data_t
     u32 id();
     void set_task(task::thread_t *task);
 
-    task::thread_t *get_task() { return current_task.load(std::memory_order_acquire); }
+    NAOS_KASAN_NOSAN task::thread_t *get_task() { return current_task.load(std::memory_order_acquire); }
     void set_idle_task(::task::thread_t *task) { idle_task = task; }
     task::thread_t *get_idle_task() { return idle_task; }
 
@@ -186,8 +247,8 @@ class cpu_data_t
     void set_tasklet_queue(void *queue) { tasklet_queue = queue; }
 
     load_data_t &edit_load_data() { return load_data; }
-    cpu_metrics_t &edit_metrics() { return metrics; }
-    const cpu_metrics_t &get_metrics() const { return metrics; }
+    NAOS_KASAN_NOSAN cpu_metrics_t &edit_metrics() { return metrics; }
+    NAOS_KASAN_NOSAN const cpu_metrics_t &get_metrics() const { return metrics; }
     allocator_cpu_metrics_t &edit_allocator_metrics() { return allocator_metrics; }
     const allocator_cpu_metrics_t &get_allocator_metrics() const { return allocator_metrics; }
 
@@ -201,8 +262,16 @@ class cpu_data_t
     void set_event_source(timeclock::event_source *source) { event_source = source; }
     timeclock::event_source *get_event_source() { return event_source; }
 
-    void set_timer_kernel_space(bool value) { timer_kernel_space = value; }
-    bool timer_was_kernel_space() const { return timer_kernel_space; }
+    void mark_timer_due() { timer_due.store(true, std::memory_order_release); }
+    bool consume_timer_due() { return timer_due.exchange(false, std::memory_order_acq_rel); }
+
+    void set_timer_irq_entry_ns(u64 value) noexcept { timer_irq_entry_ns = value; }
+    u64 get_timer_irq_entry_ns() const noexcept { return timer_irq_entry_ns; }
+    void set_timer_irq_exit_ns(u64 value) noexcept { timer_irq_exit_ns = value; }
+    u64 get_timer_irq_exit_ns() const noexcept { return timer_irq_exit_ns; }
+
+    NAOS_KASAN_NOSAN cpu_accounting_t &edit_accounting() noexcept { return accounting; }
+    NAOS_KASAN_NOSAN const cpu_accounting_t &get_accounting() const noexcept { return accounting; }
 
     void *get_clock_queue() { return clock_queue; }
 
@@ -213,9 +282,9 @@ class cpu_data_t
 
     task::wait_queue_t *get_soft_irq_wait_queue() { return soft_irq_wait_queue; }
 };
-cpu_data_t &current();
-bool has_init();
-bool current_is_initialized();
+NAOS_KASAN_NOSAN cpu_data_t &current();
+NAOS_KASAN_NOSAN bool has_init();
+NAOS_KASAN_NOSAN bool current_is_initialized();
 void init();
 /// get cpu count
 u64 count();

@@ -7,6 +7,7 @@
 #include "kernel/arch/mm.hpp"
 #include "kernel/arch/paging.hpp"
 #include "kernel/arch/pit.hpp"
+#include "kernel/arch/tsc.hpp"
 #include "kernel/cmdline.hpp"
 #include "kernel/cpu.hpp"
 #include "kernel/irq.hpp"
@@ -373,22 +374,63 @@ constexpr u64 default_bus_frequency_hz = 100'000'000;
 constexpr u64 platform_info_msr = 0xCE;
 constexpr u64 calibration_duration_ns = 20'000'000;
 constexpr u32 calibration_poll_iterations = 16'384;
+constexpr u32 tsc_deadline_msr = 0x6E0;
+constexpr u32 lvt_timer_mode_tsc_deadline = 2u << 17;
+lapic_timer_mode selected_timer_mode = lapic_timer_mode::oneshot;
+
+void note_apic_read() noexcept
+{
+    if (::cpu::current_is_initialized())
+        ::cpu::current().edit_metrics().apic_reg_reads.fetch_add(1, std::memory_order_relaxed);
+}
+
+void note_apic_write() noexcept
+{
+    if (::cpu::current_is_initialized())
+        ::cpu::current().edit_metrics().apic_reg_writes.fetch_add(1, std::memory_order_relaxed);
+}
+
+void note_tsc_deadline_write() noexcept
+{
+    if (::cpu::current_is_initialized())
+        ::cpu::current().edit_metrics().tsc_deadline_writes.fetch_add(1, std::memory_order_relaxed);
+}
 } // namespace
 
-irq::request_result event_source::on_interrupt(const irq::interrupt_info *info, u64) noexcept
+void set_timer_mode(lapic_timer_mode mode) noexcept { selected_timer_mode = mode; }
+lapic_timer_mode get_timer_mode() noexcept { return selected_timer_mode; }
+
+void event_source::write_lvt(bool masked, bool tsc_deadline) noexcept
+{
+    u32 value = irq::hard_vector::local_apic_timer;
+    if (tsc_deadline)
+        value |= lvt_timer_mode_tsc_deadline;
+    if (masked)
+        value |= 1u << 16;
+    write_register(lvt_timer, value);
+    note_apic_write();
+    _mfence();
+}
+
+void event_source::write_divide_once() noexcept
+{
+    if (divide_configured_)
+        return;
+    write_register(timer_divide_register, divide_);
+    note_apic_write();
+    divide_configured_ = true;
+}
+
+irq::request_result event_source::on_interrupt(const irq::interrupt_info *, u64) noexcept
 {
     if (!started_.load(std::memory_order_acquire) || cpu_id_ != cpu::current().get_id())
         return irq::request_result::no_handled;
-
-    ::cpu::current().set_timer_kernel_space(info != nullptr && info->kernel_space);
 
     if (!armed_.exchange(false, std::memory_order_acq_rel))
         return irq::request_result::no_handled;
 
     armed_generation_.store(0, std::memory_order_release);
-    local_disable(lvt_index::timer);
-    program_counter(0);
-    irq::raise_soft_irq(irq::soft_vector::timer);
+    ::cpu::current().mark_timer_due();
     return irq::request_result::ok;
 }
 
@@ -410,15 +452,18 @@ void event_source::refresh_frequency() noexcept
 void event_source::program_counter(u32 ticks) noexcept
 {
     uctx::UninterruptibleContext context;
-    write_register(timer_divide_register, divide_);
     write_register(timer_initial_count_register, ticks);
+    note_apic_write();
 }
 
 bool event_source::calibrate_frequency(::timeclock::event_clock &clock) noexcept
 {
+    write_lvt(true, false);
+    write_divide_once();
     program_counter(maximum_counter);
     const u64 start_ns = clock.now_ns();
     const u32 start_count = read_register(timer_current_count_register);
+    note_apic_read();
     u64 deadline = 0;
     if (!timeclock::try_add_nanoseconds(start_ns, calibration_duration_ns, deadline))
     {
@@ -434,6 +479,7 @@ bool event_source::calibrate_frequency(::timeclock::event_clock &clock) noexcept
     }
     const u64 elapsed_ns = clock.now_ns() - start_ns;
     const u32 end_count = read_register(timer_current_count_register);
+    note_apic_read();
     const u64 elapsed_ticks = static_cast<u32>(start_count - end_count);
     program_counter(0);
     if (elapsed_ns == 0 || elapsed_ticks == 0)
@@ -458,9 +504,6 @@ bool event_source::calibrate(::timeclock::event_clock &reference) noexcept
     refresh_frequency();
     if (bus_frequency_ != 0)
         return true;
-
-    local_irq_setup(lvt_index::timer, irq::hard_vector::local_apic_timer, 0); // one-shot mode
-    local_disable(lvt_index::timer);
     return calibrate_frequency(reference);
 }
 
@@ -472,11 +515,11 @@ bool event_source::start_cpu() noexcept
     cpu_id_ = cpu::current().get_id();
     if (bus_frequency_ == 0)
         refresh_frequency();
-    local_irq_setup(lvt_index::timer, irq::hard_vector::local_apic_timer, 0); // one-shot mode
-    local_disable(lvt_index::timer);
     if (bus_frequency_ == 0)
         return false;
 
+    write_divide_once();
+    write_lvt(false, false);
     program_counter(0);
     armed_.store(false, std::memory_order_release);
     armed_generation_.store(0, std::memory_order_release);
@@ -495,8 +538,8 @@ void event_source::stop_cpu() noexcept
     generation_.fetch_add(1, std::memory_order_relaxed);
     if (!started_.load(std::memory_order_acquire) && !irq_registration_)
         return;
-    local_disable(lvt_index::timer);
     program_counter(0);
+    write_lvt(true, false);
     irq_registration_.reset();
     started_.store(false, std::memory_order_release);
 }
@@ -514,12 +557,10 @@ void event_source::stop_cpu() noexcept
 
     const auto conversion =
         timeclock::event_source::convert_deadline(request.delta_ns(), bus_frequency_, maximum_counter);
-    local_disable(lvt_index::timer);
     program_counter(conversion.ticks);
     generation_.store(request.generation, std::memory_order_relaxed);
     armed_generation_.store(request.generation, std::memory_order_release);
     armed_.store(true, std::memory_order_release);
-    local_enable(lvt_index::timer);
     return ::timeclock::arm_result::armed;
 }
 
@@ -533,11 +574,108 @@ void event_source::cancel(u64 generation) noexcept
     armed_.store(false, std::memory_order_release);
     if (!started_.load(std::memory_order_acquire))
         return;
-
-    local_disable(lvt_index::timer);
     program_counter(0);
 }
 
-event_source *make_event_source() noexcept { return memory::New<event_source>(memory::KernelCommonAllocatorV); }
+irq::request_result tsc_deadline_event_source::on_interrupt(const irq::interrupt_info *, u64) noexcept
+{
+    if (!started_.load(std::memory_order_acquire) || cpu_id_ != cpu::current().get_id())
+        return irq::request_result::no_handled;
+    if (!armed_.exchange(false, std::memory_order_acq_rel))
+        return irq::request_result::no_handled;
+    armed_generation_.store(0, std::memory_order_release);
+    ::cpu::current().mark_timer_due();
+    return irq::request_result::ok;
+}
+
+bool tsc_deadline_event_source::start_cpu() noexcept
+{
+    if (started_.load(std::memory_order_acquire))
+        return true;
+    if (arch::TSC::configured_frequency_hz() == 0)
+    {
+        const auto info = cpu_info::get_tsc_cpuid15_info();
+        if (info.has_frequency())
+            arch::TSC::configure_frequency(info.frequency_hz());
+    }
+    if (arch::TSC::configured_frequency_hz() == 0)
+        return false;
+
+    cpu_id_ = cpu::current().get_id();
+    write_register(lvt_timer, irq::hard_vector::local_apic_timer | lvt_timer_mode_tsc_deadline);
+    note_apic_write();
+    _mfence();
+    _wrmsr(tsc_deadline_msr, 0);
+    note_tsc_deadline_write();
+    _mfence();
+    armed_.store(false, std::memory_order_release);
+    armed_generation_.store(0, std::memory_order_release);
+    irq_registration_ = irq::register_handler(irq::hard_vector::local_apic_timer,
+                                              irq::hard_handler::bind<&tsc_deadline_event_source::on_interrupt>(*this));
+    if (!irq_registration_)
+        return false;
+    started_.store(true, std::memory_order_release);
+    return true;
+}
+
+void tsc_deadline_event_source::stop_cpu() noexcept
+{
+    armed_.store(false, std::memory_order_release);
+    armed_generation_.store(0, std::memory_order_release);
+    generation_.fetch_add(1, std::memory_order_relaxed);
+    if (!started_.load(std::memory_order_acquire) && !irq_registration_)
+        return;
+    _wrmsr(tsc_deadline_msr, 0);
+    note_tsc_deadline_write();
+    write_register(lvt_timer, irq::hard_vector::local_apic_timer | lvt_timer_mode_tsc_deadline | (1u << 16));
+    note_apic_write();
+    _mfence();
+    irq_registration_.reset();
+    started_.store(false, std::memory_order_release);
+}
+
+::timeclock::arm_result tsc_deadline_event_source::arm(const ::timeclock::deadline_request &request) noexcept
+{
+    if (!started_.load(std::memory_order_acquire) || arch::TSC::configured_frequency_hz() == 0)
+        return ::timeclock::arm_result::unavailable;
+    if (!request.is_valid())
+        return ::timeclock::arm_result::invalid;
+
+    const u64 current_generation = generation_.load(std::memory_order_relaxed);
+    if (request.generation <= current_generation)
+        return ::timeclock::arm_result::invalid;
+
+    const u64 ticks = arch::TSC::ns_to_ticks_ceil(request.delta_ns());
+    const u64 now = read_tsc_ordered();
+    u64 deadline = ticks > static_cast<u64>(-1) - now ? static_cast<u64>(-1) : now + ticks;
+    if (deadline == 0)
+        deadline = 1;
+    _wrmsr(tsc_deadline_msr, deadline);
+    note_tsc_deadline_write();
+    generation_.store(request.generation, std::memory_order_relaxed);
+    armed_generation_.store(request.generation, std::memory_order_release);
+    armed_.store(true, std::memory_order_release);
+    return ::timeclock::arm_result::armed;
+}
+
+void tsc_deadline_event_source::cancel(u64 generation) noexcept
+{
+    if (generation == 0 || generation < generation_.load(std::memory_order_relaxed))
+        return;
+    generation_.store(generation, std::memory_order_relaxed);
+    armed_generation_.store(0, std::memory_order_release);
+    armed_.store(false, std::memory_order_release);
+    if (!started_.load(std::memory_order_acquire))
+        return;
+    _wrmsr(tsc_deadline_msr, 0);
+    note_tsc_deadline_write();
+}
+
+::timeclock::event_source *make_event_source() noexcept
+{
+    if (selected_timer_mode == lapic_timer_mode::tsc_deadline)
+        return memory::New<tsc_deadline_event_source>(memory::KernelCommonAllocatorV);
+    return memory::New<event_source>(memory::KernelCommonAllocatorV);
+}
 
 } // namespace arch::APIC

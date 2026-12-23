@@ -151,8 +151,7 @@ class event_reader_object final : public kobject
         na_signal_t sig = 0;
         if (session->count > 0)
             sig |= NA_SIGNAL_READABLE;
-        if (session->state.load(std::memory_order_acquire) != task::debug_state::active ||
-            !session->lease->active())
+        if (session->state.load(std::memory_order_acquire) != task::debug_state::active || !session->lease->active())
             sig |= NA_SIGNAL_PEER_CLOSED;
         return sig;
     }
@@ -192,8 +191,7 @@ class debug_session_object final : public kobject
     {
         if (!session)
             return NA_SIGNAL_PEER_CLOSED;
-        if (session->state.load(std::memory_order_acquire) != task::debug_state::active ||
-            !session->lease->active())
+        if (session->state.load(std::memory_order_acquire) != task::debug_state::active || !session->lease->active())
             return NA_SIGNAL_PEER_CLOSED;
         return 0;
     }
@@ -534,9 +532,9 @@ struct policy_handler
             auto *process = owner.get<task::process_object>();
             return process->image_access->permits(*process->process(), recipient);
         });
-        deliver(out, std::move(view),
-                kernel_view_metadata(NA_SCOPE_PROCESS, system::Process::protocol_uuid, NA_RIGHT_INSPECT,
-                                     protocol_rights));
+        deliver(
+            out, std::move(view),
+            kernel_view_metadata(NA_SCOPE_PROCESS, system::Process::protocol_uuid, NA_RIGHT_INSPECT, protocol_rights));
         return method_result::success();
     }
 
@@ -617,9 +615,9 @@ struct policy_handler
             auto *process = owner.get<task::process_object>();
             return process->image_access->profile && process->image_access->permits(*process->process(), recipient);
         });
-        deliver(out, std::move(view),
-                kernel_view_metadata(NA_SCOPE_PROCESS, system::Process::protocol_uuid, NA_RIGHT_INSPECT,
-                                     protocol_rights));
+        deliver(
+            out, std::move(view),
+            kernel_view_metadata(NA_SCOPE_PROCESS, system::Process::protocol_uuid, NA_RIGHT_INSPECT, protocol_rights));
         return method_result::success();
     }
 };
@@ -792,8 +790,9 @@ struct debug_session_handler
         return method_result::success();
     }
 
-    method_result remove_breakpoint(const debug::remove_breakpoint_request &request, debug::remove_breakpoint_response &,
-                                    const transfer_record_list &, transfer_record_list &)
+    method_result remove_breakpoint(const debug::remove_breakpoint_request &request,
+                                    debug::remove_breakpoint_response &, const transfer_record_list &,
+                                    transfer_record_list &)
     {
         auto &s = *obj.session;
         bool removed = false;
@@ -874,8 +873,8 @@ struct event_reader_handler
             (buf_rec.resource.meta().protocol_rights & (NA_MEMORY_RIGHT_WRITE | NA_MEMORY_RIGHT_MAP)) !=
                 (NA_MEMORY_RIGHT_WRITE | NA_MEMORY_RIGHT_MAP))
             return method_result::error(EACCES);
-        auto *mobj = const_cast<data_plane::memory_object *>(
-            buf_rec.resource.object()->get<data_plane::memory_object>());
+        auto *mobj =
+            const_cast<data_plane::memory_object *>(buf_rec.resource.object()->get<data_plane::memory_object>());
         if (mobj == nullptr)
             return method_result::error(EINVAL);
         if (request.offset > buf_rec.resource.meta().view_length ||
@@ -969,8 +968,7 @@ struct address_space_handler
         constexpr u64 max_region_size = 16ULL * 1024 * 1024;
         if (request.size == 0 || request.size > max_region_size || (request.size & (memory::page_size - 1)) != 0)
             return method_result::error(EINVAL);
-        if (request.align != 0 &&
-            ((request.align & (request.align - 1)) != 0 || request.align > 2ULL * 1024 * 1024))
+        if (request.align != 0 && ((request.align & (request.align - 1)) != 0 || request.align > 2ULL * 1024 * 1024))
             return method_result::error(EINVAL);
         if (target.exec_generation.load(std::memory_order_acquire) != obj.target_exec || target.mm_info == nullptr)
             return method_result::error(ESTALE);
@@ -980,8 +978,8 @@ struct address_space_handler
         u64 token = 0;
         if (!vm_info->vma().reserve_span_persistent(0, request.size, false, base, token))
             return method_result::error(ENOMEM);
-        auto region =
-            handle_t<address_region_object>::make(obj.lease, obj.target_pid, obj.target_exec, token, base, request.size);
+        auto region = handle_t<address_region_object>::make(obj.lease, obj.target_pid, obj.target_exec, token, base,
+                                                            request.size);
         if (!region)
         {
             (void)vm_info->release_span_persistent(token);
@@ -1032,10 +1030,9 @@ struct address_region_handler
         if (mobj == nullptr)
             return method_result::error(EINVAL);
         u64 actual = 0;
-        if (request.data.count > 0 &&
-            (mobj->write(request.offset, reinterpret_cast<const byte *>(request.data.data), request.data.count,
-                         actual) != NA_STATUS_OK ||
-             actual != request.data.count))
+        if (request.data.count > 0 && (mobj->write(request.offset, reinterpret_cast<const byte *>(request.data.data),
+                                                   request.data.count, actual) != NA_STATUS_OK ||
+                                       actual != request.data.count))
             return method_result::error(EFAULT);
         return method_result::success();
     }
@@ -1139,15 +1136,15 @@ struct managed_thread_handler
         auto ch_meta = obj.result_channel.meta();
 
         const na_handle_t h_mod = target.resource.install_native(khandle(obj.agent_module.object()), mod_meta);
-        const na_handle_t h_bpf =
-            h_mod != NA_HANDLE_INVALID ? target.resource.install_native(khandle(obj.bpf_object.object()), bpf_meta)
-                                       : NA_HANDLE_INVALID;
-        const na_handle_t h_rdr =
-            h_bpf != NA_HANDLE_INVALID ? target.resource.install_native(khandle(obj.event_reader.object()), rdr_meta)
-                                       : NA_HANDLE_INVALID;
-        const na_handle_t h_ch =
-            h_rdr != NA_HANDLE_INVALID ? target.resource.install_native(khandle(obj.result_channel.object()), ch_meta)
-                                       : NA_HANDLE_INVALID;
+        const na_handle_t h_bpf = h_mod != NA_HANDLE_INVALID
+                                      ? target.resource.install_native(khandle(obj.bpf_object.object()), bpf_meta)
+                                      : NA_HANDLE_INVALID;
+        const na_handle_t h_rdr = h_bpf != NA_HANDLE_INVALID
+                                      ? target.resource.install_native(khandle(obj.event_reader.object()), rdr_meta)
+                                      : NA_HANDLE_INVALID;
+        const na_handle_t h_ch = h_rdr != NA_HANDLE_INVALID
+                                     ? target.resource.install_native(khandle(obj.result_channel.object()), ch_meta)
+                                     : NA_HANDLE_INVALID;
 
         const auto rollback_handles = [&]() {
             if (h_ch != NA_HANDLE_INVALID)
@@ -1505,7 +1502,8 @@ kernel_dispatch::method_result prepare_managed_thread(invocation_state &state, t
         return method_result::error(ENOMEM);
     auto mthread = handle_t<managed_thread_object>::make(
         view.image_access, tstate, target.pid, request.exec_generation, request.entry, request.stack_top,
-        request.thread_pointer, request.start_arg, capability::transferred_resource(khandle(r_mod.object()), r_mod.meta()),
+        request.thread_pointer, request.start_arg,
+        capability::transferred_resource(khandle(r_mod.object()), r_mod.meta()),
         capability::transferred_resource(khandle(r_bpf.object()), r_bpf.meta()),
         capability::transferred_resource(khandle(r_rdr.object()), r_rdr.meta()),
         capability::transferred_resource(khandle(r_ch.object()), r_ch.meta()));
@@ -1555,17 +1553,7 @@ class profile_session_object final : public kobject
         if (auto pin = task::pin_observation_process(session->target_pid))
         {
             auto &target = *pin->process();
-            bool was_attached = false;
-            {
-                uctx::RawSpinLockUninterruptibleContext guard(target.thread_list_lock);
-                if (&target.profile_session == &session)
-                {
-                    target.profile_session_irq.store(nullptr, std::memory_order_release);
-                    target.profile_session.reset();
-                    was_attached = true;
-                }
-            }
-            if (was_attached)
+            if (task::detach_process_profile_session(target, session.operator->()))
             {
                 session->stop_production(NA_PERF_STATE_STOPPED, NA_PERF_STOP_CLOSED, true);
                 task::profile_unregister_active();
@@ -1581,8 +1569,8 @@ class profile_session_object final : public kobject
             return NA_SIGNAL_READABLE;
         uctx::RawSpinLockUninterruptibleContext guard(session->lock);
         const bool has_data = session->queued_records > 0;
-        const bool ended = session->state.load(std::memory_order_acquire) != NA_PERF_STATE_ACTIVE ||
-                           !session->lease || !session->lease->active() ||
+        const bool ended = session->state.load(std::memory_order_acquire) != NA_PERF_STATE_ACTIVE || !session->lease ||
+                           !session->lease->active() ||
                            (session->deadline_ns != 0 && timer::get_high_resolution_time_ns() >= session->deadline_ns);
         return (has_data || ended) ? NA_SIGNAL_READABLE : 0;
     }
@@ -1600,16 +1588,20 @@ struct profile_session_handler
     {
         auto &s = *obj.session;
         const auto &caller = *context.caller;
-        if (!s.lease || caller.pid != s.lease->holder_instance ||
-            caller.exec_generation.load() != s.lease->holder_exec)
+        if (!s.lease || caller.pid != s.lease->holder_instance || caller.exec_generation.load() != s.lease->holder_exec)
             return method_result::error(EACCES);
 
         if (s.lease->revoked.load(std::memory_order_acquire) || !s.lease->active() ||
             s.state.load(std::memory_order_acquire) == NA_PERF_STATE_REVOKED)
         {
-            const u8 reason = s.lease->revoked.load(std::memory_order_acquire) ? NA_PERF_STOP_REVOKED
-                                                                               : NA_PERF_STOP_LEASE_EXPIRED;
+            const u8 reason =
+                s.lease->revoked.load(std::memory_order_acquire) ? NA_PERF_STOP_REVOKED : NA_PERF_STOP_LEASE_EXPIRED;
+            bool detached = false;
+            if (auto pin = task::pin_observation_process(s.target_pid))
+                detached = task::detach_process_profile_session(*pin->process(), obj.session.operator->());
             s.stop_production(NA_PERF_STATE_REVOKED, reason, true);
+            if (detached)
+                task::profile_unregister_active();
             return method_result::error(EACCES);
         }
 
@@ -1618,17 +1610,7 @@ struct profile_session_handler
         {
             if (auto pin = task::pin_observation_process(s.target_pid))
             {
-                auto &target = *pin->process();
-                bool detached = false;
-                {
-                    uctx::RawSpinLockUninterruptibleContext guard(target.thread_list_lock);
-                    if (&target.profile_session == &s)
-                    {
-                        target.profile_session_irq.store(nullptr, std::memory_order_release);
-                        target.profile_session.reset();
-                        detached = true;
-                    }
-                }
+                const bool detached = task::detach_process_profile_session(*pin->process(), obj.session.operator->());
                 s.stop_production(NA_PERF_STATE_STOPPED, NA_PERF_STOP_DURATION, false);
                 if (detached)
                     task::profile_unregister_active();
@@ -1637,6 +1619,14 @@ struct profile_session_handler
             {
                 s.stop_production(NA_PERF_STATE_STOPPED, NA_PERF_STOP_DURATION, false);
             }
+        }
+        if (s.state.load(std::memory_order_acquire) != NA_PERF_STATE_ACTIVE)
+        {
+            bool detached = false;
+            if (auto pin = task::pin_observation_process(s.target_pid))
+                detached = task::detach_process_profile_session(*pin->process(), obj.session.operator->());
+            if (detached)
+                task::profile_unregister_active();
         }
 
         if (request.buffer.value >= in.size())
@@ -1647,16 +1637,16 @@ struct profile_session_handler
             (buf_rec.resource.meta().protocol_rights & (NA_MEMORY_RIGHT_WRITE | NA_MEMORY_RIGHT_MAP)) !=
                 (NA_MEMORY_RIGHT_WRITE | NA_MEMORY_RIGHT_MAP))
             return method_result::error(EACCES);
-        auto *mobj = const_cast<data_plane::memory_object *>(
-            buf_rec.resource.object()->get<data_plane::memory_object>());
+        auto *mobj =
+            const_cast<data_plane::memory_object *>(buf_rec.resource.object()->get<data_plane::memory_object>());
         if (mobj == nullptr)
             return method_result::error(EINVAL);
         if (request.offset > buf_rec.resource.meta().view_length ||
             request.capacity_bytes > buf_rec.resource.meta().view_length - request.offset)
             return method_result::error(EINVAL);
 
-        constexpr u32 max_rec_cap =
-            sizeof(na_perf_sample_header_v1_t) + NA_PERF_MAX_KERNEL_FRAMES * sizeof(u64) + NA_PERF_MAX_USER_STACK_BYTES + 16;
+        constexpr u32 max_rec_cap = sizeof(na_perf_sample_header_v1_t) + NA_PERF_MAX_KERNEL_FRAMES * sizeof(u64) +
+                                    NA_PERF_MAX_USER_STACK_BYTES + 16;
         auto *scratch = static_cast<byte *>(memory::MemoryAllocatorV->allocate(max_rec_cap, 64));
         if (scratch == nullptr)
             return method_result::error(ENOMEM);
@@ -1724,23 +1714,12 @@ struct profile_session_handler
     {
         auto &s = *obj.session;
         const auto &caller = *context.caller;
-        if (!s.lease || caller.pid != s.lease->holder_instance ||
-            caller.exec_generation.load() != s.lease->holder_exec)
+        if (!s.lease || caller.pid != s.lease->holder_instance || caller.exec_generation.load() != s.lease->holder_exec)
             return method_result::error(EACCES);
 
         if (auto pin = task::pin_observation_process(s.target_pid))
         {
-            auto &target = *pin->process();
-            bool detached = false;
-            {
-                uctx::RawSpinLockUninterruptibleContext guard(target.thread_list_lock);
-                if (&target.profile_session == &s)
-                {
-                    target.profile_session_irq.store(nullptr, std::memory_order_release);
-                    target.profile_session.reset();
-                    detached = true;
-                }
-            }
+            const bool detached = task::detach_process_profile_session(*pin->process(), obj.session.operator->());
             s.stop_production(NA_PERF_STATE_STOPPED, NA_PERF_STOP_USER, false);
             if (detached)
                 task::profile_unregister_active();
@@ -1758,13 +1737,20 @@ struct profile_session_handler
     {
         auto &s = *obj.session;
         const auto &caller = *context.caller;
-        if (!s.lease || caller.pid != s.lease->holder_instance ||
-            caller.exec_generation.load() != s.lease->holder_exec)
+        if (!s.lease || caller.pid != s.lease->holder_instance || caller.exec_generation.load() != s.lease->holder_exec)
             return method_result::error(EACCES);
         if (s.state.load(std::memory_order_acquire) == NA_PERF_STATE_ACTIVE && s.deadline_ns != 0 &&
             timer::get_high_resolution_time_ns() >= s.deadline_ns)
         {
             s.stop_production(NA_PERF_STATE_STOPPED, NA_PERF_STOP_DURATION, false);
+        }
+        if (s.state.load(std::memory_order_acquire) != NA_PERF_STATE_ACTIVE)
+        {
+            bool detached = false;
+            if (auto pin = task::pin_observation_process(s.target_pid))
+                detached = task::detach_process_profile_session(*pin->process(), obj.session.operator->());
+            if (detached)
+                task::profile_unregister_active();
         }
         reply.state = s.state.load(std::memory_order_acquire);
         reply.stop_reason = s.stop_reason.load(std::memory_order_acquire);
@@ -1815,9 +1801,9 @@ kernel_dispatch::method_result open_profile_session(invocation_state &state, tas
     const u32 eff_hz = request.sample_hz == 0 ? 99 : request.sample_hz;
     const u64 now = timer::get_high_resolution_time_ns();
     const u64 dur = request.duration_ns == 0 ? max_lease_ns : request.duration_ns;
-    const u64 deadline = (dur > UINT64_MAX - now) ? view.image_access->deadline
-                                                  : ((now + dur < view.image_access->deadline) ? (now + dur)
-                                                                                               : view.image_access->deadline);
+    const u64 deadline = (dur > UINT64_MAX - now)
+                             ? view.image_access->deadline
+                             : ((now + dur < view.image_access->deadline) ? (now + dur) : view.image_access->deadline);
 
     auto pstate = handle_t<task::profile_session_state>::make(
         view.image_access, target.pid, request.exec_generation, request.mapping_generation, eff_hz, deadline,

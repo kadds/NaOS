@@ -67,6 +67,17 @@ inline u64 _rdtsc()
     return ((u64)v0) << 32 | v1;
 }
 
+/// Raw, unserialized TSC sample for full-nohz accounting boundaries.  Hot
+/// paths must not pay a fence here; ordering against unrelated memory is
+/// irrelevant for CPU-time accounting.
+inline u64 read_tsc_raw()
+{
+    u32 low = 0;
+    u32 high = 0;
+    __asm__ __volatile__("rdtsc\n\t" : "=a"(low), "=d"(high));
+    return (static_cast<u64>(high) << 32) | low;
+}
+
 /// Read the TSC with an explicit ordering contract.  The leading LFENCE
 /// keeps older memory operations before the sample and the trailing LFENCE
 /// keeps later operations after it; callers must not substitute _rdtsc() in

@@ -1,5 +1,9 @@
 #!/bin/sh
 
+# Let the remaining system services finish their startup allocations before
+# taking global allocator/thread snapshots.
+/bin/busybox sleep 1
+
 failed=0
 /bin/naos-smoke-suite --system-metrics || failed=1
 

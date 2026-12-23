@@ -27,7 +27,7 @@ class scheduler
     virtual void prepare_switch_out(thread_t *thread, cpu::cpu_data_t &owner = cpu::current()) = 0;
     virtual thread_t *pick_next(cpu::cpu_data_t &owner) = 0;
     virtual void take_ready(thread_t *thread, cpu::cpu_data_t &owner) = 0;
-    virtual void schedule_tick() = 0;
+    virtual void schedule_tick(u64 now_ns) = 0;
     virtual u64 scheduleable_task_count(cpu::cpu_data_t &owner = cpu::current()) = 0;
     virtual thread_t *get_migratable_task(cpu::cpu_data_t &source, u32 destination, bool affinity_only) = 0;
     virtual void migrate(thread_t *thread, cpu::cpu_data_t &source, cpu::cpu_data_t &destination) = 0;
@@ -78,6 +78,8 @@ u64 online_cpu_mask();
 u64 cfs_vtime_delta_for_nice(i8 nice);
 i64 set_nice(thread_t *thread, i8 nice);
 void get_load_average(u64 &avg1, u64 &avg5, u64 &avg15);
+void tick_from_timer(u64 now_ns, bool interrupted_user, bool have_context) noexcept;
+void housekeeping_from_timer(u64 now_ns) noexcept;
 ExportC void finish_switch();
 
 ExportC void schedule();

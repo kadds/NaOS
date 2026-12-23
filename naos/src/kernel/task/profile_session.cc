@@ -6,6 +6,7 @@
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/vm.hpp"
+#include "kernel/smp.hpp"
 #include "kernel/task.hpp"
 #include "kernel/timer.hpp"
 #include "kernel/ucontext.hpp"
@@ -34,8 +35,7 @@ bool translate_user_va_nofault(u64 cr3_phys, u64 va, const byte *&out_kva, u64 &
 {
     if (!is_user_space_pointer(va))
         return false;
-    auto *pml4 =
-        static_cast<arch::paging::pml4t *>(memory::pa2va(phy_addr_t::from(cr3_phys & ~0xFFFULL)));
+    auto *pml4 = static_cast<arch::paging::pml4t *>(memory::pa2va(phy_addr_t::from(cr3_phys & ~0xFFFULL)));
     const u64 pml4_idx = (va >> 39) & 0x1FFULL;
     auto &pml4e = (*pml4)[pml4_idx];
     if (!pml4e.is_present() || !pml4e.is_user_mode())
@@ -113,8 +113,7 @@ u16 copy_user_stack_nofault(u64 start_va, u32 max_bytes, byte *dst, bool &trunca
     return static_cast<u16>(copied);
 }
 
-u16 unwind_kernel_fp(const thread_t &thread, const regs_t &regs, u16 max_frames, u64 *out_pcs,
-                     bool &truncated) noexcept
+u16 unwind_kernel_fp(const thread_t &thread, const regs_t &regs, u16 max_frames, u64 *out_pcs, bool &truncated) noexcept
 {
     truncated = false;
     if (max_frames == 0)
@@ -278,32 +277,107 @@ void profile_session_state::stop_production(u8 terminal_state, u8 reason, bool d
     }
 }
 
-void profile_register_active() noexcept { active_profile_sessions.fetch_add(1, std::memory_order_acq_rel); }
-
-void profile_unregister_active() noexcept { active_profile_sessions.fetch_sub(1, std::memory_order_acq_rel); }
-
-void sample_profile_on_timer_irq(const regs_t *regs) noexcept
+namespace
 {
-    if (regs == nullptr || active_profile_sessions.load(std::memory_order_acquire) == 0)
+void profile_update_slot_ipi(u64) noexcept { profile_update_current_cpu_slot(); }
+} // namespace
+
+void profile_notify_sessions_changed() noexcept
+{
+    if (!cpu::current_is_initialized())
         return;
-    if (!arch::cpu::has_init())
+    const u32 current = cpu::current().id();
+    const u32 count = static_cast<u32>(cpu::count());
+    for (u32 id = 0; id < count && id < arch::cpu::max_cpu_support; ++id)
+    {
+        if (cpu::get_if_initialized(id) == nullptr)
+            continue;
+        if (id == current)
+            profile_update_current_cpu_slot();
+        else
+            SMP::call_cpu(id, &profile_update_slot_ipi, 0);
+    }
+}
+
+void profile_update_current_cpu_slot() noexcept
+{
+    if (!cpu::current_is_initialized())
         return;
+    if (active_profile_sessions.load(std::memory_order_acquire) == 0)
+    {
+        timer::set_profile_deadline(0, false);
+        return;
+    }
+    auto *thread = task::current();
+    if (thread == nullptr || thread->process == nullptr)
+    {
+        timer::set_profile_deadline(0, false);
+        return;
+    }
+    auto *session = thread->process->profile_session_irq.load(std::memory_order_acquire);
+    if (session == nullptr)
+    {
+        timer::set_profile_deadline(0, false);
+        return;
+    }
     const u32 cpu_id = arch::cpu::current().get_id();
     if (cpu_id >= arch::cpu::max_cpu_support)
         return;
+    if (!session->lock.try_lock())
+        return;
+    const bool active =
+        session->active_for_production() && session->cpu_allowed(cpu_id) && session->tid_allowed(thread->tid);
+    u64 next = 0;
+    if (active)
+    {
+        const u64 now = timer::get_high_resolution_time_ns();
+        if (session->next_cpu_sample_ns[cpu_id] == 0)
+            session->next_cpu_sample_ns[cpu_id] = now + session->period_ns;
+        next = session->next_cpu_sample_ns[cpu_id];
+    }
+    session->lock.unlock();
+    timer::set_profile_deadline(next, active && next != 0);
+}
+
+void profile_register_active() noexcept
+{
+    active_profile_sessions.fetch_add(1, std::memory_order_acq_rel);
+    profile_notify_sessions_changed();
+}
+
+void profile_unregister_active() noexcept
+{
+    active_profile_sessions.fetch_sub(1, std::memory_order_acq_rel);
+    profile_notify_sessions_changed();
+}
+
+bool profile_sampling_active() noexcept { return active_profile_sessions.load(std::memory_order_acquire) != 0; }
+
+u64 profile_timer_sample(const regs_t *regs, u64 now_ns) noexcept
+{
+    if (active_profile_sessions.load(std::memory_order_acquire) == 0 || regs == nullptr)
+        return 0;
+    if (!arch::cpu::has_init())
+        return 0;
+    const u32 cpu_id = arch::cpu::current().get_id();
+    if (cpu_id >= arch::cpu::max_cpu_support)
+        return 0;
 
     auto *thread = task::current();
     if (thread == nullptr || thread->process == nullptr)
-        return;
+        return 0;
     auto *proc = thread->process;
     auto *session = proc->profile_session_irq.load(std::memory_order_acquire);
     if (session == nullptr)
-        return;
+        return 0;
 
     if (!session->lock.try_lock())
     {
         session->dropped_samples.fetch_add(1, std::memory_order_relaxed);
-        return;
+        u64 next = session->next_cpu_sample_ns[cpu_id];
+        if (next == 0)
+            next = now_ns + session->period_ns;
+        return next;
     }
 
     const auto unlock = [&]() { session->lock.unlock(); };
@@ -311,9 +385,8 @@ void sample_profile_on_timer_irq(const regs_t *regs) noexcept
     if (session->state.load(std::memory_order_acquire) != NA_PERF_STATE_ACTIVE)
     {
         unlock();
-        return;
+        return 0;
     }
-    const u64 now = timer::get_high_resolution_time_ns();
     if (!session->lease || session->lease->revoked.load(std::memory_order_acquire))
     {
         session->stop_reason.store(NA_PERF_STOP_REVOKED, std::memory_order_release);
@@ -322,7 +395,7 @@ void sample_profile_on_timer_irq(const regs_t *regs) noexcept
         if (session->owner_object != nullptr)
             session->owner_object->notify_readiness();
         unlock();
-        return;
+        return 0;
     }
     if (!session->lease->active())
     {
@@ -332,16 +405,16 @@ void sample_profile_on_timer_irq(const regs_t *regs) noexcept
         if (session->owner_object != nullptr)
             session->owner_object->notify_readiness();
         unlock();
-        return;
+        return 0;
     }
-    if (session->deadline_ns != 0 && now >= session->deadline_ns)
+    if (session->deadline_ns != 0 && now_ns >= session->deadline_ns)
     {
         session->stop_reason.store(NA_PERF_STOP_DURATION, std::memory_order_release);
         session->state.store(NA_PERF_STATE_STOPPED, std::memory_order_release);
         if (session->owner_object != nullptr)
             session->owner_object->notify_readiness();
         unlock();
-        return;
+        return 0;
     }
     if (proc->exec_generation.load(std::memory_order_acquire) != session->target_exec)
     {
@@ -350,7 +423,7 @@ void sample_profile_on_timer_irq(const regs_t *regs) noexcept
         if (session->owner_object != nullptr)
             session->owner_object->notify_readiness();
         unlock();
-        return;
+        return 0;
     }
     if (proc->mm_info != nullptr)
     {
@@ -362,28 +435,36 @@ void sample_profile_on_timer_irq(const regs_t *regs) noexcept
             if (session->owner_object != nullptr)
                 session->owner_object->notify_readiness();
             unlock();
-            return;
+            return 0;
         }
     }
 
-    if (now < session->next_cpu_sample_ns[cpu_id])
+    u64 next = session->next_cpu_sample_ns[cpu_id];
+    if (next == 0)
+        next = now_ns;
+    if (now_ns < next)
     {
         unlock();
-        return;
+        return next;
     }
-    session->next_cpu_sample_ns[cpu_id] = now + session->period_ns;
+    // Advance on the absolute period grid; if more than one period was
+    // missed, catch up to now + period instead of bursting.
+    next += session->period_ns;
+    if (next <= now_ns)
+        next = now_ns + session->period_ns;
+    session->next_cpu_sample_ns[cpu_id] = next;
 
     const bool is_kernel = (regs->cs & 0x3ULL) == 0;
     const u8 mode_bit = is_kernel ? NA_PERF_MODE_KERNEL : NA_PERF_MODE_USER;
     if ((session->mode_mask & mode_bit) == 0 || !session->cpu_allowed(cpu_id) || !session->tid_allowed(thread->tid))
     {
         unlock();
-        return;
+        return next;
     }
 
     na_perf_sample_header_v1_t hdr{};
     hdr.version = NA_PERF_SAMPLE_VERSION;
-    hdr.time_ns = now;
+    hdr.time_ns = now_ns;
     hdr.tid = thread->tid;
     hdr.cpu = cpu_id;
     hdr.exec_generation = session->target_exec;
@@ -424,8 +505,8 @@ void sample_profile_on_timer_irq(const regs_t *regs) noexcept
 
         if (thread->in_syscall.load(std::memory_order_acquire) && thread->kernel_stack_top != nullptr)
         {
-            const auto *sregs = reinterpret_cast<const regs_t *>(
-                static_cast<const byte *>(thread->kernel_stack_top) - sizeof(regs_t));
+            const auto *sregs =
+                reinterpret_cast<const regs_t *>(static_cast<const byte *>(thread->kernel_stack_top) - sizeof(regs_t));
             if (sregs->vector == 256 && is_user_space_pointer(sregs->rcx))
             {
                 hdr.flags |= NA_PERF_SAMPLE_FLAG_SYSCALL_ANCHOR | NA_PERF_SAMPLE_FLAG_HAS_USER_REGS;
@@ -440,8 +521,8 @@ void sample_profile_on_timer_irq(const regs_t *regs) noexcept
                 hdr.user_stack_addr = sregs->rsp;
                 if (session->user_stack_bytes > 0)
                 {
-                    hdr.user_stack_bytes = copy_user_stack_nofault(
-                        sregs->rsp, session->user_stack_bytes, per_cpu_stack_scratch[cpu_id], u_trunc);
+                    hdr.user_stack_bytes = copy_user_stack_nofault(sregs->rsp, session->user_stack_bytes,
+                                                                   per_cpu_stack_scratch[cpu_id], u_trunc);
                 }
             }
         }
@@ -458,6 +539,7 @@ void sample_profile_on_timer_irq(const regs_t *regs) noexcept
     if (session->push_record_locked(hdr, kernel_pcs, per_cpu_stack_scratch[cpu_id]))
     {
         session->samples.fetch_add(1, std::memory_order_relaxed);
+        timer::note_sampler_hit();
         if (k_trunc || u_trunc)
             session->truncated_samples.fetch_add(1, std::memory_order_relaxed);
         if (session->owner_object != nullptr)
@@ -468,6 +550,19 @@ void sample_profile_on_timer_irq(const regs_t *regs) noexcept
         session->dropped_samples.fetch_add(1, std::memory_order_relaxed);
     }
     unlock();
+    return next;
+}
+
+bool detach_process_profile_session(process_t &process, profile_session_state *session) noexcept
+{
+    if (session == nullptr)
+        return false;
+    uctx::RawSpinLockUninterruptibleContext guard(process.thread_list_lock);
+    if (process.profile_session_irq.load(std::memory_order_acquire) != session)
+        return false;
+    process.profile_session_irq.store(nullptr, std::memory_order_release);
+    process.profile_session.reset();
+    return true;
 }
 
 void stop_process_profile_session(process_t &process, u8 terminal_state, u8 reason, bool discard_queue)

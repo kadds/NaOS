@@ -32,9 +32,10 @@ constexpr u64 orphan_collection_retry_initial_us = 100'000;
 constexpr u64 orphan_collection_retry_max_us = 1'000'000;
 constexpr u64 orphan_collection_batch_states = 32;
 constexpr u64 orphan_collection_batch_messages = 16;
-std::atomic<u64> orphan_collection_retry_deadline{0};
 std::atomic<u64> orphan_collection_retry_delay{orphan_collection_retry_initial_us};
 std::atomic<u64> orphan_collection_start_failures{0};
+std::atomic_bool orphan_collection_retry_due{false};
+std::atomic_bool orphan_collection_retry_timer_pending{false};
 task::wait_queue_t orphan_collection_wait_queue;
 
 void mark_orphan_collection_pending() noexcept
@@ -2102,6 +2103,28 @@ void orphan_collection_worker(task::thread_start_info_t *)
     }
 }
 
+void orphan_collection_retry_tick(timeclock::microsecond_t) noexcept
+{
+    // Only wake the idle loop; allocation and process creation stay there.
+    orphan_collection_retry_due.store(true, std::memory_order_release);
+}
+
+void schedule_orphan_collection_retry() noexcept
+{
+    bool expected = false;
+    if (!orphan_collection_retry_timer_pending.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+                                                                       std::memory_order_acquire))
+        return;
+    const u64 delay = orphan_collection_retry_delay.load(std::memory_order_relaxed);
+    const auto watcher = timer::schedule_after(static_cast<timeclock::microsecond_t>(delay),
+                                               timer::timer_handler::bind<&orphan_collection_retry_tick>());
+    if (watcher == timer::invalid_watcher_id)
+    {
+        orphan_collection_retry_timer_pending.store(false, std::memory_order_release);
+        KLOG_WARN("unable to schedule orphan channel collector retry timer delay_us={}", delay);
+    }
+}
+
 bool try_start_orphan_collection_worker() noexcept
 {
     bool expected = false;
@@ -2111,7 +2134,8 @@ bool try_start_orphan_collection_worker() noexcept
     if (task::create_kernel_process("channel-gc", &orphan_collection_worker, nullptr, 0) != nullptr)
     {
         const auto failures = orphan_collection_start_failures.exchange(0, std::memory_order_relaxed);
-        orphan_collection_retry_deadline.store(0, std::memory_order_release);
+        orphan_collection_retry_due.store(false, std::memory_order_release);
+        orphan_collection_retry_timer_pending.store(false, std::memory_order_release);
         orphan_collection_retry_delay.store(orphan_collection_retry_initial_us, std::memory_order_relaxed);
         if (failures != 0)
             KLOG_INFO("orphan channel collector started after allocation retries={}", failures);
@@ -2120,15 +2144,13 @@ bool try_start_orphan_collection_worker() noexcept
 
     orphan_collection_worker_started.store(false, std::memory_order_release);
     const u64 delay = orphan_collection_retry_delay.load(std::memory_order_relaxed);
-    const u64 now = timer::get_high_resolution_time();
-    const u64 deadline = now > std::numeric_limits<u64>::max() - delay ? std::numeric_limits<u64>::max() : now + delay;
-    orphan_collection_retry_deadline.store(deadline, std::memory_order_release);
-    orphan_collection_retry_delay.store(delay >= orphan_collection_retry_max_us / 2 ? orphan_collection_retry_max_us
-                                                                                    : delay * 2,
-                                        std::memory_order_relaxed);
     const u64 failures = orphan_collection_start_failures.fetch_add(1, std::memory_order_relaxed) + 1;
     if (failures == 1 || (failures & (failures - 1)) == 0)
         KLOG_WARN("unable to create orphan channel collector; retrying in {} us (failures={})", delay, failures);
+    schedule_orphan_collection_retry();
+    orphan_collection_retry_delay.store(delay >= orphan_collection_retry_max_us / 2 ? orphan_collection_retry_max_us
+                                                                                    : delay * 2,
+                                        std::memory_order_relaxed);
     return false;
 }
 } // namespace
@@ -2152,9 +2174,10 @@ void retry_orphaned_channel_collector() noexcept
 {
     if (orphan_collection_worker_started.load(std::memory_order_acquire))
         return;
-    const u64 retry_deadline = orphan_collection_retry_deadline.load(std::memory_order_acquire);
-    if (retry_deadline == 0 || timer::get_high_resolution_time() >= retry_deadline)
-        (void)try_start_orphan_collection_worker();
+    if (!orphan_collection_retry_due.exchange(false, std::memory_order_acq_rel))
+        return;
+    orphan_collection_retry_timer_pending.store(false, std::memory_order_release);
+    (void)try_start_orphan_collection_worker();
 }
 
 } // namespace naos::ipc

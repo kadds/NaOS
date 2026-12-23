@@ -284,3 +284,86 @@ their generated public artifacts belong under the build-directory public include
 root. CMake and Meson regenerate them before compiling their consumers; the
 repository contains no generated system headers, and userland never receives
 the kernel-private include root.
+
+## Tickless Clock
+
+The kernel supports three clock modes selected by the `nohz=` kernel
+parameter: `off` (`0`), `idle` (`on`, default), and `full`. `nohz=off` keeps
+the historical per-CPU 5 ms scheduling tick. `nohz=idle` stops the scheduling
+tick when a CPU enters the idle task with empty RT/CFS ready queues.
+`nohz=full` additionally stops the tick when a single CPU-bound RT/CFS thread
+is the only runnable task on its CPU, while maintaining accounting through
+syscall, interrupt, exception, and thread-switch boundaries.
+
+### Timer selection and degradation
+
+- `lapic_timer=auto|oneshot|tscdeadline` selects the per-CPU event source.
+  TSC-deadline requires CPUID.1:ECX[24], a known TSC frequency, and either
+  invariant TSC or a selected stable KVM pvclock source. `auto` falls back to
+  one-shot Local APIC with a logged reason; `tscdeadline` panics when unsupported.
+- TSC frequency sources are attempted in order: CPUID.15H, the selected TSC
+  clock frequency, KVM pvclock `tsc_to_system_mul/shift` inversion, then
+  calibration against the selected reference clock.
+- Clocks may be TSC, KVM pvclock, HPET, ACPI PM, or PIT. The PIT clock forces
+  `nohz=off` (`reason=clock-pit`). The ACPI PM clock retains a 1 Hz housekeeping
+  tick on every CPU in every tick state so the 24-bit counter extension does
+  not miss wraps; a configurable fallback period beyond half the counter range
+  logs a wrap-risk self-check.
+- `full` requires constant TSC and CPU TSC synchronization (KVM pvclock stable
+  for the pvclock path); otherwise it degrades to `idle` and logs the reason.
+
+### CPU tick state machine
+
+Each CPU owns a timer queue whose state is one of `periodic` (5 ms tick),
+`idle_stopped` (idle task only; no fallback tick except ACPI PM 1 Hz), or
+`busy_stopped` (`full`, single runnable thread; 1 Hz housekeeping tick).
+Runnable enqueue/wakeup/migration/affinity paths request a restart under the
+runqueue lock and assert a reschedule; `schedule()` transitions the tick state
+before committing the next thread and reprograms the event source once.
+
+`timer_due` is a per-CPU flag set by the event-source interrupt handler. After
+EOI the interrupt path checks it and calls the timer fast path directly,
+preserving interrupt-disabled, interrupt-stack, soft-IRQ-context and
+preemption constraints while bypassing the generic soft-vector scan. Callback
+work is bounded per interrupt; leftover work is requeued through the bounded
+soft-IRQ drain. One timer interrupt performs one clock read on entry and one
+after callbacks when that same reading is reused by IRQ accounting and rearm.
+The event source is cancelled when a CPU has no due work.
+
+### Clock reads, accounting, and profile sampling
+
+TSC clocks use precomputed fixed-point multipliers for both cycles->ns and
+ns->ticks (ceil, conservative). `CLOCK_REALTIME` is computed immediately as
+the RTC boot base plus monotonic elapsed time; there is no cached `time_tick`.
+Full-nohz boundary accounting uses raw `rdtsc`, accumulates raw TSC cycles in
+per-CPU and per-thread buckets, converts at read time, and is installed by
+patching the boundary call sites at boot; `off`/`idle` leave those sites as
+NOPs. CFS vtime and RR budgets use actual execution time in nanoseconds with
+remainder carry.
+
+Profile sampling has a separate per-CPU deadline slot folded into the timer
+core's minimum deadline, updated on thread switches and by IPI on session
+changes. No active session leaves the slot empty. Sample records remain on the
+existing protocol; the timer fast path invokes `profile_timer_sample` directly
+with the interrupted `regs_t`.
+
+### Lock and interrupt order
+
+Timer watcher lookups/inserts/cancels take the per-CPU timer queue spinlock
+with interrupts disabled. The timer fast path releases that lock before
+invoking callbacks; callbacks may take a runqueue lock. Scheduler paths holding
+a runqueue lock may then take the timer queue lock (runqueue -> timer queue);
+timer dispatch never holds the timer queue lock while acquiring a runqueue
+lock. Profile session locks are taken outside timer/runqueue locks; IRQ-entry
+paths try-lock profile sessions. No timer arm/rearm path allocates memory, logs
+from the hard fast path, or takes a blocking lock.
+
+### Idle entry and C-states
+
+`cpu_idle::idle_enter(expected_idle_ns)` / `idle_exit()` abstract idle entry;
+the current and only implementation is `sti; hlt`. HLT is the sole idle entry
+mechanism until a future C-state feature is added. Any deeper idle state must
+either require ARAT (`CPUID.6:EAX[2]`) or provide timer broadcast, and must not
+assume tickless timer semantics are safe when the local APIC timer stops.
+`cpuid` feature logging reports `arat`, `monitor_mwait`, `tsc_deadline`,
+`constant_tsc`, and `nostop_tsc` separately.

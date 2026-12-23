@@ -1,9 +1,54 @@
 #pragma once
 
 #include "kernel/task.hpp"
+#include "kernel/time/unsigned_math.hpp"
 
 namespace task::scheduler::detail
 {
+inline void account_current_execution(cpu::cpu_data_t &owner, u64 now_ns) noexcept
+{
+    auto &load = owner.edit_load_data();
+    const u64 previous = load.last_exec_account_ns;
+    load.last_exec_account_ns = now_ns;
+    if (previous == 0 || now_ns <= previous)
+        return;
+    const u64 elapsed_ns = now_ns - previous;
+    auto *cur = owner.get_task();
+    if (cur == nullptr || cur == owner.get_idle_task())
+        return;
+
+    if (cur->schedule_data == &cur->cfs_scheduler_data)
+    {
+        constexpr u64 tick_ns = 5'000'000;
+        auto &data = cur->cfs_scheduler_data;
+        const u128 numerator = static_cast<u128>(elapsed_ns) * data.vtime_delta + data.vtime_remainder;
+        u64 whole = 0;
+        u64 remainder = 0;
+        if (numerator <= static_cast<u128>(static_cast<u64>(-1)))
+        {
+            const auto value = static_cast<u64>(numerator);
+            whole = value / tick_ns;
+            remainder = value % tick_ns;
+        }
+        else
+        {
+            const timeclock::unsigned_math::wide_u128 wide{static_cast<u64>(numerator),
+                                                           static_cast<u64>(numerator >> 64)};
+            (void)timeclock::unsigned_math::try_divide(wide, tick_ns, whole, remainder);
+        }
+        data.vtime += static_cast<i64>(whole);
+        data.vtime_remainder = remainder;
+    }
+    else if (cur->schedule_data == &cur->rr_scheduler_data)
+    {
+        auto &data = cur->rr_scheduler_data;
+        if (elapsed_ns >= 1'000'000'000'000ULL)
+            data.rest_span_ns = -1;
+        else
+            data.rest_span_ns -= static_cast<i64>(elapsed_ns);
+    }
+}
+
 // Run under the owning CPU runqueue lock with interrupts disabled. Queue adapters keep
 // policy-specific ordering in RR/CFS while these transitions own membership.
 inline bool dispatchable(const thread_t *thread)

@@ -162,6 +162,11 @@ _sys_call:
 
     callq save_sse_context
     callq naos_record_syscall
+.globl naos_account_syscall_enter_site
+naos_account_syscall_enter_site:
+    callq naos_account_syscall_enter
+.globl naos_account_syscall_enter_site_end
+naos_account_syscall_enter_site_end:
 
 	movq 0x88(%rsp), %rax
     movq 0x60(%rsp), %rdi
@@ -198,6 +203,11 @@ sys_call_label2:
 
 .globl _sys_ret
 _sys_ret:
+.globl naos_account_syscall_exit_site
+naos_account_syscall_exit_site:
+    callq naos_account_syscall_exit
+.globl naos_account_syscall_exit_site_end
+naos_account_syscall_exit_site_end:
     cmpq $257, 0x90(%rsp) # sigreturn to an interrupted user register frame
     je _sys_iret_ret
     # Keep interrupts disabled across popq %rsp, swapgs, and sysretq: an IRQ
