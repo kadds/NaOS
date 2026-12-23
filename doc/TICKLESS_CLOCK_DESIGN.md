@@ -1,7 +1,7 @@
 # NaOS Tickless Clock Design Notes
 
 This document records the implementation constraints, state machine, counter
-surface, and verification evidence for `doc/TICKLESS_CLOCK_PRD.md`.
+surface, and verification evidence for `doc/TICKLESS_CLOCK_ADR.md`.
 
 ## Parameters and boot selection
 

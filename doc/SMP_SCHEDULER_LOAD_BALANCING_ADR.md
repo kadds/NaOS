@@ -1,6 +1,7 @@
-# PRD: NaOS SMP 调度器原子跨核迁移、初始负载均衡与多核基础优化
+# ADR: NaOS SMP 调度器原子跨核迁移、初始负载均衡与多核基础优化
 
 - **状态**: Accepted（Phase 1–5 已实施并通过多核 Debug / KASAN / Release 验收）
+- **日期**: 2026-12-20
 - **目标子系统**:
   - 调度器核心（`naos/src/kernel/scheduler.cc`、`naos/src/kernel/schedulers/*`、`naos/src/kernel/task.cc`、`naos/includes/kernel/cpu.hpp`、`naos/includes/kernel/task.hpp`）
   - 多核基础配套（`naos/includes/kernel/lock.hpp`、`naos/src/kernel/smp.cc`、`naos/src/kernel/mm/vm.cc`、`naos/src/kernel/mm/slab.cc`、`naos/src/kernel/mm/memory.cc`、`naos/src/kernel/arch/io_apic.cc`、`naos/src/kernel/arch/cpu_info.cc`）
@@ -170,7 +171,7 @@
 
 ## 5. 多核基础配套问题与演进规划（调度器之外）
 
-开启真实多核调度后，原本因任务集中在 BSP（CPU 0）而被掩盖的跨核锁争用、全核广播与单点串行瓶颈会立即显现。按优先级将配套治理项纳入本 PRD 统筹规划：
+开启真实多核调度后，原本因任务集中在 BSP（CPU 0）而被掩盖的跨核锁争用、全核广播与单点串行瓶颈会立即显现。按优先级将配套治理项纳入本 ADR 统筹规划：
 
 ### 5.1 P0：多核扩展性关键阻塞项（紧随调度器上线处理）
 

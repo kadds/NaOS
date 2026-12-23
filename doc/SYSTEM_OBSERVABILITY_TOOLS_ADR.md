@@ -1,4 +1,7 @@
-# NaOS 系统观测工具套件 PRD 与技术设计文档
+# ADR: NaOS 系统观测工具套件架构与设计
+
+- **状态**: Accepted（已实施）
+- **日期**: 2026-12-20
 
 > **目标**：基于 NaOS 现有能力体系，使用 Rust 构建一套统一、低开销、覆盖微内核全栈（内核调度/内存 + 用户态 VFS/Block/Network/IPC 服务）的系统观测与控制工具套件（`top` 及 `mpstat`/`vmstat`/`slabtop`/`iostat`/`iotop`/`svctop`/`perf top`），并分三阶段完整落地至 Phase 3，同时补齐 CPU Affinity、Nice（与 CFS 交互）及已发布服务列表观测能力。
 >
@@ -6,7 +9,7 @@
 > - [`KERNEL_SYSTEM_METRICS_ADR.md`](KERNEL_SYSTEM_METRICS_ADR.md)
 > - [`OBSERVATION_TOOLS.md`](OBSERVATION_TOOLS.md)
 > - [`PROCESS_OBSERVATION_ADR.md`](PROCESS_OBSERVATION_ADR.md)
-> - [`SMP_SCHEDULER_LOAD_BALANCING_PRD.md`](SMP_SCHEDULER_LOAD_BALANCING_PRD.md)
+> - [`SMP_SCHEDULER_LOAD_BALANCING_ADR.md`](SMP_SCHEDULER_LOAD_BALANCING_ADR.md)
 
 ---
 
@@ -34,7 +37,7 @@ naos/src/usr/rust/
 
 ---
 
-## 2. 产品形态与核心功能（PRD）
+## 2. 产品形态与核心功能
 
 ### 2.1 `top` 主界面与多视图设计
 
@@ -251,5 +254,5 @@ naos/src/usr/rust/
 ## 7. 关键风险与待确认事项
 
 1. **特权控制边界**：`top` 按 `k`（发信号）、`r`（调负 `nice`）、`a`（改他人亲和性）时，建议通过独立的管理员能力（如 `system_status_process_control`）授权，避免普通只读观测能力越权。
-2. **与 SMP 自动负载均衡协同**：结合 [`SMP_SCHEDULER_LOAD_BALANCING_PRD.md`](SMP_SCHEDULER_LOAD_BALANCING_PRD.md)，在自动负载均衡逐步启用前后，`affinity` 接口和 `top` 单核视图都可以直接用来验证迁移与负载分布。
+2. **与 SMP 自动负载均衡协同**：结合 [`SMP_SCHEDULER_LOAD_BALANCING_ADR.md`](SMP_SCHEDULER_LOAD_BALANCING_ADR.md)，在自动负载均衡逐步启用前后，`affinity` 接口和 `top` 单核视图都可以直接用来验证迁移与负载分布。
 3. **二进制体积控制**：`naos-top` 采用多入口软链（类似 BusyBox 模式）打包为单个 Rust 二进制，在 `Cargo.toml` 现有 `lto = true` + `strip = "symbols"` 配置下可避免重复链接 `tokio`/`std` 导致的根文件系统膨胀。

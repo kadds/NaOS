@@ -1,6 +1,8 @@
-# PRD:NaOS Tickless 时钟(NOHZ idle / Full NOHZ + TSC-deadline)v3
+# ADR: NaOS Tickless 时钟（NOHZ idle / Full NOHZ + TSC-deadline）
 
-状态:草案 | 范围:x86-64 内核定时器、调度、CPU 时间记账、profiler | 本文档只定义需求,不包含开发。
+- **状态**: Accepted（已实施，设计说明与验收记录见 [`TICKLESS_CLOCK_DESIGN.md`](TICKLESS_CLOCK_DESIGN.md)）
+- **日期**: 2026-12-22
+- **范围**: x86-64 内核定时器、调度、CPU 时间记账、profiler
 
 ## 0. 已确认的决议
 
@@ -233,11 +235,11 @@ Tick 状态机(每 CPU):
 | 无 `constant_tsc` | 是 | 是 | 降为 idle |
 | 有 TSC-deadline 且(不变 TSC 或 KVM pvclock stable) | 事件源自动选 TSC-deadline | 同左 | 同左 |
 
-## 7. 性能需求(必须在 PRD 里体现的"提示")
+## 7. 性能需求
 
 ### 7.1 度量方法与基线
 
-- 基线在任何实现开始前采集,记录于本 PRD 的附录或设计文档,所有目标按基线的相对值或绝对值判定。
+- 基线在任何实现开始前采集,记录于本 ADR 的附录或设计文档,所有目标按基线的相对值或绝对值判定。
 - 每 CPU 的 `timer_irqs`、一次定时器中断 `begin_irq→end_irq` 的耗时(已有 `irq_time_ns`)、`arm` 的 TSC 周期数、APIC 寄存器访问计数、clock 读取计数。
 - 采样周期不少于 30 秒,重复 5 次取中位数,报告 p50/p99。
 - 对比维度:`nohz` ∈ {off, idle, full} × `lapic_timer` ∈ {oneshot, tscdeadline} × 时钟 ∈ {tsc, pvclock} × SMP ∈ {1, 4}。
