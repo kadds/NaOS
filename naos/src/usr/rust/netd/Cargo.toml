@@ -1,0 +1,43 @@
+[package]
+name = "netd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "netd"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "netd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "netctl"
+path = "src/bin/netctl.rs"
+test = false
+bench = false
+
+[dependencies]
+naos-sys = { path = "../naos-sys" }
+naos-idl = { path = "../naos-idl", features = ["alloc"] }
+naos-runtime = { path = "../naos-runtime" }
+servicekit = { path = "../servicekit" }
+smoltcp = { workspace = true }
+log = { version = "0.4.34", default-features = false }
+tokio = { version = "1.47", default-features = false, features = [
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }

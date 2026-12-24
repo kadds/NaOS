@@ -13,6 +13,7 @@ members = [
     "naos/src/usr/rust/shmd",
     "naos/src/usr/rust/fifod",
     "naos/src/usr/rust/udsd",
+    "naos/src/usr/rust/netd",
     "naos/src/usr/rust/tmpfsd",
     "naos/src/usr/rust/gettyd",
     "naos/src/usr/rust/naos-bpf-agent",
@@ -64,3 +65,17 @@ strip = "symbols"
 
 [workspace.dependencies]
 virtio-drivers = { path = "naos/third_party/virtio-drivers", version = "=0.13.0", default-features = false, features = ["alloc"] }
+smoltcp = { version = "0.12", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "proto-dhcpv4",
+    "proto-dns",
+    "socket-icmp",
+    "socket-udp",
+    "socket-tcp",
+    "socket-dhcpv4",
+    "socket-dns",
+] }

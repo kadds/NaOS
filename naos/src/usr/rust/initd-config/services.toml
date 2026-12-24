@@ -68,6 +68,8 @@ observe = [
   { uri = "naos://system/shm", protocol = "SharedMemoryManager" },
   { uri = "naos://system/fifo", protocol = "FifoManager" },
   { uri = "naos://system/uds", protocol = "UnixSocketManager" },
+  { uri = "naos://system/net", protocol = "NetStack" },
+  { uri = "naos://system/net/admin", protocol = "NetAdmin" },
   { uri = "naos://service/fs/tmpfs", protocol = "Directory" },
   { uri = "naos://system/pci/console", protocol = "VirtioDeviceAccess" },
 ]
@@ -110,6 +112,8 @@ connect = [
   { uri = "naos://system/shm", protocol = "SharedMemoryManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/fifo", protocol = "FifoManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
@@ -300,6 +304,27 @@ stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
 root = "none"
 
 [[services]]
+name = "netd"
+phase = "system"
+image = { path = "/bin/sys/netd" }
+requires = ["naos://service/fs/vfs"]
+provides = [
+  { uri = "naos://system/net", protocol = "NetStack" },
+  { uri = "naos://system/net/admin", protocol = "NetAdmin" },
+]
+ready = { uris = ["naos://system/net", "naos://system/net/admin"] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "system"
+
+[services.namespace]
+connect = [
+  { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
+  { uri = "naos://system/pci/net", protocol = "VirtioDeviceAccess", rights = ["invoke"] },
+  { uri = "naos://system/dev/urandom", protocol = "EntropySource", rights = ["invoke"] },
+]
+
+[[services]]
 name = "tmpfsd"
 phase = "system"
 image = { path = "/bin/sys/tmpfsd" }
@@ -348,6 +373,8 @@ connect = [
   { uri = "naos://system/shm", protocol = "SharedMemoryManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/fifo", protocol = "FifoManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },

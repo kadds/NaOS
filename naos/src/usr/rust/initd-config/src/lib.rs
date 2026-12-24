@@ -643,6 +643,31 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::fifo_manager::PROTOCOL_REVISION,
                 naos_idl::fifo_manager::PROTOCOL_FEATURES,
             ),
+            "NetStack" => (
+                naos_idl::net_stack::PROTOCOL_UUID,
+                naos_idl::net_stack::PROTOCOL_REVISION,
+                naos_idl::net_stack::PROTOCOL_FEATURES,
+            ),
+            "TcpListener" => (
+                naos_idl::tcp_listener::PROTOCOL_UUID,
+                naos_idl::tcp_listener::PROTOCOL_REVISION,
+                naos_idl::tcp_listener::PROTOCOL_FEATURES,
+            ),
+            "TcpStream" => (
+                naos_idl::tcp_stream::PROTOCOL_UUID,
+                naos_idl::tcp_stream::PROTOCOL_REVISION,
+                naos_idl::tcp_stream::PROTOCOL_FEATURES,
+            ),
+            "UdpSocket" => (
+                naos_idl::udp_socket::PROTOCOL_UUID,
+                naos_idl::udp_socket::PROTOCOL_REVISION,
+                naos_idl::udp_socket::PROTOCOL_FEATURES,
+            ),
+            "NetAdmin" => (
+                naos_idl::net_admin::PROTOCOL_UUID,
+                naos_idl::net_admin::PROTOCOL_REVISION,
+                naos_idl::net_admin::PROTOCOL_FEATURES,
+            ),
             _ => return None,
         };
         Some(ProtocolInfo {

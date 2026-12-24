@@ -1,9 +1,13 @@
 #include <abi-bits/ioctls.h>
 #include <algorithm>
+#include <arpa/inet.h>
 #include <atomic>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <naos/generated/system/ConsoleFrontend_client.hpp>
 #include <naos/generated/system/ConsoleFrontend_server.hpp>
 #include <naos/generated/system/Directory.hpp>
@@ -32,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -4899,10 +4904,285 @@ int busy_spin_smoke()
 }
 } // namespace
 
+int inet_socket_smoke()
+{
+    // 1. getaddrinfo("localhost", ...) via /etc/hosts + InetConfigured
+    struct addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = nullptr;
+    if (getaddrinfo("localhost", "80", &hints, &res) != 0 || res == nullptr)
+    {
+        smoke_log("smoke: inet getaddrinfo(localhost) failed\n");
+        return 1;
+    }
+    const auto *resolved = reinterpret_cast<const struct sockaddr_in *>(res->ai_addr);
+    const bool lo_ok = resolved->sin_family == AF_INET && resolved->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+    freeaddrinfo(res);
+    if (!lo_ok)
+    {
+        smoke_log("smoke: inet getaddrinfo(localhost) wrong addr\n");
+        return 1;
+    }
+
+    auto log_err = [](const char *label, int err) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "smoke: %s errno=%d\n", label, err);
+        smoke_log(buf);
+    };
+
+    // 2. TCP listener + nonblocking connect + poll(POLLOUT/POLLIN) + send/recv/MSG_PEEK + shutdown EOF
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (lfd < 0)
+    {
+        log_err("inet listener socket() failed", errno);
+        return 1;
+    }
+    int one = 1;
+    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in bind_addr{};
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_addr.sin_port = 0;
+    if (bind(lfd, reinterpret_cast<const struct sockaddr *>(&bind_addr), sizeof(bind_addr)) != 0
+        || listen(lfd, 8) != 0)
+    {
+        log_err("inet bind/listen failed", errno);
+        close(lfd);
+        return 1;
+    }
+    struct sockaddr_in bound_addr{};
+    socklen_t bound_len = sizeof(bound_addr);
+    if (getsockname(lfd, reinterpret_cast<struct sockaddr *>(&bound_addr), &bound_len) != 0
+        || bound_addr.sin_port == 0)
+    {
+        log_err("inet getsockname failed", errno);
+        close(lfd);
+        return 1;
+    }
+
+    int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (cfd < 0)
+    {
+        log_err("inet client socket() failed", errno);
+        close(lfd);
+        return 1;
+    }
+    int rc = connect(cfd, reinterpret_cast<const struct sockaddr *>(&bound_addr), sizeof(bound_addr));
+    if (rc != 0 && errno != EINPROGRESS)
+    {
+        log_err("inet connect failed", errno);
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    struct pollfd pfds[2] = {
+        {cfd, POLLOUT, 0},
+        {lfd, POLLIN, 0},
+    };
+    if (poll(pfds, 2, 3000) <= 0)
+    {
+        log_err("inet poll(connect/accept) failed", errno);
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    int so_err = -1;
+    socklen_t so_len = sizeof(so_err);
+    if (getsockopt(cfd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0)
+    {
+        log_err("inet SO_ERROR failed", so_err != 0 ? so_err : errno);
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    struct pollfd lpfd{lfd, POLLIN, 0};
+    if (poll(&lpfd, 1, 3000) <= 0 || (lpfd.revents & POLLIN) == 0)
+    {
+        smoke_log("smoke: inet listener poll(POLLIN) failed\n");
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    struct sockaddr_in peer{};
+    socklen_t peer_len = sizeof(peer);
+    int sfd = accept(lfd, reinterpret_cast<struct sockaddr *>(&peer), &peer_len);
+    if (sfd < 0)
+    {
+        log_err("inet accept failed", errno);
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    const char *msg = "posix-inet-ok";
+    const size_t mlen = strlen(msg);
+    if (send(cfd, msg, mlen, 0) != static_cast<ssize_t>(mlen))
+    {
+        log_err("inet send failed", errno);
+        close(sfd);
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    struct pollfd spfd{sfd, POLLIN, 0};
+    if (poll(&spfd, 1, 3000) <= 0 || (spfd.revents & POLLIN) == 0)
+    {
+        smoke_log("smoke: inet server poll(POLLIN) failed\n");
+        close(sfd);
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    char peek_buf[32] = {};
+    char recv_buf[32] = {};
+    if (recv(sfd, peek_buf, sizeof(peek_buf), MSG_PEEK) != static_cast<ssize_t>(mlen)
+        || memcmp(peek_buf, msg, mlen) != 0
+        || recv(sfd, recv_buf, sizeof(recv_buf), 0) != static_cast<ssize_t>(mlen)
+        || memcmp(recv_buf, msg, mlen) != 0)
+    {
+        smoke_log("smoke: inet recv/MSG_PEEK mismatch\n");
+        close(sfd);
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    if (shutdown(sfd, SHUT_WR) != 0)
+    {
+        log_err("inet shutdown(SHUT_WR) failed", errno);
+        close(sfd);
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    struct pollfd cpfd{cfd, POLLIN, 0};
+    if (poll(&cpfd, 1, 3000) <= 0 || recv(cfd, recv_buf, sizeof(recv_buf), 0) != 0)
+    {
+        smoke_log("smoke: inet EOF check failed\n");
+        close(sfd);
+        close(cfd);
+        close(lfd);
+        return 1;
+    }
+    close(sfd);
+    close(cfd);
+    close(lfd);
+
+    // 3. UDP loopback sendto / poll / recvfrom
+    int u1 = socket(AF_INET, SOCK_DGRAM, 0);
+    int u2 = socket(AF_INET, SOCK_DGRAM, 0);
+    if (u1 < 0 || u2 < 0)
+    {
+        smoke_log("smoke: inet udp socket() failed\n");
+        if (u1 >= 0) close(u1);
+        if (u2 >= 0) close(u2);
+        return 1;
+    }
+    struct sockaddr_in uaddr{};
+    uaddr.sin_family = AF_INET;
+    uaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    uaddr.sin_port = 0;
+    socklen_t ulen = sizeof(uaddr);
+    if (bind(u1, reinterpret_cast<const struct sockaddr *>(&uaddr), sizeof(uaddr)) != 0
+        || getsockname(u1, reinterpret_cast<struct sockaddr *>(&uaddr), &ulen) != 0)
+    {
+        smoke_log("smoke: inet udp bind/getsockname failed\n");
+        close(u1);
+        close(u2);
+        return 1;
+    }
+    const char *umsg = "posix-udp-ok";
+    const size_t umlen = strlen(umsg);
+    if (sendto(u2, umsg, umlen, 0, reinterpret_cast<const struct sockaddr *>(&uaddr), sizeof(uaddr))
+        != static_cast<ssize_t>(umlen))
+    {
+        log_err("inet udp sendto failed", errno);
+        close(u1);
+        close(u2);
+        return 1;
+    }
+    struct pollfd upfd{u1, POLLIN, 0};
+    struct sockaddr_in from{};
+    socklen_t from_len = sizeof(from);
+    char ubuf[32] = {};
+    if (poll(&upfd, 1, 3000) <= 0
+        || recvfrom(u1, ubuf, sizeof(ubuf), 0, reinterpret_cast<struct sockaddr *>(&from), &from_len)
+               != static_cast<ssize_t>(umlen)
+        || memcmp(ubuf, umsg, umlen) != 0)
+    {
+        smoke_log("smoke: inet udp recvfrom failed\n");
+        close(u1);
+        close(u2);
+        return 1;
+    }
+    close(u1);
+    close(u2);
+
+    // 4. AF_INET6 TCP loopback [::1]
+    int l6 = socket(AF_INET6, SOCK_STREAM, 0);
+    if (l6 < 0)
+    {
+        log_err("inet6 socket() failed", errno);
+        return 1;
+    }
+    struct sockaddr_in6 a6{};
+    a6.sin6_family = AF_INET6;
+    a6.sin6_addr = in6addr_loopback;
+    a6.sin6_port = 0;
+    socklen_t a6len = sizeof(a6);
+    if (bind(l6, reinterpret_cast<const struct sockaddr *>(&a6), sizeof(a6)) != 0
+        || listen(l6, 4) != 0
+        || getsockname(l6, reinterpret_cast<struct sockaddr *>(&a6), &a6len) != 0)
+    {
+        log_err("inet6 bind/listen/getsockname failed", errno);
+        close(l6);
+        return 1;
+    }
+    int c6 = socket(AF_INET6, SOCK_STREAM, 0);
+    if (c6 < 0 || connect(c6, reinterpret_cast<const struct sockaddr *>(&a6), sizeof(a6)) != 0)
+    {
+        log_err("inet6 connect failed", errno);
+        if (c6 >= 0) close(c6);
+        close(l6);
+        return 1;
+    }
+    struct sockaddr_in6 p6{};
+    socklen_t p6len = sizeof(p6);
+    int s6 = accept(l6, reinterpret_cast<struct sockaddr *>(&p6), &p6len);
+    if (s6 < 0)
+    {
+        log_err("inet6 accept failed", errno);
+        close(c6);
+        close(l6);
+        return 1;
+    }
+    const char *v6msg = "posix-v6-ok";
+    char v6buf[32] = {};
+    if (send(c6, v6msg, strlen(v6msg), 0) != static_cast<ssize_t>(strlen(v6msg))
+        || recv(s6, v6buf, sizeof(v6buf), 0) != static_cast<ssize_t>(strlen(v6msg))
+        || memcmp(v6buf, v6msg, strlen(v6msg)) != 0)
+    {
+        smoke_log("smoke: inet6 tcp send/recv failed\n");
+        close(s6);
+        close(c6);
+        close(l6);
+        return 1;
+    }
+    close(s6);
+    close(c6);
+    close(l6);
+
+    smoke_log("smoke: inet-socket POSIX smoke ok (getaddrinfo+tcp+poll+eof+udp+ipv6)\n");
+    return 0;
+}
+
 extern "C" int main(int argc, char **argv)
 {
     // A smoke reports a verdict and nothing else: the /etc/init.sh that invoked
     // it owns machine teardown, so returning here never ends the boot.
+    if (argc == 2 && strcmp(argv[1], "--inet-socket") == 0)
+        return inet_socket_smoke();
     if (argc == 2 && strcmp(argv[1], "--images") == 0)
         return image_snapshot_smoke();
     if (argc == 2 && strcmp(argv[1], "--dlopen") == 0)
