@@ -7,8 +7,8 @@
 #include "kernel/clock.hpp"
 #include "kernel/cmdline.hpp"
 #include "kernel/common.hpp"
+#include "kernel/dev/framebuffer.hpp"
 #include "kernel/framebuffer.hpp"
-#include "kernel/input_event_source.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/lock.hpp"
 #include "kernel/log.hpp"
@@ -548,7 +548,7 @@ bool terminal_manager::switch_term(int index)
         // The frontend may have been offline while the kernel term was
         // active.  Re-enabling is idempotent and is intentionally sent even
         // when the writer is already present.
-        dev::input::publish_framebuffer_event(true);
+        dev::framebuffer::publish_ownership_event(true);
         return true;
     }
 
@@ -566,7 +566,7 @@ bool terminal_manager::switch_term(int index)
         }
         if (notify)
         {
-            dev::input::publish_framebuffer_event(false);
+            dev::framebuffer::publish_ownership_event(false);
             const auto watcher = timer::schedule_after(
                 250'000, timer::timer_handler::bind<&terminal_manager::force_framebuffer_handoff>(*this));
             bool keep_watcher = false;

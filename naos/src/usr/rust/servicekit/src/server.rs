@@ -1303,6 +1303,10 @@ mod platform {
             self.resources.len()
         }
 
+        pub fn take_resource(&mut self, slot: ResourceSlot) -> Option<OwnedHandle> {
+            self.state.as_mut()?.resources.take(slot)
+        }
+
         /// True when the caller has cancelled the invocation or disconnected.
         /// Blocking service handlers poll this to remove abandoned waiters.
         pub fn responder_cancelled(&self) -> bool {

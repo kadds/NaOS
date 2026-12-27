@@ -543,10 +543,25 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::terminal_driver_factory::PROTOCOL_REVISION,
                 naos_idl::terminal_driver_factory::PROTOCOL_FEATURES,
             ),
-            "InputEventSource" => (
-                naos_idl::input_event_source::PROTOCOL_UUID,
-                naos_idl::input_event_source::PROTOCOL_REVISION,
-                naos_idl::input_event_source::PROTOCOL_FEATURES,
+            "InputDevice" => (
+                naos_idl::input_device::PROTOCOL_UUID,
+                naos_idl::input_device::PROTOCOL_REVISION,
+                naos_idl::input_device::PROTOCOL_FEATURES,
+            ),
+            "InputSeat" => (
+                naos_idl::input_seat::PROTOCOL_UUID,
+                naos_idl::input_seat::PROTOCOL_REVISION,
+                naos_idl::input_seat::PROTOCOL_FEATURES,
+            ),
+            "InputSession" => (
+                naos_idl::input_session::PROTOCOL_UUID,
+                naos_idl::input_session::PROTOCOL_REVISION,
+                naos_idl::input_session::PROTOCOL_FEATURES,
+            ),
+            "InputAdmin" => (
+                naos_idl::input_admin::PROTOCOL_UUID,
+                naos_idl::input_admin::PROTOCOL_REVISION,
+                naos_idl::input_admin::PROTOCOL_FEATURES,
             ),
             "Framebuffer" => (
                 naos_idl::framebuffer::PROTOCOL_UUID,
@@ -698,6 +713,8 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                     "memory_object_read" | "memory_object_map" | "memory_object_info"
                 ),
                 "RtcClock" => right == "rtc_admin",
+                "InputSeat" => right == "input_monitor",
+                "InputAdmin" => right == "input_admin",
                 _ => false,
             }
     }

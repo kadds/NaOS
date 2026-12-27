@@ -25,8 +25,14 @@ pub const SYSTEM_STATUS: &str = "naos://service/system/status";
 pub const TERMINAL_DRIVER_FACTORY: &str = "naos://service/terminal/driver";
 /// Kernel-owned console frontend capability.
 pub const CONSOLE_FRONTEND: &str = "naos://system/console";
-/// Kernel-owned input event source capability.
-pub const INPUT_EVENT_SOURCE: &str = "naos://service/input";
+/// Kernel-owned PS/2 raw input device capability.
+pub const INPUT_PS2: &str = "naos://kernel/input/ps2";
+/// Userspace input seat service published by inputd.
+pub const INPUT_SEAT: &str = "naos://system/input";
+/// Userspace input admin service published by inputd.
+pub const INPUT_ADMIN: &str = "naos://system/input/admin";
+/// Kernel-owned framebuffer service capability.
+pub const FRAMEBUFFER: &str = "naos://service/framebuffer";
 /// Prefix for block-device providers.
 pub const BLOCK_PREFIX: &str = "naos://service/block";
 /// Prefix for filesystem providers.

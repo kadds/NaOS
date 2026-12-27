@@ -19,8 +19,8 @@
 #include "kernel/usercopy.hpp"
 #include "naos/generated/system/Framebuffer.hpp"
 #include "naos/generated/system/Framebuffer_kernel_dispatch.hpp"
-#include "naos/generated/system/InputEventSource.hpp"
-#include "naos/generated/system/InputEventSource_kernel_dispatch.hpp"
+#include "naos/generated/system/InputDevice.hpp"
+#include "naos/generated/system/InputDevice_kernel_dispatch.hpp"
 #include "naos/generated/system/MemoryObject.hpp"
 #include "naos/generated/system/MemoryObject_kernel_dispatch.hpp"
 #include "naos/generated/system/Stream.hpp"
@@ -741,10 +741,18 @@ struct framebuffer_kernel_handler
 {
     dev::framebuffer::framebuffer_service &framebuffer;
     invocation_state &state;
+    kobject *ownership_receiver = nullptr;
 
     na_status_t invalid_request()
     {
         return state.complete_reply(empty_bytes(), empty_resources(), EINVAL) ? NA_STATUS_OK : NA_STATUS_PEER_CLOSED;
+    }
+
+    static void finish_ownership(void *context, bool committed)
+    {
+        auto &handler = *static_cast<framebuffer_kernel_handler *>(context);
+        if (!committed && handler.ownership_receiver != nullptr)
+            (void)handler.framebuffer.rollback_ownership_subscription(handler.ownership_receiver);
     }
 
     kernel_dispatch::method_result get(const naos::system::Framebuffer::get_request &,
@@ -785,6 +793,32 @@ struct framebuffer_kernel_handler
             NA_HANDLE_INVALID, true, capability::transferred_resource(std::move(object), object_meta)));
         return kernel_dispatch::method_result::success();
     }
+
+    kernel_dispatch::method_result
+    subscribe_ownership(const naos::system::Framebuffer::subscribe_ownership_request &,
+                        naos::system::Framebuffer::subscribe_ownership_response &response,
+                        const capability::transfer_record_list &, capability::transfer_record_list &response_resources)
+    {
+        khandle receiver;
+        u64 generation = 0;
+        bool user_enabled = true;
+        if (!framebuffer.subscribe_ownership(receiver, generation, user_enabled))
+            return kernel_dispatch::method_result::error(EBUSY);
+
+        ownership_receiver = receiver.operator&();
+        auto meta = kernel_view_metadata(NA_SCOPE_FRAMEBUFFER, naos::system::Framebuffer::protocol_uuid,
+                                         NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT,
+                                         NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT);
+        meta.binding = NA_BINDING_RAW_CHANNEL_END;
+        meta.scope = 0;
+
+        response.current_generation = generation;
+        response.user_enabled = user_enabled ? 1 : 0;
+        response.events.value = 0;
+        response_resources.push_back(
+            capability::transfer_record(NA_HANDLE_INVALID, true, capability::transferred_resource(receiver, meta)));
+        return kernel_dispatch::method_result::success_with_completion(this, finish_ownership);
+    }
 };
 
 na_status_t publish_framebuffer_call(invocation_state &state, dev::framebuffer::framebuffer_service &framebuffer,
@@ -795,54 +829,112 @@ na_status_t publish_framebuffer_call(invocation_state &state, dev::framebuffer::
     return naos::system::Framebuffer::FramebufferKernelDispatcher::dispatch(handler, state, method_id, wire, resources);
 }
 
-struct input_event_source_kernel_handler
+struct ps2_input_device_kernel_handler
 {
-    dev::input::input_event_source &source;
+    dev::input::ps2_input_device &device;
     invocation_state &state;
-    kobject *subscription_object = nullptr;
+    kobject *stream_receiver = nullptr;
 
     na_status_t invalid_request()
     {
         return state.complete_reply(empty_bytes(), empty_resources(), EINVAL) ? NA_STATUS_OK : NA_STATUS_PEER_CLOSED;
     }
 
-    static void finish_subscription(void *context, bool committed)
+    static void finish_stream(void *context, bool committed)
     {
-        auto &handler = *static_cast<input_event_source_kernel_handler *>(context);
-        if (!committed && handler.subscription_object != nullptr)
-            (void)handler.source.rollback_subscription(handler.subscription_object);
+        auto &handler = *static_cast<ps2_input_device_kernel_handler *>(context);
+        if (!committed && handler.stream_receiver != nullptr)
+            (void)handler.device.rollback_stream(handler.stream_receiver);
     }
 
-    kernel_dispatch::method_result subscribe(const naos::system::InputEventSource::subscribe_request &request,
-                                             naos::system::InputEventSource::subscribe_response &response,
-                                             const capability::transfer_record_list &,
-                                             capability::transfer_record_list &response_resources)
+    kernel_dispatch::method_result get_info(const naos::system::InputDevice::get_info_request &,
+                                            naos::system::InputDevice::get_info_response &response,
+                                            const capability::transfer_record_list &,
+                                            capability::transfer_record_list &)
+    {
+        device.fill_device_info(response.info);
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result
+    open_channel_stream(const naos::system::InputDevice::open_channel_stream_request &request,
+                        naos::system::InputDevice::open_channel_stream_response &response,
+                        const capability::transfer_record_list &, capability::transfer_record_list &response_resources)
     {
         khandle receiver;
-        if (!source.subscribe(receiver, request.max_events))
-            return kernel_dispatch::method_result::error(EAGAIN);
+        u32 negotiated = 0;
+        if (!device.open_channel_stream(receiver, request.max_frames, negotiated))
+            return kernel_dispatch::method_result::error(request.max_frames == 0 || request.max_frames > 128 ? EINVAL
+                                                                                                             : EBUSY);
 
-        subscription_object = receiver.operator&();
-        auto meta = kernel_view_metadata(NA_SCOPE_INPUT_EVENT_SOURCE, naos::system::InputEventSource::protocol_uuid,
+        stream_receiver = receiver.operator&();
+        auto meta = kernel_view_metadata(NA_SCOPE_INPUT_DEVICE, naos::system::InputDevice::protocol_uuid,
                                          NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT,
                                          NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT);
         meta.binding = NA_BINDING_RAW_CHANNEL_END;
         meta.scope = 0;
 
-        response.receiver.value = 0;
+        response.negotiated_frames = negotiated;
+        response.stream_channel.value = 0;
         response_resources.push_back(
             capability::transfer_record(NA_HANDLE_INVALID, true, capability::transferred_resource(receiver, meta)));
-        return kernel_dispatch::method_result::success_with_completion(this, finish_subscription);
+        return kernel_dispatch::method_result::success_with_completion(this, finish_stream);
+    }
+
+    kernel_dispatch::method_result open_ring_stream(const naos::system::InputDevice::open_ring_stream_request &request,
+                                                    naos::system::InputDevice::open_ring_stream_response &response,
+                                                    const capability::transfer_record_list &,
+                                                    capability::transfer_record_list &response_resources)
+    {
+        khandle control;
+        khandle ring_mem;
+        u32 negotiated = 0;
+        if (!device.open_ring_stream(control, ring_mem, request.capacity, negotiated))
+            return kernel_dispatch::method_result::error(EBUSY);
+
+        stream_receiver = control.operator&();
+        auto ctrl_meta = kernel_view_metadata(NA_SCOPE_INPUT_DEVICE, naos::system::InputDevice::protocol_uuid,
+                                              NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT,
+                                              NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT);
+        ctrl_meta.binding = NA_BINDING_RAW_CHANNEL_END;
+        ctrl_meta.scope = 0;
+
+        auto mem_meta =
+            kernel_view_metadata(NA_SCOPE_MEMORY_OBJECT, naos::system::MemoryObject::protocol_uuid,
+                                 NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT,
+                                 NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_WRITE | NA_MEMORY_RIGHT_MAP,
+                                 naos::system::MemoryObject::revision, naos::system::MemoryObject::features);
+        mem_meta.binding = NA_BINDING_MEMORY_OBJECT;
+        mem_meta.view_offset = 0;
+        mem_meta.view_length = memory::page_size;
+
+        response.negotiated_capacity = negotiated;
+        response.control_channel.value = 0;
+        response.ring_memory.value = 1;
+        response_resources.push_back(
+            capability::transfer_record(NA_HANDLE_INVALID, true, capability::transferred_resource(control, ctrl_meta)));
+        response_resources.push_back(
+            capability::transfer_record(NA_HANDLE_INVALID, true, capability::transferred_resource(ring_mem, mem_meta)));
+        return kernel_dispatch::method_result::success_with_completion(this, finish_stream);
+    }
+
+    kernel_dispatch::method_result set_leds(const naos::system::InputDevice::set_leds_request &request,
+                                            naos::system::InputDevice::set_leds_response &,
+                                            const capability::transfer_record_list &,
+                                            capability::transfer_record_list &)
+    {
+        (void)device.set_leds(request.led_mask);
+        return kernel_dispatch::method_result::success();
     }
 };
 
-na_status_t publish_input_event_source_call(invocation_state &state, dev::input::input_event_source &source,
-                                            u64 method_id, const freelibcxx::vector<byte> &request)
+na_status_t publish_ps2_input_device_call(invocation_state &state, dev::input::ps2_input_device &device, u64 method_id,
+                                          const freelibcxx::vector<byte> &request)
 {
     capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
-    input_event_source_kernel_handler handler{source, state};
-    return naos::system::InputEventSource::InputEventSourceKernelDispatcher::dispatch(handler, state, method_id,
-                                                                                      request, resources);
+    ps2_input_device_kernel_handler handler{device, state};
+    return naos::system::InputDevice::InputDeviceKernelDispatcher::dispatch(handler, state, method_id, request,
+                                                                            resources);
 }
 
 struct terminal_job_control_kernel_handler
@@ -1155,10 +1247,10 @@ na_status_t dispatch_framebuffer(kernel_dispatch::kernel_view_context &context,
     return publish_framebuffer_call(context.state, object, context.method_id, context.request);
 }
 
-na_status_t dispatch_input_event_source(kernel_dispatch::kernel_view_context &context,
-                                        dev::input::input_event_source &object)
+na_status_t dispatch_ps2_input_device(kernel_dispatch::kernel_view_context &context,
+                                      dev::input::ps2_input_device &object)
 {
-    return publish_input_event_source_call(context.state, object, context.method_id, context.request);
+    return publish_ps2_input_device_call(context.state, object, context.method_id, context.request);
 }
 
 na_status_t dispatch_terminal_job_control(kernel_dispatch::kernel_view_context &context,
@@ -1190,8 +1282,8 @@ constexpr kernel_dispatch::kernel_view_route io_kernel_view_route_entries[] = {
         NA_SCOPE_MEMORY_OBJECT, naos::system::MemoryObject::descriptor),
     kernel_dispatch::make_kernel_view_route<dev::framebuffer::framebuffer_service, dispatch_framebuffer>(
         NA_SCOPE_FRAMEBUFFER, naos::system::Framebuffer::descriptor),
-    kernel_dispatch::make_kernel_view_route<dev::input::input_event_source, dispatch_input_event_source>(
-        NA_SCOPE_INPUT_EVENT_SOURCE, naos::system::InputEventSource::descriptor),
+    kernel_dispatch::make_kernel_view_route<dev::input::ps2_input_device, dispatch_ps2_input_device>(
+        NA_SCOPE_INPUT_DEVICE, naos::system::InputDevice::descriptor),
     kernel_dispatch::make_kernel_view_route<dev::tty::terminal_job_control, dispatch_terminal_job_control>(
         NA_SCOPE_TERMINAL_JOB_CONTROL, naos::system::TerminalJobControl::descriptor),
     kernel_dispatch::make_kernel_view_route<dev::tty::terminal_driver_control, dispatch_terminal_driver_control>(

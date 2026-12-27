@@ -34,7 +34,7 @@ fn production_config_parses_and_hash_changes_when_the_source_changes() {
     let parsed = Manifest::parse(source.as_bytes()).unwrap();
     let validated = parsed.validate(&SystemProtocolCatalog).unwrap();
 
-    assert_eq!(validated.manifest.services.len(), 12);
+    assert_eq!(validated.manifest.services.len(), 13);
     assert!(
         validated
             .manifest
@@ -269,7 +269,7 @@ fn optional_gates_must_name_declared_externals_and_dependency_cycles_fail() {
     );
     assert_error(
         &source,
-        "services[4].when_present",
+        "services[5].when_present",
         "optional conditions must name a declared provider",
     );
 

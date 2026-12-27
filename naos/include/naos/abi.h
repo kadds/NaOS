@@ -222,19 +222,6 @@ enum
     NA_EPOLL_EVENT_EDGE_TRIGGERED = ((uint64_t)1 << 32),
 };
 
-/* InputEventSource kinds.  Keyboard press/release events use the first two
- * values; the remaining values are kernel-to-frontend control notifications
- * carried on the same single-owner input channel. */
-enum
-{
-    NA_INPUT_EVENT_KIND_PRESS = 0,
-    NA_INPUT_EVENT_KIND_RELEASE = 1,
-    NA_INPUT_EVENT_KIND_OVERRUN = 2,
-    NA_INPUT_EVENT_KIND_FRAMEBUFFER_DISABLE = 3,
-    NA_INPUT_EVENT_KIND_FRAMEBUFFER_ENABLE = 4,
-    NA_INPUT_EVENT_KIND_REPEAT = 5,
-};
-
 /* A minimal protocol-level call right.  Object-specific protocols may use
  * the remaining bits for finer-grained method authorization. */
 enum
@@ -264,6 +251,9 @@ enum
     NA_DISPLAY_RIGHT_WRITER = ((uint64_t)1 << 3),
     /* RtcClock administration right declared by idl/system/rtc_clock.naidl. */
     NA_RTC_RIGHT_ADMIN = ((uint64_t)1 << 43),
+    /* Input subsystem rights declared by idl/system/input_*.naidl. */
+    NA_INPUT_RIGHT_MONITOR = ((uint64_t)1 << 45),
+    NA_INPUT_RIGHT_ADMIN = ((uint64_t)1 << 46),
     /* VFS / block device stack named rights (bits 13..26, frozen by
      * doc/VFS_BLOCK_DEVICE_ADR.md §6) live in the IDL layer now: declared
      * per-protocol in idl/system + idl/internal and emitted as NA_*_RIGHT_*

@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod input;
 pub mod loader;
 pub mod process_start;
 
@@ -42,6 +43,8 @@ pub const BINDING_EVENTFD: u32 = 9;
 pub const BINDING_TIMERFD: u32 = 10;
 pub const BINDING_SIGNALFD: u32 = 11;
 pub const RTC_RIGHT_ADMIN: u64 = 1 << 43;
+pub const INPUT_RIGHT_MONITOR: u64 = 1 << 45;
+pub const INPUT_RIGHT_ADMIN: u64 = 1 << 46;
 pub const EVENTFD_FLAG_SEMAPHORE: u32 = 1 << 0;
 pub const EVENTFD_FLAG_NONBLOCK: u32 = 1 << 11;
 pub const EVENTFD_FLAG_CLOEXEC: u32 = 1 << 19;

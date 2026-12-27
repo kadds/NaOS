@@ -475,6 +475,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "inputd"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "naos-idl",
+ "naos-runtime",
+ "naos-sys",
+ "servicekit",
+ "tokio",
+]
+
+[[package]]
 name = "instability"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"

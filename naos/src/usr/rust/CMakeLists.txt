@@ -42,6 +42,8 @@ set(NAOS_SHMD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/shmd)
 set(NAOS_FIFOD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/fifod)
 set(NAOS_UDSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/udsd)
 set(NAOS_NETD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/netd)
+set(NAOS_INPUTD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/inputd)
+set(NAOS_EVTEST_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/evtest)
 set(NAOS_PING_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/ping)
 set(NAOS_NETCTL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/netctl)
 set(NAOS_TMPFSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/tmpfsd)
@@ -62,6 +64,8 @@ set(NAOS_SHMD_INSTALL ${ROOT_FS_DIR}/bin/sys/shmd)
 set(NAOS_FIFOD_INSTALL ${ROOT_FS_DIR}/bin/sys/fifod)
 set(NAOS_UDSD_INSTALL ${ROOT_FS_DIR}/bin/sys/udsd)
 set(NAOS_NETD_INSTALL ${ROOT_FS_DIR}/bin/sys/netd)
+set(NAOS_INPUTD_INSTALL ${ROOT_FS_DIR}/bin/sys/inputd)
+set(NAOS_EVTEST_INSTALL ${ROOT_FS_DIR}/bin/evtest)
 set(NAOS_PING_INSTALL ${ROOT_FS_DIR}/bin/ping)
 set(NAOS_NETCTL_INSTALL ${ROOT_FS_DIR}/bin/netctl)
 set(NAOS_TMPFSD_INSTALL ${ROOT_FS_DIR}/bin/sys/tmpfsd)
@@ -266,7 +270,7 @@ set(NAOS_RUST_BYPRODUCTS
     ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY}
     ${NAOS_INITD_BINARY}
     ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_FIFOD_BINARY}
-    ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY}
+    ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY}
     ${NAOS_TOP_BINARY}
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_VIRTIOIOD_BINARY}
     ${NAOS_RUST_MAP})
@@ -317,6 +321,7 @@ add_custom_command(
             --package fifod
             --package udsd
             --package netd
+            --package inputd
             --package tmpfsd
             --package gettyd
             --package naos-top
@@ -685,6 +690,7 @@ add_naos_special_service(shmd ${NAOS_SHMD_BINARY} ${NAOS_SHMD_INSTALL})
 add_naos_special_service(fifod ${NAOS_FIFOD_BINARY} ${NAOS_FIFOD_INSTALL})
 add_naos_special_service(udsd ${NAOS_UDSD_BINARY} ${NAOS_UDSD_INSTALL})
 add_naos_special_service(netd ${NAOS_NETD_BINARY} ${NAOS_NETD_INSTALL})
+add_naos_special_service(inputd ${NAOS_INPUTD_BINARY} ${NAOS_INPUTD_INSTALL})
 add_naos_special_service(tmpfsd ${NAOS_TMPFSD_BINARY} ${NAOS_TMPFSD_INSTALL})
 add_naos_special_service(gettyd ${NAOS_GETTYD_BINARY} ${NAOS_GETTYD_INSTALL})
 
@@ -719,5 +725,13 @@ add_custom_command(
     DEPENDS naos_rust_build ${NAOS_NETCTL_BINARY} ${NAOS_RUST_BUILD_CONFIG}
     VERBATIM)
 add_custom_target(naos-netctl ALL DEPENDS ${NAOS_NETCTL_INSTALL})
+
+add_custom_command(
+    OUTPUT ${NAOS_EVTEST_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_EVTEST_BINARY} ${NAOS_EVTEST_INSTALL}
+    DEPENDS naos_rust_build ${NAOS_EVTEST_BINARY} ${NAOS_RUST_BUILD_CONFIG}
+    VERBATIM)
+add_custom_target(naos-evtest ALL DEPENDS ${NAOS_EVTEST_INSTALL})
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../coreutils-build.cmake)

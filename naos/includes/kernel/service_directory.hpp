@@ -24,7 +24,7 @@ namespace service
 {
 
 inline constexpr char terminal_driver_factory_uri[] = NAOS_SERVICE_TERMINAL_DRIVER_FACTORY;
-inline constexpr char input_event_source_uri[] = NAOS_SERVICE_INPUT_EVENT_SOURCE;
+inline constexpr char input_ps2_uri[] = NAOS_SERVICE_INPUT_PS2;
 inline constexpr char framebuffer_uri[] = NAOS_SERVICE_FRAMEBUFFER;
 inline constexpr char boot_configset_uri[] = NAOS_SERVICE_BOOT_CONFIGSET;
 inline constexpr char boot_launch_control_uri[] = NAOS_SERVICE_BOOT_LAUNCH_CONTROL;

@@ -1201,6 +1201,8 @@ fn grant_right(protocol: &str, right: &str) -> Option<u64> {
         ("Vfs", "vfs_inspect") => sys::VFS_RIGHT_INSPECT,
         ("PciBlockDeviceCatalog", "pci_block_catalog_list") => sys::PCI_BLOCK_CATALOG_RIGHT_LIST,
         ("PciBlockDeviceCatalog", "pci_block_catalog_open") => sys::PCI_BLOCK_CATALOG_RIGHT_OPEN,
+        ("InputSeat", "input_monitor") => sys::INPUT_RIGHT_MONITOR,
+        ("InputAdmin", "input_admin") => sys::INPUT_RIGHT_ADMIN,
         _ => return None,
     })
 }

@@ -557,10 +557,8 @@ async fn check_console(context: &servicekit::Context) -> Result<(), String> {
 
 #[cfg(target_os = "naos")]
 async fn check_input(context: &servicekit::Context) -> Result<(), String> {
-    use naos_idl::{
-        Decoder, ResourceTransferBuilder, input_event_source as input_idl,
-        input_event_source::KeyEvent,
-    };
+    use naos_idl::{ResourceTransferBuilder, input_device as input_idl};
+    use naos_sys::input as abi;
     use servicekit::sys;
     let endpoint = open_broker_endpoint(
         context,
@@ -571,37 +569,37 @@ async fn check_input(context: &servicekit::Context) -> Result<(), String> {
     )
     .await?;
 
-    let mut call = input_idl::submit_subscribe(
+    let mut call = input_idl::submit_open_channel_stream(
         &endpoint,
-        &input_idl::subscribe_request { max_events: 32 },
+        &input_idl::open_channel_stream_request { max_frames: 32 },
         ResourceTransferBuilder::new(),
-        &mut [0; input_idl::SUBSCRIBE_REQUEST_HEADER_BYTES],
+        &mut [0; input_idl::OPEN_CHANNEL_STREAM_REQUEST_HEADER_BYTES],
         0,
     )
-    .map_err(|e| format!("subscribe input: {e:?}"))?;
-    wait_for_call(call.get(), "subscribe input").await?;
-    let (reply, mut resources) = input_idl::take_subscribe(
+    .map_err(|e| format!("open input channel: {e:?}"))?;
+    wait_for_call(call.get(), "open input channel").await?;
+    let (reply, mut resources) = input_idl::take_open_channel_stream(
         &mut call,
-        &mut [0; input_idl::SUBSCRIBE_RESPONSE_HEADER_BYTES],
+        &mut [0; input_idl::OPEN_CHANNEL_STREAM_RESPONSE_HEADER_BYTES],
     )
-    .map_err(|e| format!("subscribe input reply: {e:?}"))?;
+    .map_err(|e| format!("open input channel reply: {e:?}"))?;
     let receiver = resources
-        .take(reply.receiver)
-        .ok_or("missing input receiver")?;
+        .take(reply.stream_channel)
+        .ok_or("missing input stream_channel")?;
 
     report("Virtio input subscriber ready");
 
     // Expect Shift+A (press/release) followed by Ctrl+Right (press/release):
-    // 8 key events total.
-    let expected: &[(u64, u64, u64)] = &[
-        (42, 4, 0),   // LeftShift press
-        (30, 4, 0),   // 'a' press with SHIFT
-        (30, 4, 1),   // 'a' release with SHIFT
-        (42, 0, 1),   // LeftShift release
-        (29, 1, 0),   // LeftCtrl press
-        (0x9d, 1, 0), // Right arrow press with CTRL
-        (0x9d, 1, 1), // Right arrow release with CTRL
-        (29, 0, 1),   // LeftCtrl release
+    // 8 raw Linux evdev EV_KEY events total.
+    let expected: &[(u16, i32)] = &[
+        (abi::KEY_LEFTSHIFT, 1),
+        (abi::KEY_A, 1),
+        (abi::KEY_A, 0),
+        (abi::KEY_LEFTSHIFT, 0),
+        (abi::KEY_LEFTCTRL, 1),
+        (abi::KEY_RIGHT, 1),
+        (abi::KEY_RIGHT, 0),
+        (abi::KEY_LEFTCTRL, 0),
     ];
 
     let mut received = Vec::with_capacity(expected.len());
@@ -621,7 +619,7 @@ async fn check_input(context: &servicekit::Context) -> Result<(), String> {
             return Err("input receiver closed before all events arrived".into());
         }
         loop {
-            let mut wire = [0_u8; 64];
+            let mut wire = [0_u8; 8 + abi::INPUT_BATCH_MAX_EVENTS * 24];
             let mut frame = sys::ChannelReceiveFrame {
                 struct_size: core::mem::size_of::<sys::ChannelReceiveFrame>() as u32,
                 flags: 0,
@@ -644,10 +642,19 @@ async fn check_input(context: &servicekit::Context) -> Result<(), String> {
             if status != sys::STATUS_OK {
                 return Err(format!("input channel receive failed: {status}"));
             }
-            let mut decoder = Decoder::new(&wire[..frame.actual_bytes as usize]);
-            let ev = KeyEvent::decode(&mut decoder)
-                .map_err(|e| format!("decode KeyEvent: {e:?}"))?;
-            received.push((ev.key_code, ev.modifiers, ev.kind));
+            let mut events = [abi::InputEvent::default(); abi::INPUT_BATCH_MAX_EVENTS];
+            if let Some(abi::DecodedFrame::Events(n)) =
+                abi::decode_wire_frame(&wire[..frame.actual_bytes as usize], &mut events)
+            {
+                for ev in &events[..n] {
+                    if ev.event_type == abi::EV_KEY {
+                        received.push((ev.code, ev.value));
+                        if received.len() == expected.len() {
+                            break;
+                        }
+                    }
+                }
+            }
             if received.len() == expected.len() {
                 break;
             }
@@ -923,7 +930,7 @@ async fn check_console_info_once(endpoint: &naos_idl::ProtocolClientEndpoint) ->
 #[cfg(target_os = "naos")]
 async fn check_all(context: &servicekit::Context) -> Result<(), String> {
     use naos_idl::{
-        entropy_source as entropy, input_event_source as input_idl, network_device as net_idl,
+        entropy_source as entropy, input_device as input_idl, network_device as net_idl,
         virtio_console as vcon_idl,
     };
 

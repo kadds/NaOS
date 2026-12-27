@@ -1,6 +1,7 @@
 #pragma once
 
-#include "kernel/input/key.hpp"
+#include "kernel/common.hpp"
+#include "naos/input.h"
 
 namespace input
 {
@@ -11,16 +12,16 @@ enum class terminal_target : u8
     kernel,
 };
 
-// Accept both Ctrl+Fn and Ctrl+Alt+Fn so the shortcut works through QEMU GTK
-// and common desktop keyboard configurations.
-constexpr terminal_target terminal_shortcut_target(key key_code, bool control, bool alt) noexcept
+// Kernel debug console escape hatch: strictly requires Ctrl+Alt+F12 (enter
+// kernel debug console) or Ctrl+Alt+F1 (return to active userland VT), so
+// normal applications can freely use Ctrl+F12 / Ctrl+F1.
+constexpr terminal_target terminal_shortcut_target(u16 evdev_key, bool control, bool alt) noexcept
 {
-    (void)alt;
-    if (!control)
+    if (!control || !alt)
         return terminal_target::none;
-    if (key_code == key::f1)
+    if (evdev_key == NA_KEY_F1)
         return terminal_target::user;
-    if (key_code == key::f12)
+    if (evdev_key == NA_KEY_F12)
         return terminal_target::kernel;
     return terminal_target::none;
 }

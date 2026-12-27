@@ -4,45 +4,55 @@
 #include "kernel/lock.hpp"
 #include "kernel/resource.hpp"
 #include "naos/abi.h"
+#include "naos/generated/system/InputDevice.hpp"
+#include "naos/input.h"
 
 namespace dev::input
 {
-class input_event_source : public kobject
+/// Single-consumer kernel PS/2 raw evdev InputDevice published at
+/// `naos://kernel/input/ps2`. Supports both BATCHED_CHANNEL and MEMORY_RING
+/// transports and hardware LED synchronization.
+class ps2_input_device final : public kobject
 {
   public:
     static constexpr kobject::type_e type_of() { return kobject::type_e::input_event_source; }
 
-    input_event_source();
-    ~input_event_source() override;
+    ps2_input_device();
+    ~ps2_input_device() override;
 
     bool capability_is_unique() const override { return false; }
 
-    bool subscribe(khandle &receiver, u64 max_events);
-    // Undo a subscription that has been prepared but whose response could
-    // not be committed.  The receiver pointer is the reservation identity;
-    // callers must not use it after the rollback.
-    bool rollback_subscription(kobject *receiver);
-    void publish(u64 key_code, u64 modifiers, u64 kind);
+    void fill_device_info(naos::system::InputDevice::InputDeviceInfo &info) const;
+    bool open_channel_stream(khandle &stream_channel, u32 max_frames, u32 &negotiated_frames);
+    bool open_ring_stream(khandle &control_channel, khandle &ring_memory, u32 capacity, u32 &negotiated_capacity);
+    bool rollback_stream(kobject *channel_receiver);
+    bool set_leds(u32 led_mask);
+
+    void publish_frame(const na_input_event_t *events, u32 count);
+    void publish_dropped();
 
   private:
-    // Hardware input has one active foreground owner. A replacement can take
-    // over only after the current receiver has closed.
-    static constexpr u64 max_subscribers = 1;
-
-    struct subscriber
+    enum class stream_mode : u8
     {
-        khandle producer;
-        khandle receiver;
-        u64 capacity = 0;
-        bool overrun_pending = false;
-        bool reserved = false;
+        none = 0,
+        batched_channel = 1,
+        memory_ring = 2,
     };
 
-    subscriber subscribers_[max_subscribers]{};
+    bool try_reserve_stream_locked(khandle &stale_producer, khandle &stale_receiver, khandle &stale_ring);
+    void send_ring_wake(const khandle &producer);
+
     lock::spinlock_t lock_;
+    stream_mode mode_ = stream_mode::none;
+    bool reserved_ = false;
+    khandle producer_;
+    khandle receiver_;
+    khandle ring_object_;
+    byte *ring_kernel_ptr_ = nullptr;
+    u32 capacity_ = 0;
+    bool overrun_pending_ = false;
 };
 
-input_event_source *get_input_event_source();
-khandle init_input_event_source();
-void publish_framebuffer_event(bool enabled);
+ps2_input_device *get_ps2_input_device();
+khandle init_ps2_input_device();
 } // namespace dev::input

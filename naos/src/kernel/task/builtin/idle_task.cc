@@ -254,7 +254,6 @@ void main(void *arg)
         KLOG_DEBUG("softirqd created tid={}", p->main_thread->tid);
         kassert(p->pid == 1, "BUG check failed.");
         is_init = true;
-        task::create_kernel_process("inputd", builtin::input::main, 0, create_process_flags::real_time_rr);
         naos::ipc::init_kernel_dispatch_worker();
         naos::data_plane::init_pager_worker();
 

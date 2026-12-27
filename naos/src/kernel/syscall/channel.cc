@@ -19,7 +19,6 @@
 #include "naos/bootstrap.hpp"
 #include "naos/generated/system/Directory.hpp"
 #include "naos/generated/system/File.hpp"
-#include "naos/generated/system/InputEventSource.hpp"
 #include "naos/generated/system/ServiceDirectory.hpp"
 #include "naos/generated/system/Stream.hpp"
 #include "naos/generated/system/TerminalDriverFactory.hpp"

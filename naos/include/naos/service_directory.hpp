@@ -15,7 +15,9 @@ extern "C" {
  * instance or protocol version; pass dynamic objects as capabilities.
  */
 #define NAOS_SERVICE_TERMINAL_DRIVER_FACTORY "naos://service/terminal/driver"
-#define NAOS_SERVICE_INPUT_EVENT_SOURCE "naos://service/input"
+#define NAOS_SERVICE_INPUT_PS2 "naos://kernel/input/ps2"
+#define NAOS_SERVICE_INPUT_SEAT "naos://system/input"
+#define NAOS_SERVICE_INPUT_ADMIN "naos://system/input/admin"
 #define NAOS_SERVICE_FRAMEBUFFER "naos://service/framebuffer"
 #define NAOS_SERVICE_VFS "naos://service/fs/vfs"
 #define NAOS_SERVICE_VFS_ADMIN "naos://service/fs/vfs/admin"

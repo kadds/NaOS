@@ -5,10 +5,10 @@
 
 #include <vterm.h>
 
-TEST_CASE("consoled maps the physical delete key to the terminal delete key")
+TEST_CASE("consoled maps evdev KEY_DELETE to the terminal delete key")
 {
     VTermKey key = VTERM_KEY_NONE;
-    REQUIRE(consoled::key_to_vterm(consoled::console_key::delete_key, key));
+    REQUIRE(consoled::evdev_key_to_vterm(NA_KEY_DELETE, key));
     REQUIRE(key == VTERM_KEY_DEL);
 }
 

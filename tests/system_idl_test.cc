@@ -13,7 +13,10 @@
 #include <naos/generated/system/File.hpp>
 #include <naos/generated/system/FirmwareRoot.hpp>
 #include <naos/generated/system/Framebuffer.hpp>
-#include <naos/generated/system/InputEventSource.hpp>
+#include <naos/generated/system/InputAdmin.hpp>
+#include <naos/generated/system/InputDevice.hpp>
+#include <naos/generated/system/InputSeat.hpp>
+#include <naos/generated/system/InputSession.hpp>
 #include <naos/generated/system/InterruptSource.hpp>
 #include <naos/generated/system/MemoryObject.hpp>
 #include <naos/generated/system/MountTicket.hpp>
@@ -60,7 +63,10 @@ static_assert(NA_SCOPE_TERMINAL_SLAVE == 11);
 static_assert(NA_SCOPE_TERMINAL_JOB_CONTROL == 12);
 static_assert(NA_SCOPE_TERMINAL_DRIVER_CONTROL == 13);
 static_assert(NA_SCOPE_TERMINAL_DRIVER_FACTORY == 14);
-static_assert(NA_SCOPE_INPUT_EVENT_SOURCE == 15);
+static_assert(NA_SCOPE_INPUT_DEVICE == 70);
+static_assert(NA_SCOPE_INPUT_SEAT == 71);
+static_assert(NA_SCOPE_INPUT_SESSION == 72);
+static_assert(NA_SCOPE_INPUT_ADMIN == 73);
 static_assert(NA_SCOPE_INTERRUPT_SOURCE == 38);
 static_assert(NA_METHOD_STREAM_READ == 1);
 static_assert(NA_METHOD_STREAM_WRITE == 2);

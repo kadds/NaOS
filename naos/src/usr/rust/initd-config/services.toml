@@ -13,7 +13,7 @@ externals = [
   { uri = "naos://service/system/observation", protocol = "ProcessObservation", kind = "resource", phase = "early" },
   { uri = "naos://service/system/info", protocol = "SystemInfo", kind = "resource", phase = "early" },
   { uri = "naos://service/terminal/driver", protocol = "TerminalDriverFactory", kind = "resource", phase = "early" },
-  { uri = "naos://service/input", protocol = "InputEventSource", kind = "resource", phase = "early" },
+  { uri = "naos://kernel/input/ps2", protocol = "InputDevice", kind = "resource", phase = "early" },
   { uri = "naos://service/framebuffer", protocol = "Framebuffer", kind = "resource", phase = "early" },
   { uri = "naos://service/boot/module/configset", protocol = "MemoryObject", kind = "resource", phase = "early" },
   { uri = "naos://service/boot/launch-control", protocol = "BootLaunchControl", kind = "resource", phase = "early" },
@@ -51,7 +51,9 @@ observe = [
   { uri = "naos://service/fs/exfat", protocol = "Directory" },
   { uri = "naos://service/terminal/driver", protocol = "TerminalDriverFactory" },
   { uri = "naos://system/terminal", protocol = "TerminalManager" },
-  { uri = "naos://service/input", protocol = "InputEventSource" },
+  { uri = "naos://kernel/input/ps2", protocol = "InputDevice" },
+  { uri = "naos://system/input", protocol = "InputSeat" },
+  { uri = "naos://system/input/admin", protocol = "InputAdmin" },
   { uri = "naos://service/framebuffer", protocol = "Framebuffer" },
   { uri = "naos://system/console", protocol = "ConsoleFrontend" },
   { uri = "naos://service/fs/vfs", protocol = "Directory" },
@@ -114,6 +116,8 @@ connect = [
   { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke", "input_monitor"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/input/admin", protocol = "InputAdmin", rights = ["invoke", "input_admin"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
@@ -215,10 +219,33 @@ resolve = [
 ]
 
 [[services]]
+name = "inputd"
+phase = "system"
+image = { path = "/bin/sys/inputd" }
+requires = ["naos://kernel/input/ps2"]
+provides = [
+  { uri = "naos://system/input", protocol = "InputSeat" },
+  { uri = "naos://system/input/admin", protocol = "InputAdmin" },
+]
+ready = { uris = ["naos://system/input", "naos://system/input/admin"] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "none"
+
+[services.namespace]
+resolve = [
+  { uri = "naos://kernel/input/ps2", protocol = "InputDevice", rights = ["invoke"] },
+  { uri = "naos://service/framebuffer", protocol = "Framebuffer", rights = ["invoke", "display_writer"] },
+]
+connect = [
+  { uri = "naos://system/pci/input", protocol = "VirtioDeviceAccess", rights = ["invoke"] },
+]
+
+[[services]]
 name = "consoled"
 phase = "system"
 image = { path = "/bin/sys/consoled" }
-requires = ["naos://system/terminal", "naos://service/input"]
+requires = ["naos://system/terminal", "naos://system/input"]
 when_present = ["naos://service/framebuffer"]
 provides = [
   { uri = "naos://system/console", protocol = "ConsoleFrontend" },
@@ -229,11 +256,10 @@ restart = { policy = "always" }
 [services.namespace]
 resolve = [
   { uri = "naos://service/framebuffer", protocol = "Framebuffer", rights = ["invoke", "display_writer"] },
-  { uri = "naos://service/input", protocol = "InputEventSource", rights = ["invoke"] },
 ]
 connect = [
   { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke", "terminal_console_master"] },
-  { uri = "naos://system/pci/input", protocol = "VirtioDeviceAccess", rights = ["invoke"] },
+  { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke"] },
 ]
 
 [[services]]
@@ -375,6 +401,8 @@ connect = [
   { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke", "input_monitor"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/input/admin", protocol = "InputAdmin", rights = ["invoke", "input_admin"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },

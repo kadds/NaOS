@@ -5,6 +5,7 @@
 #include "../../../lock.hpp"
 #include "../../../tasklet.hpp"
 #include "../../../wait.hpp"
+#include "freelibcxx/bit_set.hpp"
 #include "freelibcxx/circular_buffer.hpp"
 #include "freelibcxx/vector.hpp"
 #include "kernel/irq.hpp"
@@ -31,7 +32,7 @@ struct kb_data_t
     u64 get_timestamp(u64 current_timestamp)
     {
         return ((u64(timestamp_low)) | ((u64(timestamp_mid)) << 8) | ((u64(timestamp_high)) << 16)) |
-               (current_timestamp & ~0xFFFFFF);
+               (current_timestamp & ~0xFFFFFFULL);
     }
 
     u8 get_key() { return data; }
@@ -45,12 +46,8 @@ struct kb_data_t
     }
 };
 
-// Keep enough raw scan-code bytes to absorb a burst while the input task is
-// rendering a redraw.  The driver still detects overflow and resynchronizes
-// instead of feeding a truncated E0 sequence to the decoder.
 inline constexpr u64 kb_cache_count = 256;
 using kb_buffer_t = freelibcxx::circular_buffer<kb_data_t>;
-
 using keyboard_io_list_t = freelibcxx::vector<io::keyboard_request_t *>;
 
 class kb_device : public ::dev::device
@@ -71,14 +68,18 @@ class kb_device : public ::dev::device
     u8 last_prefix_count;
     u8 last_prefix[2];
     bool buffer_overflow;
+    freelibcxx::bit_set_inplace<256> pressed_keys;
+
     kb_device(int port_index)
         : device(::dev::type::chr, "8042keyboard")
         , port_index(port_index)
         , buffer(memory::KernelCommonAllocatorV, kb_cache_count)
+        , led_status(0)
         , io_list(memory::KernelCommonAllocatorV)
         , last_prefix_count(0)
         , buffer_overflow(false)
     {
+        pressed_keys.reset_all();
     }
 };
 
@@ -107,7 +108,7 @@ struct mouse_data_t
     u64 get_timestamp(u64 current_timestamp)
     {
         return ((u64(timestamp_low)) | ((u64(timestamp_mid)) << 8) | ((u64(timestamp_high)) << 16)) |
-               (current_timestamp & ~0xFFFFFF);
+               (current_timestamp & ~0xFFFFFFULL);
     }
 
     void set(u64 timestamp, u8 data)
@@ -120,7 +121,6 @@ struct mouse_data_t
 };
 
 using mouse_buffer_t = freelibcxx::circular_buffer<mouse_data_t>;
-
 using mouse_io_list_t = freelibcxx::vector<io::mouse_request_t *>;
 
 class mouse_device : public ::dev::device
@@ -139,9 +139,12 @@ class mouse_device : public ::dev::device
     irq::request_result on_interrupt(const irq::interrupt_info *, u64) noexcept;
 
     u8 last_index = 0;
-    u8 last_data[4];
+    u8 last_data[4]{};
     bool extension_z = false;
     bool extension_buttons = false;
+    bool buffer_overflow = false;
+    u8 prev_buttons = 0;
+
     mouse_device(int port_index)
         : device(::dev::type::chr, "8042mouse")
         , port_index(port_index)
@@ -164,5 +167,6 @@ class mouse_driver : public ::dev::driver
 };
 
 void init();
+void set_keyboard_leds(u32 led_mask);
 
 } // namespace arch::device::chip8042

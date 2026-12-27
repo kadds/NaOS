@@ -1,6 +1,6 @@
 use super::*;
 use naos_idl::{
-    ResourceSlot, directory, entropy_source as entropy, input_event_source as input_idl,
+    ResourceSlot, directory, entropy_source as entropy, input_device as input_idl,
     network_device as net_idl, stream,
     transport::{RpcMethodReply, RpcOutcome},
     virtio_console as vcon_idl, virtio_device_access as access,
@@ -225,6 +225,30 @@ impl access::VirtioDeviceAccessServiceKitHandler<()> for Broker {
         });
         reply.resources.push(connect(self.class, &slot.directory).await?);
         Ok(reply)
+    }
+
+    async fn list<'s>(
+        &'s mut self,
+        _: &mut (),
+        _value: access::list_request,
+    ) -> Result<RpcMethodReply<access::list_response, Self::Resource>, RpcOutcome> {
+        let mut slots = [access::VirtioDeviceSlot::default(); 16];
+        let mut count = 0usize;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if count >= slots.len() {
+                break;
+            }
+            slots[count] = access::VirtioDeviceSlot {
+                index: idx as u32,
+                online: u32::from(slot.is_some()),
+            };
+            count += 1;
+        }
+        Ok(RpcMethodReply::new(access::list_response {
+            generation: self.generation,
+            count: count as u32,
+            slots,
+        }))
     }
 }
 

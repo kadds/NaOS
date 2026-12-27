@@ -46,7 +46,7 @@
 #include "naos/generated/system/AcpiResourceAuthority.hpp"
 #include "naos/generated/system/FirmwareRoot.hpp"
 #include "naos/generated/system/Framebuffer.hpp"
-#include "naos/generated/system/InputEventSource.hpp"
+#include "naos/generated/system/InputDevice.hpp"
 #include "naos/generated/system/PciDiscoveryFabric.hpp"
 #include "naos/generated/system/SystemInfo.hpp"
 #include "naos/generated/system/SystemStatus.hpp"
@@ -960,7 +960,7 @@ void init()
     {
         auto global_directory = handle_t<service::directory>::make();
         service::set_global_service_directory(global_directory);
-        auto input_handle = dev::input::init_input_event_source();
+        auto input_handle = dev::input::init_ps2_input_device();
         auto factory_handle = handle_t<dev::tty::terminal_driver_factory>::make();
         auto tty0read = handle_t<dev::tty::console_stream>::make(term::terminal_manager::kernel_console_index);
         auto tty0write = handle_t<dev::tty::console_stream>::make(term::terminal_manager::kernel_console_index);
@@ -969,19 +969,19 @@ void init()
         auto *init_process = current_process();
         capability::metadata input_meta;
         input_meta.binding = NA_BINDING_KERNEL_VIEW;
-        input_meta.protocol_uuid = naos::system::InputEventSource::protocol_uuid;
-        input_meta.scope = NA_SCOPE_INPUT_EVENT_SOURCE;
-        input_meta.revision = naos::system::InputEventSource::revision;
+        input_meta.protocol_uuid = naos::system::InputDevice::protocol_uuid;
+        input_meta.scope = NA_SCOPE_INPUT_DEVICE;
+        input_meta.revision = naos::system::InputDevice::revision;
+        input_meta.features = naos::system::InputDevice::features;
         input_meta.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
         input_meta.protocol_rights =
             NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_PROTOCOL_RIGHT_INVOKE;
-        if (service::register_kernel_service(service::input_event_source_uri,
-                                             sizeof(service::input_event_source_uri) - 1,
+        if (service::register_kernel_service(service::input_ps2_uri, sizeof(service::input_ps2_uri) - 1,
                                              handle_t<kobject>(input_handle.get_control()), input_meta) != 0)
-            KLOG_PANIC("unable to publish input event source service");
+            KLOG_PANIC("unable to publish kernel ps2 input device service");
         const auto input_event_source_handle =
             init_process->resource.install_native(std::move(input_handle), input_meta);
-        kassert(input_event_source_handle != NA_HANDLE_INVALID, "unable to install input event source capability");
+        kassert(input_event_source_handle != NA_HANDLE_INVALID, "unable to install ps2 input device capability");
 
         capability::metadata factory_meta;
         factory_meta.binding = NA_BINDING_KERNEL_VIEW;
@@ -1035,6 +1035,7 @@ void init()
                 physical_base, kernel_view, framebuffer_bytes, framebuffer.width, framebuffer.height, framebuffer.pitch,
                 framebuffer.bbp, framebuffer.bbp == 32 ? 0 : 1);
             kassert(framebuffer_handle, "unable to create framebuffer service");
+            dev::framebuffer::set_global_framebuffer_service(framebuffer_handle.operator&());
             capability::metadata framebuffer_meta;
             framebuffer_meta.binding = NA_BINDING_KERNEL_VIEW;
             framebuffer_meta.protocol_uuid = naos::system::Framebuffer::protocol_uuid;
