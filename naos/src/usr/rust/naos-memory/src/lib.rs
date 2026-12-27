@@ -31,5 +31,6 @@ mod platform;
 #[cfg(target_os = "naos")]
 pub use platform::{
     ImageReservation, ImmutableOperation, MappedMemory, MemoryObject, MemoryView, SealOperation,
-    map_read, map_read_at, map_write, map_write_at, with_region_read, with_region_write,
+    map_anonymous, map_read, map_read_at, map_write, map_write_at, with_region_read,
+    with_region_write,
 };

@@ -90,7 +90,18 @@ void pager_worker(task::thread_start_info_t *)
     }
 }
 
-void resize_bytes(freelibcxx::vector<byte> &bytes, u64 size) { bytes.resize(size, byte(0)); }
+void resize_bytes(freelibcxx::vector<byte> &bytes, u64 size)
+{
+    if (size > bytes.capacity())
+    {
+        // Request exact capacity rather than power-of-two doubling so large
+        // objects (e.g., 4 MiB + 8 KiB) do not double their vmalloc footprint.
+        bytes.shrink(size);
+        if (bytes.capacity() < size)
+            return;
+    }
+    bytes.resize(size, byte(0));
+}
 
 void copy_bytes(byte *destination, const byte *source, u64 size)
 {

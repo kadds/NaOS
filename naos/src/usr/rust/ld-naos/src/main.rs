@@ -208,11 +208,9 @@ fn prepare_image(
         .and_then(|bytes| bytes.checked_add(STACK_HEADROOM + 2 * page_size - 1))
         .map(|bytes| bytes & !(page_size - 1))
         .ok_or("initial stack size overflows")?;
-    let stack_object = MemoryObject::new(stack_size)
-        .map_err(|error| format!("cannot allocate initial stack: {error:?}"))?;
-    let mut stack_mapping = stack_object
-        .map_all(sys::MEMORY_MAP_READ | sys::MEMORY_MAP_WRITE)
-        .map_err(|error| format!("cannot map initial stack: {error:?}"))?;
+    let mut stack_mapping =
+        naos_memory::map_anonymous(stack_size, sys::MEMORY_MAP_READ | sys::MEMORY_MAP_WRITE)
+            .map_err(|error| format!("cannot map initial stack: {error:?}"))?;
     let stack_base = stack_mapping.as_mut_ptr() as u64;
     let mut stack = stack_mapping.as_mut_slice();
     let mut auxv_len = 6;
@@ -270,9 +268,6 @@ fn prepare_image(
     let thread_pointer = has_process_start.then_some(registered_thread);
     loaded.initialize(initial_rsp)?;
 
-    // The VMA owns the backing after map_all. Close the cap even when the
-    // upcoming handoff succeeds without unwinding the loader stack.
-    drop(stack_object);
     Ok(PreparedImage {
         loaded,
         stack: stack_mapping,

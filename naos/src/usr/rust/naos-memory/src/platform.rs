@@ -853,6 +853,10 @@ fn map(
     })
 }
 
+pub fn map_anonymous(length: usize, flags: u32) -> Result<MappedMemory, MemoryError> {
+    map(sys::HANDLE_INVALID, 0, length, flags)
+}
+
 pub fn map_read_at(
     handle: &OwnedHandle,
     offset: u64,
