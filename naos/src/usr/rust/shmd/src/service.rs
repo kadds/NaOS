@@ -138,18 +138,26 @@ struct ShmHandler {
 }
 
 impl SharedMemoryManager<KernelRegion> {
-    fn open_region(&mut self, name: &[u8], flags: u32, mode: u32) -> Result<(KernelRegion, u64), i64> {
-        let result = self.open(name, flags, mode)?;
+    fn open_region(
+        &mut self,
+        name: &[u8],
+        flags: u32,
+        mode: u32,
+        cred: &naos_dac::Credentials,
+    ) -> Result<(KernelRegion, u64), i64> {
+        let result = self.open_with_cred(name, flags, mode, cred)?;
         Ok((result.object, result.size))
     }
 }
 
-impl shared_memory_manager::SharedMemoryManagerServiceKitHandler<()> for ShmHandler {
+impl shared_memory_manager::SharedMemoryManagerServiceKitHandler<naos_dac::Credentials>
+    for ShmHandler
+{
     type Resource = EndpointResource;
 
     async fn open<'s>(
         &'s mut self,
-        _ctx: &mut (),
+        cred: &mut naos_dac::Credentials,
         request: shared_memory_manager::open_request<'_>,
     ) -> Result<
         RpcMethodReply<shared_memory_manager::open_response, Self::Resource>,
@@ -160,7 +168,7 @@ impl shared_memory_manager::SharedMemoryManagerServiceKitHandler<()> for ShmHand
             .lock()
             .map_err(|_| failure(EIO))?;
         let (region, size) = manager
-            .open_region(request.name, request.open_flags, request.mode)
+            .open_region(request.name, request.open_flags, request.mode, cred)
             .map_err(failure)?;
         let writable = region.writable;
         let handle = region.into_handle();
@@ -186,7 +194,7 @@ impl shared_memory_manager::SharedMemoryManagerServiceKitHandler<()> for ShmHand
 
     async fn unlink<'s>(
         &'s mut self,
-        _ctx: &mut (),
+        _cred: &mut naos_dac::Credentials,
         request: shared_memory_manager::unlink_request<'_>,
     ) -> Result<
         RpcMethodReply<shared_memory_manager::unlink_response, Self::Resource>,
@@ -217,9 +225,15 @@ struct ShmServer {
 
 impl ServeHandler for ShmServer {
     async fn handle(&mut self, server: &mut Server, request: Request) {
+        let mut cred = naos_dac::Credentials::from_ids(
+            request.caller_ruid,
+            request.caller_euid,
+            request.caller_rgid,
+            request.caller_egid,
+        );
         let rpc = request.rpc_request();
         let result =
-            shared_memory_manager::dispatch_servicekit(&rpc, &mut (), &mut self.handler).await;
+            shared_memory_manager::dispatch_servicekit(&rpc, &mut cred, &mut self.handler).await;
         let _ = server.respond_dispatch(request, result).await;
     }
 }

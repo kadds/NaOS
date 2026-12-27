@@ -1494,9 +1494,14 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
 
     if (is_client)
     {
-        auto *request = memory::New<invocation_request>(memory::KernelCommonAllocatorV, memory::MemoryAllocatorV, state,
-                                                        values.method_id, state->operation_deadline(),
-                                                        task::current_process()->pid, cpu::current().id());
+        auto *caller_proc = task::current_process();
+        task::process_credentials_t caller_cred{};
+        if (caller_proc != nullptr)
+            task::get_process_credentials(caller_proc, caller_cred);
+        auto *request = memory::New<invocation_request>(
+            memory::KernelCommonAllocatorV, memory::MemoryAllocatorV, state, values.method_id,
+            state->operation_deadline(), caller_proc ? caller_proc->pid : 0, cpu::current().id(), caller_cred.euid,
+            caller_cred.egid, caller_cred.ruid, caller_cred.rgid, caller_cred.cred_generation);
         if (request == nullptr)
         {
             if (!oneway)
@@ -1644,7 +1649,9 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
     auto status = copy_frame(values, frame);
     if (status != NA_STATUS_OK)
         return status;
-    if (!valid_frame_size(values.struct_size, sizeof(values)) || values.flags != 0 || values.caller_pid != 0)
+    if (!valid_frame_size(values.struct_size, sizeof(values)) || values.flags != 0 || values.caller_pid != 0 ||
+        values.caller_euid != 0 || values.caller_egid != 0 || values.caller_ruid != 0 || values.caller_rgid != 0 ||
+        values.caller_cred_generation != 0)
         return NA_STATUS_INVALID_ARGUMENT;
     if (values.byte_capacity > max_kernel_payload || values.resource_capacity > NA_CHANNEL_MAX_RESOURCES)
         return NA_STATUS_INVALID_ARGUMENT;
@@ -1695,6 +1702,11 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
         values.actual_bytes = 0;
         values.actual_resources = 0;
         values.caller_pid = request->caller_pid;
+        values.caller_euid = request->caller_euid;
+        values.caller_egid = request->caller_egid;
+        values.caller_ruid = request->caller_ruid;
+        values.caller_rgid = request->caller_rgid;
+        values.caller_cred_generation = request->caller_cred_generation;
         values.responder = NA_HANDLE_INVALID;
         if (values.byte_capacity < request->bytes.size() || values.resource_capacity < request->resources.size())
         {

@@ -308,7 +308,24 @@ pub struct ChannelReceiveFrame {
     pub required_bytes: u64,
     pub required_resources: u64,
     pub caller_pid: u64,
+    pub caller_euid: u32,
+    pub caller_egid: u32,
+    pub caller_ruid: u32,
+    pub caller_rgid: u32,
+    pub caller_cred_generation: u64,
 }
+
+pub const PROCESS_RIGHT_CRED_CONTROL: u64 = 1 << 12;
+pub const PROCESS_MAX_GROUPS: usize = 32;
+pub const PROCESS_CRED_FLAG_NO_NEW_PRIVS: u32 = 1 << 0;
+pub const PROCESS_CRED_MASK_RUID: u32 = 1 << 0;
+pub const PROCESS_CRED_MASK_EUID: u32 = 1 << 1;
+pub const PROCESS_CRED_MASK_SUID: u32 = 1 << 2;
+pub const PROCESS_CRED_MASK_RGID: u32 = 1 << 3;
+pub const PROCESS_CRED_MASK_EGID: u32 = 1 << 4;
+pub const PROCESS_CRED_MASK_SGID: u32 = 1 << 5;
+pub const PROCESS_CRED_MASK_GROUPS: u32 = 1 << 6;
+pub const PROCESS_CRED_MASK_FLAGS: u32 = 1 << 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

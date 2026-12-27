@@ -527,6 +527,11 @@ def main() -> int:
         finally:
             run.subprocess.run = original_subprocess_run
 
+    vnc_argv = build_qemu_argv(options(nographic=False, vnc=":0,websocket=5700"), paths)
+    assert "-display" in vnc_argv and vnc_argv[vnc_argv.index("-display") + 1] == "none"
+    assert "-vnc" in vnc_argv and vnc_argv[vnc_argv.index("-vnc") + 1] == ":0,websocket=5700"
+    assert "gtk" not in vnc_argv
+
     return 0
 
 

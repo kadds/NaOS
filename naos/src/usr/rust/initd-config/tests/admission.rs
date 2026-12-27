@@ -34,7 +34,7 @@ fn production_config_parses_and_hash_changes_when_the_source_changes() {
     let parsed = Manifest::parse(source.as_bytes()).unwrap();
     let validated = parsed.validate(&SystemProtocolCatalog).unwrap();
 
-    assert_eq!(validated.manifest.services.len(), 13);
+    assert_eq!(validated.manifest.services.len(), 14);
     assert!(
         validated
             .manifest
@@ -205,6 +205,8 @@ fn initd_observation_budget_reserves_two_builtin_grants() {
             stop_grace_ms: None,
             stdio: Default::default(),
             root: Default::default(),
+            user: None,
+            group: None,
             namespace: Default::default(),
         });
     }

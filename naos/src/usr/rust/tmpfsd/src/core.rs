@@ -1045,9 +1045,11 @@ impl TmpFs {
         mode: u32,
         access: (i64, i64),
         modify: (i64, i64),
+        uid: u32,
+        gid: u32,
         nofollow: bool,
     ) -> Result<(), i64> {
-        if mask & !7 != 0 {
+        if mask & !0x1f != 0 {
             return Err(EINVAL);
         }
         if mask & 1 != 0 && mode & !0o7777 != 0 {
@@ -1077,6 +1079,12 @@ impl TmpFs {
             inode.mtime_sec = modify.0;
             inode.mtime_nsec = modify.1;
         }
+        if mask & 8 != 0 {
+            inode.uid = uid;
+        }
+        if mask & 16 != 0 {
+            inode.gid = gid;
+        }
         inode.ctime_sec = self.clock_seconds;
         Ok(())
     }
@@ -1088,8 +1096,10 @@ impl TmpFs {
         mode: u32,
         access: (i64, i64),
         modify: (i64, i64),
+        uid: u32,
+        gid: u32,
     ) -> Result<(), i64> {
-        if mask & !7 != 0 {
+        if mask & !0x1f != 0 {
             return Err(EINVAL);
         }
         if mask & 1 != 0 && mode & !0o7777 != 0 {
@@ -1113,6 +1123,12 @@ impl TmpFs {
         if mask & 4 != 0 {
             inode.mtime_sec = modify.0;
             inode.mtime_nsec = modify.1;
+        }
+        if mask & 8 != 0 {
+            inode.uid = uid;
+        }
+        if mask & 16 != 0 {
+            inode.gid = gid;
         }
         inode.ctime_sec = self.clock_seconds;
         Ok(())

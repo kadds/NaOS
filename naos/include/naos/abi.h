@@ -353,6 +353,21 @@ enum
     NA_PROCESS_RIGHT_PROFILE_KERNEL = ((uint64_t)1 << 9),
     NA_PROCESS_RIGHT_SCHED_CONTROL = ((uint64_t)1 << 10),
     NA_PROCESS_RIGHT_SCHED_ELEVATE = ((uint64_t)1 << 11),
+    NA_PROCESS_RIGHT_CRED_CONTROL = ((uint64_t)1 << 12),
+};
+
+enum
+{
+    NA_PROCESS_MAX_GROUPS = 32,
+    NA_PROCESS_CRED_FLAG_NO_NEW_PRIVS = ((uint32_t)1 << 0),
+    NA_PROCESS_CRED_MASK_RUID = ((uint32_t)1 << 0),
+    NA_PROCESS_CRED_MASK_EUID = ((uint32_t)1 << 1),
+    NA_PROCESS_CRED_MASK_SUID = ((uint32_t)1 << 2),
+    NA_PROCESS_CRED_MASK_RGID = ((uint32_t)1 << 3),
+    NA_PROCESS_CRED_MASK_EGID = ((uint32_t)1 << 4),
+    NA_PROCESS_CRED_MASK_SGID = ((uint32_t)1 << 5),
+    NA_PROCESS_CRED_MASK_GROUPS = ((uint32_t)1 << 6),
+    NA_PROCESS_CRED_MASK_FLAGS = ((uint32_t)1 << 7),
 };
 
 enum
@@ -812,9 +827,14 @@ typedef struct na_channel_receive_frame
     uint64_t required_bytes;
     uint64_t required_resources;
     /* Output-only identity of the process that submitted the invocation.
-     * Receivers must provide zero on input; the kernel stamps this field when
-     * delivering a protocol request. Raw channel receives keep it zero. */
+     * Receivers must provide zero on input; the kernel stamps these fields when
+     * delivering a protocol request. Raw channel receives keep them zero. */
     uint64_t caller_pid;
+    uint32_t caller_euid;
+    uint32_t caller_egid;
+    uint32_t caller_ruid;
+    uint32_t caller_rgid;
+    uint64_t caller_cred_generation;
 } na_channel_receive_frame_t;
 
 enum

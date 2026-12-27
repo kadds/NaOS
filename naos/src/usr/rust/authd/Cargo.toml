@@ -1,0 +1,70 @@
+[package]
+name = "authd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "authd"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "authd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "userctl"
+path = "src/bin/userctl.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "passwd"
+path = "src/bin/passwd.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "login"
+path = "src/bin/login.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "su"
+path = "src/bin/su.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "sudo"
+path = "src/bin/sudo.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "id"
+path = "src/bin/id.rs"
+test = false
+bench = false
+
+[dependencies]
+naos-sys = { path = "../naos-sys" }
+naos-runtime = { path = "../naos-runtime" }
+naos-idl = { path = "../naos-idl", features = ["alloc"] }
+naos-dac = { path = "../naos-dac" }
+servicekit = { path = "../servicekit" }
+log = { version = "0.4.34", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tokio = { version = "1.47", default-features = false, features = [
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }

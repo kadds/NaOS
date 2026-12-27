@@ -18,6 +18,7 @@ bench = false
 [dependencies]
 naos-sys = { path = "../naos-sys" }
 naos-idl = { path = "../naos-idl", features = ["alloc"] }
+naos-dac = { path = "../naos-dac" }
 servicekit = { path = "../servicekit" }
 log = { version = "0.4.34", default-features = false }
 tokio = { version = "1.47", default-features = false, features = [

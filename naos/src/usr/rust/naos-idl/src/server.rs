@@ -294,6 +294,11 @@ pub struct IncomingRequest<'w> {
     pub method_id: u64,
     pub caller_pid: u64,
     pub caller_instance: u64,
+    pub caller_euid: u32,
+    pub caller_egid: u32,
+    pub caller_ruid: u32,
+    pub caller_rgid: u32,
+    pub caller_cred_generation: u64,
     /// `None` for oneway invocations.
     pub responder: Option<ResponderHandle>,
     /// Handles the kernel installed for this request; unclaimed handles close
@@ -363,6 +368,11 @@ pub fn receive_request<'w>(
         caller_pid: frame.caller_pid,
         // NaOS never reuses a PID within a boot. This PID came from the kernel.
         caller_instance: frame.caller_pid,
+        caller_euid: frame.caller_euid,
+        caller_egid: frame.caller_egid,
+        caller_ruid: frame.caller_ruid,
+        caller_rgid: frame.caller_rgid,
+        caller_cred_generation: frame.caller_cred_generation,
         responder,
         resources,
         wire: &wire[..frame.actual_bytes as usize],

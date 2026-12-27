@@ -958,26 +958,50 @@ impl ServiceState {
         &self,
         terminal: OwnedHandle,
     ) -> Result<(u64, ProtocolClientEndpoint), String> {
-        let (image, shell_path) = match open_executable(&self.root, SHELL_PATH).await {
-            Ok(image) => (image, SHELL_PATH),
-            Err(primary) => match open_executable(&self.root, BUSYBOX_PATH).await {
-                Ok(image) => (image, BUSYBOX_PATH),
-                Err(fallback) => {
-                    return Err(format!(
-                        "open shell failed primary={primary} fallback={fallback}"
-                    ));
+        let use_login = std::env::var("NAOS_GETTY_LOGIN").ok().as_deref() == Some("1");
+        let (image, shell_path, args_vec): (
+            OwnedHandle,
+            &std::ffi::CStr,
+            Vec<&std::ffi::CStr>,
+        ) = if use_login {
+            match open_executable(&self.root, c"/bin/login").await {
+                Ok(image) => (image, c"/bin/login", vec![c"login"]),
+                Err(login_err) => {
+                    log::warn!("gettyd: /bin/login unavailable ({login_err}); falling back to shell");
+                    match open_executable(&self.root, SHELL_PATH).await {
+                        Ok(image) => (image, SHELL_PATH, vec![c"sh", c"-i"]),
+                        Err(primary) => match open_executable(&self.root, BUSYBOX_PATH).await {
+                            Ok(image) => (image, BUSYBOX_PATH, vec![c"sh", c"-i"]),
+                            Err(fallback) => {
+                                return Err(format!(
+                                    "open shell failed primary={primary} fallback={fallback}"
+                                ));
+                            }
+                        },
+                    }
                 }
-            },
+            }
+        } else {
+            match open_executable(&self.root, SHELL_PATH).await {
+                Ok(image) => (image, SHELL_PATH, vec![c"sh", c"-i"]),
+                Err(primary) => match open_executable(&self.root, BUSYBOX_PATH).await {
+                    Ok(image) => (image, BUSYBOX_PATH, vec![c"sh", c"-i"]),
+                    Err(fallback) => {
+                        return Err(format!(
+                            "open shell failed primary={primary} fallback={fallback}"
+                        ));
+                    }
+                },
+            }
         };
         let root_clone = clone_directory(&self.root).await?;
         let cwd_clone = clone_directory(&self.cwd).await?;
         let service_directory = duplicate_handle(self.context_directory)?;
-        let args = [c"sh", c"-i"];
         let env = [c"PATH=/bin:/bin/sys", c"HOME=/"];
         let (pid, shell_handle) = servicekit::boot::prepare_unmanaged_session_process(
             image,
             shell_path,
-            &args,
+            &args_vec,
             &env,
             [root_clone, cwd_clone],
             service_directory,

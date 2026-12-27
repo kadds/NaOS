@@ -525,6 +525,7 @@ inline process_t *copy_process(process_t *p, bool &retry)
             process->command_line = p->command_line;
         }
         process->parent_pid = p->pid;
+        inherit_process_credentials(process, p);
         process->session_id = p->session_id;
         process->process_group_id = p->process_group_id;
         process->signal_pack.inherit_fork_from(p->signal_pack);
@@ -1641,6 +1642,7 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
         return nullptr;
 
     auto *parent = parent_override == nullptr ? current_process() : parent_override;
+    inherit_process_credentials(process, parent);
     {
         uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
         process->parent_pid = parent->pid;
@@ -1901,6 +1903,7 @@ process_t *create_kernel_process(const char *name, thread_start_func start_func,
         return nullptr;
 
     auto *parent = current_process();
+    inherit_process_credentials(process, parent);
     {
         uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
         process->parent_pid = parent->pid;
@@ -3878,6 +3881,134 @@ i64 set_process_nice(process_t *target, thread_id tid, i32 nice, bool allow_elev
         }
     }
     return ENOENT;
+}
+
+void inherit_process_credentials(process_t *child, process_t *parent)
+{
+    if (child == nullptr || parent == nullptr)
+        return;
+    process_credentials_t snapshot{};
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(parent->credentials_lock);
+        snapshot = parent->credentials;
+    }
+    snapshot.cred_generation = 1;
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(child->credentials_lock);
+        child->credentials = snapshot;
+    }
+}
+
+int get_process_credentials(process_t *target, process_credentials_t &out)
+{
+    if (target == nullptr)
+        return EINVAL;
+    uctx::RawSpinLockUninterruptibleContext guard(target->credentials_lock);
+    out = target->credentials;
+    return 0;
+}
+
+int set_process_credentials(process_t *caller, process_t *target, const process_credentials_update_t &update,
+                            u64 &new_generation)
+{
+    if (caller == nullptr || target == nullptr)
+        return EINVAL;
+    constexpr u32 kValidMask = NA_PROCESS_CRED_MASK_RUID | NA_PROCESS_CRED_MASK_EUID | NA_PROCESS_CRED_MASK_SUID |
+                               NA_PROCESS_CRED_MASK_RGID | NA_PROCESS_CRED_MASK_EGID | NA_PROCESS_CRED_MASK_SGID |
+                               NA_PROCESS_CRED_MASK_GROUPS | NA_PROCESS_CRED_MASK_FLAGS;
+    if ((update.mask & ~kValidMask) != 0)
+        return EINVAL;
+    if ((update.mask & NA_PROCESS_CRED_MASK_GROUPS) != 0 && update.group_count > NA_PROCESS_MAX_GROUPS)
+        return EINVAL;
+    if ((update.mask & NA_PROCESS_CRED_MASK_FLAGS) != 0 && (update.flags & ~NA_PROCESS_CRED_FLAG_NO_NEW_PRIVS) != 0)
+        return EINVAL;
+
+    if (caller != target)
+    {
+        // Cross-process credential assignment is only permitted for an euid==0
+        // parent configuring a deferred (unstarted) child before Process.start.
+        process_credentials_t caller_cred{};
+        get_process_credentials(caller, caller_cred);
+        if (caller_cred.euid != 0)
+            return EPERM;
+        if (target->parent_pid != caller->pid ||
+            target->start_state.load(std::memory_order_acquire) != process_start_state::unstarted)
+            return EACCES;
+
+        uctx::RawSpinLockUninterruptibleContext guard(target->credentials_lock);
+        auto &cred = target->credentials;
+        if ((update.mask & NA_PROCESS_CRED_MASK_RUID) != 0)
+            cred.ruid = update.ruid;
+        if ((update.mask & NA_PROCESS_CRED_MASK_EUID) != 0)
+            cred.euid = update.euid;
+        if ((update.mask & NA_PROCESS_CRED_MASK_SUID) != 0)
+            cred.suid = update.suid;
+        if ((update.mask & NA_PROCESS_CRED_MASK_RGID) != 0)
+            cred.rgid = update.rgid;
+        if ((update.mask & NA_PROCESS_CRED_MASK_EGID) != 0)
+            cred.egid = update.egid;
+        if ((update.mask & NA_PROCESS_CRED_MASK_SGID) != 0)
+            cred.sgid = update.sgid;
+        if ((update.mask & NA_PROCESS_CRED_MASK_GROUPS) != 0)
+        {
+            cred.group_count = update.group_count;
+            for (u32 i = 0; i < update.group_count; ++i)
+                cred.groups[i] = update.groups[i];
+        }
+        if ((update.mask & NA_PROCESS_CRED_MASK_FLAGS) != 0)
+            cred.flags |= update.flags;
+        cred.cred_generation += 1;
+        new_generation = cred.cred_generation;
+        return 0;
+    }
+
+    uctx::RawSpinLockUninterruptibleContext guard(target->credentials_lock);
+    auto &cred = target->credentials;
+    const bool is_root = (cred.euid == 0);
+    auto uid_in_set = [&](u32 v) { return v == cred.ruid || v == cred.euid || v == cred.suid; };
+    auto gid_in_set = [&](u32 v) { return v == cred.rgid || v == cred.egid || v == cred.sgid; };
+
+    if (!is_root)
+    {
+        if ((update.mask & NA_PROCESS_CRED_MASK_GROUPS) != 0)
+            return EPERM;
+        if ((update.mask & NA_PROCESS_CRED_MASK_RUID) != 0 && !uid_in_set(update.ruid))
+            return EPERM;
+        if ((update.mask & NA_PROCESS_CRED_MASK_EUID) != 0 && !uid_in_set(update.euid))
+            return EPERM;
+        if ((update.mask & NA_PROCESS_CRED_MASK_SUID) != 0 && !uid_in_set(update.suid))
+            return EPERM;
+        if ((update.mask & NA_PROCESS_CRED_MASK_RGID) != 0 && !gid_in_set(update.rgid))
+            return EPERM;
+        if ((update.mask & NA_PROCESS_CRED_MASK_EGID) != 0 && !gid_in_set(update.egid))
+            return EPERM;
+        if ((update.mask & NA_PROCESS_CRED_MASK_SGID) != 0 && !gid_in_set(update.sgid))
+            return EPERM;
+    }
+
+    if ((update.mask & NA_PROCESS_CRED_MASK_RUID) != 0)
+        cred.ruid = update.ruid;
+    if ((update.mask & NA_PROCESS_CRED_MASK_EUID) != 0)
+        cred.euid = update.euid;
+    if ((update.mask & NA_PROCESS_CRED_MASK_SUID) != 0)
+        cred.suid = update.suid;
+    if ((update.mask & NA_PROCESS_CRED_MASK_RGID) != 0)
+        cred.rgid = update.rgid;
+    if ((update.mask & NA_PROCESS_CRED_MASK_EGID) != 0)
+        cred.egid = update.egid;
+    if ((update.mask & NA_PROCESS_CRED_MASK_SGID) != 0)
+        cred.sgid = update.sgid;
+    if ((update.mask & NA_PROCESS_CRED_MASK_GROUPS) != 0)
+    {
+        cred.group_count = update.group_count;
+        for (u32 i = 0; i < update.group_count; ++i)
+            cred.groups[i] = update.groups[i];
+    }
+    if ((update.mask & NA_PROCESS_CRED_MASK_FLAGS) != 0)
+        cred.flags |= update.flags;
+    cred.cred_generation += 1;
+    new_generation = cred.cred_generation;
+    return 0;
 }
 
 thread_t *find_tid(process_t *process, thread_id tid)

@@ -163,6 +163,34 @@ struct memory_accounting_t
     u64 primary_static_priority = 0;
 };
 
+struct process_credentials_t
+{
+    u32 ruid = 0;
+    u32 euid = 0;
+    u32 suid = 0;
+    u32 rgid = 0;
+    u32 egid = 0;
+    u32 sgid = 0;
+    u32 flags = 0;
+    u32 group_count = 0;
+    u32 groups[NA_PROCESS_MAX_GROUPS]{};
+    u64 cred_generation = 1;
+};
+
+struct process_credentials_update_t
+{
+    u32 mask = 0;
+    u32 ruid = 0;
+    u32 euid = 0;
+    u32 suid = 0;
+    u32 rgid = 0;
+    u32 egid = 0;
+    u32 sgid = 0;
+    u32 flags = 0;
+    u32 group_count = 0;
+    u32 groups[NA_PROCESS_MAX_GROUPS]{};
+};
+
 /// The process struct
 struct process_t
 {
@@ -245,6 +273,8 @@ struct process_t
     /// Default scheduling attributes inherited by newly created threads.
     std::atomic<u64> default_cpumask{0xFFFFFFFFFFFFFFFFULL};
     std::atomic<i8> default_nice{0};
+    lock::spinlock_t credentials_lock;
+    process_credentials_t credentials{};
 
     thread_t *main_thread;
     u64 ret_val;
@@ -803,5 +833,10 @@ struct main_stack_data_t
     char **envp;
 };
 void write_main_stack(thread_t *thread, main_stack_data_t stack);
+
+void inherit_process_credentials(process_t *child, process_t *parent);
+int get_process_credentials(process_t *target, process_credentials_t &out);
+int set_process_credentials(process_t *caller, process_t *target, const process_credentials_update_t &update,
+                            u64 &new_generation);
 
 } // namespace task

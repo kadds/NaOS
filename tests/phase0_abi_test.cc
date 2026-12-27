@@ -77,7 +77,7 @@ void test_layouts()
     static_assert(sizeof(na_uuid_t) == 16);
     static_assert(sizeof(na_resource_disposition_t) == 32);
     static_assert(sizeof(na_submit_frame_t) == 72);
-    static_assert(sizeof(na_channel_receive_frame_t) == 96);
+    static_assert(sizeof(na_channel_receive_frame_t) == 120);
     static_assert(sizeof(na_result_frame_t) == 96);
     static_assert(sizeof(na_bootstrap_message_t) == 72);
     static_assert(sizeof(na_process_start_v1_t) == 136);

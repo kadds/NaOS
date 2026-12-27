@@ -325,7 +325,8 @@ na_status_t process_handle_open(i64 pid, na_handle_t *output)
     metadata.protocol_rights =
         static_cast<u64>(NA_PROTOCOL_RIGHT_INVOKE) | static_cast<u64>(NA_PROCESS_RIGHT_WAIT) |
         static_cast<u64>(NA_PROCESS_RIGHT_INSPECT) | static_cast<u64>(NA_PROCESS_RIGHT_JOB_CONTROL) |
-        static_cast<u64>(NA_PROCESS_RIGHT_START) | static_cast<u64>(NA_PROCESS_RIGHT_SCHED_CONTROL);
+        static_cast<u64>(NA_PROCESS_RIGHT_START) | static_cast<u64>(NA_PROCESS_RIGHT_SCHED_CONTROL) |
+        static_cast<u64>(NA_PROCESS_RIGHT_CRED_CONTROL);
     const auto handle = task::current_process()->resource.install_native(std::move(object), metadata);
     if (handle == NA_HANDLE_INVALID)
         return NA_STATUS_RESOURCE_EXHAUSTED;
@@ -349,7 +350,8 @@ capability::metadata process_capability_metadata()
                                static_cast<u64>(NA_PROCESS_RIGHT_INSPECT) |
                                static_cast<u64>(NA_PROCESS_RIGHT_JOB_CONTROL) |
                                static_cast<u64>(NA_PROCESS_RIGHT_START) | static_cast<u64>(NA_PROCESS_RIGHT_TERMINATE) |
-                               static_cast<u64>(NA_PROCESS_RIGHT_SCHED_CONTROL);
+                               static_cast<u64>(NA_PROCESS_RIGHT_SCHED_CONTROL) |
+                               static_cast<u64>(NA_PROCESS_RIGHT_CRED_CONTROL);
     return metadata;
 }
 
@@ -416,6 +418,18 @@ u64 sigsend(target_t *target, task::signal_num_t num, sig_info_t *info)
         auto proc = task::find_pid(target_values.id);
         if (proc == nullptr)
             return ENOEXIST;
+        auto *caller = task::current_process();
+        if (caller != nullptr && caller != proc)
+        {
+            task::process_credentials_t ccred{};
+            task::process_credentials_t tcred{};
+            task::get_process_credentials(caller, ccred);
+            task::get_process_credentials(proc, tcred);
+            const bool allowed = (ccred.euid == 0) || (ccred.euid == tcred.ruid) || (ccred.euid == tcred.suid) ||
+                                 (ccred.ruid == tcred.ruid) || (ccred.ruid == tcred.suid);
+            if (!allowed)
+                return EACCES;
+        }
         if (num != 0)
         {
             if (info != nullptr)

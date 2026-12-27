@@ -540,18 +540,10 @@ async fn attach_input_device(
                                 let mut frame = sys::ChannelReceiveFrame {
                                     struct_size: core::mem::size_of::<sys::ChannelReceiveFrame>()
                                         as u32,
-                                    flags: 0,
-                                    method_id: 0,
                                     bytes: wire.as_mut_ptr() as u64,
                                     byte_capacity: wire.len() as u64,
-                                    resources: 0,
-                                    resource_capacity: 0,
                                     responder: sys::HANDLE_INVALID,
-                                    actual_bytes: 0,
-                                    actual_resources: 0,
-                                    required_bytes: 0,
-                                    required_resources: 0,
-                                    caller_pid: 0,
+                                    ..sys::ChannelReceiveFrame::default()
                                 };
                                 let st = unsafe { sys::_na_channel_receive(control.get(), &mut frame) };
                                 if st == sys::STATUS_WOULD_BLOCK {
@@ -581,18 +573,10 @@ async fn attach_input_device(
                     loop {
                         let mut frame = sys::ChannelReceiveFrame {
                             struct_size: core::mem::size_of::<sys::ChannelReceiveFrame>() as u32,
-                            flags: 0,
-                            method_id: 0,
                             bytes: wire.as_mut_ptr() as u64,
                             byte_capacity: wire.len() as u64,
-                            resources: 0,
-                            resource_capacity: 0,
                             responder: sys::HANDLE_INVALID,
-                            actual_bytes: 0,
-                            actual_resources: 0,
-                            required_bytes: 0,
-                            required_resources: 0,
-                            caller_pid: 0,
+                            ..sys::ChannelReceiveFrame::default()
                         };
                         let st = unsafe { sys::_na_channel_receive(stream.get(), &mut frame) };
                         if st == sys::STATUS_WOULD_BLOCK {
@@ -773,18 +757,10 @@ async fn run_framebuffer_ownership_watcher(context: Context, state: Arc<Mutex<Sh
                                                 sys::ChannelReceiveFrame,
                                             >()
                                                 as u32,
-                                            flags: 0,
-                                            method_id: 0,
                                             bytes: wire.as_mut_ptr() as u64,
                                             byte_capacity: wire.len() as u64,
-                                            resources: 0,
-                                            resource_capacity: 0,
                                             responder: sys::HANDLE_INVALID,
-                                            actual_bytes: 0,
-                                            actual_resources: 0,
-                                            required_bytes: 0,
-                                            required_resources: 0,
-                                            caller_pid: 0,
+                                            ..sys::ChannelReceiveFrame::default()
                                         };
                                         let st = unsafe {
                                             sys::_na_channel_receive(events_ch.get(), &mut frame)

@@ -49,6 +49,8 @@ pub struct Metadata {
     pub size: u64,
     pub nlink: u64,
     pub permissions: u32,
+    pub uid: u32,
+    pub gid: u32,
     pub accessed: (i64, i64),
     pub modified: (i64, i64),
     pub changed: (i64, i64),
@@ -63,6 +65,8 @@ enum NodeKind {
 struct NodeBody {
     nlink: u64,
     permissions: u32,
+    uid: u32,
+    gid: u32,
     accessed: (i64, i64),
     modified: (i64, i64),
     changed: (i64, i64),
@@ -148,6 +152,8 @@ impl RamFs {
             node: Some(NodeBody {
                 nlink: 2,
                 permissions: 0o755,
+                uid: 0,
+                gid: 0,
                 accessed: now(),
                 modified: now(),
                 changed: now(),
@@ -201,6 +207,8 @@ impl RamFs {
             size: body.kind.byte_len(),
             nlink: body.nlink,
             permissions: body.permissions,
+            uid: body.uid,
+            gid: body.gid,
             accessed: body.accessed,
             modified: body.modified,
             changed: body.changed,
@@ -214,8 +222,10 @@ impl RamFs {
         mode: u32,
         accessed: (i64, i64),
         modified: (i64, i64),
+        uid: u32,
+        gid: u32,
     ) -> Result<(), Errno> {
-        if mask & !7 != 0
+        if mask & !0x1f != 0
             || (mask & 1 != 0 && mode & !0o7777 != 0)
             || (mask & 2 != 0 && !(0..1_000_000_000).contains(&accessed.1))
             || (mask & 4 != 0 && !(0..1_000_000_000).contains(&modified.1))
@@ -231,6 +241,12 @@ impl RamFs {
         }
         if mask & 4 != 0 {
             node.modified = modified;
+        }
+        if mask & 8 != 0 {
+            node.uid = uid;
+        }
+        if mask & 16 != 0 {
+            node.gid = gid;
         }
         if mask != 0 {
             node.changed = now();
@@ -251,6 +267,8 @@ impl RamFs {
             slot.node = Some(NodeBody {
                 nlink,
                 permissions: 0o755,
+                uid: 0,
+                gid: 0,
                 accessed: now(),
                 modified: now(),
                 changed: now(),
@@ -266,6 +284,8 @@ impl RamFs {
                 node: Some(NodeBody {
                     nlink,
                     permissions: 0o755,
+                    uid: 0,
+                    gid: 0,
                     accessed: now(),
                     modified: now(),
                     changed: now(),

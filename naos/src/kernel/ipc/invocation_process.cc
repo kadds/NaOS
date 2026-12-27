@@ -594,6 +594,62 @@ struct process_kernel_handler
         response.effective_nice = effective_nice;
         return kernel_dispatch::method_result::success();
     }
+
+    kernel_dispatch::method_result get_credentials(const naos::system::Process::get_credentials_request &,
+                                                   naos::system::Process::get_credentials_response &response,
+                                                   const capability::transfer_record_list &,
+                                                   capability::transfer_record_list &)
+    {
+        task::process_credentials_t cred{};
+        const auto err = task::get_process_credentials(target, cred);
+        if (err != 0)
+            return kernel_dispatch::method_result::error(err);
+        response.ruid = cred.ruid;
+        response.euid = cred.euid;
+        response.suid = cred.suid;
+        response.rgid = cred.rgid;
+        response.egid = cred.egid;
+        response.sgid = cred.sgid;
+        response.flags = cred.flags;
+        response.cred_generation = cred.cred_generation;
+        const u32 group_count = cred.group_count < NA_PROCESS_MAX_GROUPS ? cred.group_count : NA_PROCESS_MAX_GROUPS;
+        for (u32 i = 0; i < group_count; ++i)
+            response.groups_storage[i] = cred.groups[i];
+        response.groups.data = response.groups_storage.data();
+        response.groups.count = group_count;
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result set_credentials(const naos::system::Process::set_credentials_request &request,
+                                                   naos::system::Process::set_credentials_response &response,
+                                                   const capability::transfer_record_list &,
+                                                   capability::transfer_record_list &)
+    {
+        if (caller == nullptr)
+            return kernel_dispatch::method_result::error(EACCES);
+        task::process_credentials_update_t update{};
+        update.mask = request.mask;
+        update.ruid = request.ruid;
+        update.euid = request.euid;
+        update.suid = request.suid;
+        update.rgid = request.rgid;
+        update.egid = request.egid;
+        update.sgid = request.sgid;
+        update.flags = request.flags;
+        update.group_count = request.groups.count;
+        if (update.group_count > NA_PROCESS_MAX_GROUPS)
+            return kernel_dispatch::method_result::error(EINVAL);
+        if (update.group_count > 0 && request.groups.data == nullptr)
+            return kernel_dispatch::method_result::error(EINVAL);
+        for (u32 i = 0; i < update.group_count; ++i)
+            update.groups[i] = request.groups.data[i];
+        u64 new_gen = 0;
+        const auto err = task::set_process_credentials(caller, target, update, new_gen);
+        if (err != 0)
+            return kernel_dispatch::method_result::error(err);
+        response.cred_generation = new_gen;
+        return kernel_dispatch::method_result::success();
+    }
 };
 
 na_status_t publish_process_call(invocation_state &state, task::process_object &process, u64 method_id,

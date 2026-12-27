@@ -39,6 +39,13 @@ set(NAOS_VIRTIO_IO_SMOKE_BINARY
     ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/virtio-io-smoke)
 set(NAOS_VDEVD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/vdevd)
 set(NAOS_SHMD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/shmd)
+set(NAOS_AUTHD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/authd)
+set(NAOS_USERCTL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/userctl)
+set(NAOS_PASSWD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/passwd)
+set(NAOS_LOGIN_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/login)
+set(NAOS_SU_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/su)
+set(NAOS_SUDO_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/sudo)
+set(NAOS_NAOS_ID_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/id)
 set(NAOS_FIFOD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/fifod)
 set(NAOS_UDSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/udsd)
 set(NAOS_NETD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/netd)
@@ -61,6 +68,13 @@ set(NAOS_VFS_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/vfsd)
 set(NAOS_INITD_INSTALL ${ROOT_FS_DIR}/bin/sys/initd)
 set(NAOS_VDEVD_INSTALL ${ROOT_FS_DIR}/bin/sys/vdevd)
 set(NAOS_SHMD_INSTALL ${ROOT_FS_DIR}/bin/sys/shmd)
+set(NAOS_AUTHD_INSTALL ${ROOT_FS_DIR}/bin/sys/authd)
+set(NAOS_USERCTL_INSTALL ${ROOT_FS_DIR}/bin/userctl)
+set(NAOS_PASSWD_INSTALL ${ROOT_FS_DIR}/bin/passwd)
+set(NAOS_LOGIN_INSTALL ${ROOT_FS_DIR}/bin/login)
+set(NAOS_SU_INSTALL ${ROOT_FS_DIR}/bin/su)
+set(NAOS_SUDO_INSTALL ${ROOT_FS_DIR}/bin/sudo)
+set(NAOS_NAOS_ID_INSTALL ${ROOT_FS_DIR}/bin/naos-id)
 set(NAOS_FIFOD_INSTALL ${ROOT_FS_DIR}/bin/sys/fifod)
 set(NAOS_UDSD_INSTALL ${ROOT_FS_DIR}/bin/sys/udsd)
 set(NAOS_NETD_INSTALL ${ROOT_FS_DIR}/bin/sys/netd)
@@ -269,7 +283,7 @@ list(APPEND NAOS_RUST_SOURCES ${NAOS_RUST_IDL_SCHEMAS})
 set(NAOS_RUST_BYPRODUCTS
     ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY}
     ${NAOS_INITD_BINARY}
-    ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_FIFOD_BINARY}
+    ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_AUTHD_BINARY} ${NAOS_USERCTL_BINARY} ${NAOS_PASSWD_BINARY} ${NAOS_LOGIN_BINARY} ${NAOS_SU_BINARY} ${NAOS_SUDO_BINARY} ${NAOS_NAOS_ID_BINARY} ${NAOS_FIFOD_BINARY}
     ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY}
     ${NAOS_TOP_BINARY}
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_VIRTIOIOD_BINARY}
@@ -318,6 +332,7 @@ add_custom_command(
             --package exfatd
             --package vdevd
             --package shmd
+            --package authd
             --package fifod
             --package udsd
             --package netd
@@ -687,6 +702,7 @@ function(add_naos_special_service name binary install_path)
 endfunction()
 add_naos_special_service(vdevd ${NAOS_VDEVD_BINARY} ${NAOS_VDEVD_INSTALL})
 add_naos_special_service(shmd ${NAOS_SHMD_BINARY} ${NAOS_SHMD_INSTALL})
+add_naos_special_service(authd ${NAOS_AUTHD_BINARY} ${NAOS_AUTHD_INSTALL})
 add_naos_special_service(fifod ${NAOS_FIFOD_BINARY} ${NAOS_FIFOD_INSTALL})
 add_naos_special_service(udsd ${NAOS_UDSD_BINARY} ${NAOS_UDSD_INSTALL})
 add_naos_special_service(netd ${NAOS_NETD_BINARY} ${NAOS_NETD_INSTALL})
@@ -733,5 +749,24 @@ add_custom_command(
     DEPENDS naos_rust_build ${NAOS_EVTEST_BINARY} ${NAOS_RUST_BUILD_CONFIG}
     VERBATIM)
 add_custom_target(naos-evtest ALL DEPENDS ${NAOS_EVTEST_INSTALL})
+
+foreach(_auth_tool IN ITEMS
+    "userctl;${NAOS_USERCTL_BINARY};${NAOS_USERCTL_INSTALL}"
+    "passwd;${NAOS_PASSWD_BINARY};${NAOS_PASSWD_INSTALL}"
+    "login;${NAOS_LOGIN_BINARY};${NAOS_LOGIN_INSTALL}"
+    "su;${NAOS_SU_BINARY};${NAOS_SU_INSTALL}"
+    "sudo;${NAOS_SUDO_BINARY};${NAOS_SUDO_INSTALL}"
+    "naos-id;${NAOS_NAOS_ID_BINARY};${NAOS_NAOS_ID_INSTALL}")
+    list(GET _auth_tool 0 _tool_name)
+    list(GET _auth_tool 1 _tool_bin)
+    list(GET _auth_tool 2 _tool_dst)
+    add_custom_command(
+        OUTPUT ${_tool_dst}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin
+        COMMAND ${CMAKE_COMMAND} -E copy ${_tool_bin} ${_tool_dst}
+        DEPENDS naos_rust_build ${_tool_bin} ${NAOS_RUST_BUILD_CONFIG}
+        VERBATIM)
+    add_custom_target(naos-${_tool_name} ALL DEPENDS ${_tool_dst})
+endforeach()
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../coreutils-build.cmake)

@@ -80,6 +80,8 @@ impl Default for Quota {
 
 struct Entry<R> {
     region: R,
+    uid: u32,
+    gid: u32,
     mode: u32,
     writable: bool,
 }
@@ -144,6 +146,16 @@ impl<R: SharedRegion> SharedMemoryManager<R> {
     }
 
     pub fn open(&mut self, raw_name: &[u8], flags: u32, mode: u32) -> Result<OpenResult<R>, i64> {
+        self.open_with_cred(raw_name, flags, mode, &naos_dac::Credentials::root())
+    }
+
+    pub fn open_with_cred(
+        &mut self,
+        raw_name: &[u8],
+        flags: u32,
+        mode: u32,
+        cred: &naos_dac::Credentials,
+    ) -> Result<OpenResult<R>, i64> {
         let name = normalize_name(raw_name)?;
         let access = flags & O_ACCMODE;
         if access != O_RDONLY && access != O_RDWR {
@@ -159,6 +171,9 @@ impl<R: SharedRegion> SharedMemoryManager<R> {
             if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 {
                 return Err(EEXIST);
             }
+            let perms = naos_dac::NodePerms::new(entry.uid, entry.gid, entry.mode, false);
+            naos_dac::check_open(cred, &perms, true, writable, false, 0)
+                .map_err(|e| e as i64)?;
             if (flags & O_TRUNC) != 0 {
                 if !writable || !entry.writable {
                     return Err(EACCES);
@@ -201,7 +216,9 @@ impl<R: SharedRegion> SharedMemoryManager<R> {
             name,
             Entry {
                 region,
-                mode,
+                uid: cred.euid,
+                gid: cred.egid,
+                mode: if mode == 0 { 0o666 } else { mode & 0o777 },
                 writable,
             },
         );

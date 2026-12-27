@@ -358,18 +358,10 @@ pub fn accept_listener(listener: &OwnedHandle) -> Result<ProtocolServerEndpoint,
     let mut raw_resources = [sys::HANDLE_INVALID; naos_idl::MAX_RESOURCES];
     let mut frame = sys::ChannelReceiveFrame {
         struct_size: core::mem::size_of::<sys::ChannelReceiveFrame>() as u32,
-        flags: 0,
-        method_id: 0,
-        bytes: 0,
-        byte_capacity: 0,
         resources: raw_resources.as_mut_ptr() as u64,
         resource_capacity: naos_idl::MAX_RESOURCES as u64,
         responder: sys::HANDLE_INVALID,
-        actual_bytes: 0,
-        actual_resources: 0,
-        required_bytes: 0,
-        required_resources: 0,
-        caller_pid: 0,
+        ..sys::ChannelReceiveFrame::default()
     };
     let status = unsafe { sys::_na_channel_receive(listener.get(), &mut frame) };
     if status != sys::STATUS_OK {

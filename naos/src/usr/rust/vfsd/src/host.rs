@@ -477,6 +477,8 @@ impl<'ctx> directory::DirectoryServiceKitHandler<HostRequestContext<'ctx>> for H
                 u.mode,
                 (u.access_seconds, u.access_nanoseconds),
                 (u.modify_seconds, u.modify_nanoseconds),
+                u.uid,
+                u.gid,
             )
             .map_err(errno_failure)?;
         Ok(RpcMethodReply::new(directory::set_metadata_response {}))
@@ -589,6 +591,43 @@ impl<'ctx> directory::DirectoryServiceKitHandler<HostRequestContext<'ctx>> for H
         Ok(reply)
     }
 
+    async fn clone_scoped<'s>(
+        &'s mut self,
+        context: &mut HostRequestContext<'ctx>,
+        request: directory::clone_scoped_request,
+    ) -> Result<RpcMethodReply<directory::clone_scoped_response, Self::Resource>, RpcOutcome> {
+        if request.scope_flags & !7 != 0 || !context.request.bulk.is_empty() {
+            return Err(rpc_failure(-22));
+        }
+        let (root, current) = self.state.scope(context.request).map_err(errno_failure)?;
+        let new_root = if request.scope_flags & naos_dac::DIR_SCOPE_CONFINED != 0 {
+            current
+        } else {
+            root
+        };
+        let fd = self.state.fs.open_node(current).map_err(errno_failure)?;
+        let endpoint = self
+            .state
+            .endpoint(
+                context.server,
+                &directory::protocol_descriptor(),
+                FileKind::Directory,
+                fd,
+                0,
+                new_root,
+                current,
+            )
+            .map_err(|error| {
+                let _ = self.state.fs.close(fd);
+                errno_failure(error)
+            })?;
+        let mut reply = RpcMethodReply::new(directory::clone_scoped_response {
+            directory: ResourceSlot::new(0).expect("resource slot zero"),
+        });
+        reply.resources.push(endpoint);
+        Ok(reply)
+    }
+
     unsupported_directory_method!(path, directory::path_request, directory::path_response<'s>);
     unsupported_directory_method!(link, directory::link_request<'_>, directory::link_response);
     unsupported_directory_method!(
@@ -658,6 +697,8 @@ impl<'ctx> file::FileServiceKitHandler<HostRequestContext<'ctx>> for Handler {
                 u.mode,
                 (u.access_seconds, u.access_nanoseconds),
                 (u.modify_seconds, u.modify_nanoseconds),
+                u.uid,
+                u.gid,
             )
             .map_err(errno_failure)?;
         Ok(RpcMethodReply::new(file::set_metadata_response {}))

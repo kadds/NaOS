@@ -539,16 +539,15 @@ impl<D: BlockClient + Clone> FatWorker<D> {
         accessed: (i64, i64),
         modified: (i64, i64),
     ) -> Result<(), FsError> {
-        if mask & !7 != 0 || (mask & 1 != 0 && mode & !0o7777 != 0) {
+        if mask & !0x1f != 0 || (mask & 1 != 0 && mode & !0o7777 != 0) {
             return Err(FsError::new(Errno::EInval));
         }
         if self.read_only && mask != 0 {
             return Err(FsError::new(Errno::ERofs));
         }
         let stat = self.lookup(path)?;
-        if mask & 1 != 0 && mode != 0o755 {
-            return Err(FsError::new(Errno::EOpNotSupp));
-        }
+        // FAT32/exFAT has no native Unix mode/uid/gid metadata:
+        // default QUIET_METADATA mode accepts chmod/chown after validation.
         let atime = if mask & 2 != 0 {
             Some(epoch_to_datetime(accessed)?)
         } else {

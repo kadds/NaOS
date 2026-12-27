@@ -956,26 +956,40 @@ impl directory::DirectoryHandler for DirectoryContext<'_> {
             return Err(fail(EINVAL));
         }
         let update = request.update;
-        if update.mask & !7 != 0 {
+        if update.mask & !0x1f != 0 {
             return Err(fail(EINVAL));
         }
         let path = self.resolve(request.path)?;
-        if update.mask & 1 != 0 {
-            self.fs.chmod(&path, update.mode).map_err(fail)?;
-        }
-        if update.mask & 6 != 0 {
-            self.fs
-                .set_metadata_path(
-                    &path,
-                    update.mask & 6,
-                    0,
-                    (update.access_seconds, update.access_nanoseconds),
-                    (update.modify_seconds, update.modify_nanoseconds),
-                    true,
-                )
-                .map_err(fail)?;
-        }
+        let nofollow = request.flags & LOOKUP_NOFOLLOW_FLAG != 0;
+        self.fs
+            .set_metadata_path(
+                &path,
+                update.mask,
+                update.mode,
+                (update.access_seconds, update.access_nanoseconds),
+                (update.modify_seconds, update.modify_nanoseconds),
+                update.uid,
+                update.gid,
+                nofollow,
+            )
+            .map_err(fail)?;
         Ok(MethodReply::new(directory::set_metadata_response {}))
+    }
+
+    fn clone_scoped<'s>(
+        &'s mut self,
+        request: directory::clone_scoped_request,
+    ) -> Result<MethodReply<'s, directory::clone_scoped_response>, FailInvocation> {
+        if request.scope_flags & !7 != 0 {
+            return Err(fail(EINVAL));
+        }
+        let reply = self.clone_binding(directory::clone_binding_request {})?;
+        Ok(MethodReply::with_resources(
+            directory::clone_scoped_response {
+                directory: reply.response.directory,
+            },
+            reply.resources,
+        ))
     }
 }
 
@@ -1017,25 +1031,20 @@ impl file::FileHandler for FileContext<'_> {
         request: file::set_metadata_request,
     ) -> Result<MethodReply<'s, file::set_metadata_response>, FailInvocation> {
         let update = request.update;
-        if update.mask & !7 != 0 {
+        if update.mask & !0x1f != 0 {
             return Err(fail(EINVAL));
         }
-        if update.mask & 1 != 0 {
-            self.fs
-                .fchmod(self.binding.session, update.mode)
-                .map_err(fail)?;
-        }
-        if update.mask & 6 != 0 {
-            self.fs
-                .fset_metadata(
-                    self.binding.session,
-                    update.mask & 6,
-                    0,
-                    (update.access_seconds, update.access_nanoseconds),
-                    (update.modify_seconds, update.modify_nanoseconds),
-                )
-                .map_err(fail)?;
-        }
+        self.fs
+            .fset_metadata(
+                self.binding.session,
+                update.mask,
+                update.mode,
+                (update.access_seconds, update.access_nanoseconds),
+                (update.modify_seconds, update.modify_nanoseconds),
+                update.uid,
+                update.gid,
+            )
+            .map_err(fail)?;
         Ok(MethodReply::new(file::set_metadata_response {}))
     }
 

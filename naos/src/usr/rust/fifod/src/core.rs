@@ -81,6 +81,8 @@ enum State<P> {
 }
 
 struct Entry<P> {
+    uid: u32,
+    gid: u32,
     mode: u32,
     state: State<P>,
 }
@@ -125,6 +127,15 @@ impl<F: PipeFactory> FifoTable<F> {
     }
 
     pub fn mkfifo(&mut self, raw_name: &[u8], mode: u32) -> Result<(), i64> {
+        self.mkfifo_with_cred(raw_name, mode, &naos_dac::Credentials::root())
+    }
+
+    pub fn mkfifo_with_cred(
+        &mut self,
+        raw_name: &[u8],
+        mode: u32,
+        cred: &naos_dac::Credentials,
+    ) -> Result<(), i64> {
         let name = normalize_name(raw_name)?;
         if self.entries.contains_key(&name) {
             return Err(EEXIST);
@@ -132,7 +143,9 @@ impl<F: PipeFactory> FifoTable<F> {
         self.entries.insert(
             name,
             Entry {
-                mode,
+                uid: cred.euid,
+                gid: cred.egid,
+                mode: if mode == 0 { 0o666 } else { mode & 0o777 },
                 state: State::Idle,
             },
         );
@@ -197,6 +210,23 @@ impl<F: PipeFactory> FifoTable<F> {
         request_id: RequestId,
         responder: u64,
     ) -> Result<OpenAction<F::Endpoint>, i64> {
+        self.open_with_cred(
+            raw_name,
+            flags,
+            request_id,
+            responder,
+            &naos_dac::Credentials::root(),
+        )
+    }
+
+    pub fn open_with_cred(
+        &mut self,
+        raw_name: &[u8],
+        flags: u32,
+        request_id: RequestId,
+        responder: u64,
+        cred: &naos_dac::Credentials,
+    ) -> Result<OpenAction<F::Endpoint>, i64> {
         let name = normalize_name(raw_name)?;
         if (flags & !(OPEN_READ | OPEN_WRITE | OPEN_NONBLOCK)) != 0 {
             return Err(EINVAL);
@@ -213,6 +243,9 @@ impl<F: PipeFactory> FifoTable<F> {
             request_id
         };
         let entry = self.entries.get_mut(&name).ok_or(ENOENT)?;
+        let perms = naos_dac::NodePerms::new(entry.uid, entry.gid, entry.mode, false);
+        naos_dac::check_open(cred, &perms, want_read, want_write, false, 0)
+            .map_err(|e| e as i64)?;
 
         match &mut entry.state {
             State::Connected { instance } => {

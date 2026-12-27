@@ -263,6 +263,11 @@ struct invocation_request
     u64 method_id = 0;
     u64 operation_deadline = 0;
     process_id caller_pid = 0;
+    u32 caller_euid = 0;
+    u32 caller_egid = 0;
+    u32 caller_ruid = 0;
+    u32 caller_rgid = 0;
+    u64 caller_cred_generation = 0;
     u32 caller_cpu = ~u32{0};
     u64 metrics_enqueued_at_ns = 0;
     u64 metrics_claimed_at_ns = 0;
@@ -276,11 +281,17 @@ struct invocation_request
     invocation_request *discard_next = nullptr;
 
     invocation_request(freelibcxx::Allocator *allocator, handle_t<invocation_state> state, u64 method_id,
-                       u64 operation_deadline, process_id caller_pid, u32 caller_cpu)
+                       u64 operation_deadline, process_id caller_pid, u32 caller_cpu, u32 caller_euid = 0,
+                       u32 caller_egid = 0, u32 caller_ruid = 0, u32 caller_rgid = 0, u64 caller_cred_generation = 0)
         : state(std::move(state))
         , method_id(method_id)
         , operation_deadline(operation_deadline)
         , caller_pid(caller_pid)
+        , caller_euid(caller_euid)
+        , caller_egid(caller_egid)
+        , caller_ruid(caller_ruid)
+        , caller_rgid(caller_rgid)
+        , caller_cred_generation(caller_cred_generation)
         , caller_cpu(caller_cpu)
         , bytes(allocator)
         , resources(allocator)

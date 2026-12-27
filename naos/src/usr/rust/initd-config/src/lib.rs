@@ -256,6 +256,10 @@ pub struct Service {
     #[serde(default)]
     pub root: RootModeValue,
     #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
     pub namespace: Namespace,
 }
 
@@ -642,6 +646,21 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::shared_memory_manager::PROTOCOL_UUID,
                 naos_idl::shared_memory_manager::PROTOCOL_REVISION,
                 naos_idl::shared_memory_manager::PROTOCOL_FEATURES,
+            ),
+            "UserDirectory" => (
+                naos_idl::user_directory::PROTOCOL_UUID,
+                naos_idl::user_directory::PROTOCOL_REVISION,
+                naos_idl::user_directory::PROTOCOL_FEATURES,
+            ),
+            "AuthService" => (
+                naos_idl::auth_service::PROTOCOL_UUID,
+                naos_idl::auth_service::PROTOCOL_REVISION,
+                naos_idl::auth_service::PROTOCOL_FEATURES,
+            ),
+            "AuthAdmin" => (
+                naos_idl::auth_admin::PROTOCOL_UUID,
+                naos_idl::auth_admin::PROTOCOL_REVISION,
+                naos_idl::auth_admin::PROTOCOL_FEATURES,
             ),
             "UnixSocketManager" => (
                 naos_idl::unix_socket_manager::PROTOCOL_UUID,
@@ -1048,10 +1067,10 @@ fn validate_service<C: ProtocolCatalog>(
             "early services require mandatory dependencies",
         ));
     }
-    if service.allow_process_spawn && !early && service.name != "gettyd" {
+    if service.allow_process_spawn && !early && service.name != "gettyd" && service.name != "authd" {
         return Err(ConfigError::field(
             format!("{prefix}.allow_process_spawn"),
-            "only early services and gettyd may enable process_spawn",
+            "only early services, gettyd, and authd may enable process_spawn",
         ));
     }
     if !service.namespace.observe.is_empty() || !service.namespace.listen.is_empty() {

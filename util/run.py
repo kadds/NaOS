@@ -338,10 +338,17 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
             argv.extend(["-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0"])
     # -nographic muxes the serial port onto stdio and conflicts with an
     # explicit `-serial file:` capture; keep headless mode display-only.
+    vnc = getattr(args, "vnc", None)
+    if args.nographic and vnc is not None:
+        raise ValueError("--nographic cannot be combined with --vnc")
     if args.nographic:
         argv.extend(["-display", "none"])
         if args.monitor is None:
             argv.extend(["-monitor", "none"])
+    elif vnc is not None:
+        if not vnc:
+            raise ValueError("--vnc display specification must not be empty")
+        argv.extend(["-display", "none", "-vnc", vnc])
     else:
         argv.extend(QEMU_GRAPHIC_ARGS)
     if getattr(args, "no_vga", False):
@@ -852,7 +859,12 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="include the opt-in EDU driver in the QEMU ISO",
     )
-    parser.add_argument("-n", "--nographic", action="store_true", help="run without a graphical display")
+    display_group = parser.add_mutually_exclusive_group()
+    display_group.add_argument("-n", "--nographic", action="store_true", help="run without a graphical display")
+    display_group.add_argument(
+        "--vnc",
+        help="expose QEMU display over VNC (for example ':0,websocket=5700')",
+    )
     parser.add_argument("--no-vga", action="store_true", help="disable the guest VGA device")
     parser.add_argument("-u", "--uefi", action="store_true", help="boot QEMU with UEFI firmware")
     parser.add_argument("--iso", action="store_true", help="build and boot an ISO from this build")

@@ -1414,7 +1414,9 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
     if (status != NA_STATUS_OK)
         return finish(status);
     if (!valid_struct_size(values.struct_size, sizeof(values)) || values.flags != 0 || values.method_id != 0 ||
-        values.responder != NA_HANDLE_INVALID || values.caller_pid != 0)
+        values.responder != NA_HANDLE_INVALID || values.caller_pid != 0 || values.caller_euid != 0 ||
+        values.caller_egid != 0 || values.caller_ruid != 0 || values.caller_rgid != 0 ||
+        values.caller_cred_generation != 0)
         return finish(NA_STATUS_INVALID_ARGUMENT);
     if (values.byte_capacity > NA_CHANNEL_MAX_MESSAGE_BYTES || values.resource_capacity > NA_CHANNEL_MAX_RESOURCES)
         return finish(NA_STATUS_INVALID_ARGUMENT);

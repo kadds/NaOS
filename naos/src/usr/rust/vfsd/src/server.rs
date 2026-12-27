@@ -720,6 +720,13 @@ impl VfsServer {
                         },
                         error_metrics_enabled: Cell::new(true),
                         region,
+                        caller_cred: naos_dac::Credentials::from_ids(
+                            incoming.caller_ruid,
+                            incoming.caller_euid,
+                            incoming.caller_rgid,
+                            incoming.caller_egid,
+                        ),
+                        scope_flags: 0,
                         scratch: Vec::new(),
                     };
                     directory::dispatch(&mut handler, incoming, reply_wire)
@@ -752,6 +759,12 @@ impl VfsServer {
                             pending_lock_grants,
                             region,
                             caller_pid: incoming.caller_pid,
+                            caller_cred: naos_dac::Credentials::from_ids(
+                                incoming.caller_ruid,
+                                incoming.caller_euid,
+                                incoming.caller_rgid,
+                                incoming.caller_egid,
+                            ),
                             process_io,
                             root_metrics: if mount == crate::mount::ROOT_MOUNT_ID {
                                 Some(root_metrics)
@@ -1477,6 +1490,13 @@ pub(crate) fn dispatch_directory_for_test(
         root_metrics: None,
         error_metrics_enabled: Cell::new(true),
         region: None,
+        caller_cred: naos_dac::Credentials::from_ids(
+            incoming.caller_ruid,
+            incoming.caller_euid,
+            incoming.caller_rgid,
+            incoming.caller_egid,
+        ),
+        scope_flags: 0,
         scratch: Vec::new(),
     };
     directory::dispatch(&mut handler, incoming, reply_wire)
@@ -1585,6 +1605,8 @@ struct DirectoryContext<'a> {
     root_metrics: Option<&'a RootMountMetrics>,
     error_metrics_enabled: Cell<bool>,
     region: Option<sys::Handle>,
+    caller_cred: naos_dac::Credentials,
+    scope_flags: u64,
     scratch: Vec<u8>,
 }
 
@@ -2613,6 +2635,24 @@ impl DirectoryHandler for DirectoryContext<'_> {
             Err(errno) => return Err(fail(errno)),
         };
         let meta = self.fs.metadata_of(node).map_err(fail)?;
+        let node_perms = naos_dac::NodePerms::new(
+            meta.uid,
+            meta.gid,
+            meta.permissions,
+            meta.kind == FileKind::Directory,
+        );
+        let want_read = (mode & open_mode::READ) != 0;
+        let want_write = (mode & open_mode::WRITE) != 0 || (flags & walk_flags::TRUNC) != 0;
+        if let Err(err) = naos_dac::check_open(
+            &self.caller_cred,
+            &node_perms,
+            want_read,
+            want_write,
+            false,
+            self.scope_flags,
+        ) {
+            return Err(FailInvocation::domain(-(err as i64)));
+        }
         self.open_node_as_endpoint(node, meta.kind, flags, mode)
     }
 
@@ -2780,14 +2820,43 @@ impl DirectoryHandler for DirectoryContext<'_> {
         } else {
             self.current
         };
-        if request.flags & CREATE_FLAG_DIRECTORY != 0 {
+        let parent_meta = self.fs.metadata_of(base).map_err(fail)?;
+        let parent_perms = naos_dac::NodePerms::new(
+            parent_meta.uid,
+            parent_meta.gid,
+            parent_meta.permissions,
+            true,
+        );
+        if let Err(err) = naos_dac::check_create(&self.caller_cred, &parent_perms, self.scope_flags) {
+            return Err(FailInvocation::domain(-(err as i64)));
+        }
+        let created_id = if request.flags & CREATE_FLAG_DIRECTORY != 0 {
             self.fs
                 .mkdir_scoped(self.root, base, &local_path)
-                .map_err(fail)?;
+                .map_err(fail)?
+                .node_id
         } else {
             self.fs
                 .create_scoped(self.root, base, &local_path, false)
-                .map_err(fail)?;
+                .map_err(fail)?
+                .node_id
+        };
+        if self.caller_cred.euid != 0 || self.caller_cred.egid != 0 {
+            let (uid, gid, mode) = naos_dac::new_node_ownership(
+                &self.caller_cred,
+                &parent_perms,
+                request.mode as u32,
+                request.flags & CREATE_FLAG_DIRECTORY != 0,
+            );
+            let _ = self.fs.set_metadata(
+                created_id,
+                1 | 8 | 16,
+                mode & naos_dac::S_PERM_MASK,
+                (0, 0),
+                (0, 0),
+                uid,
+                gid,
+            );
         }
         Ok(MethodReply::new(directory::create_response {}))
     }
@@ -2825,6 +2894,31 @@ impl DirectoryHandler for DirectoryContext<'_> {
         } else {
             self.current
         };
+        let parent_meta = self.fs.metadata_of(base).map_err(fail)?;
+        let parent_perms = naos_dac::NodePerms::new(
+            parent_meta.uid,
+            parent_meta.gid,
+            parent_meta.permissions,
+            true,
+        );
+        if let Ok(target_node) = self.fs.lookup_scoped(self.root, base, &local_path, false) {
+            if let Ok(target_meta) = self.fs.metadata_of(target_node) {
+                let target_perms = naos_dac::NodePerms::new(
+                    target_meta.uid,
+                    target_meta.gid,
+                    target_meta.permissions,
+                    target_meta.kind == FileKind::Directory,
+                );
+                if let Err(err) = naos_dac::check_remove(
+                    &self.caller_cred,
+                    &parent_perms,
+                    &target_perms,
+                    self.scope_flags,
+                ) {
+                    return Err(FailInvocation::domain(-(err as i64)));
+                }
+            }
+        }
         if request.flags & CREATE_FLAG_DIRECTORY != 0 {
             self.fs
                 .rmdir_scoped(self.root, base, &local_path)
@@ -2879,10 +2973,25 @@ impl DirectoryHandler for DirectoryContext<'_> {
         } else {
             self.current
         };
-        // Single-user uid/gid 0 policy (ADR §5.2): possession is authority,
-        // so any existing node grants every access mode.
         match self.fs.lookup_scoped(self.root, base, &local_path, true) {
-            Ok(_) => Ok(MethodReply::new(directory::access_response {})),
+            Ok(node) => {
+                let meta = self.fs.metadata_of(node).map_err(fail)?;
+                let node_perms = naos_dac::NodePerms::new(
+                    meta.uid,
+                    meta.gid,
+                    meta.permissions,
+                    meta.kind == FileKind::Directory,
+                );
+                if let Err(err) = naos_dac::check_access(
+                    &self.caller_cred,
+                    &node_perms,
+                    request.mode as u32,
+                    true,
+                ) {
+                    return Err(FailInvocation::domain(-(err as i64)));
+                }
+                Ok(MethodReply::new(directory::access_response {}))
+            }
             Err(_) => Err(FailInvocation::domain(-Errno::EAccess.to_i32() as i64)),
         }
     }
@@ -3070,6 +3179,35 @@ impl DirectoryHandler for DirectoryContext<'_> {
         ))
     }
 
+    fn clone_scoped<'s>(
+        &'s mut self,
+        request: directory::clone_scoped_request,
+    ) -> Result<MethodReply<'s, directory::clone_scoped_response>, FailInvocation> {
+        if request.scope_flags & !7 != 0 {
+            return Err(fail(Errno::EInval));
+        }
+        let confined = (request.scope_flags & naos_dac::DIR_SCOPE_CONFINED) != 0;
+        let (slot, resources) = if let Some(scope) = self.external_scope.clone() {
+            let new_root = if confined {
+                scope.current_path.clone()
+            } else {
+                scope.root_path
+            };
+            self.spawn_external_directory(new_root, scope.current_path)?
+        } else {
+            let new_root = if confined { self.current } else { self.root };
+            self.spawn_endpoint(Binding::Directory {
+                mount: self.mount,
+                root: new_root,
+                current: self.current,
+            })?
+        };
+        Ok(MethodReply::with_resources(
+            directory::clone_scoped_response { directory: slot },
+            resources,
+        ))
+    }
+
     fn stat_node<'s>(
         &'s mut self,
         request: directory::stat_node_request<'_>,
@@ -3174,13 +3312,50 @@ impl DirectoryHandler for DirectoryContext<'_> {
                     )
                     .map_err(fail)?;
                 let u = request.update;
+                let meta = self.fs.metadata_of(node).map_err(fail)?;
+                let node_perms = naos_dac::NodePerms::new(
+                    meta.uid,
+                    meta.gid,
+                    meta.permissions,
+                    meta.kind == FileKind::Directory,
+                );
+                let mut eff_mode = u.mode;
+                let mut eff_uid = u.uid;
+                let mut eff_gid = u.gid;
+                if u.mask & 1 != 0 {
+                    eff_mode = naos_dac::check_chmod(
+                        &self.caller_cred,
+                        &node_perms,
+                        u.mode,
+                        self.scope_flags,
+                    )
+                    .map_err(|e| FailInvocation::domain(-(e as i64)))?
+                        & naos_dac::S_PERM_MASK;
+                }
+                if u.mask & 24 != 0 {
+                    let (nu, ng, nm) = naos_dac::check_chown(
+                        &self.caller_cred,
+                        &node_perms,
+                        if u.mask & 8 != 0 { Some(u.uid) } else { None },
+                        if u.mask & 16 != 0 { Some(u.gid) } else { None },
+                        self.scope_flags,
+                    )
+                    .map_err(|e| FailInvocation::domain(-(e as i64)))?;
+                    eff_uid = nu;
+                    eff_gid = ng;
+                    if u.mask & 1 == 0 {
+                        eff_mode = nm & naos_dac::S_PERM_MASK;
+                    }
+                }
                 self.fs
                     .set_metadata(
                         node,
                         u.mask,
-                        u.mode,
+                        eff_mode,
                         (u.access_seconds, u.access_nanoseconds),
                         (u.modify_seconds, u.modify_nanoseconds),
+                        eff_uid,
+                        eff_gid,
                     )
                     .map_err(fail)?;
             }
@@ -3379,6 +3554,7 @@ struct FileContext<'a> {
     pending_lock_grants: &'a mut Vec<Grant>,
     region: Option<sys::Handle>,
     caller_pid: u64,
+    caller_cred: naos_dac::Credentials,
     process_io: &'a mut ProcessIoTable,
     root_metrics: Option<&'a RootMountMetrics>,
 }
@@ -3426,15 +3602,44 @@ impl FileHandler for FileContext<'_> {
         &'s mut self,
         request: file::set_metadata_request,
     ) -> Result<MethodReply<'s, file::set_metadata_response>, FailInvocation> {
-        let id = self.fs.fstat(self.fd).map_err(fail)?.node_id;
+        let meta = self.fs.fstat(self.fd).map_err(fail)?;
+        let id = meta.node_id;
         let u = request.update;
+        let node_perms = naos_dac::NodePerms::new(
+            meta.uid,
+            meta.gid,
+            meta.permissions,
+            meta.kind == FileKind::Directory,
+        );
+        let mut eff_mode = u.mode;
+        let mut eff_uid = u.uid;
+        let mut eff_gid = u.gid;
+        if u.mask & 1 != 0 {
+            eff_mode = naos_dac::check_chmod(&self.caller_cred, &node_perms, u.mode, 0)
+                .map_err(|e| FailInvocation::domain(-(e as i64)))?
+                & naos_dac::S_PERM_MASK;
+        }
+        if u.mask & 24 != 0 {
+            let (nu, ng, _) = naos_dac::check_chown(
+                &self.caller_cred,
+                &node_perms,
+                if u.mask & 8 != 0 { Some(u.uid) } else { None },
+                if u.mask & 16 != 0 { Some(u.gid) } else { None },
+                0,
+            )
+            .map_err(|e| FailInvocation::domain(-(e as i64)))?;
+            eff_uid = nu;
+            eff_gid = ng;
+        }
         self.fs
             .set_metadata(
                 id,
                 u.mask,
-                u.mode,
+                eff_mode,
                 (u.access_seconds, u.access_nanoseconds),
                 (u.modify_seconds, u.modify_nanoseconds),
+                eff_uid,
+                eff_gid,
             )
             .map_err(fail)?;
         Ok(MethodReply::new(file::set_metadata_response {}))
@@ -4115,6 +4320,8 @@ mod tests {
             root_metrics: None,
             error_metrics_enabled: Cell::new(true),
             region: None,
+            caller_cred: naos_dac::Credentials::root(),
+            scope_flags: 0,
             scratch: Vec::new(),
         };
 
@@ -4155,6 +4362,8 @@ mod tests {
             root_metrics: None,
             error_metrics_enabled: Cell::new(true),
             region: None,
+            caller_cred: naos_dac::Credentials::root(),
+            scope_flags: 0,
             scratch: Vec::new(),
         };
 
@@ -4240,6 +4449,8 @@ mod tests {
             root_metrics: None,
             error_metrics_enabled: Cell::new(true),
             region: None,
+            caller_cred: naos_dac::Credentials::root(),
+            scope_flags: 0,
             scratch: Vec::new(),
         };
         match context.resolve_path(b"/").unwrap() {
@@ -4318,6 +4529,8 @@ mod tests {
             root_metrics: None,
             error_metrics_enabled: Cell::new(true),
             region: None,
+            caller_cred: naos_dac::Credentials::root(),
+            scope_flags: 0,
             scratch: Vec::new(),
         };
         assert!(

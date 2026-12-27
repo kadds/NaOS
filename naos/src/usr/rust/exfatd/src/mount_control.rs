@@ -1686,6 +1686,20 @@ impl<D: BlockClient + Clone> DirectoryHandler for DirectoryContext<'_, D> {
             t,
         ))
     }
+    fn clone_scoped<'s>(
+        &'s mut self,
+        request: directory::clone_scoped_request,
+    ) -> Result<MethodReply<'s, directory::clone_scoped_response>, FailInvocation> {
+        if request.scope_flags & !7 != 0 {
+            return Err(fail(FsError::new(Errno::EInval)));
+        }
+        let confined = self.state.confined || (request.scope_flags & 1 != 0);
+        let (slot, t) = self.open_dir(self.state.path.clone(), confined)?;
+        Ok(MethodReply::with_resources(
+            directory::clone_scoped_response { directory: slot },
+            t,
+        ))
+    }
     fn set_metadata<'s>(
         &'s mut self,
         request: directory::set_metadata_request<'_>,

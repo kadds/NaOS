@@ -132,25 +132,25 @@ struct FifoHandler {
     table: Arc<Mutex<FifoTable<RawPipeFactory>>>,
 }
 
-impl fifo_manager::FifoManagerServiceKitHandler<()> for FifoHandler {
+impl fifo_manager::FifoManagerServiceKitHandler<naos_dac::Credentials> for FifoHandler {
     type Resource = EndpointResource;
 
     async fn mkfifo<'s>(
         &'s mut self,
-        _ctx: &mut (),
+        cred: &mut naos_dac::Credentials,
         request: fifo_manager::mkfifo_request<'_>,
     ) -> Result<RpcMethodReply<fifo_manager::mkfifo_response, Self::Resource>, RpcOutcome>
     {
         let mut table = self.table.lock().map_err(|_| failure(EIO))?;
         table
-            .mkfifo(request.name, request.mode)
+            .mkfifo_with_cred(request.name, request.mode, cred)
             .map_err(failure)?;
         Ok(RpcMethodReply::new(fifo_manager::mkfifo_response {}))
     }
 
     async fn open<'s>(
         &'s mut self,
-        _ctx: &mut (),
+        _ctx: &mut naos_dac::Credentials,
         _request: fifo_manager::open_request<'_>,
     ) -> Result<RpcMethodReply<fifo_manager::open_response, Self::Resource>, RpcOutcome>
     {
@@ -159,7 +159,7 @@ impl fifo_manager::FifoManagerServiceKitHandler<()> for FifoHandler {
 
     async fn unlink<'s>(
         &'s mut self,
-        _ctx: &mut (),
+        _ctx: &mut naos_dac::Credentials,
         request: fifo_manager::unlink_request<'_>,
     ) -> Result<RpcMethodReply<fifo_manager::unlink_response, Self::Resource>, RpcOutcome>
     {
@@ -170,7 +170,7 @@ impl fifo_manager::FifoManagerServiceKitHandler<()> for FifoHandler {
 
     async fn stat<'s>(
         &'s mut self,
-        _ctx: &mut (),
+        _ctx: &mut naos_dac::Credentials,
         request: fifo_manager::stat_request<'_>,
     ) -> Result<RpcMethodReply<fifo_manager::stat_response, Self::Resource>, RpcOutcome>
     {
@@ -214,6 +214,12 @@ impl ServeHandler for FifoServer {
                     .await;
                 return;
             };
+            let cred = naos_dac::Credentials::from_ids(
+                request.caller_ruid,
+                request.caller_euid,
+                request.caller_rgid,
+                request.caller_egid,
+            );
             let action = {
                 let Ok(mut table) = self.table.lock() else {
                     let _ = server
@@ -221,7 +227,7 @@ impl ServeHandler for FifoServer {
                         .await;
                     return;
                 };
-                table.open(value.name, value.flags, 0, 0)
+                table.open_with_cred(value.name, value.flags, 0, 0, &cred)
             };
             match action {
                 Ok(OpenAction::Ready(ready)) => {
@@ -304,8 +310,14 @@ impl ServeHandler for FifoServer {
             }
             return;
         }
+        let mut cred = naos_dac::Credentials::from_ids(
+            request.caller_ruid,
+            request.caller_euid,
+            request.caller_rgid,
+            request.caller_egid,
+        );
         let rpc = request.rpc_request();
-        let result = fifo_manager::dispatch_servicekit(&rpc, &mut (), &mut self.handler).await;
+        let result = fifo_manager::dispatch_servicekit(&rpc, &mut cred, &mut self.handler).await;
         let _ = server.respond_dispatch(request, result).await;
     }
 }

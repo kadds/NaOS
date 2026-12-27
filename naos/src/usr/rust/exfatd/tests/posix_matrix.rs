@@ -102,9 +102,11 @@ fn metadata_updates_time_fields_without_changing_other_fields() {
     assert_eq!(after.modified, (seconds - 1, 0)); // FAT modification time has two-second precision.
     assert_eq!(after.accessed, before.accessed);
     assert_eq!(after.created, before.created);
-    assert!(
-        w.set_metadata("/time", 5, 0o600, (0, 0), (seconds + 10, 0))
-            .is_err()
-    );
-    assert_eq!(w.lookup("/time").unwrap(), after);
+    // Default QUIET_METADATA mode accepts mode/uid/gid updates after validation
+    // while persisting supported FAT timestamps.
+    w.set_metadata("/time", 5, 0o600, (0, 0), (seconds + 10, 0))
+        .unwrap();
+    let updated = w.lookup("/time").unwrap();
+    assert_eq!(updated.modified, (seconds + 9, 0));
+    assert!(w.set_metadata("/time", 1 << 10, 0, (0, 0), (0, 0)).is_err());
 }

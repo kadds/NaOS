@@ -832,6 +832,24 @@ impl<'context, 'state> directory::DirectoryServiceKitHandler<FatServiceContext<'
         Ok(reply)
     }
 
+    async fn clone_scoped<'s>(
+        &'s mut self,
+        context: &mut FatServiceContext<'context>,
+        request: directory::clone_scoped_request,
+    ) -> Result<RpcMethodReply<directory::clone_scoped_response, Self::Resource>, RpcOutcome> {
+        if request.scope_flags & !7 != 0 {
+            return Err(errno_failure(22));
+        }
+        let cloned = self
+            .clone_binding(context, directory::clone_binding_request {})
+            .await?;
+        let mut reply = RpcMethodReply::new(directory::clone_scoped_response {
+            directory: cloned.response.directory,
+        });
+        reply.resources = cloned.resources;
+        Ok(reply)
+    }
+
     async fn set_metadata<'s>(
         &'s mut self,
         context: &mut FatServiceContext<'context>,
