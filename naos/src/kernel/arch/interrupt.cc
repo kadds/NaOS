@@ -12,7 +12,6 @@
 #include "kernel/irq/soft_irq_drain.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/kasan.hpp"
-#include "kernel/mm/list_node_cache.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/zone.hpp"
 #include "kernel/smp.hpp"
@@ -84,7 +83,8 @@ void init()
     a_code_len = (u64)interrupt_code_end - (u64)interrupt_code_start;
     a_code_len = (a_code_len + 7) & ~(7);
 
-    code_buffer = memory::KernelBuddyAllocatorV->allocate(a_code_len * num_of_interrupt, 8);
+    const u64 stub_pages = memory::align_up(a_code_len * num_of_interrupt, memory::page_size) / memory::page_size;
+    code_buffer = memory::alloc_pages(memory::pages_to_order(stub_pages));
     for (int i = 0; i < num_of_interrupt; i++)
     {
         build(i, 0);

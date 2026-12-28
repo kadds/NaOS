@@ -14,10 +14,7 @@ using request_map_t = freelibcxx::hash_map<u32, request_chain_t *, hash>;
 
 request_map_t *request_map;
 
-void init()
-{
-    request_map = memory::New<request_map_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
-}
+void init() { request_map = memory::New<request_map_t>(memory::KernelAllocatorV, memory::KernelAllocatorV); }
 
 bool send_io_request(request_t *request)
 {
@@ -28,7 +25,7 @@ bool send_io_request(request_t *request)
     {
         chain = *chain_opt;
         u64 size = chain->size();
-        auto stack = memory::NewArray<io_stack_t>(memory::KernelCommonAllocatorV, size);
+        auto stack = memory::NewArray<io_stack_t>(memory::KernelAllocatorV, size);
         request->inner.stack_size = (u32)size;
         request->inner.cur_stack_index = 0;
         request->inner.io_stack = stack;
@@ -42,7 +39,7 @@ bool send_io_request(request_t *request)
         auto device = ::dev::get_device(dev);
         if (unlikely(device == nullptr))
         {
-            memory::DeleteArray<io_stack_t>(memory::KernelCommonAllocatorV, stack, size);
+            memory::DeleteArray<io_stack_t>(memory::KernelAllocatorV, stack, size);
             request->inner.io_stack = nullptr;
             return false;
         }
@@ -50,7 +47,7 @@ bool send_io_request(request_t *request)
         auto driver = device->get_driver();
         if (unlikely(driver == nullptr))
         {
-            memory::DeleteArray<io_stack_t>(memory::KernelCommonAllocatorV, stack, size);
+            memory::DeleteArray<io_stack_t>(memory::KernelAllocatorV, stack, size);
             request->inner.io_stack = nullptr;
 
             return false;
@@ -58,12 +55,12 @@ bool send_io_request(request_t *request)
         driver->on_io_request(request);
         if (request->poll)
         {
-            memory::DeleteArray<io_stack_t>(memory::KernelCommonAllocatorV, stack, size);
+            memory::DeleteArray<io_stack_t>(memory::KernelAllocatorV, stack, size);
             request->inner.io_stack = nullptr;
         }
         else if (request->status.io_is_completion)
         {
-            memory::DeleteArray<io_stack_t>(memory::KernelCommonAllocatorV, stack, size);
+            memory::DeleteArray<io_stack_t>(memory::KernelAllocatorV, stack, size);
             request->inner.io_stack = nullptr;
         }
         return true;
@@ -79,7 +76,7 @@ void finish_io_request(request_t *request)
     {
         if (request->inner.io_stack != nullptr)
         {
-            memory::DeleteArray<io_stack_t>(memory::KernelCommonAllocatorV, request->inner.io_stack,
+            memory::DeleteArray<io_stack_t>(memory::KernelAllocatorV, request->inner.io_stack,
                                             request->inner.stack_size);
             request->inner.io_stack = nullptr;
             request->inner.stack_size = 0;
@@ -121,7 +118,7 @@ bool attach_request_chain_device(u32 source_dev, u32 target_dev, request_chain_n
     }
     else
     {
-        auto chain = memory::New<request_chain_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
+        auto chain = memory::New<request_chain_t>(memory::KernelAllocatorV, memory::KernelAllocatorV);
         chain->push_back(source_dev);
         request_map->insert(request_chain, chain);
         return true;

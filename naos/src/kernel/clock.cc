@@ -27,7 +27,7 @@ void init()
     start_time_microseconds = arch::device::RTC::get_current_clock();
     start_time_monotonic_ns = timer::get_high_resolution_time_ns();
 
-    freelibcxx::string str(memory::KernelCommonAllocatorV);
+    freelibcxx::string str(memory::KernelAllocatorV);
     str.resize(20);
 
     if (auto val = freelibcxx::tm_t::from_posix_seconds(start_time_microseconds / 1000 / 1000); val.has_value())

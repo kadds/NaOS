@@ -15,10 +15,10 @@ lock::rw_lock_t msg_queue_lock;
 
 void msg_queue_init()
 {
-    msg_queue_id_generator = memory::New<util::seq_generator>(memory::KernelCommonAllocatorV, 1, 1);
+    msg_queue_id_generator = memory::New<util::seq_generator>(memory::KernelAllocatorV, 1, 1);
 
-    msg_hash_map = memory::New<freelibcxx::hash_map<msg_id, message_queue_t *>>(memory::KernelCommonAllocatorV,
-                                                                                memory::KernelCommonAllocatorV);
+    msg_hash_map = memory::New<freelibcxx::hash_map<msg_id, message_queue_t *>>(memory::KernelAllocatorV,
+                                                                                memory::KernelAllocatorV);
 }
 
 message_queue_t *create_msg_queue(u64 maximum_msg_count, u64 maximum_msg_bytes)
@@ -31,7 +31,7 @@ message_queue_t *create_msg_queue(u64 maximum_msg_count, u64 maximum_msg_bytes)
     if (id <= 0 || id == util::null_id)
         return nullptr;
 
-    message_queue_t *msgq = memory::New<message_queue_t>(memory::KernelCommonAllocatorV);
+    message_queue_t *msgq = memory::New<message_queue_t>(memory::KernelAllocatorV);
     msgq->key = id;
     msgq->maximum_msg_count = maximum_msg_count;
     msgq->maximum_msg_bytes = maximum_msg_bytes;
@@ -45,7 +45,7 @@ void delete_msg_queue(message_queue_t *q)
     uctx::RawWriteLockUninterruptibleContext icu(msg_queue_lock);
     msg_hash_map->remove(q->key);
     // msg_queue_id_generator->collect(q->key);
-    memory::Delete<>(memory::KernelCommonAllocatorV, q);
+    memory::Delete<>(memory::KernelAllocatorV, q);
 }
 
 message_queue_t *get_msg_queue(msg_id id)
@@ -81,7 +81,7 @@ u64 write_msg_data(message_pack_t *msg, const byte *buffer, u64 length)
     messsage_seg_t *last_seg = nullptr;
     while (len < length)
     {
-        messsage_seg_t *msgs = (messsage_seg_t *)memory::KernelBuddyAllocatorV->allocate(memory::page_size, 0);
+        messsage_seg_t *msgs = static_cast<messsage_seg_t *>(memory::alloc_pages(0));
         u64 mlen = (plen > length - len) ? length - len : plen;
         memcpy(msgs->buffer, buffer + len, mlen);
         len += mlen;
@@ -118,9 +118,11 @@ void destroy_message_pack(message_pack_t *msg)
     {
         auto *segment = msg->rest_msg;
         msg->rest_msg = segment->next;
-        memory::Delete<>(memory::KernelBuddyAllocatorV, segment);
+        segment->~messsage_seg_t();
+        memory::free_pages(segment);
     }
-    memory::Delete<>(memory::KernelBuddyAllocatorV, msg);
+    msg->~message_pack_t();
+    memory::free_pages(msg);
 }
 
 i64 write_msg(message_queue_t *queue, msg_type type, const byte *buffer, u64 length, flag_t flags)
@@ -129,7 +131,7 @@ i64 write_msg(message_queue_t *queue, msg_type type, const byte *buffer, u64 len
         return 0;
     if (!write_for_write(queue, flags))
         return -1;
-    message_pack_t *msg = (message_pack_t *)memory::KernelBuddyAllocatorV->allocate(memory::page_size, 0);
+    message_pack_t *msg = static_cast<message_pack_t *>(memory::alloc_pages(0));
     msg->type = type;
     write_msg_data(msg, buffer, length);
 
@@ -150,8 +152,7 @@ i64 write_msg(message_queue_t *queue, msg_type type, const byte *buffer, u64 len
                     msg_pack_list_t *list;
                     if (!list_opt.has_value())
                     {
-                        list = memory::New<msg_pack_list_t>(memory::KernelCommonAllocatorV,
-                                                            memory::KernelCommonAllocatorV);
+                        list = memory::New<msg_pack_list_t>(memory::KernelAllocatorV, memory::KernelAllocatorV);
                         queue->msg_packs.insert(type, list);
                     }
                     else
@@ -226,14 +227,16 @@ u64 read_msg_data(message_pack_t *msg, byte *buffer, u64 length)
     }
 
     messsage_seg_t *seg = msg->rest_msg;
-    memory::Delete<>(memory::KernelBuddyAllocatorV, msg);
+    msg->~message_pack_t();
+    memory::free_pages(msg);
     while (len < length && seg)
     {
         u64 mlen = plen > length - len ? length - len : plen;
         memcpy(buffer + len, seg->buffer, mlen);
         len += mlen;
         auto next = seg->next;
-        memory::Delete<>(memory::KernelBuddyAllocatorV, seg);
+        seg->~messsage_seg_t();
+        memory::free_pages(seg);
         seg = next;
     }
     return length;
@@ -262,14 +265,14 @@ i64 read_msg(message_queue_t *queue, msg_type type, byte *buffer, u64 length, fl
                 if (queue->msg_count > 0)
                     return -2;
 
-            wait_t *wait = memory::New<wait_t>(memory::KernelCommonAllocatorV);
+            wait_t *wait = memory::New<wait_t>(memory::KernelAllocatorV);
             wait->queue = queue;
             wait->type = type;
             wait->flags = flags;
             const auto result = queue->receiver_wait_queue.do_wait_result(
                 [wait] { return wait_reader_condition(wait); }, nullptr, nullptr, nullptr, false, nullptr,
                 task::block_reason::ipc_receive);
-            memory::Delete<>(memory::KernelCommonAllocatorV, wait);
+            memory::Delete<>(memory::KernelAllocatorV, wait);
             if (result == task::wait_result::interrupted)
                 return -1;
             if (result == task::wait_result::process_exit)

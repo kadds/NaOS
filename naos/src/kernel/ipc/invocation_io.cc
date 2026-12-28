@@ -10,6 +10,7 @@
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
+#include "kernel/mm/reclaim.hpp"
 #include "kernel/pipe.hpp"
 #include "kernel/task.hpp"
 #include "kernel/terminal.hpp"
@@ -158,6 +159,12 @@ i64 write_to_stream(dev::tty::console_stream &stream, const byte *data, u64 size
 i64 write_to_stream(dev::tty::klog_stream &stream, const byte *data, u64 size, const char *process_name)
 {
     return stream.write(data, size, process_name);
+}
+
+i64 write_to_stream(memory::memory_pressure_stream &stream, const byte *data, u64 size, const char *process_name)
+{
+    (void)process_name;
+    return stream.write(data, size);
 }
 
 template <typename Stream>
@@ -331,7 +338,7 @@ struct pipe_io_continuation
             // chunk observes an error (notably EAGAIN for nonblocking writes).
             if (total != 0)
                 error = 0;
-            freelibcxx::vector<byte> response(memory::MemoryAllocatorV);
+            freelibcxx::vector<byte> response(memory::KernelAllocatorV);
             bool encoded = false;
             if (error == 0)
             {
@@ -366,9 +373,9 @@ struct pipe_io_thread_start
 void pipe_io_continuation_worker(task::thread_start_info_t *info)
 {
     auto *start = static_cast<pipe_io_thread_start *>(info->args);
-    memory::Delete<>(memory::KernelCommonAllocatorV, info);
+    memory::Delete<>(memory::KernelAllocatorV, info);
     auto continuation = std::move(start->continuation);
-    memory::Delete<>(memory::KernelCommonAllocatorV, start);
+    memory::Delete<>(memory::KernelAllocatorV, start);
     continuation->run();
     task::do_exit_thread(0);
 }
@@ -409,7 +416,7 @@ bool start_pipe_io_continuation(invocation_state &state, const khandle &stream_o
         active_pipe_io_continuations.fetch_sub(1, std::memory_order_release);
         return false;
     }
-    auto *start = memory::New<pipe_io_thread_start>(memory::KernelCommonAllocatorV, std::move(continuation));
+    auto *start = memory::New<pipe_io_thread_start>(memory::KernelAllocatorV, std::move(continuation));
     if (start == nullptr)
     {
         active_pipe_io_continuations.fetch_sub(1, std::memory_order_release);
@@ -421,7 +428,7 @@ bool start_pipe_io_continuation(invocation_state &state, const khandle &stream_o
         nullptr)
     {
         state.clear_dispatch_deferred();
-        memory::Delete<>(memory::KernelCommonAllocatorV, start);
+        memory::Delete<>(memory::KernelAllocatorV, start);
         active_pipe_io_continuations.fetch_sub(1, std::memory_order_release);
         return false;
     }
@@ -824,7 +831,7 @@ struct framebuffer_kernel_handler
 na_status_t publish_framebuffer_call(invocation_state &state, dev::framebuffer::framebuffer_service &framebuffer,
                                      u64 method_id, const freelibcxx::vector<byte> &wire)
 {
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     framebuffer_kernel_handler handler{framebuffer, state};
     return naos::system::Framebuffer::FramebufferKernelDispatcher::dispatch(handler, state, method_id, wire, resources);
 }
@@ -931,7 +938,7 @@ struct ps2_input_device_kernel_handler
 na_status_t publish_ps2_input_device_call(invocation_state &state, dev::input::ps2_input_device &device, u64 method_id,
                                           const freelibcxx::vector<byte> &request)
 {
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     ps2_input_device_kernel_handler handler{device, state};
     return naos::system::InputDevice::InputDeviceKernelDispatcher::dispatch(handler, state, method_id, request,
                                                                             resources);
@@ -1024,7 +1031,7 @@ na_status_t publish_terminal_job_control_call(invocation_state &state, dev::tty:
     if (identity == nullptr || !identity->live() || caller == nullptr)
         return NA_STATUS_OBJECT_REVOKED;
 
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     terminal_job_control_kernel_handler handler{view, caller};
     return naos::system::TerminalJobControl::TerminalJobControlKernelDispatcher::dispatch(handler, state, method_id,
                                                                                           request, resources);
@@ -1123,7 +1130,7 @@ na_status_t publish_terminal_driver_control_call(invocation_state &state, dev::t
     if (identity == nullptr || !identity->live())
         return NA_STATUS_OBJECT_REVOKED;
 
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     terminal_driver_control_kernel_handler handler{view};
     return naos::system::TerminalDriverControl::TerminalDriverControlKernelDispatcher::dispatch(
         handler, state, method_id, request, resources);
@@ -1201,7 +1208,7 @@ struct terminal_driver_factory_kernel_handler
 na_status_t publish_terminal_driver_factory_call(invocation_state &state, dev::tty::terminal_driver_factory &factory,
                                                  u64 method_id, const freelibcxx::vector<byte> &request)
 {
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     terminal_driver_factory_kernel_handler handler{factory};
     return naos::system::TerminalDriverFactory::TerminalDriverFactoryKernelDispatcher::dispatch(
         handler, state, method_id, request, resources);
@@ -1221,6 +1228,13 @@ na_status_t dispatch_klog_stream(kernel_dispatch::kernel_view_context &context, 
 {
     return publish_stream_call(context.state, object, context.method_id, context.request, context.resources,
                                context.caller, khandle{}, &context);
+}
+
+na_status_t dispatch_memory_pressure_stream(kernel_dispatch::kernel_view_context &context,
+                                            memory::memory_pressure_stream &object)
+{
+    return publish_stream_call(context.state, object, context.method_id, context.request, context.resources,
+                               context.caller);
 }
 
 na_status_t dispatch_pipe_stream(kernel_dispatch::kernel_view_context &context, dev::pipe::stream_endpoint &object)
@@ -1275,6 +1289,8 @@ constexpr kernel_dispatch::kernel_view_route io_kernel_view_route_entries[] = {
     kernel_dispatch::make_kernel_view_route<dev::tty::console_stream, dispatch_console_stream>(
         NA_SCOPE_STREAM, naos::system::Stream::descriptor),
     kernel_dispatch::make_kernel_view_route<dev::tty::klog_stream, dispatch_klog_stream>(
+        NA_SCOPE_STREAM, naos::system::Stream::descriptor),
+    kernel_dispatch::make_kernel_view_route<memory::memory_pressure_stream, dispatch_memory_pressure_stream>(
         NA_SCOPE_STREAM, naos::system::Stream::descriptor),
     kernel_dispatch::make_kernel_view_route<dev::pipe::stream_endpoint, dispatch_pipe_stream>(
         NA_SCOPE_STREAM, naos::system::Stream::descriptor),

@@ -59,12 +59,12 @@ NAOS_KASAN_NOSAN cpu_data_t &current() { return *(cpu_data_t *)arch::cpu::curren
 void init()
 {
     kassert(arch::cpu::current().get_user_data() == nullptr, "Arch cpu data must be empty");
-    cpu_data_t *cpu = memory::New<cpu_data_t>(memory::KernelCommonAllocatorV);
+    cpu_data_t *cpu = memory::New<cpu_data_t>(memory::KernelAllocatorV);
     arch::cpu::current().set_user_data(cpu);
     just_init = true;
 
     cpu->smp_id = arch::cpu::id();
-    cpu->soft_irq_wait_queue = memory::New<task::wait_queue_t>(memory::KernelCommonAllocatorV);
+    cpu->soft_irq_wait_queue = memory::New<task::wait_queue_t>(memory::KernelAllocatorV);
     const auto now_ns = timer::get_high_resolution_time_ns();
     cpu->metrics.last_account_time_ns.store(now_ns, std::memory_order_relaxed);
     cpu->metrics.sample_time_ns.store(now_ns, std::memory_order_relaxed);

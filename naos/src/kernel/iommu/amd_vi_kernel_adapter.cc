@@ -45,18 +45,18 @@ struct dma_domain_backend_state
 
 firmware_inventory *allocate_firmware_inventory()
 {
-    if (memory::KernelCommonAllocatorV == nullptr || memory::MemoryAllocatorV == nullptr)
+    if (memory::KernelAllocatorV == nullptr || memory::KernelAllocatorV == nullptr)
         return nullptr;
-    void *storage = memory::KernelCommonAllocatorV->allocate(sizeof(firmware_inventory), alignof(firmware_inventory));
+    void *storage = memory::KernelAllocatorV->allocate(sizeof(firmware_inventory), alignof(firmware_inventory));
     if (storage == nullptr)
         return nullptr;
-    return new (storage) firmware_inventory(memory::MemoryAllocatorV);
+    return new (storage) firmware_inventory(memory::KernelAllocatorV);
 }
 
 void release_firmware_inventory(firmware_inventory *inventory)
 {
     if (inventory != nullptr)
-        memory::Delete<>(memory::KernelCommonAllocatorV, inventory);
+        memory::Delete<>(memory::KernelAllocatorV, inventory);
 }
 
 const arch::acpi_boot::table_record *find_unique_ivrs_table(const arch::acpi_boot::snapshot &catalog, bool &duplicate)
@@ -272,7 +272,7 @@ na_status_t create_dma_backend(const device_source_ref &source, const pci::funct
         return NA_STATUS_INVALID_ARGUMENT;
     if (!provider_fault_polling_active())
         return NA_STATUS_NOT_SUPPORTED;
-    if (memory::KernelCommonAllocatorV == nullptr)
+    if (memory::KernelAllocatorV == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
 
     const iommu::pci_function_location function{static_cast<u16>(identity.segment), static_cast<u8>(identity.bus),
@@ -305,7 +305,7 @@ na_status_t create_dma_backend(const device_source_ref &source, const pci::funct
     unit_index = static_cast<u32>(source.unit.opaque[1]);
     const u16 requester_id = source.device_id;
     void *storage =
-        memory::KernelCommonAllocatorV->allocate(sizeof(dma_domain_backend_state), alignof(dma_domain_backend_state));
+        memory::KernelAllocatorV->allocate(sizeof(dma_domain_backend_state), alignof(dma_domain_backend_state));
     if (storage == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
     auto *state = new (storage) dma_domain_backend_state();
@@ -325,7 +325,7 @@ na_status_t create_dma_backend(const device_source_ref &source, const pci::funct
             outcome_uncertain = true;
             return NA_STATUS_IO_ERROR;
         }
-        memory::Delete<>(memory::KernelCommonAllocatorV, state);
+        memory::Delete<>(memory::KernelAllocatorV, state);
         return to_status(failure);
     }
 
@@ -339,7 +339,7 @@ na_status_t create_dma_backend(const device_source_ref &source, const pci::funct
             outcome_uncertain = true;
             return status == NA_STATUS_OK ? NA_STATUS_IO_ERROR : status;
         }
-        memory::Delete<>(memory::KernelCommonAllocatorV, state);
+        memory::Delete<>(memory::KernelAllocatorV, state);
         return NA_STATUS_RESOURCE_EXHAUSTED;
     }
 
@@ -380,7 +380,7 @@ na_status_t destroy_dma_backend(void *opaque_state, bool &outcome_uncertain)
     if (status != NA_STATUS_OK)
         return status;
     unregister_dma_fault_source(provider_kind::amd_vi, state->unit_index, state->identity, state->requester_id);
-    memory::Delete<>(memory::KernelCommonAllocatorV, state);
+    memory::Delete<>(memory::KernelAllocatorV, state);
     return NA_STATUS_OK;
 }
 
@@ -441,16 +441,17 @@ bool allocate_kernel_contiguous(void *, u32 bytes, void *&virtual_address, u64 &
 {
     virtual_address = nullptr;
     physical_address = 0;
-    if (memory::KernelBuddyAllocatorV == nullptr || bytes == 0 || bytes % memory::page_size != 0)
+    if (memory::global_zones == nullptr || bytes == 0 || bytes % memory::page_size != 0)
         return false;
-    virtual_address = memory::KernelBuddyAllocatorV->try_allocate(bytes, memory::page_size);
+    const u32 order = memory::pages_to_order(bytes / memory::page_size);
+    virtual_address = memory::try_alloc_pages(order, memory::alloc_flags::dma32);
     if (virtual_address == nullptr)
         return false;
     physical_address = reinterpret_cast<u64>(memory::va2pa(virtual_address)());
     if ((reinterpret_cast<u64>(virtual_address) & (memory::page_size - 1)) != 0 ||
         (physical_address & (memory::page_size - 1)) != 0)
     {
-        memory::KernelBuddyAllocatorV->deallocate(virtual_address);
+        memory::free_pages(virtual_address);
         virtual_address = nullptr;
         physical_address = 0;
         return false;
@@ -460,8 +461,8 @@ bool allocate_kernel_contiguous(void *, u32 bytes, void *&virtual_address, u64 &
 
 void release_kernel_contiguous(void *, void *virtual_address, u32)
 {
-    if (virtual_address != nullptr && memory::KernelBuddyAllocatorV != nullptr)
-        memory::KernelBuddyAllocatorV->deallocate(virtual_address);
+    if (virtual_address != nullptr && memory::global_zones != nullptr)
+        memory::free_pages(virtual_address);
 }
 
 bool flush_kernel_range(void *, void *virtual_address, u32 bytes)
@@ -490,14 +491,14 @@ bool flush_kernel_range(void *, void *virtual_address, u32 bytes)
 
 bool allocate_kernel_page(void *, void *&virtual_page, u64 &physical_address)
 {
-    virtual_page = memory::malloc_page();
+    virtual_page = memory::try_alloc_pages(0, memory::alloc_flags::dma32);
     if (virtual_page == nullptr)
         return false;
     physical_address = reinterpret_cast<u64>(memory::va2pa(virtual_page)());
     return true;
 }
 
-void release_kernel_page(void *, void *virtual_page) { memory::free_page(virtual_page); }
+void release_kernel_page(void *, void *virtual_page) { memory::free_pages(virtual_page); }
 
 void *kernel_page_physical_to_virtual(void *, u64 physical_address)
 {

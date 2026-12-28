@@ -16,44 +16,48 @@ struct buddy_entry_t
 
 struct buddy_operator
 {
-    explicit buddy_operator(page *ptr)
+    explicit buddy_operator(page *ptr) noexcept
         : ptr_(ptr)
     {
     }
 
-    void set(u32 index, u32 prev, u32 next, int order, bool used, bool merged)
-    {
-        ptr_[index].set_buddy_prev(prev);
-        ptr_[index].set_buddy_next(next);
-        ptr_[index].set_buddy_order(order);
-        auto flags = ptr_[index].get_flags();
-        flags &= ~(page::buddy_merged | page::buddy_used);
-        if (used)
-            flags |= page::buddy_used;
-        if (merged)
-            flags |= page::buddy_merged;
-        ptr_[index].set_flags(flags);
-    }
-
-    void set_next(u32 index, u32 next) { ptr_[index].set_buddy_next(next); }
-    void set_prev(u32 index, u32 prev) { ptr_[index].set_buddy_prev(prev); }
-    void set_order(u32 index, int order) { ptr_[index].set_buddy_order(order); }
-    void set_merged(u32 index) { ptr_[index].add_flags(page::buddy_merged); }
-    void clear_merged(u32 index) { ptr_[index].remove_flags(page::buddy_merged); }
-    void set_used(u32 index) { ptr_[index].add_flags(page::buddy_used); }
-    void clear_used(u32 index) { ptr_[index].remove_flags(page::buddy_used); }
-
-    u32 get_next(u32 index) const { return ptr_[index].get_buddy_next(); }
-    u32 get_prev(u32 index) const { return ptr_[index].get_buddy_prev(); }
-    int get_order(u32 index) const { return ptr_[index].get_buddy_order(); }
-    bool get_merged(u32 index) const { return ptr_[index].has_flags(page::buddy_merged); }
-    bool get_used(u32 index) const { return ptr_[index].has_flags(page::buddy_used); }
-
-    buddy_entry_t get(size_t index) const
+    void set(u32 index, u32 prev, u32 next, int order, bool used, bool merged) noexcept
     {
         auto &p = ptr_[index];
-        return {p.get_buddy_prev(), p.get_buddy_next(), p.get_buddy_order(), p.has_flags(page::buddy_used),
-                p.has_flags(page::buddy_merged)};
+        buddy_page_view(&p).set_prev(prev);
+        buddy_page_view(&p).set_next(next);
+        p.set_buddy_order(order);
+        p.set_type(used ? page_type::allocated_buddy : page_type::free_buddy);
+        if (merged)
+            p.add_flags(page::flag_buddy_merged);
+        else
+            p.remove_flags(page::flag_buddy_merged);
+    }
+
+    void set_next(u32 index, u32 next) noexcept { buddy_page_view(&ptr_[index]).set_next(next); }
+    void set_prev(u32 index, u32 prev) noexcept { buddy_page_view(&ptr_[index]).set_prev(prev); }
+    void set_order(u32 index, int order) noexcept { ptr_[index].set_buddy_order(order); }
+    void set_merged(u32 index) noexcept { ptr_[index].add_flags(page::flag_buddy_merged); }
+    void clear_merged(u32 index) noexcept { ptr_[index].remove_flags(page::flag_buddy_merged); }
+    void set_used(u32 index) noexcept
+    {
+        if (ptr_[index].type() == page_type::free_buddy)
+            ptr_[index].set_type(page_type::allocated_buddy);
+    }
+    void clear_used(u32 index) noexcept { ptr_[index].set_type(page_type::free_buddy); }
+
+    u32 get_next(u32 index) const noexcept { return buddy_page_view(&ptr_[index]).next(); }
+    u32 get_prev(u32 index) const noexcept { return buddy_page_view(&ptr_[index]).prev(); }
+    int get_order(u32 index) const noexcept { return ptr_[index].buddy_order(); }
+    bool get_merged(u32 index) const noexcept { return ptr_[index].has_flag(page::flag_buddy_merged); }
+    bool get_used(u32 index) const noexcept { return ptr_[index].type() != page_type::free_buddy; }
+
+    buddy_entry_t get(size_t index) const noexcept
+    {
+        auto &p = ptr_[index];
+        buddy_page_view v(&p);
+        return {v.prev(), v.next(), p.buddy_order(), p.type() != page_type::free_buddy,
+                p.has_flag(page::flag_buddy_merged)};
     }
 
   private:

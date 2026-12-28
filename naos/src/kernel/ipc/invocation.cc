@@ -77,8 +77,8 @@ struct kernel_dispatch_request
         , caller_io_lease_generation(caller_io_lease_generation)
         , caller_exec_generation(this->caller->process()->exec_generation.load())
         , method_id(method_id)
-        , bytes(memory::MemoryAllocatorV)
-        , resources(memory::KernelCommonAllocatorV)
+        , bytes(memory::KernelAllocatorV)
+        , resources(memory::KernelAllocatorV)
     {
         wait_subscription.context = this;
         wait_subscription.notify = process_wait_subscription_notify;
@@ -89,7 +89,7 @@ struct kernel_dispatch_request
     void release()
     {
         if (references.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            memory::Delete<>(memory::KernelCommonAllocatorV, this);
+            memory::Delete<>(memory::KernelAllocatorV, this);
     }
 
     kernel_dispatch_request(const kernel_dispatch_request &) = delete;
@@ -564,7 +564,7 @@ void init_kernel_dispatch_worker()
 {
     if (kernel_dispatcher != nullptr)
         return;
-    kernel_dispatcher = memory::New<kernel_dispatch_queue>(memory::KernelCommonAllocatorV);
+    kernel_dispatcher = memory::New<kernel_dispatch_queue>(memory::KernelAllocatorV);
     if (kernel_dispatcher == nullptr)
         KLOG_PANIC("Unable to allocate kernel invocation dispatcher");
     constexpr u64 worker_count = 4;
@@ -664,11 +664,11 @@ protocol_state::protocol_state(const na_protocol_descriptor_t &descriptor, u64 m
     , valid_(false)
     , server_closed_(false)
 {
-    auto **storage = reinterpret_cast<invocation_request **>(memory::KernelCommonAllocatorV->allocate(
+    auto **storage = reinterpret_cast<invocation_request **>(memory::KernelAllocatorV->allocate(
         sizeof(invocation_request *) * max_messages_, alignof(invocation_request *)));
     if (storage != nullptr)
         memset(storage, 0, sizeof(invocation_request *) * max_messages_);
-    queue_ = memory::New<queue>(memory::KernelCommonAllocatorV, storage, max_messages_);
+    queue_ = memory::New<queue>(memory::KernelAllocatorV, storage, max_messages_);
     valid_ = queue_ != nullptr && storage != nullptr;
 }
 
@@ -686,12 +686,12 @@ protocol_state::~protocol_state()
         {
             release_protocol_global(request->bytes.size(), request->queued_resource_count);
             request->state->clear_queue_owner();
-            memory::Delete<>(memory::KernelCommonAllocatorV, request);
+            memory::Delete<>(memory::KernelAllocatorV, request);
         }
     }
     if (queue_->storage != nullptr)
-        memory::KernelCommonAllocatorV->deallocate(queue_->storage);
-    memory::Delete<>(memory::KernelCommonAllocatorV, queue_);
+        memory::KernelAllocatorV->deallocate(queue_->storage);
+    memory::Delete<>(memory::KernelAllocatorV, queue_);
 }
 
 na_signal_t protocol_state::signals(endpoint_role role) const
@@ -752,8 +752,8 @@ handle_t<invocation_state> submit_kernel_invocation(const khandle &target, u64 m
     state->set_queue_owner(endpoint->state_ref());
 
     auto *request =
-        memory::New<invocation_request>(memory::KernelCommonAllocatorV, memory::MemoryAllocatorV, state, method_id, 0,
-                                        0, cpu::current_is_initialized() ? cpu::current().id() : ~u32{0});
+        memory::New<invocation_request>(memory::KernelAllocatorV, memory::KernelAllocatorV, state, method_id, 0, 0,
+                                        cpu::current_is_initialized() ? cpu::current().id() : ~u32{0});
     if (request == nullptr)
     {
         return {};
@@ -765,7 +765,7 @@ handle_t<invocation_state> submit_kernel_invocation(const khandle &target, u64 m
     auto responder = handle_t<responder_object>::make(state);
     if (!responder)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, request);
+        memory::Delete<>(memory::KernelAllocatorV, request);
         return {};
     }
     capability::metadata responder_metadata;
@@ -781,7 +781,7 @@ handle_t<invocation_state> submit_kernel_invocation(const khandle &target, u64 m
     const auto status = endpoint->state()->enqueue(request, &queued);
     if (status != NA_STATUS_OK || !queued)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, request);
+        memory::Delete<>(memory::KernelAllocatorV, request);
         return {};
     }
     record_ipc_submission(task::current(), request_bytes, true);
@@ -1008,7 +1008,7 @@ na_status_t protocol_state::enqueue(invocation_request *request, bool *queued)
             if (removed != nullptr)
             {
                 removed->state->clear_queue_owner();
-                memory::Delete<>(memory::KernelCommonAllocatorV, removed);
+                memory::Delete<>(memory::KernelAllocatorV, removed);
                 *queued = false;
             }
         }
@@ -1191,7 +1191,7 @@ void protocol_state::close_server_queue()
         request->discard_next = nullptr;
         request->state->clear_queue_owner();
         request->state->complete_not_delivered(NA_OUTCOME_REASON_PEER_CLOSED);
-        memory::Delete<>(memory::KernelCommonAllocatorV, request);
+        memory::Delete<>(memory::KernelAllocatorV, request);
     }
     notify_readiness();
 }
@@ -1203,26 +1203,26 @@ na_status_t create_protocol_descriptor(task::resource_table_t &resources, const 
 {
     if (!valid_user_output(output))
         return NA_STATUS_FAULT;
-    auto *descriptor = memory::New<na_protocol_descriptor_t>(memory::KernelCommonAllocatorV);
+    auto *descriptor = memory::New<na_protocol_descriptor_t>(memory::KernelAllocatorV);
     if (descriptor == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
     *descriptor = {};
     auto status = copy_frame(*descriptor, input);
     if (status != NA_STATUS_OK)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, descriptor);
+        memory::Delete<>(memory::KernelAllocatorV, descriptor);
         return status;
     }
     if (naos::usercopy::ranges_overlap(reinterpret_cast<u64>(input), sizeof(*input), reinterpret_cast<u64>(output),
                                        sizeof(*output)))
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, descriptor);
+        memory::Delete<>(memory::KernelAllocatorV, descriptor);
         return NA_STATUS_INVALID_ARGUMENT;
     }
     status = validate_descriptor(*descriptor);
     if (status != NA_STATUS_OK)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, descriptor);
+        memory::Delete<>(memory::KernelAllocatorV, descriptor);
         return status;
     }
     auto object = handle_t<protocol_descriptor>::make(*descriptor);
@@ -1234,7 +1234,7 @@ na_status_t create_protocol_descriptor(task::resource_table_t &resources, const 
     metadata.features = descriptor->features;
     metadata.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_INSPECT;
     metadata.protocol_rights = descriptor->protocol_rights;
-    memory::Delete<>(memory::KernelCommonAllocatorV, descriptor);
+    memory::Delete<>(memory::KernelAllocatorV, descriptor);
     const na_handle_t handle = resources.install_native(std::move(object), metadata);
     if (handle == NA_HANDLE_INVALID)
         return NA_STATUS_RESOURCE_EXHAUSTED;
@@ -1406,8 +1406,8 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
     // checked atomically by snapshot_request/prepare_batch, then the target's
     // protocol contract validates the method-specific resource set.
 
-    freelibcxx::vector<byte> bytes(memory::MemoryAllocatorV);
-    freelibcxx::vector<na_resource_disposition_t> dispositions(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<byte> bytes(memory::KernelAllocatorV);
+    freelibcxx::vector<na_resource_disposition_t> dispositions(memory::KernelAllocatorV);
     status = snapshot_request(values, bytes, dispositions);
     if (status != NA_STATUS_OK)
         return status;
@@ -1499,9 +1499,9 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
         if (caller_proc != nullptr)
             task::get_process_credentials(caller_proc, caller_cred);
         auto *request = memory::New<invocation_request>(
-            memory::KernelCommonAllocatorV, memory::MemoryAllocatorV, state, values.method_id,
-            state->operation_deadline(), caller_proc ? caller_proc->pid : 0, cpu::current().id(), caller_cred.euid,
-            caller_cred.egid, caller_cred.ruid, caller_cred.rgid, caller_cred.cred_generation);
+            memory::KernelAllocatorV, memory::KernelAllocatorV, state, values.method_id, state->operation_deadline(),
+            caller_proc ? caller_proc->pid : 0, cpu::current().id(), caller_cred.euid, caller_cred.egid,
+            caller_cred.ruid, caller_cred.rgid, caller_cred.cred_generation);
         if (request == nullptr)
         {
             if (!oneway)
@@ -1513,7 +1513,7 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
             auto responder = handle_t<responder_object>::make(state);
             if (!responder)
             {
-                memory::Delete<>(memory::KernelCommonAllocatorV, request);
+                memory::Delete<>(memory::KernelAllocatorV, request);
                 resources.close_native(invocation_handle);
                 return NA_STATUS_RESOURCE_EXHAUSTED;
             }
@@ -1522,11 +1522,11 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
             responder_metadata.meta_rights = NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
             request->responder = capability::transferred_resource(std::move(responder), responder_metadata);
         }
-        capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+        capability::transfer_record_list records(memory::KernelAllocatorV);
         status = resources.take_native_batch(dispositions.data(), dispositions.size(), target_handle, records);
         if (status != NA_STATUS_OK)
         {
-            memory::Delete<>(memory::KernelCommonAllocatorV, request);
+            memory::Delete<>(memory::KernelAllocatorV, request);
             if (!oneway)
                 resources.close_native(invocation_handle);
             return status;
@@ -1541,7 +1541,7 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
         if (status != NA_STATUS_OK)
         {
             const auto restore_status = resources.restore_native_batch(request->resources);
-            memory::Delete<>(memory::KernelCommonAllocatorV, request);
+            memory::Delete<>(memory::KernelAllocatorV, request);
             if (!oneway)
                 resources.close_native(invocation_handle);
             return restore_status == NA_STATUS_OK ? status : restore_status;
@@ -1587,7 +1587,7 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
         return NA_STATUS_RESOURCE_EXHAUSTED;
     }
 
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     status = resources.take_native_batch(dispositions.data(), dispositions.size(), target_handle, records);
     if (status != NA_STATUS_OK)
     {
@@ -1598,7 +1598,7 @@ na_status_t invoke_submit_impl(task::resource_table_t &resources, na_handle_t ta
 
     auto *current_thread = task::current();
     auto *request = memory::New<kernel_dispatch_request>(
-        memory::KernelCommonAllocatorV, state, std::move(target), std::move(caller), current_thread->tid,
+        memory::KernelAllocatorV, state, std::move(target), std::move(caller), current_thread->tid,
         task::direct_io_lease_generation(current_thread), values.method_id);
     if (request == nullptr)
     {
@@ -1677,7 +1677,7 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
         if (request->state->deadline_expired(false) || request->state->signals() & NA_SIGNAL_COMPLETED)
         {
             endpoint->state()->commit_claim(request);
-            memory::Delete<>(memory::KernelCommonAllocatorV, request);
+            memory::Delete<>(memory::KernelAllocatorV, request);
             continue;
         }
         const auto &descriptor = endpoint->state()->descriptor();
@@ -1692,7 +1692,7 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
         {
             request->state->complete_failure(NA_EXECUTION_NOT_DELIVERED, NA_OUTCOME_REASON_PROTOCOL_VIOLATION);
             endpoint->state()->commit_claim(request);
-            memory::Delete<>(memory::KernelCommonAllocatorV, request);
+            memory::Delete<>(memory::KernelAllocatorV, request);
             endpoint->state()->protocol_violation();
             return finish(NA_STATUS_INVALID_MESSAGE);
         }
@@ -1738,7 +1738,7 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
         if (!request->state->begin_receive())
         {
             endpoint->state()->commit_claim(request);
-            memory::Delete<>(memory::KernelCommonAllocatorV, request);
+            memory::Delete<>(memory::KernelAllocatorV, request);
             continue;
         }
         auto rollback_receive = [&] {
@@ -1746,7 +1746,7 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
             endpoint->state()->cancel_claim(request);
         };
 
-        freelibcxx::vector<na_handle_t> reserved(memory::KernelCommonAllocatorV);
+        freelibcxx::vector<na_handle_t> reserved(memory::KernelAllocatorV);
         status = resources.reserve_native(reserved, request->resources.size() + (request->responder.valid() ? 1 : 0));
         if (status != NA_STATUS_OK)
         {
@@ -1811,7 +1811,7 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
             for (auto handle : reserved)
                 resources.close_native(handle);
             endpoint->state()->abort_claim(request);
-            memory::Delete<>(memory::KernelCommonAllocatorV, request);
+            memory::Delete<>(memory::KernelAllocatorV, request);
             return finish(NA_STATUS_PEER_CLOSED);
         }
         if (!endpoint->state()->commit_claim(request))
@@ -1820,7 +1820,7 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
                 resources.close_native(handle);
             request->state->complete_failure(NA_EXECUTION_OUTCOME_UNKNOWN, NA_OUTCOME_REASON_BROKER_FAILURE);
             endpoint->state()->abort_claim(request);
-            memory::Delete<>(memory::KernelCommonAllocatorV, request);
+            memory::Delete<>(memory::KernelAllocatorV, request);
             return finish(NA_STATUS_WOULD_BLOCK);
         }
         if (measure_capability_transfer)
@@ -1837,7 +1837,7 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
         }
         endpoint->state()->record_receive(request->caller_cpu,
                                           request->resources.size() + (request->responder.valid() ? 1 : 0));
-        memory::Delete<>(memory::KernelCommonAllocatorV, request);
+        memory::Delete<>(memory::KernelAllocatorV, request);
         return finish(NA_STATUS_OK);
     }
 }
@@ -1876,8 +1876,8 @@ na_status_t invocation_take_result(task::resource_table_t &resources, na_handle_
     if (invocation == nullptr)
         return NA_STATUS_WRONG_BINDING;
 
-    freelibcxx::vector<byte> bytes(memory::MemoryAllocatorV);
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<byte> bytes(memory::KernelAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     status = invocation->state()->claim_result(values, bytes, records);
     if (status != NA_STATUS_OK)
     {
@@ -1900,7 +1900,7 @@ na_status_t invocation_take_result(task::resource_table_t &resources, na_handle_
         return NA_STATUS_INVALID_ARGUMENT;
     }
 
-    freelibcxx::vector<na_handle_t> reserved(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> reserved(memory::KernelAllocatorV);
     status = resources.reserve_native(reserved, records.size());
     // The authorization check orders delivery against revocation immediately
     // before the first user-visible byte. Failed copies must pass it again.
@@ -1977,8 +1977,8 @@ na_status_t responder_reply(task::resource_table_t &resources, na_handle_t respo
                                        resources_bytes) ||
         naos::usercopy::ranges_overlap(values.bytes, values.byte_count, values.resources, resources_bytes))
         return NA_STATUS_INVALID_ARGUMENT;
-    freelibcxx::vector<byte> bytes(memory::MemoryAllocatorV);
-    freelibcxx::vector<na_resource_disposition_t> dispositions(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<byte> bytes(memory::KernelAllocatorV);
+    freelibcxx::vector<na_resource_disposition_t> dispositions(memory::KernelAllocatorV);
     bytes.resize(values.byte_count, byte{});
     if (values.byte_count != 0)
     {
@@ -2004,7 +2004,7 @@ na_status_t responder_reply(task::resource_table_t &resources, na_handle_t respo
         return NA_STATUS_WRONG_BINDING;
     if (!responder->state()->response_within_limits(bytes.size(), dispositions.size()))
         return NA_STATUS_INVALID_MESSAGE;
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     status = resources.take_native_batch(dispositions.data(), dispositions.size(), responder_handle, records);
     if (status != NA_STATUS_OK)
         return status;

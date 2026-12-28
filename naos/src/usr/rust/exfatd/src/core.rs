@@ -78,6 +78,10 @@ impl<D: BlockClient + Clone> FatService<D> {
         self.worker.read_cache_stats()
     }
 
+    pub fn trim_caches(&self, critical: bool) -> (usize, usize) {
+        self.worker.trim_caches(critical)
+    }
+
     pub fn allocate_resource_id(&mut self) -> u64 {
         let id = self.next_description;
         self.next_description = self.next_description.saturating_add(1);

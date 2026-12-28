@@ -19,7 +19,7 @@ template <typename T> class handle_t
   public:
     template <typename... Args> static handle_t make(Args &&...args)
     {
-        auto *storage = memory::KernelCommonAllocatorV->allocate(sizeof(handle_control) + sizeof(T), alignof(T));
+        auto *storage = memory::KernelAllocatorV->allocate(sizeof(handle_control) + sizeof(T), alignof(T));
         if (storage == nullptr)
             return {};
         auto control = new (storage) handle_control();
@@ -182,7 +182,7 @@ template <typename T> class handle_t
             if (unlikely(--control->ref == 0))
             {
                 operator&()->~T();
-                memory::Delete<>(memory::KernelCommonAllocatorV, control);
+                memory::Delete<>(memory::KernelAllocatorV, control);
             }
             control = nullptr;
         }

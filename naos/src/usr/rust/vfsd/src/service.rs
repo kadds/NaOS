@@ -385,6 +385,14 @@ pub async fn run(context: Context) -> i64 {
         Ok::<(), CallError>(())
     });
 
+    if let Ok(dir_dup) = servicekit::managed_boot::duplicate(context.service_directory_handle()) {
+        let dir_ep = std::sync::Arc::new(servicekit::managed_boot::endpoint(dir_dup));
+        tokio::spawn(servicekit::managed_boot::watch_memory_pressure(dir_ep, |level| {
+            if level != servicekit::managed_boot::MemoryPressureLevel::Normal {
+                log::info!("vfsd: memory pressure={level:?}; trimming cold caches");
+            }
+        }));
+    }
     let init_wait = wait_worker_exit(init_process);
     tokio::pin!(init_wait);
     loop {

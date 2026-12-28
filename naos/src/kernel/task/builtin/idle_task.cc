@@ -9,6 +9,7 @@
 #include "kernel/log.hpp"
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/memory.hpp"
+#include "kernel/mm/reclaim.hpp"
 #include "kernel/scheduler.hpp"
 #include "kernel/service_directory.hpp"
 #include "kernel/service_directory_policy.hpp"
@@ -206,12 +207,12 @@ task::process_t *launch_vfsd(const boot_module &module, const boot_module &inter
 {
     auto *vfsd_process = create_early_module(module, interpreter_module, "/bin/sys/vfsd");
     auto parent = service::directory::make_boot_manager_view(service::get_global_service_directory());
-    freelibcxx::vector<service::directory::typed_grant> grants(memory::MemoryAllocatorV);
+    freelibcxx::vector<service::directory::typed_grant> grants(memory::KernelAllocatorV);
     if (!parent || !grants.ensure(2) || grants.capacity() < 2)
         KLOG_PANIC("unable to allocate vfsd bootstrap ServiceDirectory grants");
-    freelibcxx::string configset_uri(memory::KernelCommonAllocatorV, service::boot_configset_uri,
+    freelibcxx::string configset_uri(memory::KernelAllocatorV, service::boot_configset_uri,
                                      sizeof(service::boot_configset_uri) - 1);
-    freelibcxx::string launch_uri(memory::KernelCommonAllocatorV, service::boot_launch_control_uri,
+    freelibcxx::string launch_uri(memory::KernelAllocatorV, service::boot_launch_control_uri,
                                   sizeof(service::boot_launch_control_uri) - 1);
     if (configset_uri.size() != sizeof(service::boot_configset_uri) - 1 ||
         launch_uri.size() != sizeof(service::boot_launch_control_uri) - 1)
@@ -256,6 +257,7 @@ void main(void *arg)
         is_init = true;
         naos::ipc::init_kernel_dispatch_worker();
         naos::data_plane::init_pager_worker();
+        memory::reclaim::init();
 
         // The early service owns the root namespace and spawns init.  Phase 4
         // deliberately has no kernel-rootfs fallback: booting without vfsd

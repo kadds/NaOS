@@ -183,11 +183,11 @@ void init()
 
     if (cpu::current().is_bsp())
     {
-        tlb_registration = memory::New<irq::registration>(memory::KernelCommonAllocatorV);
-        call_registration = memory::New<irq::registration>(memory::KernelCommonAllocatorV);
+        tlb_registration = memory::New<irq::registration>(memory::KernelAllocatorV);
+        call_registration = memory::New<irq::registration>(memory::KernelAllocatorV);
         *tlb_registration = irq::register_handler(irq::hard_vector::IPI_tlb, irq::hard_handler::bind<&flush_tlb_irq>());
         *call_registration = irq::register_handler(irq::hard_vector::IPI_call, irq::hard_handler::bind<&ipi_call>());
-        call_soft_registration = memory::New<irq::registration>(memory::KernelCommonAllocatorV);
+        call_soft_registration = memory::New<irq::registration>(memory::KernelAllocatorV);
         *call_soft_registration =
             irq::register_soft_handler(irq::soft_vector::high_task, irq::soft_handler::bind<&drain_call_cpu_queue>());
         panic_stop_ready.store(true, std::memory_order_release);

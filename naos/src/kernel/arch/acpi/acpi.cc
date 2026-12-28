@@ -75,28 +75,28 @@ void discard_partial_acpi_initialization(acpi_boot::snapshot *snapshot, physical
     pci_runtime::reset();
     if (resource_authority_object != nullptr)
     {
-        memory::Delete(memory::KernelCommonAllocatorV, resource_authority_object);
+        memory::Delete(memory::KernelAllocatorV, resource_authority_object);
         resource_authority_object = nullptr;
     }
     if (firmware_root_object != nullptr)
     {
-        memory::Delete(memory::KernelCommonAllocatorV, firmware_root_object);
+        memory::Delete(memory::KernelAllocatorV, firmware_root_object);
         firmware_root_object = nullptr;
     }
     if (fixed_hardware_object != nullptr)
     {
-        memory::Delete(memory::KernelCommonAllocatorV, fixed_hardware_object);
+        memory::Delete(memory::KernelAllocatorV, fixed_hardware_object);
         fixed_hardware_object = nullptr;
     }
     if (hardware_resource_root_object != nullptr)
     {
-        memory::Delete(memory::KernelCommonAllocatorV, hardware_resource_root_object);
+        memory::Delete(memory::KernelAllocatorV, hardware_resource_root_object);
         hardware_resource_root_object = nullptr;
     }
     if (ledger != nullptr)
-        memory::Delete(memory::KernelCommonAllocatorV, ledger);
+        memory::Delete(memory::KernelAllocatorV, ledger);
     if (snapshot != nullptr)
-        memory::Delete(memory::KernelCommonAllocatorV, snapshot);
+        memory::Delete(memory::KernelAllocatorV, snapshot);
     firmware_snapshot = nullptr;
     hardware_ledger = nullptr;
     fadt_inventory_storage = {};
@@ -256,7 +256,7 @@ void init()
         return;
     }
 
-    auto *snapshot = memory::New<acpi_boot::snapshot>(memory::KernelCommonAllocatorV, memory::MemoryAllocatorV);
+    auto *snapshot = memory::New<acpi_boot::snapshot>(memory::KernelAllocatorV, memory::KernelAllocatorV);
     if (snapshot == nullptr)
     {
         KLOG_WARN("ACPI: unable to allocate firmware snapshot");
@@ -276,13 +276,12 @@ void init()
         return;
     }
     firmware_snapshot = snapshot;
-    if (memory::KernelCommonAllocatorV == nullptr || memory::KernelVirtualAllocatorV == nullptr)
+    if (memory::KernelAllocatorV == nullptr || memory::KernelAllocatorV == nullptr)
     {
         KLOG_WARN("ACPI: kernel allocators are unavailable for physical resource ledger");
         return;
     }
-    hardware_ledger =
-        memory::New<physical_resource::ledger>(memory::KernelCommonAllocatorV, memory::KernelVirtualAllocatorV);
+    hardware_ledger = memory::New<physical_resource::ledger>(memory::KernelAllocatorV, memory::KernelAllocatorV);
     if (hardware_ledger == nullptr)
     {
         KLOG_WARN("ACPI: unable to allocate physical resource ledger");
@@ -290,7 +289,7 @@ void init()
     }
     transaction.ledger = hardware_ledger;
     hardware_resource_root_object = memory::New<handle_t<physical_resource::root>>(
-        memory::KernelCommonAllocatorV, handle_t<physical_resource::root>::make(hardware_ledger));
+        memory::KernelAllocatorV, handle_t<physical_resource::root>::make(hardware_ledger));
     if (hardware_resource_root_object == nullptr || !*hardware_resource_root_object)
     {
         KLOG_WARN("ACPI: unable to allocate physical resource root");
@@ -429,7 +428,7 @@ void init()
         if (has_fadt_inventory)
         {
             fixed_hardware_object = memory::New<handle_t<acpi::fixed_hardware>>(
-                memory::KernelCommonAllocatorV, handle_t<acpi::fixed_hardware>::make(fadt_inventory_storage.active));
+                memory::KernelAllocatorV, handle_t<acpi::fixed_hardware>::make(fadt_inventory_storage.active));
             if (fixed_hardware_object == nullptr || !*fixed_hardware_object)
             {
                 KLOG_WARN("ACPI: unable to allocate fixed hardware capability");
@@ -442,14 +441,14 @@ void init()
         // transaction can discard the private snapshot and resource ledger
         // without leaving active hardware state behind.
         resource_authority_object = memory::New<handle_t<acpi::resource_authority>>(
-            memory::KernelCommonAllocatorV,
+            memory::KernelAllocatorV,
             handle_t<acpi::resource_authority>::make(firmware_snapshot, hardware_resource_root_authority()));
         if (resource_authority_object == nullptr || !*resource_authority_object)
         {
             KLOG_WARN("ACPI: unable to allocate resource authority capability");
             return false;
         }
-        firmware_root_object = memory::New<handle_t<firmware::root>>(memory::KernelCommonAllocatorV,
+        firmware_root_object = memory::New<handle_t<firmware::root>>(memory::KernelAllocatorV,
                                                                      handle_t<firmware::root>::make(firmware_snapshot));
         if (firmware_root_object == nullptr || !*firmware_root_object)
         {
@@ -543,7 +542,7 @@ void start_deferred_services()
 
 freelibcxx::vector<io_apic_info> get_io_apic_list()
 {
-    freelibcxx::vector<io_apic_info> result(memory::MemoryAllocatorV);
+    freelibcxx::vector<io_apic_info> result(memory::KernelAllocatorV);
     const auto *madt = find_table(acpi_boot::signature_value("APIC"));
     if (madt == nullptr || madt->length < 44)
         return result;
@@ -570,7 +569,7 @@ freelibcxx::vector<io_apic_info> get_io_apic_list()
 
 freelibcxx::vector<lapic_info> get_local_apic_list()
 {
-    freelibcxx::vector<lapic_info> result(memory::MemoryAllocatorV);
+    freelibcxx::vector<lapic_info> result(memory::KernelAllocatorV);
     const auto *madt = find_table(acpi_boot::signature_value("APIC"));
     if (madt == nullptr || madt->length < 44)
         return result;
@@ -659,7 +658,7 @@ bool copy_local_apic_list(lapic_info *records, u32 capacity, u32 start_index, u3
 
 freelibcxx::vector<override_irq> get_override_irq_list()
 {
-    freelibcxx::vector<override_irq> result(memory::MemoryAllocatorV);
+    freelibcxx::vector<override_irq> result(memory::KernelAllocatorV);
     const auto *madt = find_table(acpi_boot::signature_value("APIC"));
     if (madt == nullptr || madt->length < 44)
         return result;
@@ -755,7 +754,7 @@ phy_addr_t get_local_apic_base()
 
 freelibcxx::hash_map<u32, numa_info> get_numa_info()
 {
-    freelibcxx::hash_map<u32, numa_info> result(memory::MemoryAllocatorV);
+    freelibcxx::hash_map<u32, numa_info> result(memory::KernelAllocatorV);
     const auto *srat = find_table(acpi_boot::signature_value("SRAT"));
     if (srat == nullptr || srat->length < 48)
         return result;

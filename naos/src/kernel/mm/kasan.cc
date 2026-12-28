@@ -5,8 +5,10 @@
 #include "kernel/arch/mm.hpp"
 #include "kernel/arch/paging.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/memblock.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/vm.hpp"
+#include "kernel/mm/vmemmap.hpp"
 #include "kernel/task.hpp"
 #include <atomic>
 #include <cstddef>
@@ -36,8 +38,9 @@ static_assert((compiler_dynamic_alloca_redzone_size & (compiler_dynamic_alloca_r
 constexpr u64 shadow_byte_count_per_page = memory::page_size / (1UL << shadow_scale);
 constexpr u64 vmalloc_shadow_granularity = memory::page_size << shadow_scale;
 constexpr u64 stack_ranges_per_cpu = 4;
-constexpr u64 max_tracked_ranges =
-    memory::max_memory_range_support + arch::cpu::max_cpu_support * stack_ranges_per_cpu + 1;
+constexpr u64 max_vmemmap_tracked_ranges = 256;
+constexpr u64 max_tracked_ranges = memory::max_memory_range_support +
+                                   arch::cpu::max_cpu_support * stack_ranges_per_cpu + max_vmemmap_tracked_ranges + 1;
 static_assert(static_cast<u8>(poison_reason::freed) != compiler_stack_mid_redzone);
 #if defined(NAOS_KASAN_SHADOW)
 constexpr u64 max_global_registration_modules = 2048;
@@ -888,7 +891,7 @@ NAOS_KASAN_NOSAN void map_small_shadow_pages_bootstrap(arch::paging::page_table_
         return;
 
     const u64 bytes = end - begin;
-    void *const backing = memory::global_zones->bootstrap_try_allocate(bytes, memory::page_size);
+    void *const backing = memory::memblock_alloc_virt(bytes, memory::page_size, memory::max_memory_support);
     if (backing == nullptr)
         KLOG_PANIC("KASAN small-shadow backing allocation failed bytes={}", bytes);
     paging.bootstrap_map_to(reinterpret_cast<void *>(begin), bytes / memory::page_size, memory::va2pa(backing),
@@ -920,7 +923,7 @@ NAOS_KASAN_NOSAN void map_shadow_range_bootstrap(arch::paging::page_table_t &pag
     map_small_shadow_pages_bootstrap(paging, begin, large_begin);
     for (u64 address = large_begin; address < large_end; address += large_page_size)
     {
-        void *const backing = memory::global_zones->bootstrap_try_allocate(large_page_size, large_page_size);
+        void *const backing = memory::memblock_alloc_virt(large_page_size, large_page_size, memory::max_memory_support);
         if (backing == nullptr)
         {
             map_small_shadow_pages_bootstrap(paging, address, address + large_page_size);
@@ -945,7 +948,8 @@ NAOS_KASAN_NOSAN void map_small_shadow_pages_runtime(arch::paging::page_table_t 
         return;
 
     const u64 bytes = end - begin;
-    void *const backing = memory::KernelBuddyAllocatorV->allocate(bytes, memory::page_size);
+    void *const backing =
+        memory::alloc_pages(memory::pages_to_order(memory::align_up(bytes, memory::page_size) / memory::page_size));
     if (backing == nullptr)
         KLOG_PANIC("KASAN runtime small-shadow backing allocation failed bytes={}", bytes);
     paging.map_to(reinterpret_cast<void *>(begin), bytes / memory::page_size, memory::va2pa(backing),
@@ -976,7 +980,7 @@ NAOS_KASAN_NOSAN void map_shadow_range_runtime(arch::paging::page_table_t &pagin
     map_small_shadow_pages_runtime(paging, begin, large_begin);
     for (u64 address = large_begin; address < large_end; address += large_page_size)
     {
-        void *const backing = memory::KernelBuddyAllocatorV->allocate(large_page_size, large_page_size);
+        void *const backing = memory::alloc_pages(9);
         if (backing == nullptr)
             KLOG_PANIC("KASAN runtime large-shadow backing allocation failed address={}", log::hex(address));
 
@@ -1023,8 +1027,8 @@ NAOS_KASAN_NOSAN void map_unmanaged_direct_map_shadow(arch::paging::page_table_t
     if (kernel_args == nullptr || kernel_args->mmap == 0 || kernel_args->mmap_count == 0)
         KLOG_PANIC("KASAN cannot map reserved shadow without a boot memory map");
 
-    void *zero_page = memory::global_zones->bootstrap_try_allocate(arch::paging::frame_size::size_2mb,
-                                                                   arch::paging::frame_size::size_2mb);
+    void *zero_page = memory::memblock_alloc_virt(arch::paging::frame_size::size_2mb,
+                                                  arch::paging::frame_size::size_2mb, memory::max_memory_support);
     if (zero_page == nullptr)
         KLOG_PANIC("KASAN zero-shadow backing allocation failed");
     memset(zero_page, 0, arch::paging::frame_size::size_2mb);
@@ -1050,6 +1054,23 @@ NAOS_KASAN_NOSAN void map_unmanaged_direct_map_shadow(arch::paging::page_table_t
                        log::hex(shadow_end));
         map_unmanaged_shadow_range_bootstrap(paging, shadow_begin, shadow_end, zero_shadow);
     }
+}
+
+struct vmemmap_track_ctx
+{
+    u64 *range_count;
+    u64 *tracked_vmemmap_bytes;
+};
+
+// Runs before shadow exists; must not be a lambda because LTO may instrument
+// the lambda's static invoker despite this TU's -fno-sanitize option.
+NAOS_KASAN_NOSAN void track_vmemmap_range(const memory::vmemmap_mapped_range &range, void *raw)
+{
+    auto *const ctx = static_cast<vmemmap_track_ctx *>(raw);
+    if (*ctx->range_count >= max_tracked_ranges)
+        KLOG_PANIC("KASAN vmemmap tracked range overflow");
+    tracked_ranges[(*ctx->range_count)++] = {range.virt_start, range.virt_end};
+    *ctx->tracked_vmemmap_bytes += range.virt_end - range.virt_start;
 }
 } // namespace
 
@@ -1098,6 +1119,10 @@ void initialize_shadow()
         KLOG_PANIC("KASAN kernel-image range is invalid begin={} end={}", log::hex(kernel_image_begin),
                    log::hex(kernel_image_end));
     tracked_ranges[range_count++] = {kernel_image_begin, kernel_image_end};
+
+    u64 tracked_vmemmap_bytes = 0;
+    vmemmap_track_ctx vctx{&range_count, &tracked_vmemmap_bytes};
+    memory::vmemmap::visit_mapped_ranges(&track_vmemmap_range, &vctx);
 
     for (u64 cpu_id = 0; cpu_id < arch::cpu::max_cpu_support; ++cpu_id)
     {
@@ -1180,8 +1205,8 @@ void initialize_shadow()
     // One shadow byte per eight tracked bytes is the baseline. Cap shadow
     // backing at twice the RAM baseline, then account for stack shadow and
     // one page-rounding allowance per mapped shadow interval.
-    shadow_budget_bytes =
-        tracked_ram_bytes / 4 + (tracked_stack_bytes >> shadow_scale) + shadow_range_count * memory::page_size;
+    shadow_budget_bytes = tracked_ram_bytes / 4 + (tracked_stack_bytes >> shadow_scale) +
+                          (tracked_vmemmap_bytes >> shadow_scale) + shadow_range_count * memory::page_size;
     if (shadow_bytes_mapped > shadow_budget_bytes)
         KLOG_PANIC("KASAN shadow budget exceeded ram={} stack={} shadow={} budget={}", tracked_ram_bytes,
                    tracked_stack_bytes, shadow_bytes_mapped, shadow_budget_bytes);
@@ -1276,8 +1301,8 @@ void initialize_use_after_return(u32 cpu_count)
         {
             const u64 frame_size = first_class_size << class_index;
             const u64 segment_size = frame_size * fake_stack_slot_counts[class_index];
-            auto *segment =
-                static_cast<byte *>(memory::KernelBuddyAllocatorV->try_allocate(segment_size, memory::page_size));
+            auto *segment = static_cast<byte *>(memory::try_alloc_pages(
+                memory::pages_to_order(memory::align_up(segment_size, memory::page_size) / memory::page_size)));
             if (segment == nullptr)
                 KLOG_PANIC("KASAN use-after-return pool allocation failed cpu={} class={} bytes={}", cpu_id,
                            class_index, segment_size);

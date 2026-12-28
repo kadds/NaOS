@@ -265,11 +265,11 @@ static_assert(sizeof(xsave_header_t) == 64, "");
 
 register_info_t *new_register(bool init_sse)
 {
-    auto info = memory::KernelCommonAllocatorV->New<register_info_t>();
+    auto info = memory::KernelAllocatorV->New<register_info_t>();
     memset(info, 0, sizeof(register_info_t));
     if (init_sse)
     {
-        info->sse_context = memory::KernelBuddyAllocatorV->allocate(4096, 64);
+        info->sse_context = memory::alloc_pages(0);
         memset(info->sse_context, 0, 4096);
         auto ptr = reinterpret_cast<char *>(info->sse_context);
         auto header = reinterpret_cast<xsave_header_t *>(ptr + 512);
@@ -286,9 +286,9 @@ void delete_register(register_info_t *info)
 {
     if (info->sse_context)
     {
-        memory::KernelBuddyAllocatorV->deallocate(info->sse_context);
+        memory::free_pages(info->sse_context);
     }
-    memory::KernelCommonAllocatorV->Delete(info);
+    memory::KernelAllocatorV->Delete(info);
 }
 } // namespace arch::task
 

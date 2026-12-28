@@ -3,6 +3,7 @@
 #include "kernel/arch/tss.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/kasan.hpp"
+#include "kernel/mm/memblock.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
 #include <cstddef>
@@ -50,7 +51,10 @@ void init_bootstrap(int core_index, phy_addr_t base_addr, void *ist)
     {
         const u64 storage_size = sizeof(tss_storage) * cpu::max_cpu_support;
         tss_allocation_size = memory::align_up(storage_size, memory::page_size);
-        tss = static_cast<tss_storage *>(memory::global_zones->bootstrap_allocate(storage_size, alignof(tss_storage)));
+        tss = static_cast<tss_storage *>(
+            memory::memblock_alloc_virt(storage_size, memory::page_size, memory::memblock_dma32_limit));
+        if (tss == nullptr)
+            KLOG_PANIC("bootstrap TSS allocation failed size={}", storage_size);
         for (u32 index = 0; index < cpu::max_cpu_support; ++index)
             new (&tss[index]) tss_storage{};
     }

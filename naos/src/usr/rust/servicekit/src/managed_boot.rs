@@ -478,6 +478,160 @@ pub async fn terminate(
     .map(|_| ())
 }
 
+pub async fn set_oom_score_adj(
+    endpoint: &ProtocolClientEndpoint,
+    score_adj: i32,
+    deadline: Instant,
+) -> Result<i32, CallError> {
+    managed_boot_call!(
+        process::submit_set_oom_score_adj,
+        process::take_set_oom_score_adj,
+        endpoint,
+        process::set_oom_score_adj_request { score_adj },
+        deadline,
+        process::SET_OOM_SCORE_ADJ_REQUEST_HEADER_BYTES,
+        process::SET_OOM_SCORE_ADJ_RESPONSE_HEADER_BYTES
+    )
+    .map(|resp| resp.effective_score_adj)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryPressureLevel {
+    Normal,
+    Low,
+    Critical,
+}
+
+struct SendMemoryObject(crate::memory::MemoryObject);
+unsafe impl Send for SendMemoryObject {}
+
+pub async fn read_pressure_level(
+    endpoint: &ProtocolClientEndpoint,
+    deadline: Instant,
+) -> Option<MemoryPressureLevel> {
+    let mem = SendMemoryObject(crate::memory::MemoryObject::new(64).ok()?);
+    let mut resources = ResourceTransferBuilder::new();
+    let buffer = resources.push_duplicate(mem.0.native_handle()?).ok()?;
+    let resp = managed_boot_call!(
+        naos_idl::stream::submit_read,
+        naos_idl::stream::take_read,
+        endpoint,
+        naos_idl::stream::read_request {
+            size: 64,
+            flags: 0,
+            buffer,
+        },
+        deadline,
+        naos_idl::stream::READ_REQUEST_HEADER_BYTES,
+        naos_idl::stream::READ_RESPONSE_HEADER_BYTES,
+        resources
+    )
+    .ok()?;
+    let n = (resp.count as usize).min(64);
+    let mut buf = [0u8; 64];
+    mem.0.read_at(0, &mut buf[..n]).ok()?;
+    Some(match core::str::from_utf8(&buf[..n]).unwrap_or("").trim() {
+        "critical" => MemoryPressureLevel::Critical,
+        "low" => MemoryPressureLevel::Low,
+        _ => MemoryPressureLevel::Normal,
+    })
+}
+
+pub async fn open_process_control(
+    status: &ProtocolClientEndpoint,
+    pid: u64,
+    deadline: Instant,
+) -> Result<OwnedHandle, CallError> {
+    let (reply, mut resources) = managed_boot_call!(
+        naos_idl::system_status::submit_open_process_control,
+        naos_idl::system_status::take_open_process_control,
+        status,
+        naos_idl::system_status::open_process_control_request { pid },
+        deadline,
+        naos_idl::system_status::OPEN_PROCESS_CONTROL_REQUEST_HEADER_BYTES,
+        naos_idl::system_status::OPEN_PROCESS_CONTROL_RESPONSE_HEADER_BYTES
+    )?;
+    resources
+        .take(reply.process)
+        .ok_or(CallError::InvalidHandle)
+}
+
+pub async fn read_process_snapshot_bytes(
+    status: &ProtocolClientEndpoint,
+    size: usize,
+    deadline: Instant,
+) -> Result<(u64, Vec<u8>), CallError> {
+    let mobj = SendMemoryObject(
+        crate::memory::MemoryObject::new(size).map_err(|_| CallError::Status(sys::STATUS_IO_ERROR))?,
+    );
+    let handle = mobj.0.native_handle().ok_or(CallError::InvalidHandle)?;
+    let mut resources = ResourceTransferBuilder::new();
+    let buffer = resources
+        .push_duplicate(handle)
+        .map_err(|_| CallError::InvalidHandle)?;
+    let resp = managed_boot_call!(
+        naos_idl::system_status::submit_read_process_snapshot,
+        naos_idl::system_status::take_read_process_snapshot,
+        status,
+        naos_idl::system_status::read_process_snapshot_request {
+            size: size as u64,
+            buffer,
+        },
+        deadline,
+        naos_idl::system_status::READ_PROCESS_SNAPSHOT_REQUEST_HEADER_BYTES,
+        naos_idl::system_status::READ_PROCESS_SNAPSHOT_RESPONSE_HEADER_BYTES,
+        resources
+    )?;
+    let mut bytes = vec![0u8; size];
+    mobj.0
+        .read_at(0, &mut bytes)
+        .map_err(|_| CallError::Status(sys::STATUS_IO_ERROR))?;
+    Ok((resp.count, bytes))
+}
+
+pub async fn wait_memory_pressure_change(
+    pressure_ep: &ProtocolClientEndpoint,
+    last_level: MemoryPressureLevel,
+) -> Option<MemoryPressureLevel> {
+    if last_level == MemoryPressureLevel::Normal {
+        // Zero-polling readiness wait: kernel signals NA_SIGNAL_READABLE only when
+        // pressure transitions above Normal.
+        if crate::wait_ready_async(&[pressure_ep.get()], None)
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    } else {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    read_pressure_level(pressure_ep, Instant::now() + Duration::from_millis(200)).await
+}
+
+pub async fn watch_memory_pressure<F>(
+    directory: std::sync::Arc<ProtocolClientEndpoint>,
+    mut on_change: F,
+) where
+    F: FnMut(MemoryPressureLevel) + Send + 'static,
+{
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let Ok(pressure_handle) = resolve(&directory, "naos://kernel/memory/pressure", deadline).await
+    else {
+        return;
+    };
+    let pressure_ep = endpoint(pressure_handle);
+
+    let mut last_level = MemoryPressureLevel::Normal;
+    loop {
+        if let Some(level) = wait_memory_pressure_change(&pressure_ep, last_level).await {
+            if level != last_level {
+                last_level = level;
+                on_change(level);
+            }
+        }
+    }
+}
+
 pub async fn inspect(
     directory: &ProtocolClientEndpoint,
     uri: &str,

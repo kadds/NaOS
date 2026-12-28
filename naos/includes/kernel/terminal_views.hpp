@@ -113,7 +113,7 @@ class terminal_driver_factory final : public kobject
 
     terminal_driver_factory()
         : kobject(kobject::type_e::terminal_driver_factory)
-        , identities_(memory::KernelCommonAllocatorV)
+        , identities_(memory::KernelAllocatorV)
     {
         identities_.ensure(max_identities);
     }

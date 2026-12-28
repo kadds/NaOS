@@ -64,7 +64,7 @@ bool epoll::target_events(const registration &registration, u64 &events)
 
 epoll::epoll()
     : kobject(type_e::epoll)
-    , registration_chunks_(memory::MemoryAllocatorV)
+    , registration_chunks_(memory::KernelAllocatorV)
 {
     // Keep only the chunk directory and first slot chunk resident initially.
     // Further chunks are allocated by EPOLL_CTL_ADD before taking lock_.
@@ -72,11 +72,11 @@ epoll::epoll()
     if (registration_chunks_.capacity() < max_registration_chunks)
         return;
     registration_chunks_.expand(max_registration_chunks, static_cast<registration_chunk *>(nullptr));
-    handle_index_ = memory::MemoryAllocatorV->NewArray<handle_index_entry>(initial_handle_index_capacity);
+    handle_index_ = memory::KernelAllocatorV->NewArray<handle_index_entry>(initial_handle_index_capacity);
     if (handle_index_ == nullptr)
         return;
     handle_index_capacity_ = initial_handle_index_capacity;
-    watcher_index_ = memory::MemoryAllocatorV->NewArray<handle_index_entry>(initial_handle_index_capacity);
+    watcher_index_ = memory::KernelAllocatorV->NewArray<handle_index_entry>(initial_handle_index_capacity);
     if (watcher_index_ == nullptr)
         return;
     watcher_index_capacity_ = initial_handle_index_capacity;
@@ -121,12 +121,12 @@ epoll::~epoll()
             target->remove_readiness_watcher(this, token);
     }
     for (u64 index = 0; index < registration_chunk_count_; index++)
-        memory::MemoryAllocatorV->Delete(registration_chunks_[index]);
+        memory::KernelAllocatorV->Delete(registration_chunks_[index]);
     registration_chunks_.clear();
-    memory::MemoryAllocatorV->DeleteArray(handle_index_capacity_, handle_index_);
+    memory::KernelAllocatorV->DeleteArray(handle_index_capacity_, handle_index_);
     handle_index_ = nullptr;
     handle_index_capacity_ = 0;
-    memory::MemoryAllocatorV->DeleteArray(watcher_index_capacity_, watcher_index_);
+    memory::KernelAllocatorV->DeleteArray(watcher_index_capacity_, watcher_index_);
     watcher_index_ = nullptr;
     watcher_index_capacity_ = 0;
     wait_queue_.do_wake_up();
@@ -253,7 +253,7 @@ bool epoll::ensure_handle_index_capacity(na_handle_t handle)
         if (new_capacity > maximum_capacity)
             return false;
     }
-    handle_index_entry *candidate = memory::MemoryAllocatorV->NewArray<handle_index_entry>(new_capacity);
+    handle_index_entry *candidate = memory::KernelAllocatorV->NewArray<handle_index_entry>(new_capacity);
     if (candidate == nullptr)
         return false;
 
@@ -282,7 +282,7 @@ bool epoll::ensure_handle_index_capacity(na_handle_t handle)
         handle_index_capacity_ = new_capacity;
         handle_index_tombstones_ = 0;
     }
-    memory::MemoryAllocatorV->DeleteArray(old_capacity, old_index);
+    memory::KernelAllocatorV->DeleteArray(old_capacity, old_index);
     return true;
 }
 
@@ -400,7 +400,7 @@ bool epoll::ensure_watcher_index_capacity()
         if (new_capacity > maximum_capacity)
             return false;
     }
-    handle_index_entry *candidate = memory::MemoryAllocatorV->NewArray<handle_index_entry>(new_capacity);
+    handle_index_entry *candidate = memory::KernelAllocatorV->NewArray<handle_index_entry>(new_capacity);
     if (candidate == nullptr)
         return false;
 
@@ -429,7 +429,7 @@ bool epoll::ensure_watcher_index_capacity()
         watcher_index_capacity_ = new_capacity;
         watcher_index_tombstones_ = 0;
     }
-    memory::MemoryAllocatorV->DeleteArray(old_capacity, old_index);
+    memory::KernelAllocatorV->DeleteArray(old_capacity, old_index);
     return true;
 }
 
@@ -453,13 +453,13 @@ bool epoll::has_free_registration_locked() const { return free_registration_head
 
 epoll::registration_chunk *epoll::allocate_registration_chunk()
 {
-    auto *chunk = memory::MemoryAllocatorV->New<registration_chunk>(memory::MemoryAllocatorV);
+    auto *chunk = memory::KernelAllocatorV->New<registration_chunk>(memory::KernelAllocatorV);
     if (chunk == nullptr)
         return nullptr;
     chunk->ensure(registration_chunk_size);
     if (chunk->capacity() < registration_chunk_size)
     {
-        memory::MemoryAllocatorV->Delete(chunk);
+        memory::KernelAllocatorV->Delete(chunk);
         return nullptr;
     }
     chunk->expand(registration_chunk_size, registration{});
@@ -505,7 +505,7 @@ bool epoll::ensure_registration_capacity(na_handle_t target)
     }
 
     if (!attached)
-        memory::MemoryAllocatorV->Delete(candidate);
+        memory::KernelAllocatorV->Delete(candidate);
     return available;
 }
 

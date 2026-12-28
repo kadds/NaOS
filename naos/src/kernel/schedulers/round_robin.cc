@@ -181,13 +181,10 @@ void round_robin_scheduler::set_affinity(thread_t *thread, cpu_mask_t mask, cpu:
 
 void round_robin_scheduler::init_cpu()
 {
-    cpu::current().set_schedule_data(static_cast<int>(clazz), memory::New<rr_queues>(memory::KernelCommonAllocatorV));
+    cpu::current().set_schedule_data(static_cast<int>(clazz), memory::New<rr_queues>(memory::KernelAllocatorV));
 }
 
-void round_robin_scheduler::destroy_cpu()
-{
-    memory::Delete<>(memory::KernelCommonAllocatorV, &get_queues(cpu::current()));
-}
+void round_robin_scheduler::destroy_cpu() { memory::Delete<>(memory::KernelAllocatorV, &get_queues(cpu::current())); }
 
 round_robin_scheduler::round_robin_scheduler() = default;
 } // namespace task::scheduler

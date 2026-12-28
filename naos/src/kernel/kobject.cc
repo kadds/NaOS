@@ -44,7 +44,7 @@ void readiness_allocation_lock::unlock() { global_readiness_allocation_lock()->u
 kobject::kobject(type_e ty)
     : ty(ty)
     , object_id_(kobject_detail::next_object_id.fetch_add(1, std::memory_order_relaxed))
-    , readiness_watchers_(memory::KernelCommonAllocatorV)
+    , readiness_watchers_(memory::KernelAllocatorV)
 {
 }
 
@@ -79,10 +79,10 @@ bool kobject::add_readiness_watcher(readiness_sink *sink, u64 token)
     }
     // Prepare storage privately. Growing the live vector outside its lock
     // races both notification and watcher removal on other CPUs.
-    freelibcxx::vector<readiness_watcher> prepared(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<readiness_watcher> prepared(memory::KernelAllocatorV);
     if (!prepared.ensure(required_capacity))
         return false;
-    freelibcxx::vector<readiness_watcher> retired(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<readiness_watcher> retired(memory::KernelAllocatorV);
     {
         uctx::RawSpinLockUninterruptibleContext guard(readiness_lock_);
         for (const auto &current : readiness_watchers_)

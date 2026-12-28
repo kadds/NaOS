@@ -13,9 +13,9 @@
 
 namespace memory
 {
-MemoryAllocator *MemoryAllocatorV = nullptr;
+KernelAllocator *KernelAllocatorV = nullptr;
 
-void *MemoryAllocator::allocate(u64 size, u64 alignment) noexcept
+void *KernelAllocator::allocate(u64 size, u64 alignment) noexcept
 {
     if (alignment < sizeof(void *))
         alignment = sizeof(void *);
@@ -25,7 +25,7 @@ void *MemoryAllocator::allocate(u64 size, u64 alignment) noexcept
     return allocation;
 }
 
-void MemoryAllocator::deallocate(void *allocation) noexcept { ::free(allocation); }
+void KernelAllocator::deallocate(void *allocation) noexcept { ::free(allocation); }
 } // namespace memory
 
 namespace

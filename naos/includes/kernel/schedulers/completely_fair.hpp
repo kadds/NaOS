@@ -1,6 +1,5 @@
 #pragma once
 #include "kernel/lock.hpp"
-#include "kernel/mm/list_node_cache.hpp"
 #include "kernel/scheduler.hpp"
 
 namespace task::scheduler

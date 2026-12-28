@@ -674,8 +674,8 @@ void tsc_deadline_event_source::cancel(u64 generation) noexcept
 ::timeclock::event_source *make_event_source() noexcept
 {
     if (selected_timer_mode == lapic_timer_mode::tsc_deadline)
-        return memory::New<tsc_deadline_event_source>(memory::KernelCommonAllocatorV);
-    return memory::New<event_source>(memory::KernelCommonAllocatorV);
+        return memory::New<tsc_deadline_event_source>(memory::KernelAllocatorV);
+    return memory::New<event_source>(memory::KernelAllocatorV);
 }
 
 } // namespace arch::APIC

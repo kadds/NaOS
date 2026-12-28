@@ -14,7 +14,7 @@ void do_tasklet(u64 vec) noexcept { exec_tasklet(); }
 
 void init_tasklet()
 {
-    tasklet_registration = memory::New<registration>(memory::KernelCommonAllocatorV);
+    tasklet_registration = memory::New<registration>(memory::KernelAllocatorV);
     *tasklet_registration = irq::register_soft_handler(soft_vector::task, soft_handler::bind<&do_tasklet>());
     tasklet_head = nullptr;
 }

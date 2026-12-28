@@ -23,10 +23,7 @@ struct timerfd::shot
     }
 };
 
-u64 timerfd::monotonic_now_ns()
-{
-    return static_cast<u64>(timer::get_high_resolution_time_ns());
-}
+u64 timerfd::monotonic_now_ns() { return static_cast<u64>(timer::get_high_resolution_time_ns()); }
 
 u64 timerfd::clock_now_ns(u32 clock_id)
 {
@@ -66,7 +63,7 @@ void timerfd::cancel_current(bool closing)
     if (watcher != timer::invalid_watcher_id)
         (void)timer::cancel(watcher);
     if (old_shot != nullptr)
-        memory::Delete<>(memory::KernelCommonAllocatorV, old_shot);
+        memory::Delete<>(memory::KernelAllocatorV, old_shot);
 }
 
 na_signal_t timerfd::capability_signals() const
@@ -119,7 +116,7 @@ na_status_t timerfd::settime(u32 flags, u64 interval_ns, u64 value_ns, state &ol
             }
             armed_ = true;
             next_deadline_ns_ = new_deadline;
-            new_shot = memory::New<shot>(memory::KernelCommonAllocatorV);
+            new_shot = memory::New<shot>(memory::KernelAllocatorV);
             if (new_shot == nullptr)
             {
                 armed_ = false;
@@ -136,16 +133,14 @@ na_status_t timerfd::settime(u32 flags, u64 interval_ns, u64 value_ns, state &ol
     if (old_watcher != timer::invalid_watcher_id)
         (void)timer::cancel(old_watcher);
     if (old_shot != nullptr)
-        memory::Delete<>(memory::KernelCommonAllocatorV, old_shot);
+        memory::Delete<>(memory::KernelAllocatorV, old_shot);
 
     if (new_shot != nullptr && arm)
     {
         const u64 deadline_ns = new_deadline;
-        const auto deadline_us =
-            static_cast<timeclock::microsecond_t>((deadline_ns + timeclock::nanoseconds_per_microsecond - 1) /
-                                                  timeclock::nanoseconds_per_microsecond);
-        const auto watcher =
-            timer::schedule_at(deadline_us, timer::timer_handler::bind<&shot::fire>(*new_shot));
+        const auto deadline_us = static_cast<timeclock::microsecond_t>(
+            (deadline_ns + timeclock::nanoseconds_per_microsecond - 1) / timeclock::nanoseconds_per_microsecond);
+        const auto watcher = timer::schedule_at(deadline_us, timer::timer_handler::bind<&shot::fire>(*new_shot));
         if (watcher == timer::invalid_watcher_id)
         {
             bool delete_shot = false;
@@ -160,7 +155,7 @@ na_status_t timerfd::settime(u32 flags, u64 interval_ns, u64 value_ns, state &ol
                 }
             }
             if (delete_shot)
-                memory::Delete<>(memory::KernelCommonAllocatorV, new_shot);
+                memory::Delete<>(memory::KernelAllocatorV, new_shot);
             return NA_STATUS_RESOURCE_EXHAUSTED;
         }
         bool stale = false;
@@ -184,7 +179,7 @@ na_status_t timerfd::settime(u32 flags, u64 interval_ns, u64 value_ns, state &ol
                 }
             }
             if (delete_shot)
-                memory::Delete<>(memory::KernelCommonAllocatorV, new_shot);
+                memory::Delete<>(memory::KernelAllocatorV, new_shot);
         }
     }
     notify_readiness();
@@ -248,8 +243,7 @@ void timerfd::on_timer(u64 generation, u64 now_ns)
     u64 deadline_ns = 0;
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
-        if (closing_ || !armed_ || generation_ != generation || shot_ == nullptr ||
-            shot_->generation != generation)
+        if (closing_ || !armed_ || generation_ != generation || shot_ == nullptr || shot_->generation != generation)
             return;
         if (expirations_ != UINT64_MAX)
             expirations_++;
@@ -277,11 +271,9 @@ void timerfd::on_timer(u64 generation, u64 now_ns)
 
     if (reschedule && current_shot != nullptr)
     {
-        const auto deadline_us =
-            static_cast<timeclock::microsecond_t>((deadline_ns + timeclock::nanoseconds_per_microsecond - 1) /
-                                                  timeclock::nanoseconds_per_microsecond);
-        const auto watcher =
-            timer::schedule_at(deadline_us, timer::timer_handler::bind<&shot::fire>(*current_shot));
+        const auto deadline_us = static_cast<timeclock::microsecond_t>(
+            (deadline_ns + timeclock::nanoseconds_per_microsecond - 1) / timeclock::nanoseconds_per_microsecond);
+        const auto watcher = timer::schedule_at(deadline_us, timer::timer_handler::bind<&shot::fire>(*current_shot));
         bool stale = false;
         {
             uctx::RawSpinLockUninterruptibleContext guard(lock_);
@@ -304,7 +296,7 @@ void timerfd::on_timer(u64 generation, u64 now_ns)
                 }
             }
             if (delete_shot)
-                memory::Delete<>(memory::KernelCommonAllocatorV, current_shot);
+                memory::Delete<>(memory::KernelAllocatorV, current_shot);
         }
     }
 }
@@ -384,8 +376,7 @@ na_status_t timerfd_create(u32 clock_id, u32 flags, na_handle_t *output)
     return status;
 }
 
-na_status_t timerfd_settime(na_handle_t handle, u32 flags, const na_itimerspec_t *new_value,
-                            na_itimerspec_t *old_value)
+na_status_t timerfd_settime(na_handle_t handle, u32 flags, const na_itimerspec_t *new_value, na_itimerspec_t *old_value)
 {
     if (new_value == nullptr || !is_user_space_range(new_value, sizeof(*new_value)))
         return NA_STATUS_FAULT;

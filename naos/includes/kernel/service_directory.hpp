@@ -39,6 +39,7 @@ inline constexpr char platform_pci_topology_uri[] = NAOS_SERVICE_PLATFORM_PCI_TO
 inline constexpr char platform_power_control_uri[] = NAOS_SERVICE_PLATFORM_POWER_CONTROL;
 inline constexpr char pci_block_device_catalog_uri[] = NAOS_SERVICE_PCI_BLOCK_DEVICE_CATALOG;
 inline constexpr char kernel_log_stream_uri[] = NAOS_SERVICE_KERNEL_LOG_STREAM;
+inline constexpr char memory_pressure_uri[] = "naos://kernel/memory/pressure";
 
 class directory final : public kobject
 {

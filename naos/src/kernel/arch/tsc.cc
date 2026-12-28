@@ -153,7 +153,7 @@ clock *make_event_clock(u64 known_frequency_hz) noexcept
 {
     if (!cpu_info::has_feature(cpu_info::feature::constant_tsc))
         return nullptr;
-    return memory::New<clock>(memory::KernelCommonAllocatorV, known_frequency_hz);
+    return memory::New<clock>(memory::KernelAllocatorV, known_frequency_hz);
 }
 
 } // namespace arch::TSC

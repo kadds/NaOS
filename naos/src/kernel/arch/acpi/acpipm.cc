@@ -82,6 +82,6 @@ timeclock::nanosecond_t clock::now_ns() noexcept
     return ns;
 }
 
-clock *make_event_clock() noexcept { return memory::New<clock>(memory::KernelCommonAllocatorV); }
+clock *make_event_clock() noexcept { return memory::New<clock>(memory::KernelAllocatorV); }
 
 } // namespace arch::device::ACPI

@@ -14,7 +14,7 @@
 
 namespace memory
 {
-MemoryAllocator *MemoryAllocatorV = nullptr;
+KernelAllocator *KernelAllocatorV = nullptr;
 } // namespace memory
 
 namespace
@@ -42,16 +42,16 @@ class allocation_cleanup
 class memory_allocator_scope
 {
   public:
-    explicit memory_allocator_scope(memory::MemoryAllocator *allocator)
-        : previous_(memory::MemoryAllocatorV)
+    explicit memory_allocator_scope(memory::KernelAllocator *allocator)
+        : previous_(memory::KernelAllocatorV)
     {
-        memory::MemoryAllocatorV = allocator;
+        memory::KernelAllocatorV = allocator;
     }
 
-    ~memory_allocator_scope() { memory::MemoryAllocatorV = previous_; }
+    ~memory_allocator_scope() { memory::KernelAllocatorV = previous_; }
 
   private:
-    memory::MemoryAllocator *previous_;
+    memory::KernelAllocator *previous_;
 };
 
 struct firmware_image
@@ -461,7 +461,7 @@ std::vector<u8> make_ivrs_type40()
 
 namespace memory
 {
-void *MemoryAllocator::allocate(u64 size, u64 align) noexcept
+void *KernelAllocator::allocate(u64 size, u64 align) noexcept
 {
     (void)align;
     void *pointer = std::malloc(size);
@@ -470,7 +470,7 @@ void *MemoryAllocator::allocate(u64 size, u64 align) noexcept
     return pointer;
 }
 
-void MemoryAllocator::deallocate(void *pointer) noexcept
+void KernelAllocator::deallocate(void *pointer) noexcept
 {
     if (pointer == nullptr)
         return;
@@ -486,7 +486,7 @@ void MemoryAllocator::deallocate(void *pointer) noexcept
 TEST_CASE("ACPI indirect FADT relations survive firmware table vector growth", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -587,7 +587,7 @@ TEST_CASE("FACS remains discoverable but cannot be opened as an immutable firmwa
 TEST_CASE("FADT-referenced FACS with an invalid envelope rejects the firmware snapshot", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -605,7 +605,7 @@ TEST_CASE("FADT-referenced FACS with an invalid envelope rejects the firmware sn
 TEST_CASE("FADT-referenced FACS must be 64-byte aligned", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -630,7 +630,7 @@ TEST_CASE("FADT-referenced FACS must be 64-byte aligned", "[acpi_boot_tables]")
 TEST_CASE("FADT FACS reference cannot alias a different cataloged table", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -651,7 +651,7 @@ TEST_CASE("FADT FACS reference cannot alias a different cataloged table", "[acpi
 TEST_CASE("ACPI MCFG extents require device-range admission", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -687,7 +687,7 @@ TEST_CASE("ACPI MCFG extents require device-range admission", "[acpi_boot_tables
 TEST_CASE("DMAR inventory admits only a validated device-backed DRHD aperture", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -715,7 +715,7 @@ TEST_CASE("AMD IVRS selects the highest supported IVHD without merging entries a
           "[acpi_boot_tables][ivrs]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -749,7 +749,7 @@ TEST_CASE("AMD IVRS selects the highest supported IVHD without merging entries a
 TEST_CASE("AMD IVRS rejects an unterminated DeviceID range without discarding ACPI", "[acpi_boot_tables][ivrs]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -771,7 +771,7 @@ TEST_CASE("AMD IVRS rejects an unterminated DeviceID range without discarding AC
 TEST_CASE("AMD IVHD Type 40h parses EFR Register Image 2 when IVRS reports EFR support", "[acpi_boot_tables][ivrs]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -794,7 +794,7 @@ TEST_CASE("AMD IVHD Type 40h parses EFR Register Image 2 when IVRS reports EFR s
 TEST_CASE("Invalid DMAR device ranges disable only the IOMMU inventory", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -813,7 +813,7 @@ TEST_CASE("Invalid DMAR device ranges disable only the IOMMU inventory", "[acpi_
 TEST_CASE("DMAR retains validated DRHD and RMRR device scopes", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -852,7 +852,7 @@ TEST_CASE("DMAR validates non-retained ATSR SATC and SIDP scopes", "[acpi_boot_t
     for (const u16 subtable_type : {u16(2), u16(5), u16(6)})
     {
         allocation_cleanup cleanup;
-        memory::MemoryAllocator allocator;
+        memory::KernelAllocator allocator;
         memory_allocator_scope allocator_scope(&allocator);
         firmware_image image;
         install_firmware(image);
@@ -876,7 +876,7 @@ TEST_CASE("DMAR validates non-retained ATSR SATC and SIDP scopes", "[acpi_boot_t
 TEST_CASE("DMAR resolves an IOAPIC scope to its exact PCI requester ID", "[acpi_boot_tables][dmar][irq]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     naos_test::iommu_firmware::snapshot snapshot(&allocator);
     snapshot.dmar_state = iommu::intel_vtd::dmar_inventory_state::valid;
@@ -900,7 +900,7 @@ TEST_CASE("DMAR resolves an IOAPIC scope to its exact PCI requester ID", "[acpi_
 TEST_CASE("DMAR resolves IOAPIC bridge paths by reading each upstream secondary bus", "[acpi_boot_tables][dmar][irq]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     naos_test::iommu_firmware::snapshot snapshot(&allocator);
     snapshot.dmar_state = iommu::intel_vtd::dmar_inventory_state::valid;
@@ -934,7 +934,7 @@ TEST_CASE("DMAR resolves IOAPIC bridge paths by reading each upstream secondary 
 TEST_CASE("DMAR IOAPIC resolution rejects ambiguous scopes and failed bridge reads", "[acpi_boot_tables][dmar][irq]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     naos_test::iommu_firmware::snapshot snapshot(&allocator);
     snapshot.dmar_state = iommu::intel_vtd::dmar_inventory_state::valid;
@@ -983,7 +983,7 @@ TEST_CASE("DMAR IOAPIC resolution rejects ambiguous scopes and failed bridge rea
 TEST_CASE("DMAR resolves PCI endpoint scopes before the INCLUDE_PCI_ALL fallback", "[acpi_boot_tables][dmar][pci]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     naos_test::iommu_firmware::snapshot snapshot(&allocator);
     snapshot.dmar_state = iommu::intel_vtd::dmar_inventory_state::valid;
@@ -1019,7 +1019,7 @@ TEST_CASE("DMAR sub-hierarchy scopes include descendants using verified subordin
           "[acpi_boot_tables][dmar][pci]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     naos_test::iommu_firmware::snapshot snapshot(&allocator);
     snapshot.dmar_state = iommu::intel_vtd::dmar_inventory_state::valid;
@@ -1063,7 +1063,7 @@ TEST_CASE("DMAR PCI resolution rejects ambiguous explicit units and uncertain br
           "[acpi_boot_tables][dmar][pci]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     naos_test::iommu_firmware::snapshot snapshot(&allocator);
     snapshot.dmar_state = iommu::intel_vtd::dmar_inventory_state::valid;
@@ -1134,7 +1134,7 @@ TEST_CASE("DMAR PCI resolution rejects ambiguous explicit units and uncertain br
 TEST_CASE("DMAR PCI resolution rejects INCLUDE_PCI_ALL before later segment units", "[acpi_boot_tables][dmar][pci]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     naos_test::iommu_firmware::snapshot snapshot(&allocator);
     snapshot.dmar_state = iommu::intel_vtd::dmar_inventory_state::valid;
@@ -1158,7 +1158,7 @@ TEST_CASE("DMAR PCI resolution rejects INCLUDE_PCI_ALL before later segment unit
 TEST_CASE("Malformed DMAR scopes clear partial inventory without rejecting ACPI", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -1185,7 +1185,7 @@ TEST_CASE("Malformed DMAR scopes clear partial inventory without rejecting ACPI"
 TEST_CASE("DMAR rejects PCI endpoint scopes on INCLUDE_PCI_ALL units", "[acpi_boot_tables][dmar][pci]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -1212,7 +1212,7 @@ TEST_CASE("DMAR rejects PCI endpoint scopes on INCLUDE_PCI_ALL units", "[acpi_bo
 TEST_CASE("DMAR requires INCLUDE_PCI_ALL after scoped units of the same segment", "[acpi_boot_tables][dmar][pci]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);
@@ -1238,7 +1238,7 @@ TEST_CASE("DMAR requires INCLUDE_PCI_ALL after scoped units of the same segment"
 TEST_CASE("An unadmitted DMAR reserved-memory range invalidates the full IOMMU inventory", "[acpi_boot_tables]")
 {
     allocation_cleanup cleanup;
-    memory::MemoryAllocator allocator;
+    memory::KernelAllocator allocator;
     memory_allocator_scope allocator_scope(&allocator);
     firmware_image image;
     install_firmware(image);

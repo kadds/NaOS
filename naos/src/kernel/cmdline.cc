@@ -16,13 +16,13 @@ freelibcxx::hash_map<freelibcxx::string, freelibcxx::string> *cmdmap;
 void init()
 {
     char *cmdline = (char *)memory::pa2va(phy_addr_t::from(kernel_args->command_line));
-    cmdmap = memory::New<freelibcxx::hash_map<freelibcxx::string, freelibcxx::string>>(memory::KernelCommonAllocatorV,
-                                                                                       memory::KernelCommonAllocatorV);
+    cmdmap = memory::New<freelibcxx::hash_map<freelibcxx::string, freelibcxx::string>>(memory::KernelAllocatorV,
+                                                                                       memory::KernelAllocatorV);
     KLOG_DEBUG("cmdline address {}. {}", log::hex(cmdline), cmdline);
 
-    const freelibcxx::string ss(memory::KernelCommonAllocatorV, cmdline);
+    const freelibcxx::string ss(memory::KernelAllocatorV, cmdline);
     freelibcxx::const_string_view sv = ss.view();
-    const auto arr = sv.split(' ', memory::KernelCommonAllocatorV);
+    const auto arr = sv.split(' ', memory::KernelAllocatorV);
     for (auto item : arr)
     {
         freelibcxx::const_string_view views[2];
@@ -30,8 +30,7 @@ void init()
         if (n >= 1)
         {
             const freelibcxx::const_string_view value = n >= 2 ? views[1] : freelibcxx::const_string_view();
-            cmdmap->insert(views[0].to_string(memory::KernelCommonAllocatorV),
-                           value.to_string(memory::KernelCommonAllocatorV));
+            cmdmap->insert(views[0].to_string(memory::KernelAllocatorV), value.to_string(memory::KernelAllocatorV));
         }
     }
 }

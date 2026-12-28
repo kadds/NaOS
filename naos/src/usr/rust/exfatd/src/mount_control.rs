@@ -555,6 +555,12 @@ impl<D: BlockClient + Clone> MountControlServer<D> {
     pub fn take_worker(&mut self) -> Option<FatWorker<D>> {
         self.service.take().map(FatService::into_worker)
     }
+    pub fn trim_caches(&self, critical: bool) -> (usize, usize) {
+        self.service
+            .as_ref()
+            .map(|service| service.trim_caches(critical))
+            .unwrap_or((0, 0))
+    }
     pub fn serve_once(&mut self) -> Result<bool, sys::Status> {
         if self.stopped {
             return Ok(false);

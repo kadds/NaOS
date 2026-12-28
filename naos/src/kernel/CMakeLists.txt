@@ -67,8 +67,9 @@ set(NAOS_KASAN_EARLY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/arch/multiboot/multiboot2.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/arch/arch.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/mm/memblock.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/mm/memory_bootstrap.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/mm/zone_bootstrap.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/mm/vmemmap.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/log_early.cc)
 if(NAOS_KASAN_SHADOW)
     foreach(source IN LISTS NAOS_KASAN_EARLY_SOURCES)

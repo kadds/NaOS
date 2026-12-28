@@ -59,6 +59,7 @@ struct Service {
     timeout: Duration,
     grace: Duration,
     restart: Restart,
+    oom_protect: bool,
 }
 
 struct Plan {
@@ -194,6 +195,7 @@ async fn run_service(
     inputs: Vec<Dependency>,
     deadline: Instant,
     grace: Duration,
+    oom_protect: bool,
     mut control: watch::Receiver<Control>,
     events: mpsc::Sender<ProcessEvent>,
     slot: usize,
@@ -231,6 +233,11 @@ async fn run_service(
         drop(process);
         let _ = events.send(exit(reason)).await;
         return;
+    }
+    if oom_protect {
+        if let Err(error) = boot::set_oom_score_adj(&process, -1000, deadline).await {
+            log::warn!("service={name} pid={pid} failed to apply oom_protect: {error:?}");
+        }
     }
     let started = start_before_deadline(deadline, boot::start(&process, deadline)).await;
     if let Err(error) = started {
@@ -334,6 +341,7 @@ impl Plan {
                 timeout: milliseconds(service.ready.timeout_ms, 30_000),
                 grace: milliseconds(service.stop_grace_ms, 2000),
                 restart: Restart::from_config(&service.restart),
+                oom_protect: service.oom_protect,
             });
         }
         let session = manifest.session.as_ref().map(SessionPlan::from_config);
@@ -616,6 +624,7 @@ async fn supervise(
                 inputs,
                 deadline,
                 service.grace,
+                service.oom_protect,
                 receive,
                 process_tx.clone(),
                 index,
@@ -758,6 +767,203 @@ fn apply_process_event(plan: &Plan, slots: &mut [Slot], event: ProcessEvent) -> 
     Ok(())
 }
 
+fn is_protected_process_name(raw_name: &str, protected_names: &[String]) -> bool {
+    let base = raw_name.rsplit('/').next().unwrap_or(raw_name);
+    protected_names
+        .iter()
+        .any(|p| p == raw_name || p == base || (p == "rootfsd" && base == "exfatd"))
+        || matches!(
+            base,
+            "initd"
+                | "vfsd"
+                | "exfatd"
+                | "platformd"
+                | "pcied"
+                | "virtioblkd"
+                | "virtioiod"
+                | "virtio-consoled"
+                | "virtio-inputd"
+                | "virtio-netd"
+                | "virtio-rngd"
+                | "idle"
+                | "mm_reclaimd"
+        )
+}
+
+async fn protect_boot_services_oom(
+    status: &ProtocolClientEndpoint,
+    my_pid: u64,
+    protected_names: &[String],
+) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    match boot::open_process_control(status, my_pid, deadline).await {
+        Ok(proc_handle) => {
+            let ep = boot::endpoint(proc_handle);
+            if let Err(err) =
+                boot::set_oom_score_adj(&ep, -1000, Instant::now() + Duration::from_secs(2)).await
+            {
+                log::warn!("initd: set_oom_score_adj self failed: {err:?}");
+            }
+        }
+        Err(err) => log::warn!("initd: open_process_control self pid={my_pid} failed: {err:?}"),
+    }
+
+    let (raw_count, bytes) = match boot::read_process_snapshot_bytes(
+        status,
+        64 * 1024,
+        Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            log::warn!("initd: read_process_snapshot_bytes failed: {err:?}");
+            return;
+        }
+    };
+
+    let rec_size = core::mem::size_of::<naos_idl::system_status::SystemProcessSnapshotRecord>();
+    let count = (raw_count as usize).min(bytes.len() / rec_size.max(1));
+    let mut protected_count = 0usize;
+    for i in 0..count {
+        let start = i * rec_size;
+        let mut decoder = naos_idl::Decoder::new(&bytes[start..start + rec_size]);
+        let Ok(rec) = naos_idl::system_status::SystemProcessSnapshotRecord::decode(&mut decoder)
+        else {
+            continue;
+        };
+        if rec.status.pid <= 1 || rec.status.pid == my_pid || rec.status.rss_pages == 0 {
+            continue;
+        }
+        let name_end = rec.name.iter().position(|&b| b == 0).unwrap_or(rec.name.len());
+        let name = String::from_utf8_lossy(&rec.name[..name_end]);
+        if !is_protected_process_name(name.as_ref(), protected_names) {
+            continue;
+        }
+        if let Ok(proc_handle) = boot::open_process_control(
+            status,
+            rec.status.pid,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        {
+            let ep = boot::endpoint(proc_handle);
+            if boot::set_oom_score_adj(&ep, -1000, Instant::now() + Duration::from_secs(2))
+                .await
+                .is_ok()
+            {
+                protected_count += 1;
+            }
+        }
+    }
+    log::info!("oom protection applied to initd and {protected_count} early services");
+}
+
+async fn policy_oom_terminate_victim(
+    status: &ProtocolClientEndpoint,
+    my_pid: u64,
+    protected_names: &[String],
+) {
+    let Ok((raw_count, bytes)) =
+        boot::read_process_snapshot_bytes(status, 64 * 1024, Instant::now() + Duration::from_secs(2)).await
+    else {
+        return;
+    };
+
+    let rec_size = core::mem::size_of::<naos_idl::system_status::SystemProcessSnapshotRecord>();
+    let count = (raw_count as usize).min(bytes.len() / rec_size.max(1));
+    let mut best_pid: u64 = 0;
+    let mut best_rss: u64 = 0;
+    let mut best_name = String::new();
+    for i in 0..count {
+        let start = i * rec_size;
+        let mut decoder = naos_idl::Decoder::new(&bytes[start..start + rec_size]);
+        let Ok(rec) = naos_idl::system_status::SystemProcessSnapshotRecord::decode(&mut decoder) else {
+            continue;
+        };
+        if rec.status.pid <= 1 || rec.status.pid == my_pid || rec.status.rss_pages == 0 {
+            continue;
+        }
+        let name_end = rec.name.iter().position(|&b| b == 0).unwrap_or(rec.name.len());
+        let name = String::from_utf8_lossy(&rec.name[..name_end]);
+        if is_protected_process_name(name.as_ref(), protected_names) {
+            continue;
+        }
+        if rec.status.rss_pages > best_rss {
+            best_rss = rec.status.rss_pages;
+            best_pid = rec.status.pid;
+            best_name = name.into_owned();
+        }
+    }
+
+    if best_pid == 0 {
+        return;
+    }
+    log::warn!(
+        "initd policy OOM: terminating pid={} name={} rss_pages={}",
+        best_pid,
+        best_name,
+        best_rss
+    );
+    if let Ok(proc_handle) =
+        boot::open_process_control(status, best_pid, Instant::now() + Duration::from_secs(2)).await
+    {
+        let ep = boot::endpoint(proc_handle);
+        let _ = boot::terminate(&ep, true, Instant::now() + Duration::from_secs(2)).await;
+    }
+}
+
+async fn memory_pressure_monitor(
+    directory: Arc<ProtocolClientEndpoint>,
+    protected_names: Vec<String>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = match boot::resolve(&directory, "naos://service/system/status", deadline).await {
+        Ok(h) => Some(Arc::new(boot::endpoint(h))),
+        Err(err) => {
+            log::warn!("initd: resolve naos://service/system/status failed: {err:?}");
+            None
+        }
+    };
+
+    let my_pid = std::process::id() as u64;
+    if let Some(ref status_ep) = status {
+        protect_boot_services_oom(status_ep, my_pid, &protected_names).await;
+    }
+
+    let pressure_handle = match boot::resolve(&directory, "naos://kernel/memory/pressure", deadline).await {
+        Ok(h) => h,
+        Err(err) => {
+            log::warn!("initd: resolve naos://kernel/memory/pressure failed: {err:?}");
+            return;
+        }
+    };
+    let pressure_ep = boot::endpoint(pressure_handle);
+
+    let mut last_level = boot::MemoryPressureLevel::Normal;
+    let mut critical_since: Option<Instant> = None;
+    loop {
+        let Some(level) = boot::wait_memory_pressure_change(&pressure_ep, last_level).await else {
+            continue;
+        };
+        last_level = level;
+        match level {
+            boot::MemoryPressureLevel::Critical => {
+                let start = *critical_since.get_or_insert_with(Instant::now);
+                if start.elapsed() >= Duration::from_millis(500) {
+                    if let Some(ref status_ep) = status {
+                        policy_oom_terminate_victim(status_ep, my_pid, &protected_names).await;
+                    }
+                    critical_since = Some(Instant::now());
+                }
+            }
+            _ => {
+                critical_since = None;
+            }
+        }
+    }
+}
+
 async fn run_supervisor(context: Context) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let directory = Arc::new(boot::endpoint(
@@ -780,7 +986,15 @@ async fn run_supervisor(context: Context) -> Result<(), String> {
             .map_err(|error| format!("configset error: {error:?}"))?;
         manifest
     };
+    let protected_names: Vec<String> = config
+        .manifest
+        .services
+        .iter()
+        .filter(|s| s.oom_protect)
+        .map(|s| s.name.clone())
+        .collect();
     let plan = Plan::from_manifest(config)?;
+    tokio::spawn(memory_pressure_monitor(directory.clone(), protected_names));
     let launcher = Arc::new(
         boot::connect(
             &directory,

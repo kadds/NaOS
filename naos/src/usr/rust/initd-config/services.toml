@@ -6,6 +6,7 @@ externals = [
   { uri = "naos://kernel/hw/acpi-resource-authority", protocol = "AcpiResourceAuthority", kind = "resource", phase = "early" },
   { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric", kind = "resource", phase = "early" },
   { uri = "naos://kernel/log/stream", protocol = "Stream", kind = "resource", phase = "early" },
+  { uri = "naos://kernel/memory/pressure", protocol = "Stream", kind = "resource", phase = "early" },
   { uri = "naos://kernel/null", protocol = "Stream", kind = "resource", phase = "early" },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", kind = "listener", phase = "early" },
   { uri = "naos://service/fs/vfs", protocol = "Directory", kind = "listener", phase = "system" },
@@ -31,6 +32,8 @@ derive_views = true
 resolve = [
   { uri = "naos://service/boot/module/configset", protocol = "MemoryObject", rights = ["memory_object_read", "memory_object_map", "memory_object_info"] },
   { uri = "naos://service/boot/launch-control", protocol = "BootLaunchControl", rights = ["invoke"] },
+  { uri = "naos://kernel/memory/pressure", protocol = "Stream", rights = ["invoke"], meta_rights = ["inspect", "wait"] },
+  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list", "system_status_process_control"] },
 ]
 connect = [
   { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
@@ -46,6 +49,7 @@ observe = [
   { uri = "naos://system/platform/pci-topology", protocol = "PlatformPciTopology" },
   { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric" },
   { uri = "naos://kernel/log/stream", protocol = "Stream" },
+  { uri = "naos://kernel/memory/pressure", protocol = "Stream" },
   { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog" },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs" },
   { uri = "naos://service/fs/exfat", protocol = "Directory" },
@@ -139,6 +143,7 @@ connect = [
 
 [[services]]
 name = "platformd"
+oom_protect = true
 phase = "early"
 image = { module = "platformd" }
 requires = [
@@ -163,6 +168,7 @@ resolve = [
 
 [[services]]
 name = "pcied"
+oom_protect = true
 phase = "early"
 image = { module = "pcied" }
 allow_process_spawn = true
@@ -191,6 +197,7 @@ connect = [
 
 [[services]]
 name = "rootfsd"
+oom_protect = true
 phase = "early"
 image = { module = "rootfsd" }
 requires = ["naos://system/pci/block-device-catalog", "naos://service/fs/vfs/admin"]
@@ -200,6 +207,9 @@ provides = [
 ready = { uris = ["naos://service/fs/exfat"] }
 
 [services.namespace]
+resolve = [
+  { uri = "naos://kernel/memory/pressure", protocol = "Stream", rights = ["invoke"], meta_rights = ["inspect", "wait"] },
+]
 connect = [
   { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog", rights = ["invoke", "pci_block_catalog_list", "pci_block_catalog_open"] },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_mount"] },
@@ -207,6 +217,7 @@ connect = [
 
 [[services]]
 name = "ttyd"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/ttyd" }
 requires = ["naos://service/terminal/driver"]
@@ -226,6 +237,7 @@ resolve = [
 
 [[services]]
 name = "inputd"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/inputd" }
 requires = ["naos://kernel/input/ps2"]
@@ -249,6 +261,7 @@ connect = [
 
 [[services]]
 name = "consoled"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/consoled" }
 requires = ["naos://system/terminal", "naos://system/input"]
@@ -270,6 +283,7 @@ connect = [
 
 [[services]]
 name = "vdevd"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/vdevd" }
 provides = [
@@ -301,6 +315,7 @@ connect = [
 
 [[services]]
 name = "authd"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/authd" }
 allow_process_spawn = true
@@ -330,6 +345,7 @@ connect = [
 
 [[services]]
 name = "shmd"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/shmd" }
 provides = [
@@ -342,6 +358,7 @@ root = "none"
 
 [[services]]
 name = "fifod"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/fifod" }
 provides = [
@@ -354,6 +371,7 @@ root = "none"
 
 [[services]]
 name = "udsd"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/udsd" }
 provides = [
@@ -366,6 +384,7 @@ root = "none"
 
 [[services]]
 name = "netd"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/netd" }
 requires = ["naos://service/fs/vfs"]
@@ -387,6 +406,7 @@ connect = [
 
 [[services]]
 name = "tmpfsd"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/tmpfsd" }
 requires = ["naos://service/fs/vfs/admin"]
@@ -405,6 +425,7 @@ connect = [
 
 [[services]]
 name = "gettyd"
+oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/gettyd" }
 allow_process_spawn = true

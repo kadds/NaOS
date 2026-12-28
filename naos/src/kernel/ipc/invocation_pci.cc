@@ -356,7 +356,7 @@ na_status_t publish_pci_fabric_admin_call(invocation_state &state, pci::fabric_a
         return state.complete_reply(empty_bytes(), empty_resources(), ESTALE) ? NA_STATUS_OK : NA_STATUS_PEER_CLOSED;
 
     pci_fabric_admin_kernel_handler handler{admin, caller};
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     return naos::system::PciFabricAdmin::PciFabricAdminKernelDispatcher::dispatch(handler, state, method_id, request,
                                                                                   resources);
 }
@@ -1222,7 +1222,7 @@ na_status_t publish_pci_root_resource_attestation_call(invocation_state &state,
                                                        u64 method_id, const freelibcxx::vector<byte> &request,
                                                        task::process_t *caller)
 {
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     pci_root_resource_attestation_kernel_handler handler{attestation, caller};
     return naos::system::PciRootResourceAttestation::PciRootResourceAttestationKernelDispatcher::dispatch(
         handler, state, method_id, request, resources);
@@ -1270,7 +1270,7 @@ na_status_t publish_pci_device_resource_attestation_call(invocation_state &state
                                                          pci::device_resource_attestation_capability &attestation,
                                                          u64 method_id, const freelibcxx::vector<byte> &request)
 {
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     pci_device_resource_attestation_kernel_handler handler{attestation};
     return naos::system::PciDeviceResourceAttestation::PciDeviceResourceAttestationKernelDispatcher::dispatch(
         handler, state, method_id, request, resources);

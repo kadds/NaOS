@@ -1317,7 +1317,7 @@ pub async fn derive_initd_view(
                 .or_insert_with(|| "ConsoleFrontend".into());
         }
     }
-    if observed.len() + 2 > initd_config::MAX_SERVICE_DIRECTORY_GRANTS {
+    if observed.len() + 4 > initd_config::MAX_SERVICE_DIRECTORY_GRANTS {
         return Err(CallError::Status(sys::STATUS_RESOURCE_EXHAUSTED));
     }
     for (uri, protocol) in observed {
@@ -1344,6 +1344,23 @@ pub async fn derive_initd_view(
     )?;
     configset.meta_rights = sys::RIGHT_INSPECT;
     grants.push(configset);
+    if let Ok(mut pressure) = namespace_grant_for_uri(
+        plan,
+        boot_namespace,
+        managed_boot::GrantOperation::Resolve,
+        "naos://kernel/memory/pressure",
+    ) {
+        pressure.meta_rights = sys::RIGHT_INSPECT | sys::RIGHT_WAIT;
+        grants.push(pressure);
+    }
+    if let Ok(status) = namespace_grant_for_uri(
+        plan,
+        boot_namespace,
+        managed_boot::GrantOperation::Resolve,
+        "naos://service/system/status",
+    ) {
+        grants.push(status);
+    }
     managed_boot::derive_view(&source, &grants, deadline).await
 }
 

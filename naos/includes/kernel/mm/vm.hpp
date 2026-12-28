@@ -10,7 +10,6 @@
 #include "kernel/mm/executable_map.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/types.hpp"
-#include "list_node_cache.hpp"
 #include "vm.hpp"
 #include <atomic>
 

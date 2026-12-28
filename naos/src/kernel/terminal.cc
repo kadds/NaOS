@@ -515,7 +515,7 @@ void flush_terminal(timeclock::microsecond_t) noexcept
 }
 
 terminal_manager::terminal_manager(int nums, const fb::framebuffer_backend &backend)
-    : terms_(memory::MemoryAllocatorV)
+    : terms_(memory::KernelAllocatorV)
     , backend_(backend)
 {
     for (int i = 0; i < nums; i++)
@@ -809,7 +809,7 @@ void init()
     if (!early_terminal->prepare_render_buffers())
         KLOG_WARN("unable to allocate early terminal row-render buffers; using per-cell framebuffer writes");
 
-    manager = memory::MemoryAllocatorV->New<terminal_manager>(terminal_manager::default_terminal_count,
+    manager = memory::KernelAllocatorV->New<terminal_manager>(terminal_manager::default_terminal_count,
                                                               *early_terminal->backend());
     // Runtime VT emulation belongs to consoled. Retain this manager only for
     // compatibility with early-console setup; it never owns runtime output.

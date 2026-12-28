@@ -26,7 +26,7 @@ use fatfs::{DateTime, DirEntry, FatType, FileSystem, FsOptions, Time, TimeProvid
 
 use crate::block::{BlockClient, BlockError};
 use crate::errno::{Errno, FsError};
-use crate::volume::{ReadCacheStats, VolumeAdapter};
+use crate::volume::{ReadAheadCache, ReadCacheStats, VolumeAdapter};
 
 /// FAT calendar conversion uses UTC and the format's 1980–2107 range.
 fn days_in_month(year: u16, month: u16) -> i64 {
@@ -182,6 +182,7 @@ impl DirCursor {
 /// The FAT-family filesystem worker.
 pub struct FatWorker<D: BlockClient> {
     fs: FileSystem<VolumeAdapter<D>>,
+    read_ahead_cache: Rc<RefCell<ReadAheadCache>>,
     read_cache_stats: Rc<Cell<ReadCacheStats>>,
     directory_index: RefCell<DirectoryIndex>,
     /// Cheap handle copy used for flush/FUA barriers (channel clients are
@@ -411,6 +412,7 @@ impl<D: BlockClient + Clone> FatWorker<D> {
     pub fn mount(client: D) -> Result<Self, FsError> {
         let adapter = VolumeAdapter::new(client.clone()).map_err(map_block_error)?;
         let info = *adapter.info();
+        let read_ahead_cache = adapter.read_ahead_cache();
         let read_cache_stats = adapter.read_cache_stats();
         let fs = FileSystem::new(
             adapter,
@@ -422,6 +424,7 @@ impl<D: BlockClient + Clone> FatWorker<D> {
         })?;
         Ok(Self {
             fs,
+            read_ahead_cache,
             read_cache_stats,
             directory_index: RefCell::new(BTreeMap::new()),
             client,
@@ -432,6 +435,13 @@ impl<D: BlockClient + Clone> FatWorker<D> {
 
     pub fn read_cache_stats(&self) -> ReadCacheStats {
         self.read_cache_stats.get()
+    }
+
+    pub fn trim_caches(&self, critical: bool) -> (usize, usize) {
+        let evicted_dirs = self.directory_index.borrow().len();
+        self.directory_index.borrow_mut().clear();
+        let freed_bytes = self.read_ahead_cache.borrow_mut().trim(critical);
+        (freed_bytes, evicted_dirs)
     }
 
     fn invalidate_directory_index(&self) {

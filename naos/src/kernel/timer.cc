@@ -342,7 +342,7 @@ void retain_watcher(watcher_lifetime *lifetime) noexcept
 void release_watcher(watcher_lifetime *lifetime) noexcept
 {
     if (lifetime->references.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        memory::KernelCommonAllocatorV->Delete(lifetime);
+        memory::KernelAllocatorV->Delete(lifetime);
 }
 
 bool is_current_callback(watcher_lifetime *lifetime) noexcept
@@ -1142,7 +1142,7 @@ void on_soft_tick(u64 vector) noexcept
 void init()
 {
     uctx::RawSpinLockUninterruptibleContext timer_guard(timer_spinlock);
-    auto *queue = memory::New<cpu_timer_t>(memory::KernelCommonAllocatorV);
+    auto *queue = memory::New<cpu_timer_t>(memory::KernelAllocatorV);
     if (queue == nullptr)
         KLOG_PANIC("unable to allocate CPU timer queue");
     queue->cpu_id = cpu::current().id();
@@ -1240,7 +1240,7 @@ void init()
             queue->summary_enabled = true;
             queue->summary_deadline_ns = clock->now_ns() + summary_interval_ns;
         }
-        tick_registration = memory::New<irq::registration>(memory::KernelCommonAllocatorV);
+        tick_registration = memory::New<irq::registration>(memory::KernelAllocatorV);
         *tick_registration =
             irq::register_soft_handler(irq::soft_vector::timer, irq::soft_handler::bind<&on_soft_tick>());
         log_nohz_configuration(clock, source);
@@ -1306,7 +1306,7 @@ watcher_id schedule_after(timeclock::microsecond_t duration, timer_handler handl
     timeclock::nanosecond_t duration_ns = 0;
     if (!timeclock::try_microseconds_to_nanoseconds(duration, duration_ns))
         return invalid_watcher_id;
-    auto *lifetime = memory::KernelCommonAllocatorV->New<watcher_lifetime>();
+    auto *lifetime = memory::KernelAllocatorV->New<watcher_lifetime>();
     if (lifetime == nullptr)
         return invalid_watcher_id;
 
@@ -1325,7 +1325,7 @@ watcher_id schedule_at(timeclock::microsecond_t expires_time_point, timer_handle
     timeclock::nanosecond_t expires_ns = 0;
     if (!timeclock::try_microseconds_to_nanoseconds(expires_time_point, expires_ns))
         return invalid_watcher_id;
-    auto *lifetime = memory::KernelCommonAllocatorV->New<watcher_lifetime>();
+    auto *lifetime = memory::KernelAllocatorV->New<watcher_lifetime>();
     if (lifetime == nullptr)
         return invalid_watcher_id;
 

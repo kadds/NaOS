@@ -5,8 +5,10 @@
 #include "kernel/kernel.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/kasan.hpp"
+#include "kernel/mm/memblock.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/vm.hpp"
+#include "kernel/mm/vmemmap.hpp"
 #include "kernel/mm/zone.hpp"
 #include <new>
 
@@ -21,24 +23,11 @@ constexpr u64 present_writable = flags::present | flags::writable;
 
 template <typename Table> NAOS_KASAN_NOSAN Table *allocate_table()
 {
-    void *const storage = memory::global_zones->bootstrap_try_allocate(sizeof(Table), memory::page_size);
+    void *const storage = memory::memblock_alloc_virt(sizeof(Table), memory::page_size, memory::memblock_dma32_limit);
     if (storage == nullptr)
         KLOG_PANIC("bootstrap page-table allocation failed bytes={}", sizeof(Table));
 
-    auto *const table = new (storage) Table(bootstrap_tag);
-    auto *const metadata = memory::global_zones->bootstrap_get_page(table);
-    if (metadata == nullptr)
-        KLOG_PANIC("bootstrap page table is outside managed memory address={}", log::hex(table));
-    metadata->set_page_table_counter(0);
-    return table;
-}
-
-NAOS_KASAN_NOSAN void count_child_table(void *table)
-{
-    auto *const metadata = memory::global_zones->bootstrap_get_page(table);
-    if (metadata == nullptr)
-        KLOG_PANIC("bootstrap page-table parent is outside managed memory address={}", log::hex(table));
-    metadata->add_page_table_counter();
+    return new (storage) Table(bootstrap_tag);
 }
 
 NAOS_KASAN_NOSAN pdpt *ensure_pdpt(pml4t *root, int pml4_index)
@@ -48,7 +37,6 @@ NAOS_KASAN_NOSAN pdpt *ensure_pdpt(pml4t *root, int pml4_index)
         return memory::pa2va<pdpt *>(phy_addr_t::from(entry.data & address_mask));
 
     auto *const next = allocate_table<pdpt>();
-    count_child_table(root);
     entry.data = (reinterpret_cast<u64>(memory::va2pa(next)()) & address_mask) | present_writable;
     return next;
 }
@@ -62,7 +50,6 @@ NAOS_KASAN_NOSAN pdt *ensure_pdt(pdpt *parent, int pml4_index, int pdpt_index)
         KLOG_PANIC("bootstrap page-table mapping collides with a 1GB page pml4={} pdpt={}", pml4_index, pdpt_index);
 
     auto *const next = allocate_table<pdt>();
-    count_child_table(parent);
     entry.data = (reinterpret_cast<u64>(memory::va2pa(next)()) & address_mask) | present_writable;
     return next;
 }
@@ -76,7 +63,6 @@ NAOS_KASAN_NOSAN pt *ensure_pt(pdpt *parent, pdt *directory, int pdpt_index, int
         KLOG_PANIC("bootstrap page-table mapping collides with a 2MB page pdpt={} pde={}", pdpt_index, pde_index);
 
     auto *const next = allocate_table<pt>();
-    count_child_table(directory);
     entry.data = (reinterpret_cast<u64>(memory::va2pa(next)()) & address_mask) | present_writable;
     return next;
 }
@@ -87,14 +73,6 @@ NAOS_KASAN_NOSAN void split_address(u64 address, int &pml4_index, int &pdpt_inde
     pdpt_index = static_cast<int>((address >> 30) & 0x1ff);
     pde_index = static_cast<int>((address >> 21) & 0x1ff);
     pte_index = static_cast<int>((address >> 12) & 0x1ff);
-}
-
-NAOS_KASAN_NOSAN void count_leaf_table(void *table)
-{
-    auto *const metadata = memory::global_zones->bootstrap_get_page(table);
-    if (metadata == nullptr)
-        KLOG_PANIC("bootstrap leaf table is outside managed memory address={}", log::hex(table));
-    metadata->add_page_table_counter();
 }
 } // namespace
 
@@ -153,8 +131,6 @@ NAOS_KASAN_NOSAN void page_table_t::bootstrap_map_to(void *virt_start, size_t pa
         auto *const directory = ensure_pdt(pdpt_table, pml4_index, pdpt_index);
         auto *const table = ensure_pt(pdpt_table, directory, pdpt_index, pde_index);
         auto &entry = (*table)[pte_index];
-        if (!entry.is_present())
-            count_leaf_table(table);
         entry.data = (reinterpret_cast<u64>(phy_start()) & address_mask) | (map_flags & 0x8000'0000'0000'01ffUL);
 
         address += frame_size::size_4kb;
@@ -181,8 +157,6 @@ NAOS_KASAN_NOSAN void page_table_t::bootstrap_big_page_map_to(void *virt_start, 
         auto *const pdpt_table = ensure_pdpt(base_, pml4_index);
         auto *const directory = ensure_pdt(pdpt_table, pml4_index, pdpt_index);
         auto &entry = (*directory)[pde_index];
-        if (!entry.is_present())
-            count_leaf_table(directory);
         entry.data = (reinterpret_cast<u64>(phy_start()) & address_mask) | (map_flags & 0x8000'0000'0000'01ffUL);
 
         address += frame_size::size_2mb;
@@ -208,8 +182,6 @@ NAOS_KASAN_NOSAN void page_table_t::bootstrap_huge_page_map_to(void *virt_start,
         split_address(address, pml4_index, pdpt_index, pde_index, pte_index);
         auto *const pdpt_table = ensure_pdpt(base_, pml4_index);
         auto &entry = (*pdpt_table)[pdpt_index];
-        if (!entry.is_present())
-            count_leaf_table(pdpt_table);
         entry.data = (reinterpret_cast<u64>(phy_start()) & address_mask) | (map_flags & 0x8000'0000'0000'01ffUL);
 
         address += frame_size::size_1gb;
@@ -268,6 +240,8 @@ NAOS_KASAN_NOSAN void init()
                                    phy_addr_t::from(image_physical_begin), flags::writable, 0);
     KLOG_DEBUG("Map address {}-{} -> {}-{}", log::hex(0), log::hex(mapped_bytes), virt_start,
                log::hex(memory::minimum_kernel_addr + mapped_bytes));
+
+    memory::vmemmap::init_bootstrap(kernel_paging);
 }
 
 NAOS_KASAN_NOSAN void init_ap()

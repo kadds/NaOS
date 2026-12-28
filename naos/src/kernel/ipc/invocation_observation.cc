@@ -326,7 +326,7 @@ class snapshot final : public kobject
   public:
     static constexpr type_e type_of() { return type_e::image_snapshot; }
     handle_t<task::image_lease> lease;
-    freelibcxx::vector<images::ExecutableMapping> entries{memory::MemoryAllocatorV};
+    freelibcxx::vector<images::ExecutableMapping> entries{memory::KernelAllocatorV};
     explicit snapshot(handle_t<task::image_lease> access)
         : kobject(type_of())
         , lease(std::move(access))
@@ -1317,7 +1317,7 @@ kernel_dispatch::method_result capture_images(invocation_state &state, task::pro
         return method_result::error(ENOMEM);
     if (live_snapshots.load() > 128 || image->lease->snapshots.load() > 2)
         return method_result::error(EBUSY);
-    freelibcxx::vector<source_ref> sources(memory::MemoryAllocatorV);
+    freelibcxx::vector<source_ref> sources(memory::KernelAllocatorV);
     sources.ensure(max_mappings);
     image->entries.ensure(max_mappings);
     if (sources.capacity() < max_mappings || image->entries.capacity() < max_mappings)
@@ -1647,7 +1647,7 @@ struct profile_session_handler
 
         constexpr u32 max_rec_cap = sizeof(na_perf_sample_header_v1_t) + NA_PERF_MAX_KERNEL_FRAMES * sizeof(u64) +
                                     NA_PERF_MAX_USER_STACK_BYTES + 16;
-        auto *scratch = static_cast<byte *>(memory::MemoryAllocatorV->allocate(max_rec_cap, 64));
+        auto *scratch = static_cast<byte *>(memory::KernelAllocatorV->allocate(max_rec_cap, 64));
         if (scratch == nullptr)
             return method_result::error(ENOMEM);
 
@@ -1664,7 +1664,7 @@ struct profile_session_handler
                 if (s.state.load(std::memory_order_acquire) == NA_PERF_STATE_REVOKED)
                 {
                     s.discard_ring_locked();
-                    memory::MemoryAllocatorV->deallocate(scratch);
+                    memory::KernelAllocatorV->deallocate(scratch);
                     return method_result::error(EACCES);
                 }
                 const u32 peek = s.peek_next_record_size_locked();
@@ -1689,7 +1689,7 @@ struct profile_session_handler
             written += rec_size;
             ++records;
         }
-        memory::MemoryAllocatorV->deallocate(scratch);
+        memory::KernelAllocatorV->deallocate(scratch);
 
         if (write_fault && written == 0)
             return method_result::error(EFAULT);

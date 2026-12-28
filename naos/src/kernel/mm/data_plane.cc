@@ -86,7 +86,7 @@ void pager_worker(task::thread_start_info_t *)
         if (job == nullptr)
             continue;
         job->object->service_fault_pages(job->first_page, job->page_count);
-        memory::Delete<>(memory::KernelCommonAllocatorV, job);
+        memory::Delete<>(memory::KernelAllocatorV, job);
     }
 }
 
@@ -114,7 +114,7 @@ void free_pages(freelibcxx::vector<byte *> &pages)
     for (auto *page : pages)
     {
         if (page != nullptr)
-            memory::free_page(page);
+            memory::free_pages(page);
     }
     pages.clear();
 }
@@ -122,10 +122,10 @@ void free_pages(freelibcxx::vector<byte *> &pages)
 
 memory_object::memory_object(u64 size, u32 flags)
     : kobject(type_of())
-    , bytes_(memory::MemoryAllocatorV)
+    , bytes_(memory::KernelAllocatorV)
     , flags_(flags)
-    , pages_(memory::MemoryAllocatorV)
-    , page_states_(memory::MemoryAllocatorV)
+    , pages_(memory::KernelAllocatorV)
+    , page_states_(memory::KernelAllocatorV)
 {
     if (size <= NA_MEMORY_OBJECT_MAX_BYTES)
     {
@@ -138,12 +138,12 @@ memory_object::memory_object(u64 size, u32 flags)
 
 memory_object::memory_object(byte *const *pages, u64 page_count, u64 size, page_alias_tag)
     : kobject(type_of())
-    , bytes_(memory::MemoryAllocatorV)
+    , bytes_(memory::KernelAllocatorV)
     , flags_(0)
-    , pages_(memory::MemoryAllocatorV)
+    , pages_(memory::KernelAllocatorV)
     , pages_size_(size)
     , pages_owned_(false)
-    , page_states_(memory::MemoryAllocatorV)
+    , page_states_(memory::KernelAllocatorV)
 {
     if (pages == nullptr || page_count == 0 || size == 0)
         return;
@@ -183,9 +183,9 @@ na_status_t memory_object::attach_pager(khandle pager)
             return NA_STATUS_INVALID_ARGUMENT;
     }
 
-    freelibcxx::vector<byte> old_bytes(memory::MemoryAllocatorV);
-    freelibcxx::vector<byte *> pages(memory::MemoryAllocatorV);
-    freelibcxx::vector<u8> states(memory::MemoryAllocatorV);
+    freelibcxx::vector<byte> old_bytes(memory::KernelAllocatorV);
+    freelibcxx::vector<byte *> pages(memory::KernelAllocatorV);
+    freelibcxx::vector<u8> states(memory::KernelAllocatorV);
     const u64 count = (size + memory::page_size - 1) / memory::page_size;
     pages.resize(count, nullptr);
     states.resize(count, u8{page_unloaded});
@@ -212,12 +212,12 @@ na_status_t memory_object::attach_pager(khandle pager)
 
 memory_object::memory_object(byte *storage, u64 size)
     : kobject(type_of())
-    , bytes_(memory::MemoryAllocatorV)
+    , bytes_(memory::KernelAllocatorV)
     , flags_(NA_MEMORY_FLAG_READ_ONLY | NA_MEMORY_FLAG_IMMUTABLE)
     , view_(storage)
     , view_size_(size)
-    , pages_(memory::MemoryAllocatorV)
-    , page_states_(memory::MemoryAllocatorV)
+    , pages_(memory::KernelAllocatorV)
+    , page_states_(memory::KernelAllocatorV)
 {
 }
 
@@ -230,12 +230,12 @@ memory_object::memory_object(phy_addr_t physical, byte *kernel_view, u64 size, r
 memory_object::memory_object(phy_addr_t physical, byte *kernel_view, u64 size, u32 flags, release_callback on_release,
                              u64 release_context)
     : kobject(type_of())
-    , bytes_(memory::MemoryAllocatorV)
+    , bytes_(memory::KernelAllocatorV)
     , flags_(flags)
     , view_(kernel_view)
     , view_size_(size)
-    , pages_(memory::MemoryAllocatorV)
-    , page_states_(memory::MemoryAllocatorV)
+    , pages_(memory::KernelAllocatorV)
+    , page_states_(memory::KernelAllocatorV)
     , physical_(physical)
     , on_release_(on_release)
     , release_context_(release_context)
@@ -245,12 +245,12 @@ memory_object::memory_object(phy_addr_t physical, byte *kernel_view, u64 size, u
 memory_object::memory_object(phy_addr_t physical, byte *kernel_view, u64 size, u32 flags,
                              context_release_callback on_release, u64 release_context)
     : kobject(type_of())
-    , bytes_(memory::MemoryAllocatorV)
+    , bytes_(memory::KernelAllocatorV)
     , flags_(flags)
     , view_(kernel_view)
     , view_size_(size)
-    , pages_(memory::MemoryAllocatorV)
-    , page_states_(memory::MemoryAllocatorV)
+    , pages_(memory::KernelAllocatorV)
+    , page_states_(memory::KernelAllocatorV)
     , physical_(physical)
     , on_context_release_(on_release)
     , release_context_(release_context)
@@ -260,8 +260,8 @@ memory_object::memory_object(phy_addr_t physical, byte *kernel_view, u64 size, u
 
 memory_object::~memory_object()
 {
-    freelibcxx::vector<byte *> pages(memory::MemoryAllocatorV);
-    freelibcxx::vector<byte> bytes(memory::MemoryAllocatorV);
+    freelibcxx::vector<byte *> pages(memory::KernelAllocatorV);
+    freelibcxx::vector<byte> bytes(memory::KernelAllocatorV);
     khandle pager;
     ipc::protocol_endpoint *pager_endpoint = nullptr;
     bool pages_owned = true;
@@ -469,13 +469,14 @@ na_status_t memory_object::publish_shared_pages(bool cache_immutable_view)
     // Allocate all page storage before taking the object spinlock.  A second
     // publisher may win the race; that case discards this private batch after
     // the lock is released.
-    freelibcxx::vector<byte *> allocated(memory::MemoryAllocatorV);
+    freelibcxx::vector<byte *> allocated(memory::KernelAllocatorV);
     allocated.ensure(count);
     if (allocated.capacity() < count)
         return NA_STATUS_RESOURCE_EXHAUSTED;
     for (u64 index = 0; index < count; index++)
     {
-        auto *page = reinterpret_cast<byte *>(memory::malloc_page(memory::physical_page_category::shared_memory));
+        auto *page = reinterpret_cast<byte *>(
+            memory::alloc_pages(0, memory::alloc_flags::no_fail, memory::physical_page_category::shared_memory));
         if (page == nullptr)
         {
             free_pages(allocated);
@@ -487,7 +488,7 @@ na_status_t memory_object::publish_shared_pages(bool cache_immutable_view)
         allocated.push_back(page);
     }
 
-    freelibcxx::vector<byte> old_bytes(memory::MemoryAllocatorV);
+    freelibcxx::vector<byte> old_bytes(memory::KernelAllocatorV);
     bool installed = false;
     {
         uctx::RawSpinLockUninterruptibleContext context(lock_);
@@ -624,7 +625,7 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
         self->pager_wait_queue_.do_wake_up_matching_range(self, key_begin, key_begin + requested_page_count);
     };
 
-    freelibcxx::vector<byte *> pages(memory::MemoryAllocatorV);
+    freelibcxx::vector<byte *> pages(memory::KernelAllocatorV);
     pages.resize(requested_page_count, nullptr);
     if (pages.size() != requested_page_count)
     {
@@ -633,7 +634,8 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
     }
     for (u64 index = 0; index < requested_page_count; index++)
     {
-        pages[index] = reinterpret_cast<byte *>(memory::malloc_page(memory::physical_page_category::shared_memory));
+        pages[index] = reinterpret_cast<byte *>(
+            memory::alloc_pages(0, memory::alloc_flags::no_fail, memory::physical_page_category::shared_memory));
         if (pages[index] == nullptr)
         {
             free_pages(pages);
@@ -691,7 +693,7 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
         }
         else
         {
-            freelibcxx::vector<byte> request(memory::MemoryAllocatorV);
+            freelibcxx::vector<byte> request(memory::KernelAllocatorV);
             request.resize(naos::system::File::pread_request_header_bytes, byte{});
             naos::system::File::pread_request value{};
             value.offset = static_cast<i64>(chunk_offset);
@@ -712,7 +714,7 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
                 buffer_metadata.protocol_rights =
                     NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_WRITE | NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_INFO;
                 buffer_metadata.view_length = chunk_bytes;
-                capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+                capability::transfer_record_list resources(memory::KernelAllocatorV);
                 resources.push_back(capability::transfer_record(
                     NA_HANDLE_INVALID, false,
                     capability::transferred_resource(khandle(buffer.get_control()), buffer_metadata)));
@@ -741,8 +743,8 @@ bool memory_object::service_fault_pages(u64 first_page, u64 requested_page_count
                         result.struct_size = sizeof(result);
                         result.byte_capacity = 64;
                         result.resource_capacity = 0;
-                        freelibcxx::vector<byte> response(memory::MemoryAllocatorV);
-                        capability::transfer_record_list response_resources(memory::KernelCommonAllocatorV);
+                        freelibcxx::vector<byte> response(memory::KernelAllocatorV);
+                        capability::transfer_record_list response_resources(memory::KernelAllocatorV);
                         const auto claim = invocation->claim_result(result, response, response_resources);
                         if (claim == NA_STATUS_OK)
                         {
@@ -957,7 +959,7 @@ page_fault_result memory_object::fault_page(u64 object_offset, const khandle &ba
             return page_fault_result::failed;
         }
         auto *job = memory::New<pager_fault_job>(
-            memory::KernelCommonAllocatorV, handle_t<memory_object>(backing.get_control()),
+            memory::KernelAllocatorV, handle_t<memory_object>(backing.get_control()),
             handle_t<task::process_object>::make(task::current_process()), request_first_page, request_page_count);
         if (job == nullptr)
         {
@@ -1071,7 +1073,7 @@ void init_pager_worker()
 {
     if (pager_queue != nullptr)
         return;
-    pager_queue = memory::New<pager_fault_queue>(memory::KernelCommonAllocatorV);
+    pager_queue = memory::New<pager_fault_queue>(memory::KernelAllocatorV);
     if (pager_queue == nullptr)
         KLOG_PANIC("Unable to allocate pager fault queue");
     const auto online = cpu::count();

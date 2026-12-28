@@ -20,15 +20,14 @@ bool host_interrupts_enabled = true;
 std::string panic_message;
 u64 clock_us = 0;
 u64 clock_ns = 0;
-memory::KernelCommonAllocator host_allocator;
+memory::KernelAllocator host_allocator;
 } // namespace
 
 namespace memory
 {
-KernelCommonAllocator::KernelCommonAllocator() = default;
-KernelCommonAllocator *KernelCommonAllocatorV = &host_allocator;
-void *KernelCommonAllocator::allocate(u64 size, u64) noexcept { return std::malloc(size); }
-void KernelCommonAllocator::deallocate(void *pointer) noexcept { std::free(pointer); }
+KernelAllocator *KernelAllocatorV = &host_allocator;
+void *KernelAllocator::allocate(u64 size, u64) noexcept { return std::malloc(size); }
+void KernelAllocator::deallocate(void *pointer) noexcept { std::free(pointer); }
 } // namespace memory
 
 namespace arch::idt
@@ -97,7 +96,7 @@ void get_task_id(u64 &pid, u64 &tid)
 kobject::kobject(type_e object_type)
     : ty(object_type)
     , object_id_(0)
-    , readiness_watchers_(memory::KernelCommonAllocatorV)
+    , readiness_watchers_(memory::KernelAllocatorV)
 {
 }
 
@@ -106,16 +105,16 @@ namespace task
 // These objects supply identity and storage only; process creation, capability
 // operations and physical context switching are outside the backend tests.
 resource_table_t::resource_table_t()
-    : native_handle_map(memory::KernelCommonAllocatorV)
+    : native_handle_map(memory::KernelAllocatorV)
     , next_native_handle(1)
     , native_entry_count(0)
 {
 }
 resource_table_t::~resource_table_t() = default;
 process_t::process_t()
-    : command_line(memory::KernelCommonAllocatorV)
+    : command_line(memory::KernelAllocatorV)
     , attributes(0)
-    , exec_inherited_fds(memory::KernelCommonAllocatorV)
+    , exec_inherited_fds(memory::KernelAllocatorV)
 {
 }
 thread_t::thread_t()
@@ -130,7 +129,7 @@ thread_t::thread_t()
     , user_stack_top(nullptr)
     , user_stack_bottom(nullptr)
     , wait_counter(0)
-    , epoll_wait_events(memory::KernelCommonAllocatorV)
+    , epoll_wait_events(memory::KernelAllocatorV)
 {
 }
 void switch_thread(thread_t *, thread_t *next)

@@ -7,8 +7,8 @@ driver_map_t *driver_map;
 
 void init_driver()
 {
-    driver_id_gen = memory::New<driver_id_gen_t>(memory::KernelCommonAllocatorV, 1, 1);
-    driver_map = memory::New<driver_map_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
+    driver_id_gen = memory::New<driver_id_gen_t>(memory::KernelAllocatorV, 1, 1);
+    driver_map = memory::New<driver_map_t>(memory::KernelAllocatorV, memory::KernelAllocatorV);
 }
 
 num_t add_driver(driver *driver)

@@ -107,7 +107,7 @@ bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object,
 
     const u64 program_table_bytes = static_cast<u64>(elf->phentsize) * elf->phnum;
     auto *programs =
-        static_cast<program_64 *>(memory::MemoryAllocatorV->allocate(program_table_bytes, alignof(program_64)));
+        static_cast<program_64 *>(memory::KernelAllocatorV->allocate(program_table_bytes, alignof(program_64)));
     if (programs == nullptr)
         return false;
     u64 actual = 0;
@@ -115,11 +115,11 @@ bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object,
             NA_STATUS_OK ||
         actual != program_table_bytes)
     {
-        memory::MemoryAllocatorV->deallocate(programs);
+        memory::KernelAllocatorV->deallocate(programs);
         return false;
     }
 
-    elf_format::range_vector_t ranges(memory::KernelCommonAllocatorV);
+    elf_format::range_vector_t ranges(memory::KernelAllocatorV);
     ranges.ensure(8);
     u64 loaded_max_address = 0;
     u64 program_header_vaddr = 0;
@@ -141,7 +141,7 @@ bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object,
         if (range_status != elf_format::status::ok)
         {
             KLOG_WARN("ET_DYN image rejected: {}", admission_status_name(range_status));
-            memory::MemoryAllocatorV->deallocate(programs);
+            memory::KernelAllocatorV->deallocate(programs);
             return false;
         }
         const u64 image_start = load_bias + plan.image_start;
@@ -149,7 +149,7 @@ bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object,
         if (!vma.reserve_span(image_start, image_end, reservation))
         {
             KLOG_WARN("ET_DYN image span {}-{} is unavailable", log::hex(image_start), log::hex(image_end));
-            memory::MemoryAllocatorV->deallocate(programs);
+            memory::KernelAllocatorV->deallocate(programs);
             return false;
         }
         has_reservation = true;
@@ -173,13 +173,13 @@ bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object,
     if (range_status != elf_format::status::ok)
     {
         KLOG_WARN("ELF program headers rejected: {}", admission_status_name(range_status));
-        memory::MemoryAllocatorV->deallocate(programs);
+        memory::KernelAllocatorV->deallocate(programs);
         return false;
     }
     if (elf->type == et_dyn && !program_header_found)
     {
         KLOG_WARN("ET_DYN program header table is not mapped");
-        memory::MemoryAllocatorV->deallocate(programs);
+        memory::KernelAllocatorV->deallocate(programs);
         return false;
     }
 
@@ -220,7 +220,7 @@ bool load(const byte *header, handle_t<naos::data_plane::memory_object> &object,
         KLOG_WARN("ET_DYN image span reservation could not be finalized");
         mapped_all = false;
     }
-    memory::MemoryAllocatorV->deallocate(programs);
+    memory::KernelAllocatorV->deallocate(programs);
     if (!mapped_all)
         return false;
 

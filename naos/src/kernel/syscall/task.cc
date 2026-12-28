@@ -171,7 +171,7 @@ futex_bucket *ensure_futex_buckets()
         // wait_queue_t is larger than the fixed common allocator's largest
         // slab. Keep this long-lived table in the virtual allocator; the
         // wait-list nodes still use their normal bounded allocation path.
-        buckets = memory::NewArray<futex_bucket>(memory::KernelVirtualAllocatorV, futex_bucket_count);
+        buckets = memory::NewArray<futex_bucket>(memory::KernelAllocatorV, futex_bucket_count);
         futex_buckets.store(buckets, std::memory_order_release);
     }
     futex_buckets_lock.clear(std::memory_order_release);
@@ -346,12 +346,11 @@ capability::metadata process_capability_metadata()
     metadata.scope = NA_SCOPE_PROCESS;
     metadata.revision = naos::system::Process::revision;
     metadata.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
-    metadata.protocol_rights = static_cast<u64>(NA_PROTOCOL_RIGHT_INVOKE) | static_cast<u64>(NA_PROCESS_RIGHT_WAIT) |
-                               static_cast<u64>(NA_PROCESS_RIGHT_INSPECT) |
-                               static_cast<u64>(NA_PROCESS_RIGHT_JOB_CONTROL) |
-                               static_cast<u64>(NA_PROCESS_RIGHT_START) | static_cast<u64>(NA_PROCESS_RIGHT_TERMINATE) |
-                               static_cast<u64>(NA_PROCESS_RIGHT_SCHED_CONTROL) |
-                               static_cast<u64>(NA_PROCESS_RIGHT_CRED_CONTROL);
+    metadata.protocol_rights =
+        static_cast<u64>(NA_PROTOCOL_RIGHT_INVOKE) | static_cast<u64>(NA_PROCESS_RIGHT_WAIT) |
+        static_cast<u64>(NA_PROCESS_RIGHT_INSPECT) | static_cast<u64>(NA_PROCESS_RIGHT_JOB_CONTROL) |
+        static_cast<u64>(NA_PROCESS_RIGHT_START) | static_cast<u64>(NA_PROCESS_RIGHT_TERMINATE) |
+        static_cast<u64>(NA_PROCESS_RIGHT_SCHED_CONTROL) | static_cast<u64>(NA_PROCESS_RIGHT_CRED_CONTROL);
     return metadata;
 }
 
@@ -694,7 +693,7 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
          !valid_exec_directory(process->resource, values.current_directory) ||
          !valid_exec_service_directory(process->resource, values.service_directory)))
         return NA_STATUS_INVALID_ARGUMENT;
-    freelibcxx::vector<na_process_fd_entry_t> inherited_fds(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_process_fd_entry_t> inherited_fds(memory::KernelAllocatorV);
     if (values.inherited_fd_count != 0)
     {
         if (!is_user_space_range(reinterpret_cast<const void *>(values.inherited_fds),
@@ -749,7 +748,7 @@ na_status_t process_exec(const na_process_exec_frame_t *frame)
         }
     }
 
-    freelibcxx::vector<na_handle_t> close_on_exec_handles(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> close_on_exec_handles(memory::KernelAllocatorV);
     if (values.close_on_exec_count != 0)
     {
         const auto byte_count = static_cast<u64>(values.close_on_exec_count) * sizeof(na_handle_t);
@@ -913,7 +912,7 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
     dispositions[0].operation = NA_RESOURCE_MOVE;
     dispositions[1].handle = values.bootstrap_endpoint;
     dispositions[1].operation = NA_RESOURCE_MOVE;
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     auto status = parent->resource.take_native_batch(dispositions, 2, NA_HANDLE_INVALID, records);
     if (status != NA_STATUS_OK)
         return status;
@@ -980,7 +979,7 @@ na_status_t process_spawn(const na_process_spawn_frame_t *frame)
         return restore(NA_STATUS_RESOURCE_EXHAUSTED);
     }
 
-    freelibcxx::vector<na_handle_t> outputs(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> outputs(memory::KernelAllocatorV);
     status = parent->resource.reserve_native(outputs, 1);
     if (status != NA_STATUS_OK)
         return restore(status);

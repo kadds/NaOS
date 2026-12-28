@@ -190,7 +190,7 @@ struct logic_core
 struct core
 {
     core()
-        : logics(memory::MemoryAllocatorV)
+        : logics(memory::KernelAllocatorV)
     {
     }
     freelibcxx::vector<logic_core> logics;
@@ -199,7 +199,7 @@ struct core
 struct chip_node
 {
     chip_node()
-        : cores(memory::MemoryAllocatorV)
+        : cores(memory::KernelAllocatorV)
     {
     }
     freelibcxx::vector<core> cores;
@@ -208,7 +208,7 @@ struct chip_node
 struct numa_node
 {
     numa_node()
-        : chip(memory::MemoryAllocatorV)
+        : chip(memory::KernelAllocatorV)
     {
     }
     freelibcxx::vector<chip_node> chip;
@@ -217,11 +217,11 @@ struct numa_node
 struct cpu_mesh
 {
     cpu_mesh()
-        : numa(memory::MemoryAllocatorV)
-        , topology_map(memory::MemoryAllocatorV, 10)
+        : numa(memory::KernelAllocatorV)
+        , topology_map(memory::KernelAllocatorV, 10)
     {
     }
-    freelibcxx::vector<numa_node> numa = memory::MemoryAllocatorV;
+    freelibcxx::vector<numa_node> numa = memory::KernelAllocatorV;
     freelibcxx::hash_map<int, freelibcxx::tuple<logic_core_id, logic_core>> topology_map;
 
     int logic_num = 0;

@@ -181,7 +181,7 @@ na_status_t publish_firmware_root_call(invocation_state &state, firmware::root &
         return state.complete_reply(empty_bytes(), empty_resources(), EIO) ? NA_STATUS_OK : NA_STATUS_PEER_CLOSED;
 
     firmware_root_kernel_handler handler{snapshot};
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     return naos::system::FirmwareRoot::FirmwareRootKernelDispatcher::dispatch(handler, state, method_id, request,
                                                                               resources);
 }
@@ -480,7 +480,7 @@ na_status_t publish_acpi_fixed_hardware_call(invocation_state &state, acpi::fixe
                                              const freelibcxx::vector<byte> &request, task::process_t *caller)
 {
     acpi_fixed_hardware_kernel_handler handler{fixed, caller, fixed.inventory()};
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     return naos::system::AcpiFixedHardware::AcpiFixedHardwareKernelDispatcher::dispatch(handler, state, method_id,
                                                                                         request, resources);
 }
@@ -848,7 +848,7 @@ na_status_t publish_acpi_resource_authority_call(invocation_state &state, acpi::
         return state.complete_reply(empty_bytes(), empty_resources(), EIO) ? NA_STATUS_OK : NA_STATUS_PEER_CLOSED;
     acpi_resource_authority_kernel_handler handler{authority, snapshot, caller, caller_thread,
                                                    caller_io_lease_generation};
-    capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list resources(memory::KernelAllocatorV);
     return naos::system::AcpiResourceAuthority::AcpiResourceAuthorityKernelDispatcher::dispatch(
         handler, state, method_id, request, resources);
 }

@@ -312,7 +312,7 @@ struct cfs_queues
 void completely_fair_scheduler::init_cpu()
 {
     auto &owner = cpu::current();
-    owner.set_schedule_data((int)clazz, memory::New<cpu_task_list_cf_t>(memory::KernelCommonAllocatorV));
+    owner.set_schedule_data((int)clazz, memory::New<cpu_task_list_cf_t>(memory::KernelAllocatorV));
     auto *idle = owner.get_idle_task();
     idle->cfs_scheduler_data = {};
     idle->cfs_scheduler_data.thread = idle;
@@ -324,7 +324,7 @@ void completely_fair_scheduler::init_cpu()
 
 void completely_fair_scheduler::destroy_cpu()
 {
-    memory::Delete<>(memory::KernelCommonAllocatorV, &get_cpu_task_list(cpu::current()));
+    memory::Delete<>(memory::KernelAllocatorV, &get_cpu_task_list(cpu::current()));
 }
 
 void completely_fair_scheduler::add(thread_t *thread, cpu::cpu_data_t &owner)

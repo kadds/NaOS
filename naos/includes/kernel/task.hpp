@@ -273,6 +273,10 @@ struct process_t
     /// Default scheduling attributes inherited by newly created threads.
     std::atomic<u64> default_cpumask{0xFFFFFFFFFFFFFFFFULL};
     std::atomic<i8> default_nice{0};
+    /// OOM killer score adjustment (-1000 = exempt/protected, +1000 = kill first).
+    std::atomic<i16> oom_score_adj{0};
+    /// Set once the kernel OOM killer has targeted this process so retries pick a fresh victim.
+    std::atomic<bool> oom_killed{false};
     lock::spinlock_t credentials_lock;
     process_credentials_t credentials{};
 
@@ -494,6 +498,7 @@ struct thread_t
     handle_t<image_lease> managed_lease;
     handle_t<managed_thread_state> managed_state;
     std::atomic_bool in_syscall{false};
+    bool reclaiming = false;
 
     /// Direct I/O leases are kernel-owned and never represented as user
     /// handles. They are populated only after scoped capability admission
@@ -746,6 +751,9 @@ void continue_process(process_t *process, flag_t flags = 0);
 void notify_signal_waiters(process_t *process, signal_num_t signal);
 
 process_t *find_pid(process_id pid);
+bool set_process_oom_score_adj(process_id pid, i16 score_adj) noexcept;
+i16 get_process_oom_score_adj(process_id pid) noexcept;
+bool kill_oom_victim(u64 total_usable_pages) noexcept;
 /// Open a bounded, PID-ordered snapshot of process capabilities. The returned
 /// objects keep exited processes alive until the caller transfers or drops
 /// them; `next_pid` is zero when the page is complete.

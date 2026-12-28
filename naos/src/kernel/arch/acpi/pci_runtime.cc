@@ -229,7 +229,7 @@ na_status_t destroy_pci_dma_domain_backend(void *, void *opaque_state, bool &out
         iommu::destroy_provider_dma_domain_backend(state->provider, state->backend_state, outcome_uncertain);
     if (status != NA_STATUS_OK || outcome_uncertain)
         return status == NA_STATUS_OK ? NA_STATUS_IO_ERROR : status;
-    memory::Delete<>(memory::KernelCommonAllocatorV, state);
+    memory::Delete<>(memory::KernelAllocatorV, state);
     return NA_STATUS_OK;
 }
 
@@ -1222,7 +1222,7 @@ void initialize_provider_fault_interrupts(iommu::provider_kind provider)
         return;
     state.setup_attempted = true;
     const u32 unit_count = initialization.selected_units;
-    if (unit_count == 0 || memory::KernelCommonAllocatorV == nullptr)
+    if (unit_count == 0 || memory::KernelAllocatorV == nullptr)
         return;
 
     const u64 apic_id = arch::APIC::local_ID();
@@ -1233,7 +1233,7 @@ void initialize_provider_fault_interrupts(iommu::provider_kind provider)
         return;
     }
 
-    auto *allocator = memory::KernelCommonAllocatorV;
+    auto *allocator = memory::KernelAllocatorV;
     void *slot_storage =
         allocator->allocate(sizeof(provider_fault_irq_slot) * unit_count, alignof(provider_fault_irq_slot));
     if (slot_storage == nullptr)
@@ -1325,7 +1325,7 @@ iommu::dma_domain_create_result create_pci_dma_domain(void *, const iommu::devic
     if (owner == 0)
         return {NA_STATUS_INVALID_ARGUMENT, false};
     if (!pci_dma_quiescence_verified || pci_inventory.mcfg_regions == nullptr || hardware_ledger == nullptr ||
-        hardware_resource_root_authority() == nullptr || memory::KernelCommonAllocatorV == nullptr)
+        hardware_resource_root_authority() == nullptr || memory::KernelAllocatorV == nullptr)
         return {NA_STATUS_NOT_SUPPORTED, false};
     if (identity.platform_root_id == 0 || identity.boot_epoch != pci_inventory.boot_epoch ||
         identity.firmware_generation != pci_inventory.firmware_generation ||
@@ -1356,14 +1356,14 @@ iommu::dma_domain_create_result create_pci_dma_domain(void *, const iommu::devic
         ecam_lease.generation != pci_inventory.firmware_generation)
         return {NA_STATUS_ACCESS_DENIED, false};
 
-    if (memory::KernelCommonAllocatorV == nullptr)
+    if (memory::KernelAllocatorV == nullptr)
         return {NA_STATUS_RESOURCE_EXHAUSTED, false};
     auto fault_handle = handle_t<pci::dma_fault_source>::make(owner, identity);
     if (!fault_handle)
         return {NA_STATUS_RESOURCE_EXHAUSTED, false};
 
-    void *storage = memory::KernelCommonAllocatorV->allocate(sizeof(pci_dma_domain_backend_state),
-                                                             alignof(pci_dma_domain_backend_state));
+    void *storage =
+        memory::KernelAllocatorV->allocate(sizeof(pci_dma_domain_backend_state), alignof(pci_dma_domain_backend_state));
     if (storage == nullptr)
         return {NA_STATUS_RESOURCE_EXHAUSTED, false};
     auto *state = new (storage) pci_dma_domain_backend_state();
@@ -1382,21 +1382,21 @@ iommu::dma_domain_create_result create_pci_dma_domain(void *, const iommu::devic
         // The provider retains any partially initialized hardware state through
         // its opaque pointer. The generic wrapper is unused without a domain.
         outcome_uncertain = outcome_uncertain || state->backend_state != nullptr;
-        memory::Delete<>(memory::KernelCommonAllocatorV, state);
+        memory::Delete<>(memory::KernelAllocatorV, state);
         return {create_status, outcome_uncertain};
     }
     if (state->backend_state == nullptr || unit_index == ~u32{0} || address_width < 12 || address_width > 52)
     {
         if (state->backend_state == nullptr)
         {
-            memory::Delete<>(memory::KernelCommonAllocatorV, state);
+            memory::Delete<>(memory::KernelAllocatorV, state);
             return {NA_STATUS_IO_ERROR, true};
         }
         bool destroy_uncertain = false;
         const na_status_t destroy_status =
             iommu::destroy_provider_dma_domain_backend(provider, state->backend_state, destroy_uncertain);
         if (destroy_status == NA_STATUS_OK && !destroy_uncertain)
-            memory::Delete<>(memory::KernelCommonAllocatorV, state);
+            memory::Delete<>(memory::KernelAllocatorV, state);
         return {NA_STATUS_IO_ERROR, destroy_uncertain || destroy_status != NA_STATUS_OK};
     }
 
@@ -2022,7 +2022,7 @@ void reset() noexcept
     pci_runtime_active = false;
     if (pci_discovery_object != nullptr)
     {
-        memory::Delete(memory::KernelCommonAllocatorV, pci_discovery_object);
+        memory::Delete(memory::KernelAllocatorV, pci_discovery_object);
         pci_discovery_object = nullptr;
     }
     pci_inventory = {};
@@ -2061,7 +2061,7 @@ bool prepare_firmware_inventory(acpi_boot::snapshot &snapshot, physical_resource
 bool create_discovery_fabric(physical_resource::root &resource_root)
 {
     pci_discovery_object = memory::New<handle_t<pci::discovery_fabric>>(
-        memory::KernelCommonAllocatorV,
+        memory::KernelAllocatorV,
         handle_t<pci::discovery_fabric>::make(&pci_inventory, hardware_ledger, &resource_root));
     return pci_discovery_object != nullptr && static_cast<bool>(*pci_discovery_object);
 }

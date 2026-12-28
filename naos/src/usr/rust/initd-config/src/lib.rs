@@ -237,6 +237,8 @@ pub struct Service {
     #[serde(default)]
     pub allow_process_spawn: bool,
     #[serde(default)]
+    pub oom_protect: bool,
+    #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,

@@ -100,7 +100,7 @@ bool clock::start_cpu() noexcept
     if (!features.available)
         return false;
 
-    page_ = memory::malloc_page();
+    page_ = memory::alloc_pages(0);
     if (page_ == nullptr)
         return false;
     memset(page_, 0, memory::page_size);
@@ -150,7 +150,7 @@ void clock::stop_cpu() noexcept
     if (page_ == nullptr)
         return;
     _wrmsr(msr_kvm_system_time_new, 0);
-    memory::free_page(page_);
+    memory::free_pages(page_);
     page_ = nullptr;
     info_ = nullptr;
     cross_cpu_monotonic_ = false;
@@ -242,9 +242,6 @@ u64 clock::tsc_frequency_hz() const noexcept
     return denominator == 0 ? 0 : nanoseconds_per_second / denominator;
 }
 
-clock *make_event_clock(policy selection) noexcept
-{
-    return memory::New<clock>(memory::KernelCommonAllocatorV, selection);
-}
+clock *make_event_clock(policy selection) noexcept { return memory::New<clock>(memory::KernelAllocatorV, selection); }
 
 } // namespace arch::kvm_pvclock

@@ -10,7 +10,7 @@ namespace task
 KLOG_MODULE(task);
 
 resource_table_t::resource_table_t()
-    : native_handle_map(memory::KernelCommonAllocatorV)
+    : native_handle_map(memory::KernelAllocatorV)
     , next_native_handle(1)
     , native_entry_count(0)
 {
@@ -20,7 +20,7 @@ resource_table_t::~resource_table_t() { clear(); }
 
 void resource_table_t::discard_transfer_node(void *, void *slot)
 {
-    memory::KernelCommonAllocatorV->Delete<>(static_cast<native_node_t *>(slot));
+    memory::KernelAllocatorV->Delete<>(static_cast<native_node_t *>(slot));
 }
 
 na_handle_t resource_table_t::allocate_native_handle_locked()
@@ -66,8 +66,7 @@ na_handle_t resource_table_t::install_native(khandle object, capability::metadat
     entry.meta = meta;
     khandle callback_object;
     callback_object = entry.object;
-    auto *prepared_node =
-        memory::KernelCommonAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(entry));
+    auto *prepared_node = memory::KernelAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(entry));
     if (prepared_node == nullptr)
         return NA_HANDLE_INVALID;
 
@@ -86,7 +85,7 @@ na_handle_t resource_table_t::install_native(khandle object, capability::metadat
         if (required_capacity > current_capacity && bucket_reservation.capacity() < required_capacity &&
             !native_handle_map.prepare_capacity(required_capacity, bucket_reservation))
         {
-            memory::KernelCommonAllocatorV->Delete<>(prepared_node);
+            memory::KernelAllocatorV->Delete<>(prepared_node);
             return NA_HANDLE_INVALID;
         }
 
@@ -126,7 +125,7 @@ na_handle_t resource_table_t::install_native(khandle object, capability::metadat
             continue;
         if (!inserted)
         {
-            memory::KernelCommonAllocatorV->Delete<>(prepared_node);
+            memory::KernelAllocatorV->Delete<>(prepared_node);
             return NA_HANDLE_INVALID;
         }
     }
@@ -148,7 +147,7 @@ na_status_t resource_table_t::reserve_native(freelibcxx::vector<na_handle_t> &ha
         return NA_STATUS_RESOURCE_EXHAUSTED;
     }
 
-    freelibcxx::vector<native_node_t *> prepared_nodes(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<native_node_t *> prepared_nodes(memory::KernelAllocatorV);
     if (!prepared_nodes.ensure(count) || prepared_nodes.capacity() < count || prepared_nodes.data() == nullptr)
     {
         KLOG_ERROR("native handle reservation could not allocate node list count={}", count);
@@ -159,12 +158,12 @@ na_status_t resource_table_t::reserve_native(freelibcxx::vector<na_handle_t> &ha
         capability::entry entry;
         entry.generation = NA_HANDLE_INVALID;
         entry.state = capability::entry_state::reserved;
-        auto *node = memory::KernelCommonAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(entry));
+        auto *node = memory::KernelAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(entry));
         if (node == nullptr)
         {
             KLOG_ERROR("native handle reservation could not allocate node {}/{}", i, count);
             for (auto *prepared : prepared_nodes)
-                memory::KernelCommonAllocatorV->Delete<>(prepared);
+                memory::KernelAllocatorV->Delete<>(prepared);
             return NA_STATUS_RESOURCE_EXHAUSTED;
         }
         const size_t previous_size = prepared_nodes.size();
@@ -172,9 +171,9 @@ na_status_t resource_table_t::reserve_native(freelibcxx::vector<na_handle_t> &ha
         if (prepared_nodes.size() == previous_size)
         {
             KLOG_ERROR("native handle reservation could not append node {}/{}", i, count);
-            memory::KernelCommonAllocatorV->Delete<>(node);
+            memory::KernelAllocatorV->Delete<>(node);
             for (auto *prepared : prepared_nodes)
-                memory::KernelCommonAllocatorV->Delete<>(prepared);
+                memory::KernelAllocatorV->Delete<>(prepared);
             return NA_STATUS_RESOURCE_EXHAUSTED;
         }
     }
@@ -287,7 +286,7 @@ na_status_t resource_table_t::reserve_native(freelibcxx::vector<na_handle_t> &ha
 
     for (auto *node : prepared_nodes)
         if (node != nullptr)
-            memory::KernelCommonAllocatorV->Delete<>(node);
+            memory::KernelAllocatorV->Delete<>(node);
     if (status != NA_STATUS_OK)
     {
         KLOG_ERROR("native handle reservation failed stage={} requested={} entries={} next_handle={} map_size={} "
@@ -453,7 +452,7 @@ na_status_t resource_table_t::duplicate_native(na_handle_t source, na_meta_right
     }
 
     auto *prepared_node =
-        memory::KernelCommonAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(prepared_entry));
+        memory::KernelAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(prepared_entry));
     if (prepared_node == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
 
@@ -534,7 +533,7 @@ na_status_t resource_table_t::duplicate_native(na_handle_t source, na_meta_right
     }
 
     if (prepared_node != nullptr)
-        memory::KernelCommonAllocatorV->Delete<>(prepared_node);
+        memory::KernelAllocatorV->Delete<>(prepared_node);
     if (status != NA_STATUS_OK)
         return status;
     callback_object->on_capability_acquire(capability::location::table_root);
@@ -602,7 +601,7 @@ na_status_t resource_table_t::restrict_native(na_handle_t source, const na_handl
 
     capability::entry prepared_entry;
     auto *prepared_node =
-        memory::KernelCommonAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(prepared_entry));
+        memory::KernelAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(prepared_entry));
     if (prepared_node == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
 
@@ -695,7 +694,7 @@ na_status_t resource_table_t::restrict_native(na_handle_t source, const na_handl
     }
 
     if (prepared_node != nullptr)
-        memory::KernelCommonAllocatorV->Delete<>(prepared_node);
+        memory::KernelAllocatorV->Delete<>(prepared_node);
     if (status != NA_STATUS_OK)
         source_backup = {};
     return status;
@@ -780,8 +779,8 @@ na_status_t resource_table_t::clone_fork_bindings(const resource_table_t &source
                (entry.meta.scope == NA_SCOPE_TERMINAL_MASTER || entry.meta.scope == NA_SCOPE_TERMINAL_SLAVE);
     };
 
-    freelibcxx::vector<native_node_t *> prepared_nodes(memory::KernelCommonAllocatorV);
-    freelibcxx::vector<khandle> acquired(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<native_node_t *> prepared_nodes(memory::KernelAllocatorV);
+    freelibcxx::vector<khandle> acquired(memory::KernelAllocatorV);
     native_handle_map_t::bucket_reservation bucket_reservation;
     na_status_t status = NA_STATUS_OK;
     size_t node_capacity = 0;
@@ -801,7 +800,7 @@ na_status_t resource_table_t::clone_fork_bindings(const resource_table_t &source
         if (clonable > NA_CAPABILITY_MAX_PER_PROCESS)
         {
             for (auto *node : prepared_nodes)
-                memory::KernelCommonAllocatorV->Delete<>(node);
+                memory::KernelAllocatorV->Delete<>(node);
             return NA_STATUS_RESOURCE_EXHAUSTED;
         }
         if (clonable > node_capacity)
@@ -811,18 +810,17 @@ na_status_t resource_table_t::clone_fork_bindings(const resource_table_t &source
                 (clonable != 0 && (prepared_nodes.data() == nullptr || acquired.data() == nullptr)))
             {
                 for (auto *node : prepared_nodes)
-                    memory::KernelCommonAllocatorV->Delete<>(node);
+                    memory::KernelAllocatorV->Delete<>(node);
                 return NA_STATUS_RESOURCE_EXHAUSTED;
             }
             for (size_t i = node_capacity; i < clonable; i++)
             {
                 capability::entry empty;
-                auto *node =
-                    memory::KernelCommonAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(empty));
+                auto *node = memory::KernelAllocatorV->New<native_node_t>(nullptr, NA_HANDLE_INVALID, std::move(empty));
                 if (node == nullptr)
                 {
                     for (size_t j = 0; j < prepared_nodes.size(); j++)
-                        memory::KernelCommonAllocatorV->Delete<>(prepared_nodes[j]);
+                        memory::KernelAllocatorV->Delete<>(prepared_nodes[j]);
                     prepared_nodes.clear();
                     return NA_STATUS_RESOURCE_EXHAUSTED;
                 }
@@ -830,9 +828,9 @@ na_status_t resource_table_t::clone_fork_bindings(const resource_table_t &source
                 prepared_nodes.push_back(node);
                 if (prepared_nodes.size() == previous_size)
                 {
-                    memory::KernelCommonAllocatorV->Delete<>(node);
+                    memory::KernelAllocatorV->Delete<>(node);
                     for (auto *prepared : prepared_nodes)
-                        memory::KernelCommonAllocatorV->Delete<>(prepared);
+                        memory::KernelAllocatorV->Delete<>(prepared);
                     prepared_nodes.clear();
                     return NA_STATUS_RESOURCE_EXHAUSTED;
                 }
@@ -856,7 +854,7 @@ na_status_t resource_table_t::clone_fork_bindings(const resource_table_t &source
             !native_handle_map.prepare_capacity(required_capacity, bucket_reservation))
         {
             for (auto *node : prepared_nodes)
-                memory::KernelCommonAllocatorV->Delete<>(node);
+                memory::KernelAllocatorV->Delete<>(node);
             return NA_STATUS_RESOURCE_EXHAUSTED;
         }
 
@@ -934,7 +932,7 @@ na_status_t resource_table_t::clone_fork_bindings(const resource_table_t &source
         if (destination_busy)
         {
             for (auto *node : prepared_nodes)
-                memory::KernelCommonAllocatorV->Delete<>(node);
+                memory::KernelAllocatorV->Delete<>(node);
             return NA_STATUS_INVALID_ARGUMENT;
         }
         if (retry_with_more_capacity)
@@ -942,7 +940,7 @@ na_status_t resource_table_t::clone_fork_bindings(const resource_table_t &source
         if (failed)
         {
             for (auto *node : prepared_nodes)
-                memory::KernelCommonAllocatorV->Delete<>(node);
+                memory::KernelAllocatorV->Delete<>(node);
             return NA_STATUS_RESOURCE_EXHAUSTED;
         }
         break;
@@ -951,12 +949,12 @@ na_status_t resource_table_t::clone_fork_bindings(const resource_table_t &source
     if (status != NA_STATUS_OK)
     {
         for (auto *node : prepared_nodes)
-            memory::KernelCommonAllocatorV->Delete<>(node);
+            memory::KernelAllocatorV->Delete<>(node);
         return status;
     }
 
     for (size_t i = committed_count; i < node_capacity; i++)
-        memory::KernelCommonAllocatorV->Delete<>(prepared_nodes[i]);
+        memory::KernelAllocatorV->Delete<>(prepared_nodes[i]);
 
     for (auto &object : acquired)
         object->on_capability_acquire(capability::location::table_root);
@@ -973,9 +971,9 @@ na_status_t resource_table_t::take_native_batch(const na_resource_disposition_t 
     if (!records.ensure(count) || records.capacity() < count || (count != 0 && records.data() == nullptr))
         return NA_STATUS_RESOURCE_EXHAUSTED;
 
-    freelibcxx::vector<capability::entry> snapshots(memory::KernelCommonAllocatorV);
-    freelibcxx::vector<u32> operations(memory::KernelCommonAllocatorV);
-    freelibcxx::vector<native_node_t *> detached_nodes(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<capability::entry> snapshots(memory::KernelAllocatorV);
+    freelibcxx::vector<u32> operations(memory::KernelAllocatorV);
+    freelibcxx::vector<native_node_t *> detached_nodes(memory::KernelAllocatorV);
     if (!snapshots.ensure(count) || !operations.ensure(count) || !detached_nodes.ensure(count) ||
         snapshots.capacity() < count || operations.capacity() < count || detached_nodes.capacity() < count ||
         (count != 0 &&
@@ -1197,7 +1195,7 @@ void resource_table_t::commit_native_batch(capability::transfer_record_list &rec
 
 void resource_table_t::clear()
 {
-    freelibcxx::vector<khandle> released(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<khandle> released(memory::KernelAllocatorV);
     bool cleared_with_batch = false;
     while (true)
     {

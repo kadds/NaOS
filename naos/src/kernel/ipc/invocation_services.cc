@@ -241,7 +241,7 @@ struct service_directory_kernel_handler
         context->state->clear_deferred_cancel(cancel_context, token);
         if (context->state->cancellation_requested())
             context->state->complete_failure(NA_EXECUTION_OUTCOME_UNKNOWN, NA_OUTCOME_REASON_CANCEL_REQUESTED, 0);
-        memory::Delete<>(memory::KernelCommonAllocatorV, context);
+        memory::Delete<>(memory::KernelAllocatorV, context);
     }
 
     static void notify_watch(void *opaque, u64 token, void *cancel_context,
@@ -250,7 +250,7 @@ struct service_directory_kernel_handler
         auto *context = static_cast<watch_context *>(opaque);
         if (context == nullptr || !context->state)
         {
-            memory::Delete<>(memory::KernelCommonAllocatorV, context);
+            memory::Delete<>(memory::KernelAllocatorV, context);
             return;
         }
         auto state = context->state;
@@ -265,7 +265,7 @@ struct service_directory_kernel_handler
         response.value.features = snapshot.features;
         response.value.owner_pid = snapshot.owner_pid;
         response.value.owner_instance = snapshot.owner_instance;
-        freelibcxx::vector<byte> bytes(memory::MemoryAllocatorV);
+        freelibcxx::vector<byte> bytes(memory::KernelAllocatorV);
         u64 written = 0;
         bool encoded = naos::system::ServiceDirectory::encode_watch_publication_response(nullptr, 0, response, written);
         if ((!encoded && written == 0) || written > NA_CHANNEL_MAX_MESSAGE_BYTES)
@@ -284,14 +284,14 @@ struct service_directory_kernel_handler
             else
                 encoded = false;
         }
-        capability::transfer_record_list resources(memory::KernelCommonAllocatorV);
+        capability::transfer_record_list resources(memory::KernelAllocatorV);
         if (!encoded || !state->complete_reply(std::move(bytes), std::move(resources)))
         {
-            freelibcxx::vector<byte> empty_bytes(memory::MemoryAllocatorV);
-            capability::transfer_record_list empty_resources(memory::KernelCommonAllocatorV);
+            freelibcxx::vector<byte> empty_bytes(memory::KernelAllocatorV);
+            capability::transfer_record_list empty_resources(memory::KernelAllocatorV);
             state->complete_reply(std::move(empty_bytes), std::move(empty_resources), ENOMEM);
         }
-        memory::Delete<>(memory::KernelCommonAllocatorV, context);
+        memory::Delete<>(memory::KernelAllocatorV, context);
     }
 
     na_status_t invalid_request() { return NA_STATUS_INVALID_MESSAGE; }
@@ -370,7 +370,7 @@ struct service_directory_kernel_handler
         if (region == nullptr || !region->writable(region_offset, request.requested_bytes))
             return kernel_dispatch::method_result::error(EINVAL);
 
-        freelibcxx::vector<byte> records(memory::MemoryAllocatorV);
+        freelibcxx::vector<byte> records(memory::KernelAllocatorV);
         u64 next = 0;
         u64 count = 0;
         const auto result =
@@ -400,7 +400,7 @@ struct service_directory_kernel_handler
         if (region == nullptr || !region->writable(region_offset, request.requested_bytes))
             return kernel_dispatch::method_result::error(EINVAL);
 
-        freelibcxx::vector<byte> records(memory::MemoryAllocatorV);
+        freelibcxx::vector<byte> records(memory::KernelAllocatorV);
         u64 next = 0;
         u64 count = 0;
         const auto result =
@@ -508,7 +508,7 @@ struct service_directory_kernel_handler
         auto retained = state.retain_self();
         if (!retained)
             return kernel_dispatch::method_result::error(ENOMEM);
-        auto *watch = memory::New<watch_context>(memory::KernelCommonAllocatorV, retained);
+        auto *watch = memory::New<watch_context>(memory::KernelAllocatorV, retained);
         if (watch == nullptr)
             return kernel_dispatch::method_result::error(ENOMEM);
         state.mark_dispatch_deferred();
@@ -521,13 +521,13 @@ struct service_directory_kernel_handler
         if (result != 0)
         {
             state.clear_dispatch_deferred();
-            memory::Delete<>(memory::KernelCommonAllocatorV, watch);
+            memory::Delete<>(memory::KernelAllocatorV, watch);
             return kernel_dispatch::method_result::error(result);
         }
         if (!queued)
         {
             state.clear_dispatch_deferred();
-            memory::Delete<>(memory::KernelCommonAllocatorV, watch);
+            memory::Delete<>(memory::KernelAllocatorV, watch);
             response.value.publication_id = snapshot.publication_id;
             response.value.kind = snapshot.kind;
             response.value.binding = snapshot.binding;
@@ -591,7 +591,7 @@ struct service_directory_kernel_handler
             return kernel_dispatch::method_result::error(EINVAL);
         if (request.table.count != (request.table_bytes == 0 ? 0U : 1U))
             return kernel_dispatch::method_result::error(EINVAL);
-        freelibcxx::vector<byte> table(memory::MemoryAllocatorV);
+        freelibcxx::vector<byte> table(memory::KernelAllocatorV);
         if (request.table_bytes != 0)
         {
             const auto slot = request.table.data[0].object.value;
@@ -623,7 +623,7 @@ struct service_directory_kernel_handler
                 value |= static_cast<u64>(static_cast<u8>(table[offset + byte_index])) << (byte_index * 8);
             return value;
         };
-        freelibcxx::vector<service::directory::typed_grant> grants(memory::MemoryAllocatorV);
+        freelibcxx::vector<service::directory::typed_grant> grants(memory::KernelAllocatorV);
         grants.ensure(request.entry_count);
         if (grants.capacity() < request.entry_count)
             return kernel_dispatch::method_result::error(ENOMEM);
@@ -672,7 +672,7 @@ struct service_directory_kernel_handler
                 if (existing.operation == operation && existing.uri.size() == uri_bytes &&
                     memcmp(existing.uri.data(), uri, uri_bytes) == 0)
                     return kernel_dispatch::method_result::error(EINVAL);
-            freelibcxx::string stored(memory::KernelCommonAllocatorV, uri, uri_bytes);
+            freelibcxx::string stored(memory::KernelAllocatorV, uri, uri_bytes);
             if (stored.size() != uri_bytes)
                 return kernel_dispatch::method_result::error(ENOMEM);
             grants.push_back(std::move(stored), operation, binding, uuid, min_revision, max_revision, features,
@@ -724,7 +724,7 @@ struct system_status_kernel_handler
                                                   const capability::transfer_record_list &,
                                                   capability::transfer_record_list &response_resources)
     {
-        freelibcxx::vector<task::process_snapshot_entry> entries(memory::KernelCommonAllocatorV);
+        freelibcxx::vector<task::process_snapshot_entry> entries(memory::KernelAllocatorV);
         process_id next_pid = 0;
         const auto status = task::open_process_snapshot(request.after_pid, 64, entries, next_pid);
         if (status != 0)
@@ -801,7 +801,7 @@ struct system_status_kernel_handler
         if (region == nullptr || !region->writable(region_offset, request.size))
             return kernel_dispatch::method_result::error(EINVAL);
 
-        freelibcxx::vector<task::process_snapshot_entry> entries(memory::KernelCommonAllocatorV);
+        freelibcxx::vector<task::process_snapshot_entry> entries(memory::KernelAllocatorV);
         const auto snap_err = task::snapshot_all_processes(entries);
         if (snap_err != 0)
             return kernel_dispatch::method_result::error(snap_err);
@@ -1511,7 +1511,7 @@ struct boot_launch_handler
             return E2BIG;
         if ((grant_count == 0) != (table_bytes == 0))
             return EINVAL;
-        freelibcxx::vector<byte> table(memory::MemoryAllocatorV);
+        freelibcxx::vector<byte> table(memory::KernelAllocatorV);
         if (!table.ensure(table_bytes) || table.capacity() < table_bytes)
             return ENOMEM;
         table.resize(table_bytes, byte{});
@@ -1563,7 +1563,7 @@ struct boot_launch_handler
                 if (existing.operation == operation && existing.uri.size() == uri_bytes &&
                     memcmp(existing.uri.data(), uri, uri_bytes) == 0)
                     return EINVAL;
-            freelibcxx::string stored(memory::KernelCommonAllocatorV, uri, uri_bytes);
+            freelibcxx::string stored(memory::KernelAllocatorV, uri, uri_bytes);
             if (stored.size() != uri_bytes)
                 return ENOMEM;
             grants.push_back(std::move(stored), operation, binding, uuid, min_revision, max_revision, features,
@@ -1620,7 +1620,7 @@ struct boot_launch_handler
             return kernel_dispatch::method_result::error(EINVAL);
         if (!reply.ensure(1))
             return kernel_dispatch::method_result::error(ENOMEM);
-        freelibcxx::vector<service::directory::typed_grant> grants(memory::MemoryAllocatorV);
+        freelibcxx::vector<service::directory::typed_grant> grants(memory::KernelAllocatorV);
         i64 result = 0;
         if (request.grants.count != 0)
         {
@@ -1629,7 +1629,7 @@ struct boot_launch_handler
             if (result != 0)
                 return kernel_dispatch::method_result::error(result);
         }
-        freelibcxx::vector<boot::expected_dependency> dependencies(memory::MemoryAllocatorV);
+        freelibcxx::vector<boot::expected_dependency> dependencies(memory::KernelAllocatorV);
         result = boot::decode_dependencies(reinterpret_cast<const u8 *>(request.dependencies.data),
                                            request.dependencies.size, request.dependency_count, dependencies);
         if (result != 0)
@@ -1675,12 +1675,13 @@ struct boot_launch_handler
             task::abort_unstarted_process(child);
             return kernel_dispatch::method_result::error(ENOMEM);
         }
-        auto meta =
-            kernel_view_metadata(NA_SCOPE_PROCESS, naos::system::Process::protocol_uuid,
-                                 NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER,
-                                 NA_PROTOCOL_RIGHT_INVOKE | NA_PROCESS_RIGHT_WAIT | NA_PROCESS_RIGHT_INSPECT |
-                                     NA_PROCESS_RIGHT_JOB_CONTROL | NA_PROCESS_RIGHT_START | NA_PROCESS_RIGHT_TERMINATE,
-                                 naos::system::Process::revision, naos::system::Process::features);
+        auto meta = kernel_view_metadata(NA_SCOPE_PROCESS, naos::system::Process::protocol_uuid,
+                                         NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER,
+                                         NA_PROTOCOL_RIGHT_INVOKE | NA_PROCESS_RIGHT_WAIT | NA_PROCESS_RIGHT_INSPECT |
+                                             NA_PROCESS_RIGHT_JOB_CONTROL | NA_PROCESS_RIGHT_START |
+                                             NA_PROCESS_RIGHT_TERMINATE | NA_PROCESS_RIGHT_SCHED_CONTROL |
+                                             NA_PROCESS_RIGHT_SCHED_ELEVATE,
+                                         naos::system::Process::revision, naos::system::Process::features);
         response.process.value = 0;
         response.pid = child->pid;
         response.instance_id = child->pid;
@@ -1700,7 +1701,7 @@ struct boot_launch_handler
             return kernel_dispatch::method_result::error(EINVAL);
         if (!reply.ensure(1))
             return kernel_dispatch::method_result::error(ENOMEM);
-        freelibcxx::vector<service::directory::typed_grant> grants(memory::MemoryAllocatorV);
+        freelibcxx::vector<service::directory::typed_grant> grants(memory::KernelAllocatorV);
         if (request.grants.count != 0)
         {
             const auto &grant_table = resources.at(request.grants.data[0].object.value).resource;
@@ -1933,7 +1934,7 @@ struct boot_launch_handler
                        naos::system::TerminalSlave::protocol_uuid.bytes, sizeof(na_uuid_t)) != 0)
                 return kernel_dispatch::method_result::error(EACCES);
         }
-        freelibcxx::vector<boot::expected_dependency> dependencies(memory::MemoryAllocatorV);
+        freelibcxx::vector<boot::expected_dependency> dependencies(memory::KernelAllocatorV);
         auto result = boot::decode_dependencies(reinterpret_cast<const u8 *>(request.dependencies.data),
                                                 request.dependencies.size, request.dependency_count, dependencies);
         if (result != 0)
@@ -2027,12 +2028,13 @@ struct boot_launch_handler
             task::abort_unstarted_process(child);
             return kernel_dispatch::method_result::error(ENOMEM);
         }
-        auto metadata =
-            kernel_view_metadata(NA_SCOPE_PROCESS, naos::system::Process::protocol_uuid,
-                                 NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER,
-                                 NA_PROTOCOL_RIGHT_INVOKE | NA_PROCESS_RIGHT_WAIT | NA_PROCESS_RIGHT_INSPECT |
-                                     NA_PROCESS_RIGHT_JOB_CONTROL | NA_PROCESS_RIGHT_START | NA_PROCESS_RIGHT_TERMINATE,
-                                 naos::system::Process::revision, naos::system::Process::features);
+        auto metadata = kernel_view_metadata(NA_SCOPE_PROCESS, naos::system::Process::protocol_uuid,
+                                             NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER,
+                                             NA_PROTOCOL_RIGHT_INVOKE | NA_PROCESS_RIGHT_WAIT |
+                                                 NA_PROCESS_RIGHT_INSPECT | NA_PROCESS_RIGHT_JOB_CONTROL |
+                                                 NA_PROCESS_RIGHT_START | NA_PROCESS_RIGHT_TERMINATE |
+                                                 NA_PROCESS_RIGHT_SCHED_CONTROL | NA_PROCESS_RIGHT_SCHED_ELEVATE,
+                                             naos::system::Process::revision, naos::system::Process::features);
         response.process.value = 0;
         response.pid = child->pid;
         response.instance_id = child->pid;

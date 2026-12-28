@@ -9,7 +9,6 @@
 #include "kernel/irq/vector_pool.hpp"
 #include "kernel/lock.hpp"
 #include "kernel/mm/kasan.hpp"
-#include "kernel/mm/list_node_cache.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/tasklet.hpp"
 #include "kernel/types.hpp"
@@ -77,8 +76,7 @@ template <typename Entry> struct request_lock_list_t
     lock::rw_lock_t lock;
     freelibcxx::linked_list<Entry> *list;
     explicit request_lock_list_t()
-        : list(memory::New<freelibcxx::linked_list<Entry>>(memory::KernelCommonAllocatorV,
-                                                           memory::KernelCommonAllocatorV))
+        : list(memory::New<freelibcxx::linked_list<Entry>>(memory::KernelAllocatorV, memory::KernelAllocatorV))
     {
     }
 };
@@ -229,9 +227,9 @@ void init()
 {
     if (cpu::current().is_bsp())
     {
-        irq_info_list = memory::NewArray<irq_info_t<request_entry>>(memory::KernelBuddyAllocatorV, irq_count);
+        irq_info_list = memory::NewArray<irq_info_t<request_entry>>(memory::KernelAllocatorV, irq_count);
         soft_irq_info_list =
-            memory::NewArray<irq_info_t<soft_request_entry>>(memory::KernelCommonAllocatorV, soft_vector::COUNT);
+            memory::NewArray<irq_info_t<soft_request_entry>>(memory::KernelAllocatorV, soft_vector::COUNT);
     }
     arch::exception::set_callback(&do_irq);
     arch::interrupt::set_callback(&do_irq);

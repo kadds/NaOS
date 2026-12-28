@@ -1113,7 +1113,7 @@ void start_workers()
     {
         if (!sinks[index].enabled || index == static_cast<u8>(sink_id::dmesg))
             continue;
-        workers[index].wait = memory::New<task::wait_queue_t>(memory::KernelCommonAllocatorV);
+        workers[index].wait = memory::New<task::wait_queue_t>(memory::KernelAllocatorV);
         if (workers[index].wait == nullptr)
             continue;
         core_lock.lock();

@@ -71,12 +71,12 @@ debug_session_state::debug_session_state(handle_t<image_lease> grant, u64 pid, u
         queue_capacity = min_queue_capacity;
     if (queue_capacity > max_queue_capacity)
         queue_capacity = max_queue_capacity;
-    ring = memory::NewArray<bpf_event_record_v1>(memory::MemoryAllocatorV, queue_capacity);
+    ring = memory::NewArray<bpf_event_record_v1>(memory::KernelAllocatorV, queue_capacity);
     if (ring != nullptr)
     {
         capacity = queue_capacity;
         ring_deleter = [](bpf_event_record_v1 *ptr, u32 cap) {
-            memory::DeleteArray(memory::MemoryAllocatorV, ptr, cap);
+            memory::DeleteArray(memory::KernelAllocatorV, ptr, cap);
         };
     }
 }

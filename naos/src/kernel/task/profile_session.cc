@@ -21,7 +21,7 @@ byte per_cpu_stack_scratch[arch::cpu::max_cpu_support][NA_PERF_MAX_USER_STACK_BY
 void free_profile_ring(byte *ptr) noexcept
 {
     if (ptr != nullptr)
-        memory::MemoryAllocatorV->deallocate(ptr);
+        memory::KernelAllocatorV->deallocate(ptr);
 }
 
 inline u64 read_cr3() noexcept
@@ -186,7 +186,7 @@ profile_session_state::profile_session_state(handle_t<image_lease> l, u64 pid, u
     , user_stack_bytes(stack_bytes > NA_PERF_MAX_USER_STACK_BYTES ? NA_PERF_MAX_USER_STACK_BYTES : stack_bytes)
     , kernel_max_frames(kframes > NA_PERF_MAX_KERNEL_FRAMES ? NA_PERF_MAX_KERNEL_FRAMES : kframes)
 {
-    ring = static_cast<byte *>(memory::MemoryAllocatorV->allocate(ring_bytes, 64));
+    ring = static_cast<byte *>(memory::KernelAllocatorV->allocate(ring_bytes, 64));
     if (ring != nullptr)
         ring_deleter = &free_profile_ring;
 }

@@ -33,6 +33,18 @@ struct allocator_status_t
     u64 reserved_pages = 0;
     u64 free_pages = 0;
     u64 available_pages = 0;
+    u64 vmemmap_pages = 0;
+    u64 dma32_free_pages = 0;
+    u64 normal_free_pages = 0;
+    u64 kmalloc_tier1_hits = 0;
+    u64 kmalloc_tier2_hits = 0;
+    u64 kmalloc_tier2_fallbacks = 0;
+    u64 kmalloc_tier3_hits = 0;
+    u64 reclaimd_wakeups = 0;
+    u64 direct_reclaim_runs = 0;
+    u64 reclaimed_pages = 0;
+    u64 oom_kills = 0;
+    u32 pressure_level = 0;
     u64 allocation_requests = 0;
     u64 allocation_failures = 0;
     u64 requested_pages = 0;
@@ -124,52 +136,15 @@ template <typename T> NAOS_ALWAYS_INLINE T align_up(T v, u64 m)
     return static_cast<T>((static_cast<uintptr_t>(v) + (m - 1)) & ~(m - 1));
 }
 
-class PhyBootAllocator : public freelibcxx::Allocator
-{
-  private:
-    static u64 current_ptr;
-    /// boot allocator is available
-    static bool available;
+void *try_kmalloc(u64 size, u64 align = 8) noexcept;
+void *kmalloc(u64 size, u64 align = 8) noexcept;
+void kfree(void *addr) noexcept;
 
-  public:
-    PhyBootAllocator();
-    static void init(u64 base_address);
-    static void discard();
-    void *allocate(u64 size, u64 align) noexcept override;
-    void deallocate(void *) noexcept override;
-    static void *current_ptr_address();
-};
-
-class VirtBootAllocator : public PhyBootAllocator
-{
-  public:
-    VirtBootAllocator();
-    void *allocate(u64 size, u64 align) noexcept override;
-    void deallocate(void *) noexcept override;
-    static void *current_ptr_address();
-};
-
-void *kmalloc(u64 size, u64 align);
-void kfree(void *addr);
-
-/// Temporary allocation history for 24-byte slab objects, used to identify the
-/// writer of a corrupted scheduler list node.
-
-/// Set or clear the writable bit on the linear-map page containing `virt`.
-
-/// Diagnostics: writable state of the linear-map page and page-table bases.
-
-void *vmalloc(u64 size, u64 align);
-void vfree(void *addr);
-
-void *malloc_page(physical_page_category category = physical_page_category::kernel_other);
-void free_page(void *addr);
+void *try_vmalloc(u64 size, u64 align = page_size) noexcept;
+void *vmalloc(u64 size, u64 align = page_size) noexcept;
+void vfree(void *addr) noexcept;
 
 void listen_page_fault();
-
-extern VirtBootAllocator *VirtBootAllocatorV;
-extern PhyBootAllocator *PhyBootAllocatorV;
-extern zones *KernelBuddyAllocatorV;
 
 u64 alloc_io_mmap_address(u64 bytes, u64 align);
 

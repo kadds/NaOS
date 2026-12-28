@@ -33,7 +33,7 @@ struct deadline_watch
             state->deadline_fired();
         }
         state.reset();
-        memory::Delete<>(memory::KernelCommonAllocatorV, this);
+        memory::Delete<>(memory::KernelAllocatorV, this);
     }
 };
 
@@ -56,24 +56,24 @@ core_lock invocation_core_domain_lock;
 
 void *invocation_control_allocate(void *, std::size_t size, std::size_t alignment)
 {
-    return memory::KernelCommonAllocatorV->allocate(size, alignment);
+    return memory::KernelAllocatorV->allocate(size, alignment);
 }
 
 void invocation_control_deallocate(void *, void *pointer, std::size_t, std::size_t)
 {
     if (pointer != nullptr)
-        memory::KernelCommonAllocatorV->deallocate(pointer);
+        memory::KernelAllocatorV->deallocate(pointer);
 }
 
 void *invocation_payload_allocate(void *, std::size_t size, std::size_t alignment)
 {
-    return memory::MemoryAllocatorV->allocate(size, alignment);
+    return memory::KernelAllocatorV->allocate(size, alignment);
 }
 
 void invocation_payload_deallocate(void *, void *pointer, std::size_t, std::size_t)
 {
     if (pointer != nullptr)
-        memory::MemoryAllocatorV->deallocate(pointer);
+        memory::KernelAllocatorV->deallocate(pointer);
 }
 
 std::uint64_t invocation_clock_now(void *) { return timer::get_high_resolution_time(); }
@@ -129,7 +129,7 @@ void release_invocation_resource(void *, void *value) noexcept
 {
     auto *holder = static_cast<invocation_resource_holder *>(value);
     if (holder != nullptr)
-        memory::Delete<>(memory::KernelCommonAllocatorV, holder);
+        memory::Delete<>(memory::KernelAllocatorV, holder);
 }
 
 void clear_invocation_resource(naos_ipc_resource_t &resource)
@@ -152,7 +152,7 @@ bool make_invocation_resource_batch(capability::transfer_record_list &records,
             resources.push_back(naos_ipc_resource_t{});
             continue;
         }
-        auto *holder = memory::New<invocation_resource_holder>(memory::KernelCommonAllocatorV);
+        auto *holder = memory::New<invocation_resource_holder>(memory::KernelAllocatorV);
         if (holder == nullptr)
         {
             for (u64 previous_index = 0; previous_index < resources.size(); previous_index++)
@@ -162,7 +162,7 @@ bool make_invocation_resource_batch(capability::transfer_record_list &records,
                     continue;
                 clear_invocation_resource(resources[previous_index]);
                 records[previous_index].resource = std::move(previous->resource);
-                memory::Delete<>(memory::KernelCommonAllocatorV, previous);
+                memory::Delete<>(memory::KernelAllocatorV, previous);
             }
             return false;
         }
@@ -182,7 +182,7 @@ void restore_invocation_resource_batch(capability::transfer_record_list &records
             continue;
         clear_invocation_resource(resources[index]);
         records[index].resource = std::move(holder->resource);
-        memory::Delete<>(memory::KernelCommonAllocatorV, holder);
+        memory::Delete<>(memory::KernelAllocatorV, holder);
     }
 }
 
@@ -246,7 +246,7 @@ void invocation_state::disarm_deadline()
     }
 
     if (watcher != timer::invalid_watcher_id && timer::cancel(watcher))
-        memory::Delete<>(memory::KernelCommonAllocatorV, reinterpret_cast<deadline_watch *>(watch));
+        memory::Delete<>(memory::KernelAllocatorV, reinterpret_cast<deadline_watch *>(watch));
 }
 
 na_signal_t invocation_state::signals() const { return core_ == nullptr ? 0 : naos_ipc_invocation_signals(core_); }
@@ -520,7 +520,7 @@ bool invocation_state::remove_queued_from_core()
     if (request == nullptr)
         return false;
     clear_queue_owner();
-    memory::Delete<>(memory::KernelCommonAllocatorV, request);
+    memory::Delete<>(memory::KernelAllocatorV, request);
     return true;
 }
 
@@ -596,7 +596,7 @@ na_status_t invocation_state::arm_deadline(const handle_t<invocation_state> &sel
 {
     if (operation_deadline() == no_deadline)
         return NA_STATUS_OK;
-    auto *watch = memory::New<deadline_watch>(memory::KernelCommonAllocatorV, self);
+    auto *watch = memory::New<deadline_watch>(memory::KernelAllocatorV, self);
     if (watch == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
     uctx::UninterruptibleContext guard;
@@ -604,7 +604,7 @@ na_status_t invocation_state::arm_deadline(const handle_t<invocation_state> &sel
         timer::schedule_at(operation_deadline(), timer::timer_handler::bind<&deadline_watch::invoke>(*watch));
     if (watcher == timer::invalid_watcher_id)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, watch);
+        memory::Delete<>(memory::KernelAllocatorV, watch);
         expire_deadline();
     }
     else
@@ -662,7 +662,7 @@ bool invocation_state::complete_reply(freelibcxx::vector<byte> &bytes, capabilit
     if (core_ == nullptr || !response_within_limits(bytes.size(), resources.size()))
         return false;
     const auto reply_bytes = bytes.size();
-    freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelAllocatorV);
     if (!make_invocation_resource_batch(resources, native_resources))
         return false;
     const int completed =
@@ -769,7 +769,7 @@ na_status_t invocation_state::claim_result(na_result_frame_t &frame, freelibcxx:
         memcpy(bytes.data(), detached_bytes, detached_byte_count);
     }
 
-    freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelAllocatorV);
     native_resources.ensure(info.actual_resources);
     if (info.actual_resources != 0 && native_resources.data() == nullptr)
     {
@@ -808,7 +808,7 @@ na_status_t invocation_state::claim_result(na_result_frame_t &frame, freelibcxx:
         }
         clear_invocation_resource(native_resources[index]);
         records.push_back(capability::transfer_record(NA_HANDLE_INVALID, false, std::move(holder->resource)));
-        memory::Delete<>(memory::KernelCommonAllocatorV, holder);
+        memory::Delete<>(memory::KernelAllocatorV, holder);
     }
     return NA_STATUS_OK;
 }
@@ -817,7 +817,7 @@ void invocation_state::restore_result(freelibcxx::vector<byte> &&bytes, capabili
 {
     if (core_ == nullptr)
         return;
-    freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelAllocatorV);
     if (!make_invocation_resource_batch(resources, native_resources))
         return;
     const auto status =

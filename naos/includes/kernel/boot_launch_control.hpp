@@ -39,8 +39,8 @@ struct staged_profile
     freelibcxx::vector<service::directory::typed_grant> grants;
 
     staged_profile()
-        : dependencies(memory::MemoryAllocatorV)
-        , grants(memory::MemoryAllocatorV)
+        : dependencies(memory::KernelAllocatorV)
+        , grants(memory::KernelAllocatorV)
     {
     }
 };
@@ -71,7 +71,7 @@ class launch_control final : public kobject
   private:
     std::atomic<process_id> owner_instance_{0};
     mutable lock::mutex_t transaction_lock_;
-    freelibcxx::vector<staged_profile> profiles_{memory::MemoryAllocatorV};
+    freelibcxx::vector<staged_profile> profiles_{memory::KernelAllocatorV};
     u32 generation_ = 0;
     u32 profile_count_ = 0;
     process_id initd_instance_ = 0;

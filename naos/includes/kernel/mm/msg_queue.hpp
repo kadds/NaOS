@@ -55,7 +55,7 @@ struct message_queue_t
 
     message_queue_t()
         : msg_count(0)
-        , msg_packs(memory::KernelCommonAllocatorV)
+        , msg_packs(memory::KernelAllocatorV)
         , close(false) {};
 };
 

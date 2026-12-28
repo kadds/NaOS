@@ -236,7 +236,7 @@ struct signal_pack_t
 
   public:
     signal_pack_t()
-        : events(memory::KernelCommonAllocatorV)
+        : events(memory::KernelAllocatorV)
     {
     }
 

@@ -36,18 +36,18 @@ struct dma_domain_backend_state
 
 firmware_inventory *allocate_firmware_inventory()
 {
-    if (memory::KernelCommonAllocatorV == nullptr || memory::MemoryAllocatorV == nullptr)
+    if (memory::KernelAllocatorV == nullptr || memory::KernelAllocatorV == nullptr)
         return nullptr;
-    void *storage = memory::KernelCommonAllocatorV->allocate(sizeof(firmware_inventory), alignof(firmware_inventory));
+    void *storage = memory::KernelAllocatorV->allocate(sizeof(firmware_inventory), alignof(firmware_inventory));
     if (storage == nullptr)
         return nullptr;
-    return new (storage) firmware_inventory(memory::MemoryAllocatorV);
+    return new (storage) firmware_inventory(memory::KernelAllocatorV);
 }
 
 void release_firmware_inventory(firmware_inventory *inventory)
 {
     if (inventory != nullptr)
-        memory::Delete<>(memory::KernelCommonAllocatorV, inventory);
+        memory::Delete<>(memory::KernelAllocatorV, inventory);
 }
 
 const arch::acpi_boot::table_record *find_unique_dmar_table(const arch::acpi_boot::snapshot &catalog, bool &duplicate)
@@ -144,7 +144,7 @@ na_status_t create_dma_backend(const device_source_ref &source, const pci::funct
     if (!kernel_fault_event_interrupt_enabled(unit_index))
         return NA_STATUS_NOT_SUPPORTED;
     void *storage =
-        memory::KernelCommonAllocatorV->allocate(sizeof(dma_domain_backend_state), alignof(dma_domain_backend_state));
+        memory::KernelAllocatorV->allocate(sizeof(dma_domain_backend_state), alignof(dma_domain_backend_state));
     if (storage == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
     auto *state = new (storage) dma_domain_backend_state();
@@ -164,7 +164,7 @@ na_status_t create_dma_backend(const device_source_ref &source, const pci::funct
             outcome_uncertain = true;
             return NA_STATUS_IO_ERROR;
         }
-        memory::Delete<>(memory::KernelCommonAllocatorV, state);
+        memory::Delete<>(memory::KernelAllocatorV, state);
         return to_status(failure);
     }
 
@@ -179,7 +179,7 @@ na_status_t create_dma_backend(const device_source_ref &source, const pci::funct
             outcome_uncertain = true;
             return status == NA_STATUS_OK ? NA_STATUS_IO_ERROR : status;
         }
-        memory::Delete<>(memory::KernelCommonAllocatorV, state);
+        memory::Delete<>(memory::KernelAllocatorV, state);
         return NA_STATUS_RESOURCE_EXHAUSTED;
     }
 
@@ -220,7 +220,7 @@ na_status_t destroy_dma_backend(void *opaque_state, bool &outcome_uncertain)
     if (status != NA_STATUS_OK)
         return status;
     unregister_dma_fault_source(provider_kind::intel_vtd, state->unit_index, state->identity, state->requester_id);
-    memory::Delete<>(memory::KernelCommonAllocatorV, state);
+    memory::Delete<>(memory::KernelAllocatorV, state);
     return NA_STATUS_OK;
 }
 
@@ -309,14 +309,14 @@ bool write_kernel_register64(void *context, u64 base, u32 offset, u64 value)
 
 bool allocate_kernel_table_page(void *, void *&virtual_page, u64 &physical_address)
 {
-    virtual_page = memory::malloc_page();
+    virtual_page = memory::try_alloc_pages(0, memory::alloc_flags::dma32);
     if (virtual_page == nullptr)
         return false;
     physical_address = reinterpret_cast<u64>(memory::va2pa(virtual_page)());
     return true;
 }
 
-void release_kernel_table_page(void *, void *virtual_page) { memory::free_page(virtual_page); }
+void release_kernel_table_page(void *, void *virtual_page) { memory::free_pages(virtual_page); }
 
 void *kernel_physical_to_virtual(void *, u64 physical_address)
 {

@@ -127,12 +127,12 @@ bool copy_record(const physical_source &source, u64 physical, const table_header
         failure = error::catalog_too_large;
         return false;
     }
-    if (memory::MemoryAllocatorV == nullptr)
+    if (memory::KernelAllocatorV == nullptr)
     {
         failure = error::allocation_failed;
         return false;
     }
-    auto *copy = static_cast<byte *>(memory::MemoryAllocatorV->allocate(header.length, alignof(u64)));
+    auto *copy = static_cast<byte *>(memory::KernelAllocatorV->allocate(header.length, alignof(u64)));
     if (copy == nullptr)
     {
         failure = error::allocation_failed;

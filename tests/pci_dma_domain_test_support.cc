@@ -47,11 +47,10 @@ bool should_fail_allocation()
 namespace memory
 {
 dma_mapping_metrics test_metrics_for_dma_domain;
-KernelCommonAllocator::KernelCommonAllocator() = default;
-KernelCommonAllocator allocator;
-KernelCommonAllocator *KernelCommonAllocatorV = &allocator;
+KernelAllocator allocator;
+KernelAllocator *KernelAllocatorV = &allocator;
 
-void *KernelCommonAllocator::allocate(u64 size, u64 alignment) noexcept
+void *KernelAllocator::allocate(u64 size, u64 alignment) noexcept
 {
     if (pci_dma_test_support::should_fail_allocation())
         return nullptr;
@@ -63,7 +62,7 @@ void *KernelCommonAllocator::allocate(u64 size, u64 alignment) noexcept
     return allocation;
 }
 
-void KernelCommonAllocator::deallocate(void *allocation) noexcept { ::free(allocation); }
+void KernelAllocator::deallocate(void *allocation) noexcept { ::free(allocation); }
 void record_dma_mapping(u64) { test_metrics_for_dma_domain.record_mapping(true); }
 void release_dma_mapping(u64)
 {

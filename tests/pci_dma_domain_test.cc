@@ -99,7 +99,7 @@ struct physical_resource_fixture
     physical_resource::root root;
 
     physical_resource_fixture()
-        : ledger(memory::KernelCommonAllocatorV)
+        : ledger(memory::KernelAllocatorV)
         , root(&ledger)
     {
     }
@@ -258,13 +258,13 @@ TEST_CASE("moving DMA capabilities between resource tables preserves creator own
     dispositions[1].operation = NA_RESOURCE_MOVE;
     dispositions[1].rights = metadata.meta_rights;
 
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     REQUIRE(owner_resources.take_native_batch(dispositions, 2, NA_HANDLE_INVALID, records) == NA_STATUS_OK);
     capability::entry source_entry{};
     CHECK_FALSE(owner_resources.lookup_native(domain_handle, source_entry));
     CHECK_FALSE(owner_resources.lookup_native(fault_handle, source_entry));
 
-    freelibcxx::vector<na_handle_t> receiver_handles(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> receiver_handles(memory::KernelAllocatorV);
     REQUIRE(receiver_resources.reserve_native(receiver_handles, 2) == NA_STATUS_OK);
     REQUIRE(receiver_resources.activate_native(receiver_handles[0], std::move(records[0].resource)) == NA_STATUS_OK);
     REQUIRE(receiver_resources.activate_native(receiver_handles[1], std::move(records[1].resource)) == NA_STATUS_OK);
@@ -593,7 +593,7 @@ TEST_CASE("native capability reservation allocation failures roll back atomicall
     for (const auto failure_index : std::array<size_t, 6>{0, 1, 2, 3, 4, 5})
     {
         task::resource_table_t table;
-        freelibcxx::vector<na_handle_t> handles(memory::KernelCommonAllocatorV);
+        freelibcxx::vector<na_handle_t> handles(memory::KernelAllocatorV);
 
         pci_dma_test_support::fail_allocation_at(failure_index);
         const auto status = table.reserve_native(handles, 2);
@@ -797,7 +797,7 @@ TEST_CASE("native capability MOVE batch allocation failures preserve sources and
         dispositions[1].handle = second_handle;
         dispositions[1].operation = NA_RESOURCE_MOVE;
         dispositions[1].rights = metadata.meta_rights;
-        capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+        capability::transfer_record_list records(memory::KernelAllocatorV);
 
         pci_dma_test_support::fail_allocation_at(failure_index);
         const auto failed = table.take_native_batch(dispositions, 2, NA_HANDLE_INVALID, records);
@@ -865,12 +865,12 @@ TEST_CASE("native capability MOVE batch restores sources when receiver reservati
     disposition.handle = source;
     disposition.operation = NA_RESOURCE_MOVE;
     disposition.rights = metadata.meta_rights;
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     REQUIRE(source_table.take_native_batch(&disposition, 1, NA_HANDLE_INVALID, records) == NA_STATUS_OK);
     REQUIRE(records.size() == 1);
     CHECK(records[0].moved);
 
-    freelibcxx::vector<na_handle_t> receiver_handles(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> receiver_handles(memory::KernelAllocatorV);
     pci_dma_test_support::fail_allocation_at(0);
     const auto reservation = receiver_table.reserve_native(receiver_handles, 1);
     CHECK(reservation == NA_STATUS_RESOURCE_EXHAUSTED);
@@ -920,12 +920,12 @@ TEST_CASE("native capability MOVE restores at a full receiver table and retries 
     disposition.handle = source;
     disposition.operation = NA_RESOURCE_MOVE;
     disposition.rights = metadata.meta_rights;
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     REQUIRE(source_table.take_native_batch(&disposition, 1, NA_HANDLE_INVALID, records) == NA_STATUS_OK);
     REQUIRE(records.size() == 1);
     CHECK(records[0].moved);
 
-    freelibcxx::vector<na_handle_t> receiver_handles(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> receiver_handles(memory::KernelAllocatorV);
     CHECK(receiver_table.reserve_native(receiver_handles, 1) == NA_STATUS_RESOURCE_EXHAUSTED);
     CHECK(receiver_handles.empty());
     capability::entry entry{};
@@ -986,7 +986,7 @@ TEST_CASE("native capability MOVE batch commit releases its detached source exac
     disposition.handle = source;
     disposition.operation = NA_RESOURCE_MOVE;
     disposition.rights = metadata.meta_rights;
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     REQUIRE(table.take_native_batch(&disposition, 1, NA_HANDLE_INVALID, records) == NA_STATUS_OK);
     REQUIRE(records.size() == 1);
     capability::entry entry{};

@@ -143,8 +143,8 @@ bool validate_transfer_contract(const Message &message, const ResourceList &reso
     if (count > NA_CHANNEL_MAX_RESOURCES || !validate_resources(message, count))
         return false;
 
-    freelibcxx::vector<na_handle_t> handle_indexes(memory::KernelCommonAllocatorV);
-    freelibcxx::vector<na_resource_disposition_t> dispositions(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> handle_indexes(memory::KernelAllocatorV);
+    freelibcxx::vector<na_resource_disposition_t> dispositions(memory::KernelAllocatorV);
     handle_indexes.ensure(count);
     dispositions.ensure(count);
     if (handle_indexes.capacity() < count || dispositions.capacity() < count)
@@ -188,8 +188,8 @@ na_status_t complete_method(invocation_state &state, const method_result &result
     {
         case method_result_kind::protocol_error: {
             notify_completion(false);
-            freelibcxx::vector<byte> bytes(memory::MemoryAllocatorV);
-            capability::transfer_record_list empty(memory::KernelCommonAllocatorV);
+            freelibcxx::vector<byte> bytes(memory::KernelAllocatorV);
+            capability::transfer_record_list empty(memory::KernelAllocatorV);
             return state.complete_reply(std::move(bytes), std::move(empty), result.protocol_error)
                        ? NA_STATUS_OK
                        : NA_STATUS_PEER_CLOSED;
@@ -214,7 +214,7 @@ na_status_t complete_method(invocation_state &state, const method_result &result
         return NA_STATUS_INVALID_MESSAGE;
     }
 
-    freelibcxx::vector<byte> bytes(memory::MemoryAllocatorV);
+    freelibcxx::vector<byte> bytes(memory::KernelAllocatorV);
     u64 written = 0;
     if (!encode(nullptr, 0, response, written) && written == 0)
     {

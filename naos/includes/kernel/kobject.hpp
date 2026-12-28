@@ -71,6 +71,7 @@ class kobject
         terminal_driver_factory,
         console_stream,
         klog_stream,
+        memory_pressure_stream,
         framebuffer,
         epoll,
         system_status,

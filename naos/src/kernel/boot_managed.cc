@@ -158,7 +158,7 @@ i64 decode_dependencies(const u8 *data, u64 bytes, u32 count, freelibcxx::vector
             if (existing.uri.size() == length && memcmp(existing.uri.data(), uri, length) == 0)
                 return EINVAL;
         }
-        freelibcxx::string stored(memory::KernelCommonAllocatorV, uri, static_cast<int>(length));
+        freelibcxx::string stored(memory::KernelAllocatorV, uri, static_cast<int>(length));
         if (stored.size() != length)
             return ENOMEM;
         expected.push_back(std::move(stored), id);
@@ -242,7 +242,7 @@ na_status_t decode_arguments(const char *path, const capability::transferred_res
         !object->immutable() || (meta.protocol_rights & access) != access || meta.view_length > 65536 ||
         meta.view_offset != 0 || meta.view_length != object->size())
         return NA_STATUS_INVALID_ARGUMENT;
-    freelibcxx::vector<byte> wire(memory::MemoryAllocatorV);
+    freelibcxx::vector<byte> wire(memory::KernelAllocatorV);
     wire.resize(meta.view_length, byte{});
     if (wire.size() != meta.view_length)
         return NA_STATUS_RESOURCE_EXHAUSTED;
@@ -255,11 +255,11 @@ na_status_t decode_arguments(const char *path, const capability::transferred_res
     if (!reader.read_count(argc) || !reader.read_count(envc) || argc == 0 || argc > NA_PROCESS_START_MAX_ARGC ||
         envc > NA_PROCESS_START_MAX_ENVC)
         return NA_STATUS_INVALID_ARGUMENT;
-    auto *allocator = memory::KernelCommonAllocatorV;
+    auto *allocator = memory::KernelAllocatorV;
     auto *storage = allocator->allocate(sizeof(task::process_args_t), alignof(task::process_args_t));
     if (storage == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
-    task::process_args_ptr args(new (storage) task::process_args_t(allocator, memory::MemoryAllocatorV));
+    task::process_args_ptr args(new (storage) task::process_args_t(allocator, memory::KernelAllocatorV));
     const byte nul{};
     const byte equals = static_cast<byte>('=');
     if (path == nullptr || path[0] != '/' ||

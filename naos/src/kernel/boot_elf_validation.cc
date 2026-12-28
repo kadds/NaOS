@@ -40,15 +40,14 @@ na_status_t validate_program_table(naos::data_plane::memory_object &object, cons
             return NA_STATUS_INVALID_ARGUMENT;
     }
 
-    auto *programs =
-        static_cast<program_64 *>(memory::KernelCommonAllocatorV->allocate(table_bytes, alignof(program_64)));
+    auto *programs = static_cast<program_64 *>(memory::KernelAllocatorV->allocate(table_bytes, alignof(program_64)));
     if (programs == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
     u64 actual = 0;
     if (object.read(header.phoff, reinterpret_cast<byte *>(programs), table_bytes, actual, backing) != NA_STATUS_OK ||
         actual != table_bytes)
     {
-        memory::KernelCommonAllocatorV->deallocate(programs);
+        memory::KernelAllocatorV->deallocate(programs);
         return NA_STATUS_IO_ERROR;
     }
 
@@ -59,7 +58,7 @@ na_status_t validate_program_table(naos::data_plane::memory_object &object, cons
         const auto &program = programs[index];
         if (program.offset > object.size() || program.file_size > object.size() - program.offset)
         {
-            memory::KernelCommonAllocatorV->deallocate(programs);
+            memory::KernelAllocatorV->deallocate(programs);
             return NA_STATUS_INVALID_ARGUMENT;
         }
         if (program.type == program_type::dynamic)
@@ -70,13 +69,13 @@ na_status_t validate_program_table(naos::data_plane::memory_object &object, cons
             (program.align > 1 && ((program.align & (program.align - 1)) != 0 ||
                                    (program.vaddr & (program.align - 1)) != (program.offset & (program.align - 1)))))
         {
-            memory::KernelCommonAllocatorV->deallocate(programs);
+            memory::KernelAllocatorV->deallocate(programs);
             return NA_STATUS_INVALID_ARGUMENT;
         }
         const u64 memory_end = program.vaddr + program.mm_size;
         if (memory_end < program.vaddr)
         {
-            memory::KernelCommonAllocatorV->deallocate(programs);
+            memory::KernelAllocatorV->deallocate(programs);
             return NA_STATUS_INVALID_ARGUMENT;
         }
         if ((program.flags & 1) != 0 && header.entry >= program.vaddr && header.entry < memory_end)
@@ -84,7 +83,7 @@ na_status_t validate_program_table(naos::data_plane::memory_object &object, cons
     }
     if (!entry_executable || (header.type == et_dyn && !has_dynamic))
     {
-        memory::KernelCommonAllocatorV->deallocate(programs);
+        memory::KernelAllocatorV->deallocate(programs);
         return NA_STATUS_INVALID_ARGUMENT;
     }
     auto mapping_header = header;
@@ -99,7 +98,7 @@ na_status_t validate_program_table(naos::data_plane::memory_object &object, cons
             range_status = choose_load_bias(plan, minimum_et_dyn_bias, memory::user_mmap_top_address, load_bias);
         if (range_status != status::ok || mapping_header.entry > ~u64(0) - load_bias)
         {
-            memory::KernelCommonAllocatorV->deallocate(programs);
+            memory::KernelAllocatorV->deallocate(programs);
             return NA_STATUS_INVALID_ARGUMENT;
         }
         mapping_header.entry += load_bias;
@@ -108,23 +107,23 @@ na_status_t validate_program_table(naos::data_plane::memory_object &object, cons
             {
                 if (programs[index].vaddr > ~u64(0) - load_bias)
                 {
-                    memory::KernelCommonAllocatorV->deallocate(programs);
+                    memory::KernelAllocatorV->deallocate(programs);
                     return NA_STATUS_INVALID_ARGUMENT;
                 }
                 programs[index].vaddr += load_bias;
             }
     }
 
-    range_vector_t ranges(memory::KernelCommonAllocatorV);
+    range_vector_t ranges(memory::KernelAllocatorV);
     if (!ranges.ensure(header.phnum))
     {
-        memory::KernelCommonAllocatorV->deallocate(programs);
+        memory::KernelAllocatorV->deallocate(programs);
         return NA_STATUS_RESOURCE_EXHAUSTED;
     }
     u64 loaded_max_address = 0;
     const auto range_status = build_load_ranges(mapping_header, programs, ranges, loaded_max_address, nullptr, nullptr,
                                                 memory::page_size, memory::user_mmap_top_address);
-    memory::KernelCommonAllocatorV->deallocate(programs);
+    memory::KernelAllocatorV->deallocate(programs);
     if (range_status != status::ok || ranges.empty() || loaded_max_address == 0)
         return NA_STATUS_INVALID_ARGUMENT;
     return NA_STATUS_OK;

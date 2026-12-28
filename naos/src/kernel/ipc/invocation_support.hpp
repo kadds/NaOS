@@ -10,11 +10,11 @@ namespace naos::ipc::dispatch_detail
 inline constexpr u64 max_kernel_payload = NA_CHANNEL_MAX_MESSAGE_BYTES;
 extern std::atomic_uint64_t status_sample_sequence;
 
-inline freelibcxx::vector<byte> empty_bytes() { return freelibcxx::vector<byte>(memory::MemoryAllocatorV); }
+inline freelibcxx::vector<byte> empty_bytes() { return freelibcxx::vector<byte>(memory::KernelAllocatorV); }
 
 inline capability::transfer_record_list empty_resources()
 {
-    return capability::transfer_record_list(memory::KernelCommonAllocatorV);
+    return capability::transfer_record_list(memory::KernelAllocatorV);
 }
 
 template <typename Message, typename Encoder>

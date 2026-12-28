@@ -69,15 +69,15 @@ i64 register_kernel_service(const char *uri, u64 uri_size, khandle object, capab
 
 directory::directory()
     : kobject(type_e::service_directory)
-    , entries_(memory::MemoryAllocatorV)
-    , entry_uri_index_(memory::MemoryAllocatorV)
-    , free_entry_slots_(memory::MemoryAllocatorV)
-    , listeners_(memory::MemoryAllocatorV)
-    , listener_uri_index_(memory::MemoryAllocatorV)
-    , free_listener_slots_(memory::MemoryAllocatorV)
-    , view_uris_(memory::MemoryAllocatorV)
-    , view_publish_uris_(memory::MemoryAllocatorV)
-    , view_grants_(memory::MemoryAllocatorV)
+    , entries_(memory::KernelAllocatorV)
+    , entry_uri_index_(memory::KernelAllocatorV)
+    , free_entry_slots_(memory::KernelAllocatorV)
+    , listeners_(memory::KernelAllocatorV)
+    , listener_uri_index_(memory::KernelAllocatorV)
+    , free_listener_slots_(memory::KernelAllocatorV)
+    , view_uris_(memory::KernelAllocatorV)
+    , view_publish_uris_(memory::KernelAllocatorV)
+    , view_grants_(memory::KernelAllocatorV)
 {
 }
 
@@ -160,7 +160,7 @@ handle_t<directory> directory::make_scoped_view(const handle_t<directory> &paren
         const u64 size = strlen(uri);
         if (!valid_uri(uri, size))
             return {};
-        freelibcxx::string stored(memory::KernelCommonAllocatorV, uri, static_cast<int>(size));
+        freelibcxx::string stored(memory::KernelAllocatorV, uri, static_cast<int>(size));
         if (stored.size() != size)
             return {};
         view->view_uris_.push_back(std::move(stored));
@@ -188,7 +188,7 @@ handle_t<directory> directory::make_scoped_provider_view(const handle_t<director
         const u64 size = strlen(uri);
         if (!valid_uri(uri, size))
             return {};
-        freelibcxx::string stored(memory::KernelCommonAllocatorV, uri, static_cast<int>(size));
+        freelibcxx::string stored(memory::KernelAllocatorV, uri, static_cast<int>(size));
         if (stored.size() != size)
             return {};
         view->view_publish_uris_.push_back(std::move(stored));
@@ -222,8 +222,8 @@ bool directory::parent_permits_publish_uri(const void *context, const char *uri,
 
 directory::~directory()
 {
-    freelibcxx::vector<khandle> objects(memory::MemoryAllocatorV);
-    freelibcxx::vector<listener_entry> retired_listeners(memory::MemoryAllocatorV);
+    freelibcxx::vector<khandle> objects(memory::KernelAllocatorV);
+    freelibcxx::vector<listener_entry> retired_listeners(memory::KernelAllocatorV);
     objects.ensure(entries_.size());
     retired_listeners.ensure(listeners_.size());
     {
@@ -317,7 +317,7 @@ i64 directory::watch_publication(const char *uri, u64 uri_size, u64 observed_pub
         allocation_lock_.unlock();
         return ENOSPC;
     }
-    freelibcxx::string stored(memory::KernelCommonAllocatorV, uri, static_cast<int>(uri_size));
+    freelibcxx::string stored(memory::KernelAllocatorV, uri, static_cast<int>(uri_size));
     if (stored.size() != uri_size || next_watch_token_ == 0)
     {
         active_watch_count.fetch_sub(1, std::memory_order_acq_rel);
@@ -325,7 +325,7 @@ i64 directory::watch_publication(const char *uri, u64 uri_size, u64 observed_pub
         return ENOMEM;
     }
     const auto token = next_watch_token_++;
-    auto *watcher = memory::New<watch_entry>(memory::KernelCommonAllocatorV, std::move(stored), observed_publication_id,
+    auto *watcher = memory::New<watch_entry>(memory::KernelAllocatorV, std::move(stored), observed_publication_id,
                                              owner_pid, token, context, notify, cancel);
     if (watcher == nullptr)
     {
@@ -347,7 +347,7 @@ i64 directory::watch_publication(const char *uri, u64 uri_size, u64 observed_pub
     allocation_lock_.unlock();
     if (!queued)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, watcher);
+        memory::Delete<>(memory::KernelAllocatorV, watcher);
         active_watch_count.fetch_sub(1, std::memory_order_acq_rel);
         return ECANCELED;
     }
@@ -376,7 +376,7 @@ void directory::cancel_publication_watch(u64 watch_token)
         return;
     active_watch_count.fetch_sub(1, std::memory_order_acq_rel);
     retired->cancel(retired->context, retired->token, this);
-    memory::Delete<>(memory::KernelCommonAllocatorV, retired);
+    memory::Delete<>(memory::KernelAllocatorV, retired);
 }
 
 void directory::notify_publication_change(const char *uri, u64 uri_size)
@@ -413,7 +413,7 @@ void directory::notify_publication_change(const char *uri, u64 uri_size)
         auto *watcher = ready;
         ready = watcher->next;
         watcher->notify(watcher->context, watcher->token, this, snapshot);
-        memory::Delete<>(memory::KernelCommonAllocatorV, watcher);
+        memory::Delete<>(memory::KernelAllocatorV, watcher);
     }
 }
 
@@ -587,7 +587,7 @@ bool directory::ensure_entry_uri_index_capacity(u64 required_count)
         }
     }
 
-    freelibcxx::vector<uri_index_entry> replacement(memory::MemoryAllocatorV);
+    freelibcxx::vector<uri_index_entry> replacement(memory::KernelAllocatorV);
     if (!replacement.ensure(new_capacity) || replacement.capacity() < new_capacity)
         return false;
     for (u64 i = 0; i < new_capacity; ++i)
@@ -605,7 +605,7 @@ bool directory::ensure_entry_uri_index_capacity(u64 required_count)
         replacement[bucket_index] = uri_index_entry{hash, slot, uri_index_occupied};
     }
 
-    freelibcxx::vector<uri_index_entry> retired(memory::MemoryAllocatorV);
+    freelibcxx::vector<uri_index_entry> retired(memory::KernelAllocatorV);
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
         retired = std::move(entry_uri_index_);
@@ -635,7 +635,7 @@ bool directory::ensure_listener_uri_index_capacity(u64 required_count)
         }
     }
 
-    freelibcxx::vector<uri_index_entry> replacement(memory::MemoryAllocatorV);
+    freelibcxx::vector<uri_index_entry> replacement(memory::KernelAllocatorV);
     if (!replacement.ensure(new_capacity) || replacement.capacity() < new_capacity)
         return false;
     for (u64 i = 0; i < new_capacity; ++i)
@@ -653,7 +653,7 @@ bool directory::ensure_listener_uri_index_capacity(u64 required_count)
         replacement[bucket_index] = uri_index_entry{hash, slot, uri_index_occupied};
     }
 
-    freelibcxx::vector<uri_index_entry> retired(memory::MemoryAllocatorV);
+    freelibcxx::vector<uri_index_entry> retired(memory::KernelAllocatorV);
     {
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
         retired = std::move(listener_uri_index_);
@@ -886,7 +886,7 @@ void directory::listener_peer_closed(u64 publication_id)
 {
     char uri[256]{};
     u64 uri_size = 0;
-    listener_entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, khandle{}, 0, 0, 0);
+    listener_entry retired(freelibcxx::string(memory::KernelAllocatorV), khandle{}, khandle{}, 0, 0, 0);
     bool found = false;
     allocation_lock_.lock();
     {
@@ -946,7 +946,7 @@ i64 directory::register_service(const char *uri, u64 uri_size, capability::trans
     // Materialize and reserve before taking the registry lock. The lock only
     // protects the name/index commit; URI allocation and vector growth must
     // never run in that critical section.
-    freelibcxx::string stored_uri(memory::KernelCommonAllocatorV, uri, static_cast<int>(uri_size));
+    freelibcxx::string stored_uri(memory::KernelAllocatorV, uri, static_cast<int>(uri_size));
     if (stored_uri.size() != uri_size)
         return ENOMEM;
     allocation_lock_.lock();
@@ -1066,7 +1066,7 @@ i64 directory::resolve_service_inner(const char *uri, u64 uri_size, capability::
 
     khandle object;
     capability::metadata metadata{};
-    entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, {}, false, 0, 0);
+    entry retired(freelibcxx::string(memory::KernelAllocatorV), khandle{}, {}, false, 0, 0);
     bool one_shot = false;
     i64 result = 0;
     allocation_lock_.lock();
@@ -1172,7 +1172,7 @@ i64 directory::listen_service(const char *uri, u64 uri_size, khandle send_endpoi
         return EINVAL;
     }
 
-    freelibcxx::string stored_uri(memory::KernelCommonAllocatorV, uri, static_cast<int>(uri_size));
+    freelibcxx::string stored_uri(memory::KernelAllocatorV, uri, static_cast<int>(uri_size));
     if (stored_uri.size() != uri_size)
     {
         release_transferred();
@@ -1204,7 +1204,7 @@ i64 directory::listen_service(const char *uri, u64 uri_size, khandle send_endpoi
         return ENOMEM;
     }
 
-    listener_entry retired(memory::KernelCommonAllocatorV, khandle{}, khandle{}, 0, 0, 0);
+    listener_entry retired(memory::KernelAllocatorV, khandle{}, khandle{}, 0, 0, 0);
     bool has_retired = false;
     i64 result = 0;
     u64 publication_id = 0;
@@ -1347,7 +1347,7 @@ i64 directory::connect_service_inner(const char *uri, u64 uri_size, const na_uui
     khandle listener_descriptor;
     u64 max_pending = 0;
     process_id listener_owner = 0;
-    listener_entry retired(memory::KernelCommonAllocatorV, khandle{}, khandle{}, 0, 0, 0);
+    listener_entry retired(memory::KernelAllocatorV, khandle{}, khandle{}, 0, 0, 0);
     bool stale_listener = false;
     bool stale_publication = false;
     bool negotiation_failed = false;
@@ -1451,22 +1451,22 @@ i64 directory::connect_service_inner(const char *uri, u64 uri_size, const na_uui
     }
     const auto negotiated_features = client_metadata.features;
 
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     records.push_back(capability::transfer_record(
         NA_HANDLE_INVALID, true, capability::transferred_resource(std::move(server_object), server_metadata)));
     auto *message =
-        memory::New<naos::ipc::channel_message>(memory::KernelCommonAllocatorV, send->state()->core_channel(), 0, 1);
+        memory::New<naos::ipc::channel_message>(memory::KernelAllocatorV, send->state()->core_channel(), 0, 1);
     if (message == nullptr || !message->valid())
     {
         if (message != nullptr)
-            memory::Delete<>(memory::KernelCommonAllocatorV, message);
+            memory::Delete<>(memory::KernelAllocatorV, message);
         return ENOMEM;
     }
 
     const auto enqueue_status = send->state()->enqueue_kernel(send->side(), message, records, max_pending);
     if (enqueue_status != NA_STATUS_OK)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, message);
+        memory::Delete<>(memory::KernelAllocatorV, message);
         switch (enqueue_status)
         {
             case NA_STATUS_WOULD_BLOCK:
@@ -1625,8 +1625,8 @@ i64 directory::unregister_service(const char *uri, u64 uri_size, process_id owne
     if (!valid_uri(uri, uri_size))
         return EINVAL;
 
-    entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, {}, false, 0, 0);
-    listener_entry retired_listener(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, khandle{}, 0, 0, 0);
+    entry retired(freelibcxx::string(memory::KernelAllocatorV), khandle{}, {}, false, 0, 0);
+    listener_entry retired_listener(freelibcxx::string(memory::KernelAllocatorV), khandle{}, khandle{}, 0, 0, 0);
     bool removed_entry = false;
     bool removed_listener = false;
     i64 result = 0;
@@ -1849,7 +1849,7 @@ void directory::cleanup_owner(process_id owner)
         while (retired_entry_head != invalid_slot)
         {
             const u64 slot = retired_entry_head;
-            entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, {}, false, 0, 0);
+            entry retired(freelibcxx::string(memory::KernelAllocatorV), khandle{}, {}, false, 0, 0);
             {
                 uctx::RawSpinLockUninterruptibleContext guard(lock_);
                 retired_entry_head = entries_[slot].order_next;
@@ -1870,7 +1870,7 @@ void directory::cleanup_owner(process_id owner)
         while (retired_listener_head != invalid_slot)
         {
             const u64 slot = retired_listener_head;
-            listener_entry retired(freelibcxx::string(memory::KernelCommonAllocatorV), khandle{}, khandle{}, 0, 0, 0);
+            listener_entry retired(freelibcxx::string(memory::KernelAllocatorV), khandle{}, khandle{}, 0, 0, 0);
             {
                 uctx::RawSpinLockUninterruptibleContext guard(lock_);
                 retired_listener_head = listeners_[slot].order_next;
@@ -1909,7 +1909,7 @@ void directory::cleanup_owner(process_id owner)
             break;
         active_watch_count.fetch_sub(1, std::memory_order_acq_rel);
         retired->cancel(retired->context, retired->token, this);
-        memory::Delete<>(memory::KernelCommonAllocatorV, retired);
+        memory::Delete<>(memory::KernelAllocatorV, retired);
     }
 }
 

@@ -5,6 +5,7 @@
 #include "kernel/arch/tss.hpp"
 #include "kernel/early_memory.hpp"
 #include "kernel/log.hpp"
+#include "kernel/mm/memblock.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/vm.hpp"
 
@@ -57,7 +58,9 @@ void map_bsp_stack(u64 &base, u64 pages, bool preserve_boot_stack = false)
 {
     const u64 size = pages * memory::page_size;
     base += memory::page_size;
-    void *const backing = memory::global_zones->bootstrap_allocate(size, memory::page_size);
+    void *const backing = memory::memblock_alloc_virt(size, memory::page_size, memory::memblock_dma32_limit);
+    if (backing == nullptr)
+        KLOG_PANIC("bootstrap BSP stack allocation failed size={}", size);
     if (preserve_boot_stack)
     {
         const phy_addr_t old_stack = phy_addr_t::from(0x90000 - size);

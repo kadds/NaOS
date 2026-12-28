@@ -23,10 +23,10 @@
 #include "kernel/kobject.hpp"
 #include "kernel/mm/data_plane.hpp"
 #include "kernel/mm/kasan.hpp"
-#include "kernel/mm/list_node_cache.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/memory_intrinsic.hpp"
 #include "kernel/mm/new.hpp"
+#include "kernel/mm/reclaim.hpp"
 #include "kernel/mm/slab.hpp"
 #include "kernel/system_info.hpp"
 #include "kernel/system_status.hpp"
@@ -96,9 +96,9 @@ using thread_id_generator_t = util::seq_generator;
 // Process.list_threads uses after_tid == 0 to request the first page.
 constexpr thread_id first_thread_id = 1;
 
-memory::SlabObjectAllocator *thread_t_allocator;
-memory::SlabObjectAllocator *process_t_allocator;
-memory::SlabObjectAllocator *mm_info_t_allocator;
+memory::slab_cache *thread_t_allocator;
+memory::slab_cache *process_t_allocator;
+memory::slab_cache *mm_info_t_allocator;
 
 namespace
 {
@@ -142,7 +142,7 @@ struct session_t
 
     explicit session_t(::session_id id)
         : id(id)
-        , members(memory::KernelCommonAllocatorV)
+        , members(memory::KernelAllocatorV)
     {
     }
 };
@@ -158,7 +158,7 @@ struct process_group_t
     process_group_t(::session_id session, group_id id)
         : session(session)
         , id(id)
-        , members(memory::KernelCommonAllocatorV)
+        , members(memory::KernelAllocatorV)
     {
     }
 };
@@ -175,8 +175,8 @@ std::atomic_uint64_t dynamic_kernel_stack_pages{0};
 
 inline void *new_kernel_stack()
 {
-    void *stack = memory::KernelBuddyAllocatorV->allocate_category(memory::kernel_stack_size, 0,
-                                                                   memory::physical_page_category::kernel_stack);
+    void *stack = memory::alloc_pages(memory::pages_to_order(memory::kernel_stack_page_count),
+                                      memory::alloc_flags::no_fail, memory::physical_page_category::kernel_stack);
     if (stack != nullptr)
         dynamic_kernel_stack_pages.fetch_add(memory::kernel_stack_page_count, std::memory_order_relaxed);
     return stack;
@@ -190,7 +190,7 @@ inline void delete_kernel_stack(void *p)
         dynamic_kernel_stack_pages.fetch_sub(memory::kernel_stack_page_count, std::memory_order_relaxed);
     if (previous < memory::kernel_stack_page_count)
         KLOG_PANIC("dynamic kernel stack page counter underflow");
-    memory::KernelBuddyAllocatorV->deallocate(p);
+    memory::free_pages(p);
 }
 
 u64 kernel_stack_page_count()
@@ -348,7 +348,7 @@ session_t *get_or_create_session_unlocked(::session_id id)
     if (session != nullptr)
         return session;
 
-    session = memory::New<session_t>(memory::KernelCommonAllocatorV, id);
+    session = memory::New<session_t>(memory::KernelAllocatorV, id);
     global_session_map->insert(id, session);
     return session;
 }
@@ -362,7 +362,7 @@ process_group_t *get_or_create_process_group_unlocked(::session_id session_id, g
         return process_group;
     }
 
-    process_group = memory::New<process_group_t>(memory::KernelCommonAllocatorV, session_id, id);
+    process_group = memory::New<process_group_t>(memory::KernelAllocatorV, session_id, id);
     global_process_group_map->insert(id, process_group);
     return process_group;
 }
@@ -373,7 +373,7 @@ void remove_process_group_if_empty_unlocked(process_group_t *process_group)
         return;
 
     global_process_group_map->remove(process_group->id);
-    memory::Delete<>(memory::KernelCommonAllocatorV, process_group);
+    memory::Delete<>(memory::KernelAllocatorV, process_group);
 }
 
 void remove_session_if_empty_unlocked(session_t *session)
@@ -382,7 +382,7 @@ void remove_session_if_empty_unlocked(session_t *session)
         return;
 
     global_session_map->remove(session->id);
-    memory::Delete<>(memory::KernelCommonAllocatorV, session);
+    memory::Delete<>(memory::KernelAllocatorV, session);
 }
 
 void register_process_job_control_unlocked(process_t *process)
@@ -469,13 +469,14 @@ inline process_t *new_kernel_process(const char *name)
         return nullptr;
     process_t *process = memory::New<process_t>(process_t_allocator);
     process->attributes.store(0);
+    process->oom_score_adj.store(-1000, std::memory_order_relaxed);
     process->pid = id;
     set_process_name(*process, name);
     process->session_id = id;
     process->process_group_id = id;
-    process->thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
+    process->thread_list = memory::New<thread_list_t>(memory::KernelAllocatorV, memory::KernelAllocatorV);
     process->mm_info = memory::kernel_vm_info;
-    process->thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, first_thread_id, 1);
+    process->thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelAllocatorV, first_thread_id, 1);
     global_process_map->insert(id, process);
     register_process_job_control_unlocked(process);
     return process;
@@ -493,9 +494,9 @@ inline process_t *new_process()
     set_process_name(*process, "process");
     process->session_id = id;
     process->process_group_id = id;
-    process->thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
+    process->thread_list = memory::New<thread_list_t>(memory::KernelAllocatorV, memory::KernelAllocatorV);
     process->mm_info = memory::New<mm_info_t>(mm_info_t_allocator);
-    process->thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, first_thread_id, 1);
+    process->thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelAllocatorV, first_thread_id, 1);
     global_process_map->insert(id, process);
     register_process_job_control_unlocked(process);
 
@@ -530,8 +531,8 @@ inline process_t *copy_process(process_t *p, bool &retry)
         process->process_group_id = p->process_group_id;
         process->signal_pack.inherit_fork_from(p->signal_pack);
         process->foreground_process_group = 0;
-        thread_list = memory::New<thread_list_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
-        thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelCommonAllocatorV, first_thread_id, 1);
+        thread_list = memory::New<thread_list_t>(memory::KernelAllocatorV, memory::KernelAllocatorV);
+        thread_id_gen = memory::New<thread_id_generator_t>(memory::KernelAllocatorV, first_thread_id, 1);
         info = memory::New<mm_info_t>(mm_info_t_allocator);
         process->thread_list = thread_list;
         process->thread_id_gen = thread_id_gen;
@@ -550,9 +551,9 @@ inline process_t *copy_process(process_t *p, bool &retry)
     // process_list_lock so a remote CPU can always service the shootdown IPI.
     if (info != nullptr)
         memory::Delete(mm_info_t_allocator, info);
-    memory::Delete<thread_list_t>(memory::KernelCommonAllocatorV, thread_list);
+    memory::Delete<thread_list_t>(memory::KernelAllocatorV, thread_list);
     if (thread_id_gen != nullptr)
-        memory::KernelCommonAllocatorV->Delete(thread_id_gen);
+        memory::KernelAllocatorV->Delete(thread_id_gen);
     memory::Delete<>(process_t_allocator, process);
     return nullptr;
 }
@@ -580,9 +581,9 @@ void finalize_process(process_t *p)
     }
     (void)arch::ACPI::revoke_owner_resources(p->pid);
 
-    memory::KernelCommonAllocatorV->Delete(reinterpret_cast<thread_id_generator_t *>(p->thread_id_gen));
+    memory::KernelAllocatorV->Delete(reinterpret_cast<thread_id_generator_t *>(p->thread_id_gen));
 
-    memory::Delete<thread_list_t>(memory::KernelCommonAllocatorV, (thread_list_t *)p->thread_list);
+    memory::Delete<thread_list_t>(memory::KernelAllocatorV, (thread_list_t *)p->thread_list);
     memory::Delete<>(process_t_allocator, p);
 }
 
@@ -754,8 +755,8 @@ void delete_thread(thread_t *thd)
 }
 
 process_t::process_t()
-    : command_line(memory::KernelCommonAllocatorV)
-    , exec_inherited_fds(memory::KernelCommonAllocatorV)
+    : command_line(memory::KernelAllocatorV)
+    , exec_inherited_fds(memory::KernelAllocatorV)
     , wait_counter(0)
     , wait_claimed(false)
     , child_wait_generation(0)
@@ -883,7 +884,7 @@ thread_t::thread_t()
     , user_stack_bottom(nullptr)
     , cpuid(0)
     , wait_counter(0)
-    , epoll_wait_events(memory::KernelCommonAllocatorV)
+    , epoll_wait_events(memory::KernelAllocatorV)
     , do_wait_queue_now(nullptr)
 {
     state_since_ns.store(timer::get_high_resolution_time_ns(), std::memory_order_relaxed);
@@ -914,21 +915,15 @@ void init()
     if (cpu::current().is_bsp())
     {
         uctx::UninterruptibleContext icu;
-        global_process_map = memory::New<process_map_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
-        global_session_map = memory::New<session_map_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
-        global_process_group_map =
-            memory::New<process_group_map_t>(memory::KernelCommonAllocatorV, memory::KernelCommonAllocatorV);
+        global_process_map = memory::New<process_map_t>(memory::KernelAllocatorV, memory::KernelAllocatorV);
+        global_session_map = memory::New<session_map_t>(memory::KernelAllocatorV, memory::KernelAllocatorV);
+        global_process_group_map = memory::New<process_group_map_t>(memory::KernelAllocatorV, memory::KernelAllocatorV);
 
-        thread_t_allocator = memory::New<memory::SlabObjectAllocator>(
-            memory::KernelCommonAllocatorV, NewSlabGroup(memory::global_object_slab_domain, thread_t, 8, 0));
+        thread_t_allocator = memory::create_slab_cache("thread_t", sizeof(thread_t), alignof(thread_t));
+        process_t_allocator = memory::create_slab_cache("process_t", sizeof(process_t), alignof(process_t));
+        mm_info_t_allocator = memory::create_slab_cache("mm_info_t", sizeof(mm_info_t), alignof(mm_info_t));
 
-        process_t_allocator = memory::New<memory::SlabObjectAllocator>(
-            memory::KernelCommonAllocatorV, NewSlabGroup(memory::global_object_slab_domain, process_t, 8, 0));
-
-        mm_info_t_allocator = memory::New<memory::SlabObjectAllocator>(
-            memory::KernelCommonAllocatorV, NewSlabGroup(memory::global_object_slab_domain, mm_info_t, 8, 0));
-
-        process_id_generator = memory::New<process_id_generator_t>(memory::KernelCommonAllocatorV, 0, 1);
+        process_id_generator = memory::New<process_id_generator_t>(memory::KernelAllocatorV, 0, 1);
         // init for kernel process
         process = new_kernel_process("idle");
         process->parent_pid = 0;
@@ -1009,6 +1004,13 @@ void init()
         if (service::register_kernel_service(service::kernel_log_stream_uri, sizeof(service::kernel_log_stream_uri) - 1,
                                              handle_t<kobject>(klog_read_handle.get_control()), klog_meta) != 0)
             KLOG_PANIC("unable to publish kernel log stream service");
+
+        auto pressure_handle = handle_t<memory::memory_pressure_stream>::make();
+        kassert(pressure_handle, "unable to create memory pressure stream service");
+        auto pressure_meta = klog_meta;
+        if (service::register_kernel_service(service::memory_pressure_uri, sizeof(service::memory_pressure_uri) - 1,
+                                             handle_t<kobject>(pressure_handle.get_control()), pressure_meta) != 0)
+            KLOG_PANIC("unable to publish memory pressure stream service");
         auto null_stream = handle_t<dev::tty::console_stream>::make(dev::tty::console_stream::null_index);
         kassert(null_stream, "unable to create null stream");
         auto null_meta = klog_meta;
@@ -1243,7 +1245,7 @@ thread_t *create_thread(process_t *process, thread_start_func start_func, void *
     if (flags & create_thread_flags::pin_current_cpu)
         thd->cpumask = current_cpu_mask();
 
-    thread_start_info_t *info = memory::New<thread_start_info_t>(memory::KernelCommonAllocatorV);
+    thread_start_info_t *info = memory::New<thread_start_info_t>(memory::KernelAllocatorV);
     if (info == nullptr)
     {
         if (process->mm_info != memory::kernel_vm_info && thd->user_stack_bottom != nullptr &&
@@ -1303,7 +1305,7 @@ NoReturn void enter_userland_start(thread_start_info_t *info)
     if (info == nullptr)
         KLOG_PANIC("missing userland thread start info");
     const thread_start_info_t start = *info;
-    memory::Delete(memory::KernelCommonAllocatorV, info);
+    memory::Delete(memory::KernelAllocatorV, info);
     enter_userland(current(), start.userland_stack_offset, start.userland_entry, reinterpret_cast<u64>(start.args),
                    start.tcb);
 }
@@ -1379,18 +1381,18 @@ void before_run_process(process_args_t *initial_args, void *entry)
 void process_args_deleter::operator()(process_args_t *args) const
 {
     if (args != nullptr)
-        memory::Delete(memory::KernelCommonAllocatorV, args);
+        memory::Delete(memory::KernelAllocatorV, args);
 }
 
 namespace
 {
 process_args_ptr allocate_process_args()
 {
-    auto *allocator = memory::KernelCommonAllocatorV;
+    auto *allocator = memory::KernelAllocatorV;
     auto *storage = allocator->allocate(sizeof(process_args_t), alignof(process_args_t));
     if (storage == nullptr)
         return {};
-    return process_args_ptr(new (storage) process_args_t(allocator, memory::MemoryAllocatorV));
+    return process_args_ptr(new (storage) process_args_t(allocator, memory::KernelAllocatorV));
 }
 
 na_status_t append_user_start_string(freelibcxx::vector<byte> &data, u64 source)
@@ -1662,7 +1664,7 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     }
     // The caller supplies the kernel-selected loader image for an ET_DYN
     // target. The target remains a separate immutable ProcessStart resource.
-    byte *header = (byte *)memory::KernelCommonAllocatorV->allocate(128, 8);
+    byte *header = (byte *)memory::KernelAllocatorV->allocate(128, 8);
     if (header == nullptr)
     {
         abort_unstarted_process(process);
@@ -1676,19 +1678,19 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     {
         KLOG_WARN("read ELF header for {} failed status={} bytes={} object size={}", path, header_status, header_read,
                   object->size());
-        memory::KernelCommonAllocatorV->deallocate(header);
+        memory::KernelAllocatorV->deallocate(header);
         abort_unstarted_process(process);
         return nullptr;
     }
     loaded = bin_handle::load(header, object, backing, mm_info, &exec_info, interpreter_first);
     if (!loaded)
     {
-        memory::KernelCommonAllocatorV->deallocate(header);
+        memory::KernelAllocatorV->deallocate(header);
         KLOG_WARN("Can't load execute file for {}.", path);
         abort_unstarted_process(process);
         return nullptr;
     }
-    memory::KernelCommonAllocatorV->deallocate(header);
+    memory::KernelAllocatorV->deallocate(header);
 
     /// create thread
     if (parent != nullptr && (parent->attributes.load(std::memory_order_acquire) & process_attributes::userspace) != 0)
@@ -1718,7 +1720,7 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
         thd->signal_block_mask.store(inherited_signal_thread->signal_block_mask.load(std::memory_order_acquire),
                                      std::memory_order_release);
 
-    freelibcxx::vector<byte> command_line(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<byte> command_line(memory::KernelAllocatorV);
     if (!build_process_command_line(*process_args, command_line))
     {
         KLOG_WARN("Can't retain process arguments for {}.", path);
@@ -1943,7 +1945,7 @@ process_t *create_kernel_process(const char *name, thread_start_func start_func,
 void fork_start_func(regs_t *regs)
 {
     regs_t r = *regs;
-    memory::Delete(memory::KernelCommonAllocatorV, regs);
+    memory::Delete(memory::KernelAllocatorV, regs);
     arch::task::enter_userland(current(), r);
 }
 
@@ -2005,7 +2007,7 @@ int fork()
     thd->signal_depth = current_thread->signal_depth;
     memcpy(thd->signal_restore, current_thread->signal_restore, sizeof(thd->signal_restore));
 
-    regs_t *regs = memory::New<regs_t>(memory::KernelCommonAllocatorV);
+    regs_t *regs = memory::New<regs_t>(memory::KernelAllocatorV);
     arch::task::get_syscall_regs(*regs);
     regs->rax = 0;
 
@@ -2043,7 +2045,7 @@ int execve(handle_t<naos::data_plane::memory_object> interpreter, khandle interp
     const auto generation = process->exec_generation.load(std::memory_order_acquire);
     if (generation == std::numeric_limits<u64>::max())
         return EOVERFLOW;
-    freelibcxx::vector<byte> command_line(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<byte> command_line(memory::KernelAllocatorV);
     if (!build_process_command_line(*process_args, command_line))
         return ENOMEM;
 
@@ -2054,7 +2056,7 @@ int execve(handle_t<naos::data_plane::memory_object> interpreter, khandle interp
     new_mm_info->paging().map_kernel_space();
     // Map the kernel-selected boot loader first. The main executable stays in
     // the process handle table and is passed to ld-naos in ProcessStart.
-    byte *header = (byte *)memory::KernelCommonAllocatorV->allocate(128, 8);
+    byte *header = (byte *)memory::KernelAllocatorV->allocate(128, 8);
     if (header == nullptr)
     {
         memory::Delete(mm_info_t_allocator, new_mm_info);
@@ -2066,12 +2068,12 @@ int execve(handle_t<naos::data_plane::memory_object> interpreter, khandle interp
     if (header_status != NA_STATUS_OK || header_read != 128 ||
         !bin_handle::load(header, interpreter, interpreter_backing, new_mm_info, &exec_info, true))
     {
-        memory::KernelCommonAllocatorV->deallocate(header);
+        memory::KernelAllocatorV->deallocate(header);
         KLOG_INFO("Can't load execute file.");
         memory::Delete(mm_info_t_allocator, new_mm_info);
         return ENOEXEC;
     }
-    memory::KernelCommonAllocatorV->deallocate(header);
+    memory::KernelAllocatorV->deallocate(header);
 
     // Stop any active observation/debug session and wait boundedly for managed
     // auxiliary threads to leave the old address space before committing exec.
@@ -2680,7 +2682,7 @@ thread_id create_managed_thread(process_t *target, handle_t<image_lease> lease, 
     thd->user_stack_bottom = nullptr;
     transition_thread_state(thd, thread_state::ready);
 
-    auto *info = memory::New<thread_start_info_t>(memory::KernelCommonAllocatorV);
+    auto *info = memory::New<thread_start_info_t>(memory::KernelAllocatorV);
     if (info == nullptr)
     {
         transition_thread_state(thd, thread_state::destroy);
@@ -2881,7 +2883,7 @@ void exit_thread(thread_t *thd, i64 ret)
         thread_t *thd;
         i64 ret;
     };
-    data_t *data = memory::New<data_t>(memory::KernelCommonAllocatorV);
+    data_t *data = memory::New<data_t>(memory::KernelAllocatorV);
     if (data == nullptr)
     {
         if (!thd->exit_lifecycle.cancel_exit())
@@ -2934,7 +2936,7 @@ void exit_thread(thread_t *thd, i64 ret)
 
             if (deletion_claimed)
                 delete_thread_claimed(dt->thd);
-            memory::Delete<>(memory::KernelCommonAllocatorV, dt);
+            memory::Delete<>(memory::KernelAllocatorV, dt);
             if (process->attributes.load(std::memory_order_acquire) & process_attributes::exiting)
                 exit_process_thread(process);
             release_process_internal(process);
@@ -3489,7 +3491,7 @@ i64 send_signal_to_process_group(group_id process_group, signal_num_t num, i64 e
         return EPARAM;
 
     {
-        freelibcxx::vector<process_t *> recipients(memory::KernelCommonAllocatorV);
+        freelibcxx::vector<process_t *> recipients(memory::KernelAllocatorV);
         {
             uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
             auto *group = find_process_group_unlocked(process_group);
@@ -3521,6 +3523,94 @@ process_t *find_pid(process_id pid)
 {
     uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
     return global_process_map->get(pid).value_or(nullptr);
+}
+
+bool set_process_oom_score_adj(process_id pid, i16 score_adj) noexcept
+{
+    if (score_adj < -1000 || score_adj > 1000 || global_process_map == nullptr)
+        return false;
+    uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
+    auto *const process = global_process_map->get(pid).value_or(nullptr);
+    if (process == nullptr || !process_is_live(process))
+        return false;
+    process->oom_score_adj.store(score_adj, std::memory_order_release);
+    return true;
+}
+
+i16 get_process_oom_score_adj(process_id pid) noexcept
+{
+    if (global_process_map == nullptr)
+        return 0;
+    uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
+    auto *const process = global_process_map->get(pid).value_or(nullptr);
+    if (process == nullptr)
+        return 0;
+    return process->oom_score_adj.load(std::memory_order_acquire);
+}
+
+bool kill_oom_victim(u64 total_usable_pages) noexcept
+{
+    if (global_process_map == nullptr)
+        return false;
+
+    process_t *victim = nullptr;
+    i64 best_score = 0;
+    u64 victim_rss = 0;
+    i16 victim_adj = 0;
+    process_id victim_pid = 0;
+
+    {
+        uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
+        for (auto item : *global_process_map)
+        {
+            process_t *const proc = item.value;
+            if (proc == nullptr || !process_is_live(proc))
+                continue;
+            const u64 attrs = proc->attributes.load(std::memory_order_acquire);
+            if ((attrs & process_attributes::userspace) == 0)
+                continue;
+            if (proc->pid <= 1 || proc->exit_cleanup_started.load(std::memory_order_acquire) ||
+                proc->oom_killed.load(std::memory_order_acquire))
+                continue;
+
+            const i16 adj = proc->oom_score_adj.load(std::memory_order_acquire);
+            if (adj <= -1000)
+                continue;
+
+            u64 rss_pages = 0;
+            if (auto *const mm = static_cast<mm_info_t *>(proc->mm_info); mm != nullptr)
+            {
+                const auto snap = mm->status();
+                rss_pages = snap.rss_pages;
+            }
+
+            i64 score =
+                static_cast<i64>(rss_pages) + (static_cast<i64>(total_usable_pages) * static_cast<i64>(adj)) / 1000;
+            if (score < 1)
+                score = 1;
+
+            if (victim == nullptr || score > best_score)
+            {
+                victim = proc;
+                best_score = score;
+                victim_rss = rss_pages;
+                victim_adj = adj;
+                victim_pid = proc->pid;
+            }
+        }
+        if (victim != nullptr)
+            retain_process_internal(victim);
+    }
+
+    if (victim == nullptr)
+        return false;
+
+    victim->oom_killed.store(true, std::memory_order_release);
+    KLOG_WARN("OOM killer: terminating pid={} name={} rss_pages={} oom_score_adj={} score={}", victim_pid, victim->name,
+              victim_rss, victim_adj, best_score);
+    victim->signal_pack.send(victim, signal::sigkill, 0, 0, 0);
+    release_process_internal(victim);
+    return true;
 }
 
 i64 open_process_snapshot(process_id after_pid, u64 limit, freelibcxx::vector<process_snapshot_entry> &entries,
@@ -3669,7 +3759,7 @@ i64 snapshot_all_processes(freelibcxx::vector<process_snapshot_entry> &entries)
     if (global_process_map == nullptr)
         return 0;
 
-    freelibcxx::vector<process_t *> pinned(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<process_t *> pinned(memory::KernelAllocatorV);
     {
         uctx::RawSpinLockUninterruptibleContext icu(process_list_lock);
         const u64 count = global_process_map->size();
@@ -3739,7 +3829,7 @@ i64 set_process_cpu_affinity(process_t *target, thread_id tid, u64 cpu_mask, u64
     if ((attrs & (process_attributes::destroy | process_attributes::no_thread)) != 0 || target->thread_list == nullptr)
         return ENOENT;
 
-    freelibcxx::vector<thread_t *> matched(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<thread_t *> matched(memory::KernelAllocatorV);
     {
         uctx::RawSpinLockUninterruptibleContext guard(target->thread_list_lock);
         const auto &threads = *(thread_list_t *)target->thread_list;
@@ -4264,7 +4354,7 @@ bool get_system_memory_accounting(memory_accounting_t &accounting)
     if (global_process_map == nullptr)
         return true;
 
-    freelibcxx::vector<process_t *> processes(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<process_t *> processes(memory::KernelAllocatorV);
     for (;;)
     {
         size_t process_capacity = 0;

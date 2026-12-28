@@ -73,9 +73,9 @@ class kb_device : public ::dev::device
     kb_device(int port_index)
         : device(::dev::type::chr, "8042keyboard")
         , port_index(port_index)
-        , buffer(memory::KernelCommonAllocatorV, kb_cache_count)
+        , buffer(memory::KernelAllocatorV, kb_cache_count)
         , led_status(0)
-        , io_list(memory::KernelCommonAllocatorV)
+        , io_list(memory::KernelAllocatorV)
         , last_prefix_count(0)
         , buffer_overflow(false)
     {
@@ -148,8 +148,8 @@ class mouse_device : public ::dev::device
     mouse_device(int port_index)
         : device(::dev::type::chr, "8042mouse")
         , port_index(port_index)
-        , buffer(memory::KernelCommonAllocatorV, mouse_cache_count)
-        , io_list(memory::KernelCommonAllocatorV)
+        , buffer(memory::KernelAllocatorV, mouse_cache_count)
+        , io_list(memory::KernelAllocatorV)
     {
     }
 };

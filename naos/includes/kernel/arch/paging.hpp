@@ -316,6 +316,8 @@ class page_table_t
 
     ~page_table_t();
 
+    pml4t *get_page_addr() const noexcept { return base_; }
+
     void load();
     /// Load the kernel page tables before the KASAN shadow is available.
     void load_bootstrap();

@@ -221,9 +221,9 @@ void init()
 {
     if (cpu::current().is_bsp())
     {
-        real_time_schedulers = memory::New<round_robin_scheduler>(memory::KernelCommonAllocatorV);
-        normal_schedulers = memory::New<completely_fair_scheduler>(memory::KernelCommonAllocatorV);
-        reschedule_registration = memory::New<irq::registration>(memory::KernelCommonAllocatorV);
+        real_time_schedulers = memory::New<round_robin_scheduler>(memory::KernelAllocatorV);
+        normal_schedulers = memory::New<completely_fair_scheduler>(memory::KernelAllocatorV);
+        reschedule_registration = memory::New<irq::registration>(memory::KernelAllocatorV);
         *reschedule_registration =
             irq::register_handler(irq::hard_vector::IPI_reschedule, irq::hard_handler::bind<&reschedule_func>());
         is_init.store(true, std::memory_order_release);

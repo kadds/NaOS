@@ -371,7 +371,7 @@ struct process_kernel_handler
         if (region == nullptr || !region->writable(region_offset, request.size))
             return kernel_dispatch::method_result::error(EINVAL);
 
-        freelibcxx::vector<task::thread_snapshot_entry> entries(memory::KernelCommonAllocatorV);
+        freelibcxx::vector<task::thread_snapshot_entry> entries(memory::KernelAllocatorV);
         thread_id next_tid = 0;
         const auto snapshot_status = task::open_thread_snapshot(target, request.after_tid, 32, entries, next_tid);
         if (snapshot_status != 0)
@@ -648,6 +648,24 @@ struct process_kernel_handler
         if (err != 0)
             return kernel_dispatch::method_result::error(err);
         response.cred_generation = new_gen;
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result set_oom_score_adj(const naos::system::Process::set_oom_score_adj_request &request,
+                                                     naos::system::Process::set_oom_score_adj_response &response,
+                                                     const capability::transfer_record_list &,
+                                                     capability::transfer_record_list &)
+    {
+        if (request.score_adj < -1000 || request.score_adj > 1000)
+            return kernel_dispatch::method_result::error(EINVAL);
+        task::process_credentials_t cred{};
+        const bool is_root = caller != nullptr && task::get_process_credentials(caller, cred) == 0 && cred.euid == 0;
+        const bool allow_elevate = (protocol_rights & NA_PROCESS_RIGHT_SCHED_ELEVATE) != 0 || is_root;
+        if (request.score_adj < 0 && !allow_elevate)
+            return kernel_dispatch::method_result::error(EACCES);
+        if (!task::set_process_oom_score_adj(target->pid, static_cast<i16>(request.score_adj)))
+            return kernel_dispatch::method_result::error(EINVAL);
+        response.effective_score_adj = request.score_adj;
         return kernel_dispatch::method_result::success();
     }
 };

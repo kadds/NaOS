@@ -50,10 +50,9 @@ template <typename T>
 T *new_page_table()
 {
     static_assert(sizeof(T) == 0x1000, "type _T must be a page table");
-    void *storage = memory::KernelBuddyAllocatorV->allocate_category(sizeof(T), 0x1000,
-                                                                     memory::physical_page_category::page_tables);
+    void *storage = memory::alloc_pages(0, memory::alloc_flags::no_fail, memory::physical_page_category::page_tables);
     auto *p = new (storage) T();
-    memory::global_zones->get_page(p)->set_page_table_counter(0);
+    memory::pt_page_view(memory::va_to_page(p)).init(0);
     return p;
 }
 
@@ -62,12 +61,11 @@ template <typename T>
 T *try_new_page_table()
 {
     static_assert(sizeof(T) == 0x1000, "type _T must be a page table");
-    void *storage = memory::KernelBuddyAllocatorV->try_allocate_category(sizeof(T), memory::page_size,
-                                                                         memory::physical_page_category::page_tables);
+    void *storage = memory::try_alloc_pages(0, memory::alloc_flags::none, memory::physical_page_category::page_tables);
     if (storage == nullptr)
         return nullptr;
     auto *table = new (storage) T();
-    memory::global_zones->get_page(table)->set_page_table_counter(0);
+    memory::pt_page_view(memory::va_to_page(table)).init(0);
     return table;
 }
 
@@ -76,7 +74,13 @@ template <typename T>
 void delete_page_table(T *addr)
 {
     static_assert(sizeof(T) == 0x1000, "type _T must be a page table");
-    memory::Delete<T, freelibcxx::Allocator *>(memory::KernelBuddyAllocatorV, addr);
+    if (addr == nullptr)
+        return;
+    memory::page *const p = memory::va_to_page(addr);
+    if (p != nullptr && p->ref_count() == 1 && p->type() == memory::page_type::page_table)
+        memory::pt_page_view(p).release();
+    addr->~T();
+    memory::free_pages(addr);
 }
 
 void *base_entry::get_addr() const { return memory::pa2va(phy_addr_t::from((u64)data & 0xF'FFFF'FFFF'F000UL)); }
@@ -168,7 +172,7 @@ bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions,
 
         using NextPageTable = std::remove_reference_t<decltype(entry.next())>;
 
-        int old_counter = page_table2page(next)->page_table_counter();
+        int old_counter = memory::pt_page_view(page_table2page(next)).entries();
         const int observed_counter = counter(next);
         if (old_counter != observed_counter)
         {
@@ -178,7 +182,7 @@ bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions,
             // Reconcile from the authoritative present-bit scan before cloning.
             KLOG_WARN("reconciling page-table counter {} -> {}", old_counter, observed_counter);
             old_counter = observed_counter;
-            page_table2page(next)->set_page_table_counter(static_cast<u16>(observed_counter));
+            memory::pt_page_view(page_table2page(next)).set_entries(static_cast<u16>(observed_counter));
         }
 
         auto p = new_page_table<NextPageTable>();
@@ -199,8 +203,9 @@ bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions,
                     if (next[i].is_big_page())
                         KLOG_PANIC("Large-page COW clone is unsupported");
                 }
-                memory::page *page = memory::global_zones->get_page(leaf_reference_frame(next[i]));
-                page->add_ref_count();
+                memory::page *page = memory::va_to_page(leaf_reference_frame(next[i]));
+                if (unlikely(page == nullptr || !page->try_get_ref()))
+                    KLOG_PANIC("COW clone failed to reference page");
                 next[i].set_flags(next[i].flags() & ~flags::writable);
                 (*p)[i] = next[i];
                 new_counter++;
@@ -209,7 +214,7 @@ bool share_page_entry(PageTable &base, PageEntry &entry, u64 flags, u64 actions,
         kassert(new_counter == old_counter, "{} != {}", new_counter, old_counter);
 
         delete_page_table(&next);
-        page_table2page(*p)->set_page_table_counter(new_counter);
+        memory::pt_page_view(page_table2page(*p)).set_entries(static_cast<u16>(new_counter));
         entry.set_next(p);
         entry.set_flags(flags);
         tlb_change = true;
@@ -259,7 +264,7 @@ bool split_huge_page(pdpt_entry &entry)
         if (huge_page_pat)
             child.data |= 1ull << 12;
     }
-    page_table2page(*directory)->set_page_table_counter(512);
+    memory::pt_page_view(page_table2page(*directory)).set_entries(512);
 
     entry.set_next(directory);
     entry.set_flags(flags::present | flags::writable);
@@ -287,7 +292,7 @@ bool split_big_page(pd_entry &entry)
         child.set_phy_addr(reinterpret_cast<void *>(physical_base + index * frame_size::size_4kb));
         child.set_flags(leaf_flags);
     }
-    page_table2page(*table)->set_page_table_counter(512);
+    memory::pt_page_view(page_table2page(*table)).set_entries(512);
 
     entry.set_next(table);
     entry.set_flags(flags::present | flags::writable);
@@ -302,9 +307,11 @@ bool split_user_big_page(pd_entry &entry, bool borrowed)
     if (!entry.is_present() || !entry.is_big_page() || !entry.is_user_mode())
         return false;
     const auto physical = memory::align_down(reinterpret_cast<u64>(entry.get_phy_addr().get()), frame_size::size_2mb);
-    auto *head = memory::global_zones->get_page(memory::pa2va(phy_addr_t::from(physical)));
-    if (!borrowed && (head == nullptr || !head->has_flags(memory::page::buddy_used) || head->get_buddy_order() != 9 ||
-                      head->get_ref_count() == 0))
+    auto *head = memory::pa_to_page(phy_addr_t::from(physical));
+    if (!borrowed &&
+        (head == nullptr ||
+         (head->type() != memory::page_type::allocated_buddy && head->type() != memory::page_type::user_page) ||
+         head->buddy_order() != 9 || head->ref_count() == 0))
         return false;
     auto *table = try_new_page_table<pt>();
     if (table == nullptr)
@@ -316,7 +323,8 @@ bool split_user_big_page(pd_entry &entry, bool borrowed)
     if (!borrowed)
     {
         permissions |= flags::compound_2m;
-        head->add_ref_count(big_pages - 1);
+        if (unlikely(!head->try_add_ref(big_pages - 1)))
+            KLOG_PANIC("split_user_big_page failed to reference compound head");
     }
     for (u64 index = 0; index < big_pages; ++index)
     {
@@ -324,7 +332,7 @@ bool split_user_big_page(pd_entry &entry, bool borrowed)
         leaf.set_phy_addr(reinterpret_cast<void *>(physical + index * frame_size::size_4kb));
         leaf.set_flags(permissions);
     }
-    page_table2page(*table)->set_page_table_counter(big_pages);
+    memory::pt_page_view(page_table2page(*table)).set_entries(big_pages);
     entry.set_next(table);
     entry.set_flags(flags::present | flags::writable | flags::user_mode);
     return true;
@@ -614,14 +622,14 @@ void page_table_t::map(void *virt_start, size_t pages, u64 flags, u64 actions, m
             {
                 error_map();
             }
-            auto page = memory::global_zones->get_page(leaf_reference_frame(pe));
-            if (page->get_ref_count() >= 1)
+            auto page = memory::va_to_page(leaf_reference_frame(pe));
+            if (page != nullptr && page->ref_count() >= 1)
             {
                 // if (page->get_ref_count() != 1)
                 // {
-                target_addr = memory::KernelBuddyAllocatorV->allocate_category(memory::page_size, 0, category);
+                target_addr = memory::alloc_pages(0, memory::alloc_flags::no_fail, category);
                 memcpy(target_addr, old_addr, frame_size::size_4kb);
-                memory::KernelBuddyAllocatorV->deallocate(leaf_reference_frame(pe));
+                memory::free_pages(leaf_reference_frame(pe));
                 // }
             }
             else
@@ -636,8 +644,8 @@ void page_table_t::map(void *virt_start, size_t pages, u64 flags, u64 actions, m
                 error_map();
             }
 
-            target_addr = memory::KernelBuddyAllocatorV->allocate_category(memory::page_size, 0, category);
-            page_table2page((*base_)[pml4e_index][pdpe_index][pde_index].next())->add_page_table_counter();
+            target_addr = memory::alloc_pages(0, memory::alloc_flags::no_fail, category);
+            memory::pt_page_view(page_table2page((*base_)[pml4e_index][pdpe_index][pde_index].next())).inc_entries();
         }
 
         pe.set_addr(target_addr);
@@ -669,7 +677,7 @@ void page_table_t::map_to(void *virt_start, size_t pages, phy_addr_t phy_start, 
 
         if (!pe.is_present())
         {
-            page_table2page((*base_)[pml4e_index][pdpe_index][pde_index].next())->add_page_table_counter();
+            memory::pt_page_view(page_table2page((*base_)[pml4e_index][pdpe_index][pde_index].next())).inc_entries();
         }
         pe.set_phy_addr(phy_start());
         pe.set_flags(flags);
@@ -707,7 +715,7 @@ void page_table_t::big_page_map_to(void *virt_start, size_t pages, phy_addr_t ph
 
         if (!pde.is_present())
         {
-            page_table2page((*base_)[pml4e_index][pdpe_index].next())->add_page_table_counter();
+            memory::pt_page_view(page_table2page((*base_)[pml4e_index][pdpe_index].next())).inc_entries();
         }
         pde.set_phy_addr(phy_start());
         pde.set_flags(flags | flags::big_page);
@@ -746,7 +754,7 @@ void page_table_t::huge_page_map_to(void *virt_start, size_t pages, phy_addr_t p
 
         if (!pdpe.is_present())
         {
-            page_table2page((*base_)[pml4e_index].next())->add_page_table_counter();
+            memory::pt_page_view(page_table2page((*base_)[pml4e_index].next())).inc_entries();
         }
         pdpe.set_phy_addr(phy_start());
         pdpe.set_flags(flags | flags::huge_page);
@@ -764,7 +772,7 @@ void page_table_t::prepare_kernel_space()
         {
             continue;
         }
-        page_table2page(*base_)->add_page_table_counter();
+        memory::pt_page_view(page_table2page(*base_)).inc_entries();
         pml4e.set_next(new_page_table<pdpt>());
         pml4e.set_flags(flags::writable | flags::present);
     }
@@ -786,7 +794,7 @@ void page_table_t::map_kernel_space()
         (*base_)[pml4e_index] = src;
         if (src.is_present() && !was_present)
         {
-            page_table2page(*base_)->add_page_table_counter();
+            memory::pt_page_view(page_table2page(*base_)).inc_entries();
         }
     }
 }
@@ -951,35 +959,39 @@ void page_table_t::unmap_impl(void *virt_start, size_t pages, bool release_frame
                 }
                 else
                 {
-                    if (release_frames && memory::global_zones->which(leaf_physical) != nullptr)
-                        memory::KernelBuddyAllocatorV->deallocate(leaf_reference_frame(*pte));
+                    if (release_frames)
+                    {
+                        memory::page *const lp = memory::pa_to_page(leaf_physical);
+                        if (lp != nullptr && lp->type() != memory::page_type::reserved)
+                            memory::free_pages(leaf_reference_frame(*pte));
+                    }
                     pte->set_flags(0);
 
-                    auto pde_page = page_table2page(pde->next());
-                    auto pdpe_page = page_table2page(pdpe->next());
-                    auto pml4e_page = page_table2page(pml4e->next());
+                    auto pde_view = memory::pt_page_view(page_table2page(pde->next()));
+                    auto pdpe_view = memory::pt_page_view(page_table2page(pdpe->next()));
+                    auto pml4e_view = memory::pt_page_view(page_table2page(pml4e->next()));
 
-                    kassert(pde_page->page_table_counter() > 0, "invalid status");
-                    pde_page->sub_page_table_counter();
-                    if (!preserve_page_tables && pde_page->page_table_counter() == 0)
+                    kassert(pde_view.entries() > 0, "invalid status");
+                    pde_view.dec_entries();
+                    if (!preserve_page_tables && pde_view.entries() == 0)
                     {
                         delete_page_table(&pde->next());
                         pde->set_flags(0);
 
-                        kassert(pdpe_page->page_table_counter() > 0, "invalid status");
-                        pdpe_page->sub_page_table_counter();
+                        kassert(pdpe_view.entries() > 0, "invalid status");
+                        pdpe_view.dec_entries();
                     }
 
-                    if (pdpe_page->page_table_counter() == 0)
+                    if (!preserve_page_tables && pdpe_view.entries() == 0)
                     {
                         delete_page_table(&pdpe->next());
                         pdpe->set_flags(0);
 
-                        kassert(pml4e_page->page_table_counter() > 0, "invalid status");
-                        pml4e_page->sub_page_table_counter();
+                        kassert(pml4e_view.entries() > 0, "invalid status");
+                        pml4e_view.dec_entries();
                     }
 
-                    if (pml4e_page->page_table_counter() == 0)
+                    if (!preserve_page_tables && pml4e_index < 256 && pml4e_view.entries() == 0)
                     {
                         delete_page_table(&pml4e->next());
                         pml4e->set_flags(0);
@@ -1071,13 +1083,14 @@ bool ensure_single(PageTable &base, int index, u64 flags, u64 actions, std::atom
     else
     {
         auto p = new_page_table<NextPageTable>();
-        page_table2page(base)->add_page_table_counter();
+        auto base_view = memory::pt_page_view(page_table2page(base));
+        base_view.inc_entries();
         entry.set_next(p);
         entry.set_flags(flags);
 
         const auto observed_counter = counter(base);
-        if (observed_counter != page_table2page(base)->page_table_counter())
-            page_table2page(base)->set_page_table_counter(static_cast<u16>(observed_counter));
+        if (observed_counter != base_view.entries())
+            base_view.set_entries(static_cast<u16>(observed_counter));
     }
 
     return true;
@@ -1152,8 +1165,8 @@ bool page_table_t::resolve_cow(void *virt_addr, u64 permissions, void *&retired_
     auto *old_frame = leaf.get_addr();
     if ((leaf.flags() & flags::compound_2m) || memory::global_zones->get_page_reference(leaf_reference_frame(leaf)) > 1)
     {
-        auto *new_frame = memory::KernelBuddyAllocatorV->allocate_category(
-            memory::page_size, 0, memory::physical_page_category::user_anonymous);
+        auto *new_frame =
+            memory::alloc_pages(0, memory::alloc_flags::no_fail, memory::physical_page_category::user_anonymous);
         memcpy(new_frame, old_frame, memory::page_size);
         retired_frame = leaf_reference_frame(leaf);
         leaf.set_addr(new_frame);

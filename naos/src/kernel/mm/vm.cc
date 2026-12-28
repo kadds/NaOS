@@ -276,7 +276,7 @@ vm_allocator::span_reservation_t &vm_allocator::span_reservation_t::operator=(sp
 }
 
 vm_allocator::vm_allocator(u64 top, u64 bottom)
-    : list(memory::KernelCommonAllocatorV)
+    : list(memory::KernelAllocatorV)
     , range_top(top)
     , range_bottom(bottom)
 {
@@ -287,7 +287,7 @@ void init() {}
 void listen_page_fault()
 {
     static irq::registration *page_fault_registration;
-    page_fault_registration = memory::New<irq::registration>(memory::KernelCommonAllocatorV);
+    page_fault_registration = memory::New<irq::registration>(memory::KernelAllocatorV);
     *page_fault_registration =
         irq::register_handler(arch::exception::vector::page_fault, irq::hard_handler::bind<&page_fault_func>());
 }
@@ -295,13 +295,17 @@ void listen_page_fault()
 template <typename _T> _T *new_page_table()
 {
     static_assert(sizeof(_T) == memory::page_size, "type _T must be a page table");
-    return memory::New<_T, freelibcxx::Allocator *, memory::page_size>(memory::KernelBuddyAllocatorV);
+    void *const mem = memory::alloc_pages(0, memory::alloc_flags::no_fail, memory::physical_page_category::page_tables);
+    return new (mem) _T();
 }
 
 template <typename _T> void delete_page_table(_T *addr)
 {
     static_assert(sizeof(_T) == memory::page_size, "type _T must be a page table");
-    memory::Delete<_T, freelibcxx::Allocator *>(memory::KernelBuddyAllocatorV, addr);
+    if (addr == nullptr)
+        return;
+    addr->~_T();
+    memory::free_pages(addr);
 }
 
 int search_vma(const vm_t &vm, u64 p)
@@ -410,7 +414,7 @@ void destroy_mapping_copy(map_t *mapping)
     if (mapping == nullptr)
         return;
     release_physical_mapping(*mapping);
-    memory::Delete<>(memory::KernelCommonAllocatorV, mapping);
+    memory::Delete<>(memory::KernelAllocatorV, mapping);
 }
 
 bool set_mapping_slice(map_t &target, const map_t &source, u64 offset, u64 length)
@@ -441,7 +445,7 @@ bool set_mapping_slice(map_t &target, const map_t &source, u64 offset, u64 lengt
 bool slice_mapping(const map_t &source, info_t *vm_info, u64 offset, u64 length, map_t *&result)
 {
     result = nullptr;
-    auto *slice = memory::New<map_t>(memory::KernelCommonAllocatorV, source, vm_info);
+    auto *slice = memory::New<map_t>(memory::KernelAllocatorV, source, vm_info);
     if (slice == nullptr)
         return false;
     if ((source.memory_object != nullptr && source.memory_object->physical().get() != nullptr &&
@@ -920,7 +924,7 @@ bool vm_allocator::clone_locked(info_t *info, vm_allocator &to, flag_t flag, boo
             if (mapping != nullptr)
             {
                 release_physical_mapping(*mapping);
-                memory::Delete<>(memory::KernelCommonAllocatorV, mapping);
+                memory::Delete<>(memory::KernelAllocatorV, mapping);
             }
         }
     };
@@ -950,7 +954,7 @@ bool vm_allocator::clone_locked(info_t *info, vm_allocator &to, flag_t flag, boo
                 rollback();
                 return false;
             }
-            new_item.user_data = (u64)memory::New<map_t>(memory::KernelCommonAllocatorV, *mt, info);
+            new_item.user_data = (u64)memory::New<map_t>(memory::KernelAllocatorV, *mt, info);
             auto *cloned_mapping = reinterpret_cast<map_t *>(new_item.user_data);
             if (cloned_mapping == nullptr ||
                 (mt->memory_object->physical().get() != nullptr && !cloned_mapping->physical_mapping_acquired) ||
@@ -959,7 +963,7 @@ bool vm_allocator::clone_locked(info_t *info, vm_allocator &to, flag_t flag, boo
                 if (cloned_mapping != nullptr)
                 {
                     release_physical_mapping(*cloned_mapping);
-                    memory::Delete<>(memory::KernelCommonAllocatorV, cloned_mapping);
+                    memory::Delete<>(memory::KernelAllocatorV, cloned_mapping);
                 }
                 rollback();
                 return false;
@@ -1060,7 +1064,7 @@ info_t::~info_t()
                 paging_.unmap(reinterpret_cast<void *>(it->start), (it->end - it->start) / page_size, release_frames);
                 arch::paging::page_table_t::reload();
                 release_physical_mapping(*mapping);
-                memory::Delete<>(memory::KernelCommonAllocatorV, mapping);
+                memory::Delete<>(memory::KernelAllocatorV, mapping);
                 continue;
             }
             paging_.unmap(reinterpret_cast<void *>(it->start), (it->end - it->start) / page_size, release_frames);
@@ -1245,11 +1249,10 @@ bool info_t::expand_brk(u64 alignment_page, u64 access_address, vm_t *item)
             paging_lock_guard icu(paging_spin_);
             if (paging_.get_map(reinterpret_cast<void *>(alignment_page)).has_value())
                 return true;
-            auto *frame = memory::KernelBuddyAllocatorV->allocate_category(
-                memory::page_size, 0,
-                (item->flags & flags::user_mode) ? memory::physical_page_category::user_anonymous
-                                                 : memory::physical_page_category::kernel_other);
-            memset(frame, 0, memory::page_size);
+            auto *frame =
+                memory::alloc_pages(0, memory::alloc_flags::no_fail | memory::alloc_flags::zero,
+                                    (item->flags & flags::user_mode) ? memory::physical_page_category::user_anonymous
+                                                                     : memory::physical_page_category::kernel_other);
             paging_.map_to(reinterpret_cast<void *>(alignment_page), 1, memory::va2pa(frame), page_flags, 0);
         }
         return true;
@@ -1272,20 +1275,17 @@ bool info_t::expand_vm(u64 alignment_page, u64 access_address, vm_t *item)
         if ((item->flags & flags::big_page) && item->end - item->start == arch::paging::frame_size::size_2mb &&
             (item->start & (arch::paging::frame_size::size_2mb - 1)) == 0 && paging_.can_map_big_page(item->start))
         {
-            auto *large_frame = memory::KernelBuddyAllocatorV->try_allocate_category(
-                arch::paging::frame_size::size_2mb, arch::paging::frame_size::size_2mb,
-                memory::physical_page_category::user_anonymous);
+            auto *large_frame =
+                memory::try_alloc_pages(9, memory::alloc_flags::zero, memory::physical_page_category::user_anonymous);
             if (large_frame != nullptr)
             {
-                memset(large_frame, 0, arch::paging::frame_size::size_2mb);
                 paging_.big_page_map_to(reinterpret_cast<void *>(item->start), arch::paging::big_pages,
                                         memory::va2pa(large_frame), page_flags, 0);
                 return true;
             }
         }
-        auto *frame = memory::KernelBuddyAllocatorV->allocate_category(memory::page_size, 0,
-                                                                       memory::physical_page_category::user_anonymous);
-        memset(frame, 0, memory::page_size);
+        auto *frame = memory::alloc_pages(0, memory::alloc_flags::no_fail | memory::alloc_flags::zero,
+                                          memory::physical_page_category::user_anonymous);
         paging_.map_to(reinterpret_cast<void *>(alignment_page), 1, memory::va2pa(frame), page_flags, 0);
     }
     return true;
@@ -1303,9 +1303,8 @@ bool info_t::expand_bss(u64 alignment_page, u64 access_address, vm_t *item)
         paging_lock_guard icu(paging_spin_);
         if (paging_.get_map(reinterpret_cast<void *>(alignment_page)).has_value())
             return true;
-        auto *frame = memory::KernelBuddyAllocatorV->allocate_category(memory::page_size, 0,
-                                                                       memory::physical_page_category::user_anonymous);
-        memset(frame, 0, memory::page_size);
+        auto *frame = memory::alloc_pages(0, memory::alloc_flags::no_fail | memory::alloc_flags::zero,
+                                          memory::physical_page_category::user_anonymous);
         paging_.map_to(reinterpret_cast<void *>(alignment_page), 1, memory::va2pa(frame), page_flags, 0);
     }
 
@@ -1393,9 +1392,8 @@ bool info_t::expand_memory_object(u64 alignment_page, u64 access_address, vm_t *
         if (paging_.get_map(reinterpret_cast<void *>(alignment_page)).has_value())
             return true;
     }
-    buffer = static_cast<byte *>(memory::KernelBuddyAllocatorV->allocate_category(
-        memory::page_size, 0, memory::physical_page_category::user_anonymous));
-    memset(buffer, 0, memory::page_size);
+    buffer = static_cast<byte *>(memory::alloc_pages(0, memory::alloc_flags::no_fail | memory::alloc_flags::zero,
+                                                     memory::physical_page_category::user_anonymous));
     if (relative < mapping->file_length && begin < end)
     {
         u64 actual = 0;
@@ -1404,14 +1402,14 @@ bool info_t::expand_memory_object(u64 alignment_page, u64 access_address, vm_t *
                                          mapping->backing) != NA_STATUS_OK ||
             actual != amount)
         {
-            memory::KernelBuddyAllocatorV->deallocate(buffer);
+            memory::free_pages(buffer);
             return false;
         }
     }
     {
         paging_lock_guard icu(paging_spin_);
         if (paging_.get_map(reinterpret_cast<void *>(alignment_page)).has_value())
-            memory::KernelBuddyAllocatorV->deallocate(buffer);
+            memory::free_pages(buffer);
         else
             paging_.map_to(reinterpret_cast<void *>(alignment_page), 1, memory::va2pa(buffer), page_flags,
                            arch::paging::action_flags::override);
@@ -1481,8 +1479,8 @@ bool install_memory_object_mapping(info_t &info, u64 start, khandle backing, nao
                        covers_frames && aligned_length <= object_map_length;
     }
     const u64 mapping_flags = flags::lock | flags::user_mode | flags::expand | flags::memory_object | page_ext_attr;
-    auto *mapping = memory::KernelCommonAllocatorV->New<map_t>(std::move(backing), object, object_offset, data_offset,
-                                                               data_length, map_length, shared, &info);
+    auto *mapping = memory::KernelAllocatorV->New<map_t>(std::move(backing), object, object_offset, data_offset,
+                                                         data_length, map_length, shared, &info);
     if (mapping == nullptr)
         return false;
     mapping->pages_shared = pages_shared;
@@ -1500,7 +1498,7 @@ bool install_memory_object_mapping(info_t &info, u64 start, khandle backing, nao
         {
             if (failure != nullptr)
                 *failure = status;
-            memory::Delete<>(memory::KernelCommonAllocatorV, mapping);
+            memory::Delete<>(memory::KernelAllocatorV, mapping);
             return false;
         }
         mapping->writable_mapping_acquired = track_writer;
@@ -1509,7 +1507,7 @@ bool install_memory_object_mapping(info_t &info, u64 start, khandle backing, nao
     {
         if (!object->acquire_physical_mapping())
         {
-            memory::Delete<>(memory::KernelCommonAllocatorV, mapping);
+            memory::Delete<>(memory::KernelAllocatorV, mapping);
             return false;
         }
         mapping->physical_mapping_acquired = true;
@@ -1542,7 +1540,7 @@ bool install_memory_object_mapping(info_t &info, u64 start, khandle backing, nao
     if (!installed)
     {
         release_physical_mapping(*mapping);
-        memory::Delete<>(memory::KernelCommonAllocatorV, mapping);
+        memory::Delete<>(memory::KernelAllocatorV, mapping);
         return false;
     }
     if (installed_vm != nullptr)
@@ -2078,7 +2076,7 @@ bool info_t::unmap(u64 addr, u64 size)
     if ((vm_flags & flags::memory_object) != 0 && map_data != nullptr)
         release_physical_mapping(*map_data);
     if ((vm_flags & flags::memory_object) != 0)
-        memory::Delete<>(memory::KernelCommonAllocatorV, map_data);
+        memory::Delete<>(memory::KernelAllocatorV, map_data);
     deferred_unmap_count_.fetch_sub(1, std::memory_order_release);
     invalidate_status_cache();
     return true;
@@ -2236,7 +2234,7 @@ void info_t::revoke_physical_mappings()
         // no new access can race the physical mapping release.
         flush_tlb();
         release_physical_mapping(*mapping);
-        memory::Delete<>(memory::KernelCommonAllocatorV, mapping);
+        memory::Delete<>(memory::KernelAllocatorV, mapping);
         invalidate_status_cache();
     }
 }
@@ -2280,7 +2278,7 @@ bool info_t::copy_at(u64 virt_addr)
     }
     flush_tlb(address, 1);
     if (retired_frame)
-        memory::KernelBuddyAllocatorV->deallocate(retired_frame);
+        memory::free_pages(retired_frame);
     return true;
 }
 

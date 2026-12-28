@@ -49,7 +49,7 @@ class id_generator
     id_generator(u64 max)
         : max(max)
         , last_index(0)
-        , bitmap(memory::KernelCommonAllocatorV, max)
+        , bitmap(memory::KernelAllocatorV, max)
     {
         bitmap.reset_all();
     };
@@ -124,8 +124,8 @@ template <u8 levels> class id_level_generator
             {
                 if (pack[i].bitmap == nullptr)
                 {
-                    pack[i].bitmap = memory::New<freelibcxx::bit_set>(memory::KernelCommonAllocatorV,
-                                                                      memory::KernelCommonAllocatorV, pack[0].rest);
+                    pack[i].bitmap = memory::New<freelibcxx::bit_set>(memory::KernelAllocatorV,
+                                                                      memory::KernelAllocatorV, pack[0].rest);
                     pack[i].bitmap->reset_all();
                 }
                 return &pack[i];
@@ -148,8 +148,8 @@ template <u8 levels> class id_level_generator
             base = pack[i].max;
             pack[i].last_index = 0;
         }
-        pack[0].bitmap = memory::New<freelibcxx::bit_set>(memory::KernelCommonAllocatorV,
-                                                          memory::KernelCommonAllocatorV, pack[0].rest);
+        pack[0].bitmap =
+            memory::New<freelibcxx::bit_set>(memory::KernelAllocatorV, memory::KernelAllocatorV, pack[0].rest);
         pack[0].bitmap->reset_all();
         current_pack = &pack[0];
     };

@@ -62,38 +62,16 @@ template <typename T, typename I> void DeleteArray(I allocator, T *t, u64 count)
     allocator->deallocate(t);
 }
 
-/// kmalloc and kfree
-class KernelCommonAllocator : public freelibcxx::Allocator
+/// Unified kernel heap allocator (Slab <= 4 KiB -> Buddy <= 128 KiB -> vmalloc > 128 KiB).
+class KernelAllocator final : public freelibcxx::Allocator
 {
-  private:
   public:
-    KernelCommonAllocator();
-    ~KernelCommonAllocator() {};
+    KernelAllocator() = default;
+    ~KernelAllocator() = default;
     void *allocate(u64 size, u64 align) noexcept override;
     void deallocate(void *p) noexcept override;
 };
 
-/// vmalloc and vfree
-class KernelVirtualAllocator : public freelibcxx::Allocator
-{
-  private:
-  public:
-    KernelVirtualAllocator() = default;
-    ~KernelVirtualAllocator() {};
-    void *allocate(u64 size, u64 align) noexcept override;
-    void deallocate(void *p) noexcept override;
-};
+extern KernelAllocator *KernelAllocatorV;
 
-/// Allocate virtual memory or fixed kernel memory depends on allocate size
-class MemoryAllocator : public freelibcxx::Allocator
-{
-  public:
-    MemoryAllocator() = default;
-    void *allocate(u64 size, u64 align) noexcept override;
-    void deallocate(void *p) noexcept override;
-};
-
-extern KernelCommonAllocator *KernelCommonAllocatorV;
-extern KernelVirtualAllocator *KernelVirtualAllocatorV;
-extern MemoryAllocator *MemoryAllocatorV;
 } // namespace memory

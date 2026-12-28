@@ -1595,6 +1595,17 @@ async fn native_service(context: Context) -> i64 {
         }
     };
     log::info!("ready service={}", servicekit::uri::FS_EXFAT);
+    let (pressure_tx, mut pressure_rx) =
+        tokio::sync::watch::channel(servicekit::managed_boot::MemoryPressureLevel::Normal);
+    if let Ok(dir_dup) = servicekit::managed_boot::duplicate(context.service_directory_handle()) {
+        let dir_ep = std::sync::Arc::new(servicekit::managed_boot::endpoint(dir_dup));
+        tokio::spawn(servicekit::managed_boot::watch_memory_pressure(
+            dir_ep,
+            move |level| {
+                let _ = pressure_tx.send(level);
+            },
+        ));
+    }
     loop {
         let mut handles = mount_server.wait_handles();
         handles.push(listener.get());
@@ -1607,6 +1618,19 @@ async fn native_service(context: Context) -> i64 {
             closed = &mut block_closed => {
                 log::error!("system block lease lost with an active mount: {closed:?}");
                 return 1;
+            }
+            changed = pressure_rx.changed() => {
+                if changed.is_ok() {
+                    let level = *pressure_rx.borrow_and_update();
+                    if level != servicekit::managed_boot::MemoryPressureLevel::Normal {
+                        let critical = level == servicekit::managed_boot::MemoryPressureLevel::Critical;
+                        let (freed_bytes, evicted_dirs) = mount_server.trim_caches(critical);
+                        log::info!(
+                            "exfatd: memory pressure={level:?}; trimmed read_cache_bytes={freed_bytes} dir_entries={evicted_dirs}"
+                        );
+                    }
+                }
+                continue;
             }
             event = readiness.wait(None) => event,
         };

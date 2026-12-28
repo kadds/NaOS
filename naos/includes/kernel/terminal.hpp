@@ -154,8 +154,8 @@ template <typename CHILD, typename CHAR> class terminal
 {
   public:
     terminal()
-        : render_cells_(memory::KernelCommonAllocatorV)
-        , render_pixels_(memory::KernelCommonAllocatorV)
+        : render_cells_(memory::KernelAllocatorV)
+        , render_pixels_(memory::KernelAllocatorV)
     {
     }
     terminal(const terminal &) = delete;
@@ -237,10 +237,10 @@ template <typename CHILD, typename CHAR> class terminal
                 return true;
         }
 
-        if (memory::MemoryAllocatorV == nullptr)
+        if (memory::KernelAllocatorV == nullptr)
             return false;
-        freelibcxx::vector<fb::cell_t> render_cells(memory::MemoryAllocatorV);
-        freelibcxx::vector<u32> render_pixels(memory::MemoryAllocatorV);
+        freelibcxx::vector<fb::cell_t> render_cells(memory::KernelAllocatorV);
+        freelibcxx::vector<u32> render_pixels(memory::KernelAllocatorV);
         render_cells.resize(columns, fb::cell_t{});
         render_pixels.resize(backend->row_buffer_pixels(), u32{});
         if (render_cells.size() != columns || render_pixels.size() != backend->row_buffer_pixels())
@@ -929,8 +929,8 @@ class stand_terminal final : public terminal<stand_terminal, stand_term_char_t>
 
     stand_terminal(int max_history)
         : max_history_(max_history)
-        , history_(memory::MemoryAllocatorV)
-        , stack_(memory::MemoryAllocatorV)
+        , history_(memory::KernelAllocatorV)
+        , stack_(memory::KernelAllocatorV)
     {
         enable_placeholder();
     }
@@ -959,7 +959,7 @@ class stand_terminal final : public terminal<stand_terminal, stand_term_char_t>
     {
         while (row >= (int)history_.size())
         {
-            history_.push_back(memory::MemoryAllocatorV);
+            history_.push_back(memory::KernelAllocatorV);
         }
         if (col >= (int)history_[row].cols.size())
         {

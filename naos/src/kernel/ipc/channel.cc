@@ -72,24 +72,24 @@ core_lock core_domain_lock;
 
 void *core_control_allocate(void *, std::size_t size, std::size_t alignment)
 {
-    return memory::KernelCommonAllocatorV->allocate(size, alignment);
+    return memory::KernelAllocatorV->allocate(size, alignment);
 }
 
 void core_control_deallocate(void *, void *pointer, std::size_t, std::size_t)
 {
     if (pointer != nullptr)
-        memory::KernelCommonAllocatorV->deallocate(pointer);
+        memory::KernelAllocatorV->deallocate(pointer);
 }
 
 void *core_payload_allocate(void *, std::size_t size, std::size_t alignment)
 {
-    return memory::MemoryAllocatorV->allocate(size, alignment);
+    return memory::KernelAllocatorV->allocate(size, alignment);
 }
 
 void core_payload_deallocate(void *, void *pointer, std::size_t, std::size_t)
 {
     if (pointer != nullptr)
-        memory::MemoryAllocatorV->deallocate(pointer);
+        memory::KernelAllocatorV->deallocate(pointer);
 }
 
 void core_notify(void *context)
@@ -136,7 +136,7 @@ struct kernel_resource_holder
 void release_kernel_resource(void *, void *value) noexcept
 {
     auto *holder = static_cast<kernel_resource_holder *>(value);
-    memory::Delete<>(memory::KernelCommonAllocatorV, holder);
+    memory::Delete<>(memory::KernelAllocatorV, holder);
 }
 
 void clear_core_resource(naos_ipc_resource_t &resource)
@@ -154,7 +154,7 @@ bool make_core_resource_batch(capability::transfer_record_list &records,
         return false;
     for (u64 i = 0; i < records.size(); i++)
     {
-        auto *holder = memory::New<kernel_resource_holder>(memory::KernelCommonAllocatorV);
+        auto *holder = memory::New<kernel_resource_holder>(memory::KernelAllocatorV);
         if (holder == nullptr)
         {
             for (u64 j = 0; j < resources.size(); j++)
@@ -164,7 +164,7 @@ bool make_core_resource_batch(capability::transfer_record_list &records,
                     continue;
                 clear_core_resource(resources[j]);
                 records[j].resource = std::move(previous->resource);
-                memory::Delete<>(memory::KernelCommonAllocatorV, previous);
+                memory::Delete<>(memory::KernelAllocatorV, previous);
             }
             return false;
         }
@@ -184,7 +184,7 @@ void restore_core_resource_batch(capability::transfer_record_list &records,
             continue;
         clear_core_resource(resources[i]);
         records[i].resource = std::move(holder->resource);
-        memory::Delete<>(memory::KernelCommonAllocatorV, holder);
+        memory::Delete<>(memory::KernelAllocatorV, holder);
     }
 }
 
@@ -367,7 +367,7 @@ bool take_kernel_resource(channel_message *message, u64 index, capability::trans
     if (holder == nullptr)
         return false;
     resource = std::move(holder->resource);
-    memory::Delete<>(memory::KernelCommonAllocatorV, holder);
+    memory::Delete<>(memory::KernelAllocatorV, holder);
     return resource.valid();
 }
 } // namespace
@@ -476,7 +476,7 @@ na_status_t channel_state::enqueue(u8 sender, channel_message *message, capabili
 {
     if (!valid() || message == nullptr || records.size() > message->resource_capacity())
         return NA_STATUS_INVALID_ARGUMENT;
-    freelibcxx::vector<naos_ipc_resource_t> core_resources(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<naos_ipc_resource_t> core_resources(memory::KernelAllocatorV);
     if (!make_core_resource_batch(records, core_resources))
         return NA_STATUS_RESOURCE_EXHAUSTED;
     const u64 bytes_copied = message->byte_count();
@@ -512,7 +512,7 @@ na_status_t channel_state::enqueue_kernel(u8 sender, channel_message *message,
 {
     if (!valid() || message == nullptr || records.size() > message->resource_capacity())
         return NA_STATUS_INVALID_ARGUMENT;
-    freelibcxx::vector<naos_ipc_resource_t> core_resources(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<naos_ipc_resource_t> core_resources(memory::KernelAllocatorV);
     if (!make_core_resource_batch(records, core_resources))
         return NA_STATUS_RESOURCE_EXHAUSTED;
     const u64 bytes_copied = message->byte_count();
@@ -1018,7 +1018,7 @@ bool channel_state::discard_orphan_messages(u64 collection_epoch, u64 message_bu
             if (!discard(side, message))
                 break;
             release_queued_message_references(collection_epoch, message, references_valid);
-            memory::Delete<>(memory::KernelCommonAllocatorV, message);
+            memory::Delete<>(memory::KernelAllocatorV, message);
             discarded++;
         }
     }
@@ -1089,18 +1089,18 @@ na_status_t create_raw_channel_with_options(khandle &left, khandle &right, na_ch
         values.max_resources > NA_CHANNEL_DEFAULT_MAX_RESOURCES)
         return NA_STATUS_INVALID_ARGUMENT;
 
-    auto *state = memory::New<channel_state>(memory::KernelCommonAllocatorV, values.max_messages, values.max_bytes,
-                                             values.max_resources
+    auto *state =
+        memory::New<channel_state>(memory::KernelAllocatorV, values.max_messages, values.max_bytes, values.max_resources
 #if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
-                                             ,
-                                             (values.flags & NA_CHANNEL_FLAG_TEST_ORPHAN_MARKER) != 0
+                                   ,
+                                   (values.flags & NA_CHANNEL_FLAG_TEST_ORPHAN_MARKER) != 0
 #endif
-    );
+        );
     if (state == nullptr)
         return NA_STATUS_RESOURCE_EXHAUSTED;
     if (!state->valid())
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, state);
+        memory::Delete<>(memory::KernelAllocatorV, state);
         return NA_STATUS_RESOURCE_EXHAUSTED;
     }
     auto left_endpoint = handle_t<raw_channel_endpoint>::make(state, 0);
@@ -1109,14 +1109,14 @@ na_status_t create_raw_channel_with_options(khandle &left, khandle &right, na_ch
     {
         left_endpoint.reset();
         right_endpoint.reset();
-        memory::Delete<>(memory::KernelCommonAllocatorV, state);
+        memory::Delete<>(memory::KernelAllocatorV, state);
         return NA_STATUS_RESOURCE_EXHAUSTED;
     }
     if (!register_state(state))
     {
         left_endpoint.reset();
         right_endpoint.reset();
-        memory::Delete<>(memory::KernelCommonAllocatorV, state);
+        memory::Delete<>(memory::KernelAllocatorV, state);
         return NA_STATUS_RESOURCE_EXHAUSTED;
     }
     left = left_endpoint;
@@ -1282,26 +1282,26 @@ na_status_t send_raw_channel(task::resource_table_t &resources, na_handle_t endp
                                        values.resource_count * sizeof(na_resource_disposition_t)))
         return finish(NA_STATUS_INVALID_ARGUMENT);
 
-    auto *message = memory::New<channel_message>(memory::KernelCommonAllocatorV, channel->state()->core_channel(),
+    auto *message = memory::New<channel_message>(memory::KernelAllocatorV, channel->state()->core_channel(),
                                                  values.byte_count, values.resource_count);
     if (message == nullptr || !message->valid())
     {
         if (message != nullptr)
-            memory::Delete<>(memory::KernelCommonAllocatorV, message);
+            memory::Delete<>(memory::KernelAllocatorV, message);
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
     status = copy_from_user(message->bytes(), values.bytes, values.byte_count);
     if (status != NA_STATUS_OK)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, message);
+        memory::Delete<>(memory::KernelAllocatorV, message);
         return finish(status);
     }
 
-    freelibcxx::vector<na_resource_disposition_t> dispositions(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_resource_disposition_t> dispositions(memory::KernelAllocatorV);
     dispositions.ensure(values.resource_count);
     if (values.resource_count != 0 && dispositions.data() == nullptr)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, message);
+        memory::Delete<>(memory::KernelAllocatorV, message);
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
     for (u64 i = 0; i < values.resource_count; i++)
@@ -1311,22 +1311,22 @@ na_status_t send_raw_channel(task::resource_table_t &resources, na_handle_t endp
                                 sizeof(na_resource_disposition_t));
         if (status != NA_STATUS_OK)
         {
-            memory::Delete<>(memory::KernelCommonAllocatorV, message);
+            memory::Delete<>(memory::KernelAllocatorV, message);
             return finish(status);
         }
         dispositions.push_back(disposition);
     }
 
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     status = resources.take_native_batch(dispositions.data(), dispositions.size(), endpoint, records);
     if (status != NA_STATUS_OK)
     {
-        memory::Delete<>(memory::KernelCommonAllocatorV, message);
+        memory::Delete<>(memory::KernelAllocatorV, message);
         return finish(status);
     }
     status = channel->state()->enqueue(channel->side(), message, records, resources);
     if (status != NA_STATUS_OK)
-        memory::Delete<>(memory::KernelCommonAllocatorV, message);
+        memory::Delete<>(memory::KernelAllocatorV, message);
     return finish(status);
 }
 
@@ -1346,20 +1346,20 @@ na_status_t send_raw_channel_kernel(task::resource_table_t &resources, na_handle
         return finish(NA_STATUS_INVALID_MESSAGE);
 
     auto *message =
-        memory::New<channel_message>(memory::KernelCommonAllocatorV, channel->state()->core_channel(), byte_count, 0);
+        memory::New<channel_message>(memory::KernelAllocatorV, channel->state()->core_channel(), byte_count, 0);
     if (message == nullptr || !message->valid())
     {
         if (message != nullptr)
-            memory::Delete<>(memory::KernelCommonAllocatorV, message);
+            memory::Delete<>(memory::KernelAllocatorV, message);
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
     if (byte_count != 0)
         memcpy(message->bytes(), bytes, byte_count);
 
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     const auto status = channel->state()->enqueue(channel->side(), message, records, resources);
     if (status != NA_STATUS_OK)
-        memory::Delete<>(memory::KernelCommonAllocatorV, message);
+        memory::Delete<>(memory::KernelAllocatorV, message);
     return finish(status);
 }
 
@@ -1379,20 +1379,20 @@ na_status_t send_raw_channel_kernel(const khandle &endpoint, const byte *bytes, 
         return finish(NA_STATUS_INVALID_MESSAGE);
 
     auto *message =
-        memory::New<channel_message>(memory::KernelCommonAllocatorV, channel->state()->core_channel(), byte_count, 0);
+        memory::New<channel_message>(memory::KernelAllocatorV, channel->state()->core_channel(), byte_count, 0);
     if (message == nullptr || !message->valid())
     {
         if (message != nullptr)
-            memory::Delete<>(memory::KernelCommonAllocatorV, message);
+            memory::Delete<>(memory::KernelAllocatorV, message);
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
     if (byte_count != 0)
         memcpy(message->bytes(), bytes, byte_count);
 
-    capability::transfer_record_list records(memory::KernelCommonAllocatorV);
+    capability::transfer_record_list records(memory::KernelAllocatorV);
     const auto status = channel->state()->enqueue_kernel(channel->side(), message, records);
     if (status != NA_STATUS_OK)
-        memory::Delete<>(memory::KernelCommonAllocatorV, message);
+        memory::Delete<>(memory::KernelAllocatorV, message);
     return finish(status);
 }
 
@@ -1460,7 +1460,7 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
         return finish(NA_STATUS_INVALID_ARGUMENT);
     }
 
-    freelibcxx::vector<na_handle_t> reserved(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> reserved(memory::KernelAllocatorV);
     status = resources.reserve_native(reserved, message->resource_count());
     if (status != NA_STATUS_OK)
     {
@@ -1501,7 +1501,7 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
                 resources.close_native(reserved[j]);
             resources.rollback_native(reserved);
             if (channel->state()->commit_receive(channel->side(), message))
-                memory::Delete<>(memory::KernelCommonAllocatorV, message);
+                memory::Delete<>(memory::KernelAllocatorV, message);
             else
                 channel->state()->cancel_receive(channel->side(), message);
             return finish(NA_STATUS_RESOURCE_EXHAUSTED);
@@ -1513,7 +1513,7 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
                 resources.close_native(reserved[j]);
             resources.rollback_native(reserved);
             if (channel->state()->commit_receive(channel->side(), message))
-                memory::Delete<>(memory::KernelCommonAllocatorV, message);
+                memory::Delete<>(memory::KernelAllocatorV, message);
             else
                 cancel();
             return finish(status);
@@ -1527,7 +1527,7 @@ na_status_t receive_raw_channel(task::resource_table_t &resources, na_handle_t e
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
     channel->state()->record_receive(message->resource_count());
-    memory::Delete<>(memory::KernelCommonAllocatorV, message);
+    memory::Delete<>(memory::KernelAllocatorV, message);
     return finish(NA_STATUS_OK);
 }
 
@@ -1588,7 +1588,7 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
             resources.rollback_native(handles);
             actual_bytes = 0;
             if (channel->state()->commit_receive(channel->side(), message))
-                memory::Delete<>(memory::KernelCommonAllocatorV, message);
+                memory::Delete<>(memory::KernelAllocatorV, message);
             else
                 channel->state()->cancel_receive(channel->side(), message);
             return finish(NA_STATUS_RESOURCE_EXHAUSTED);
@@ -1603,7 +1603,7 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
             resources.rollback_native(handles);
             actual_bytes = 0;
             if (channel->state()->commit_receive(channel->side(), message))
-                memory::Delete<>(memory::KernelCommonAllocatorV, message);
+                memory::Delete<>(memory::KernelAllocatorV, message);
             else
                 cancel();
             return finish(status);
@@ -1620,7 +1620,7 @@ na_status_t receive_raw_channel_kernel(task::resource_table_t &resources, na_han
         return finish(NA_STATUS_RESOURCE_EXHAUSTED);
     }
     channel->state()->record_receive(message->resource_count());
-    memory::Delete<>(memory::KernelCommonAllocatorV, message);
+    memory::Delete<>(memory::KernelAllocatorV, message);
     return finish(NA_STATUS_OK);
 }
 
@@ -1639,7 +1639,7 @@ na_status_t discard_raw_channel(task::resource_table_t &resources, na_handle_t e
     {
         return NA_STATUS_WOULD_BLOCK;
     }
-    memory::Delete<>(memory::KernelCommonAllocatorV, message);
+    memory::Delete<>(memory::KernelAllocatorV, message);
     return NA_STATUS_OK;
 }
 
@@ -1787,7 +1787,7 @@ static void collect_orphaned_channels_now()
         }
     } retry;
 
-    freelibcxx::vector<channel_state *> states(memory::MemoryAllocatorV);
+    freelibcxx::vector<channel_state *> states(memory::KernelAllocatorV);
     for (;;)
     {
         states.clear();
@@ -1835,8 +1835,8 @@ static void collect_orphaned_channels_now()
         return;
     }
 
-    freelibcxx::vector<channel_state *> work(memory::MemoryAllocatorV);
-    freelibcxx::vector<channel_state *> reap(memory::MemoryAllocatorV);
+    freelibcxx::vector<channel_state *> work(memory::KernelAllocatorV);
+    freelibcxx::vector<channel_state *> reap(memory::KernelAllocatorV);
     if (!work.ensure(states.size()) || work.capacity() < states.size() || !reap.ensure(states.size()) ||
         reap.capacity() < states.size())
     {
@@ -2073,7 +2073,7 @@ static void collect_orphaned_channels_now()
 #if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
             const bool test_orphan_marked = state->test_orphan_marked();
 #endif
-            memory::Delete<>(memory::KernelCommonAllocatorV, state);
+            memory::Delete<>(memory::KernelAllocatorV, state);
 #if defined(NAOS_TEST_RAW_CHANNEL_ORPHANS)
             if (test_orphan_marked)
                 test_marked_reaped++;

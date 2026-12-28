@@ -383,7 +383,7 @@ __attribute__((noinline)) na_status_t receive_bootstrap_contract(
     };
 
     na_bootstrap_message_t message{};
-    freelibcxx::vector<na_handle_t> received(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> received(memory::KernelAllocatorV);
     u64 actual_bytes = 0;
     na_status_t status = NA_STATUS_OK;
     for (;;)
@@ -579,7 +579,7 @@ na_status_t channel_create(const na_channel_options_t *options, na_handle_t *lef
     }
 
     auto &resources = task::current_process()->resource;
-    freelibcxx::vector<na_handle_t> handles(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<na_handle_t> handles(memory::KernelAllocatorV);
     status = resources.reserve_native(handles, 2);
     if (status != NA_STATUS_OK)
     {
@@ -728,7 +728,7 @@ na_status_t epoll_wait(na_handle_t epoll_handle, na_epoll_event_t *events, u64 c
         return NA_STATUS_RESOURCE_EXHAUSTED;
     auto exit_cleanup = [&] {
         entry.object.reset();
-        ready = freelibcxx::vector<na_epoll_event_t>(memory::KernelCommonAllocatorV);
+        ready = freelibcxx::vector<na_epoll_event_t>(memory::KernelAllocatorV);
     };
     const auto status = object->wait(ready, deadline_us, exit_cleanup);
     u64 count = ready.size();

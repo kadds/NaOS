@@ -185,6 +185,7 @@ fn initd_observation_budget_reserves_two_builtin_grants() {
                 path: Some("/bin/observer".into()),
             },
             allow_process_spawn: false,
+            oom_protect: false,
             args: Vec::new(),
             env: Default::default(),
             requires,

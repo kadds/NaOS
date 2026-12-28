@@ -209,12 +209,12 @@ void init()
     if (dev::enum_device(&dc))
     {
         KLOG_INFO("8042 keyboard device is available. Loading driver");
-        auto driver = memory::New<kb_driver>(memory::KernelCommonAllocatorV);
+        auto driver = memory::New<kb_driver>(memory::KernelAllocatorV);
         auto dev = dev::add_driver(driver);
         if (dev == ::dev::null_num)
         {
             KLOG_WARN("Loading 8042 keyboard driver failed");
-            memory::Delete<>(memory::KernelCommonAllocatorV, driver);
+            memory::Delete<>(memory::KernelAllocatorV, driver);
         }
         io::attach_request_chain_device(dev, 0, io::chain_number::keyboard);
     }
@@ -223,12 +223,12 @@ void init()
     if (dev::enum_device(&ds) > 0)
     {
         KLOG_INFO("8042 mouse device is available. Loading driver");
-        auto driver = memory::New<mouse_driver>(memory::KernelCommonAllocatorV);
+        auto driver = memory::New<mouse_driver>(memory::KernelAllocatorV);
         auto dev = dev::add_driver(driver);
         if (dev == ::dev::null_num)
         {
             KLOG_WARN("Loading 8042 mouse driver failed");
-            memory::Delete<>(memory::KernelCommonAllocatorV, driver);
+            memory::Delete<>(memory::KernelAllocatorV, driver);
         }
         io::attach_request_chain_device(dev, 0, io::chain_number::mouse);
     }
@@ -486,11 +486,11 @@ chip8042_scan_info_t try_scan_8042()
 
 freelibcxx::vector<::dev::device *> kb_device_class::try_scan()
 {
-    freelibcxx::vector<::dev::device *> devs(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<::dev::device *> devs(memory::KernelAllocatorV);
     for (int i = 0; i < 2; i++)
     {
         if (system_chip8042.devices[i].clazz == chip8042_device_clazz::keyboard)
-            devs.push_back(memory::New<kb_device>(memory::KernelCommonAllocatorV, i));
+            devs.push_back(memory::New<kb_device>(memory::KernelAllocatorV, i));
     }
     if (devs.empty())
         KLOG_WARN("no keyboard found");
@@ -499,11 +499,11 @@ freelibcxx::vector<::dev::device *> kb_device_class::try_scan()
 
 freelibcxx::vector<::dev::device *> mouse_device_class::try_scan()
 {
-    freelibcxx::vector<::dev::device *> devs(memory::KernelCommonAllocatorV);
+    freelibcxx::vector<::dev::device *> devs(memory::KernelAllocatorV);
     for (int i = 0; i < 2; i++)
     {
         if (system_chip8042.devices[i].clazz == chip8042_device_clazz::mouse)
-            devs.push_back(memory::New<mouse_device>(memory::KernelCommonAllocatorV, i));
+            devs.push_back(memory::New<mouse_device>(memory::KernelAllocatorV, i));
     }
     if (devs.empty())
         KLOG_WARN("no mouse found");
@@ -892,7 +892,7 @@ void mouse_device::run_tasklet() noexcept
         }
 
         // Complete any legacy IO requests safely outside io_list_lock.
-        freelibcxx::vector<io::mouse_request_t *> pending(memory::KernelCommonAllocatorV);
+        freelibcxx::vector<io::mouse_request_t *> pending(memory::KernelAllocatorV);
         {
             uctx::RawSpinLockUninterruptibleContext ctx(io_list_lock);
             if (!io_list.empty())

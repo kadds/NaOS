@@ -42,9 +42,9 @@ class io_map_t
         : base_phy_(base)
         , irq_base_(irq_base)
         , expected_id_(expected_id)
-        , io_entry_(memory::MemoryAllocatorV)
-        , vectors_(memory::MemoryAllocatorV)
-        , ir_was_enabled_(memory::MemoryAllocatorV)
+        , io_entry_(memory::KernelAllocatorV)
+        , vectors_(memory::KernelAllocatorV)
+        , ir_was_enabled_(memory::KernelAllocatorV)
     {
     }
 
@@ -388,7 +388,7 @@ void io_init()
 {
     KLOG_DEBUG("IO APIC init");
     bool acpi = cmdline::get_bool("acpi", false);
-    io_map_vec = memory::MemoryAllocatorV->New<freelibcxx::vector<io_map_t>>(memory::MemoryAllocatorV);
+    io_map_vec = memory::KernelAllocatorV->New<freelibcxx::vector<io_map_t>>(memory::KernelAllocatorV);
 
     if (acpi)
     {
