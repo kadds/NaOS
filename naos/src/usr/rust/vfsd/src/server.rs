@@ -146,6 +146,11 @@ impl RootMountMetrics {
             sample_sequence,
             sample_time_ns,
             clock_domain: if sample_time_ns == 0 { 0 } else { 1 },
+            block_size: 0,
+            total_blocks: 0,
+            free_blocks: 0,
+            total_inodes: 0,
+            free_inodes: 0,
         }
     }
 }

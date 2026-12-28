@@ -1499,11 +1499,15 @@ async fn native_service(context: Context) -> i64 {
     let mut mount_server = unsafe { MountControlServer::from_raw(control.into_raw()) };
     mount_server.install_worker(worker);
 
+    let mut fs_type = [0_u8; 32];
+    fs_type[..5].copy_from_slice(b"exfat");
     let commit_request = mount_ticket::commit_request {
         root_node: 1,
         root_generation: 1,
+        fs_type_len: 5,
+        fs_type,
     };
-    let mut commit_wire = [0_u8; 64];
+    let mut commit_wire = [0_u8; 128];
     let commit_bytes = match mount_ticket::encode_commit_request(&commit_request, &mut commit_wire)
     {
         Ok(bytes) => bytes,

@@ -115,6 +115,8 @@ pub struct MountRecord {
     pub backend_generation: u64,
     pub device_id: u64,
     pub root_node: NodeKey,
+    pub fs_type: [u8; 32],
+    pub fs_type_len: usize,
 }
 
 /// Resolution result handed to [`Topology::prepare`] by the caller, which
@@ -206,6 +208,12 @@ impl Topology {
                 backend_generation: 1,
                 device_id: topology.next_device_id,
                 root_node: NodeKey::ZERO,
+                fs_type: {
+                    let mut buf = [0_u8; 32];
+                    buf[..5].copy_from_slice(b"ramfs");
+                    buf
+                },
+                fs_type_len: 5,
             },
         );
         topology
@@ -508,12 +516,23 @@ impl Topology {
                 backend_generation: root_generation,
                 device_id,
                 root_node,
+                fs_type: [0_u8; 32],
+                fs_type_len: 0,
             },
         );
         if let Some(rec) = self.mount_tickets.get_mut(&ticket) {
             rec.state = TicketState::Committed;
         }
         Ok(info)
+    }
+
+    pub fn set_mount_fs_type(&mut self, mount_id: u64, fs_type: &[u8]) {
+        if let Some(record) = self.mounts.get_mut(&mount_id) {
+            let len = fs_type.len().min(record.fs_type.len());
+            record.fs_type = [0_u8; 32];
+            record.fs_type[..len].copy_from_slice(&fs_type[..len]);
+            record.fs_type_len = len;
+        }
     }
 
     /// Roll back a just-published mount when the post-commit worker handshake

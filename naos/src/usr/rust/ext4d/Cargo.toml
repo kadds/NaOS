@@ -1,0 +1,36 @@
+[package]
+name = "ext4d"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "ext4d"
+path = "src/lib.rs"
+bench = false
+
+[features]
+default = []
+test-loopback = ["naos-idl/test-loopback"]
+
+[[bin]]
+name = "ext4d"
+path = "src/main.rs"
+test = false
+bench = false
+
+# Pure-Rust ext2/ext3/ext4 filesystem worker (doc/USERSPACE_EXT4_ADR.md).
+[dependencies]
+rust-fs-ext4 = { version = "0.10.0", default-features = false }
+naos-sys = { path = "../naos-sys" }
+naos-idl = { path = "../naos-idl", features = ["alloc", "internal"] }
+servicekit = { path = "../servicekit" }
+naos-file-lock = { path = "../naos-file-lock" }
+log = { version = "0.4.34", default-features = false }
+tokio = { version = "1.47", default-features = false, features = [
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }

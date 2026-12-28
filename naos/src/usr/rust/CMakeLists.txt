@@ -28,6 +28,8 @@ set(NAOS_VFS_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/vfsd)
 set(NAOS_INITD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/initd)
 set(NAOS_RAMDISKD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/ramdiskd)
 set(NAOS_EXFATD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/exfatd)
+set(NAOS_EXT4D_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/ext4d)
+set(NAOS_FSCTL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/fsctl)
 set(NAOS_PLATFORMD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/platformd)
 set(NAOS_PCIED_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/pcied)
 set(NAOS_EDUD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/edud)
@@ -92,6 +94,8 @@ set(NAOS_INITD_CONFIG_HOST_DIR ${CMAKE_CURRENT_BINARY_DIR}/config-host-cargo-tar
 set(NAOS_INITD_CONFIG_HOST ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/host/initd-config-host)
 set(NAOS_RAMDISKD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/ramdiskd)
 set(NAOS_EXFATD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/exfatd)
+set(NAOS_EXT4D_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/ext4d)
+set(NAOS_FSCTL_INSTALL ${ROOT_FS_DIR}/bin/fsctl)
 set(NAOS_PLATFORMD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/platformd)
 set(NAOS_PCIED_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/pcied)
 set(NAOS_EDUD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/edud)
@@ -281,7 +285,7 @@ file(GLOB NAOS_RUST_IDL_SCHEMAS CONFIGURE_DEPENDS
 list(APPEND NAOS_RUST_SOURCES ${NAOS_RUST_IDL_SCHEMAS})
 
 set(NAOS_RUST_BYPRODUCTS
-    ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY}
+    ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY} ${NAOS_EXT4D_BINARY} ${NAOS_FSCTL_BINARY}
     ${NAOS_INITD_BINARY}
     ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_AUTHD_BINARY} ${NAOS_USERCTL_BINARY} ${NAOS_PASSWD_BINARY} ${NAOS_LOGIN_BINARY} ${NAOS_SU_BINARY} ${NAOS_SUDO_BINARY} ${NAOS_NAOS_ID_BINARY} ${NAOS_FIFOD_BINARY}
     ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY}
@@ -330,6 +334,8 @@ add_custom_command(
             --package vfsd
             --package ramdiskd
             --package exfatd
+            --package ext4d
+            --package fsctl
             --package vdevd
             --package shmd
             --package authd
@@ -547,6 +553,23 @@ add_custom_command(
     VERBATIM)
 
 add_custom_command(
+    OUTPUT ${NAOS_EXT4D_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_EXT4D_BINARY} ${NAOS_EXT4D_INSTALL}
+    DEPENDS naos_rust_build ${NAOS_EXT4D_BINARY} ${NAOS_RUST_BUILD_CONFIG}
+    VERBATIM)
+
+add_custom_command(
+    OUTPUT ${NAOS_FSCTL_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_FSCTL_BINARY} ${NAOS_FSCTL_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E create_symlink fsctl ${ROOT_FS_DIR}/bin/mount
+    COMMAND ${CMAKE_COMMAND} -E create_symlink fsctl ${ROOT_FS_DIR}/bin/umount
+    COMMAND ${CMAKE_COMMAND} -E create_symlink fsctl ${ROOT_FS_DIR}/bin/df
+    DEPENDS naos_rust_build ${NAOS_FSCTL_BINARY} ${NAOS_RUST_BUILD_CONFIG}
+    VERBATIM)
+
+add_custom_command(
     OUTPUT ${NAOS_PLATFORMD_INSTALL}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system
     COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_PLATFORMD_BINARY} ${NAOS_PLATFORMD_INSTALL}
@@ -617,8 +640,10 @@ add_custom_target(initd ALL DEPENDS
 # here when present.
 add_custom_target(ramdiskd ALL DEPENDS ${NAOS_RAMDISKD_INSTALL})
 
-# Both boot variants load exfatd from the canonical path under the rootfsd token.
+# Both boot variants load ext4d (default rootfsd) and keep exfatd available.
 add_custom_target(exfatd ALL DEPENDS ${NAOS_EXFATD_INSTALL})
+add_custom_target(ext4d ALL DEPENDS ${NAOS_EXT4D_INSTALL})
+add_custom_target(naos-fsctl ALL DEPENDS ${NAOS_FSCTL_INSTALL})
 add_custom_target(platformd ALL DEPENDS ${NAOS_PLATFORMD_INSTALL})
 add_custom_target(pcied ALL DEPENDS ${NAOS_PCIED_INSTALL})
 

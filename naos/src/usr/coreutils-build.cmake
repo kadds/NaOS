@@ -1,6 +1,6 @@
 # Included from the Rust userland directory, which owns the toolchain and allocator.
 set(coreutils_base true false echo cat pwd mkdir rmdir rm head tail wc sleep test ls date touch cp mv env)
-set(coreutils_extensions uniq cut tr tee basename dirname seq yes printf base64 ln realpath readlink truncate od)
+set(coreutils_extensions uniq cut tr tee basename dirname seq yes printf base64 ln realpath readlink truncate od stat du chmod)
 set(NAOS_COREUTILS_FEATURES ${coreutils_base} ${coreutils_extensions} hashsum)
 set(NAOS_COREUTILS_COMMANDS ${coreutils_base} ${coreutils_extensions} sha256sum "[" PARENT_SCOPE)
 

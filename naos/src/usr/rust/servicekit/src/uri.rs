@@ -46,3 +46,5 @@ pub const FS_VFS_ADMIN: &str = "naos://service/fs/vfs/admin";
 pub const MANAGED_SERVICE_LAUNCHER: &str = "naos://service/fs/vfs/managed-launch";
 /// The FAT-family filesystem endpoint.
 pub const FS_EXFAT: &str = "naos://service/fs/exfat";
+/// The ext2/ext3/ext4 filesystem endpoint.
+pub const FS_EXT4: &str = "naos://service/fs/ext4";

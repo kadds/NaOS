@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import os
 import re
 import shlex
 import shutil
@@ -40,7 +41,7 @@ BOOT_MODULE_SOURCES = (
     ("platformd", "platformd"),
     ("pcied", "pcied"),
     ("vfsd", "vfsd"),
-    ("rootfsd", "exfatd"),
+    ("rootfsd", "ext4d"),
 )
 # Only the root-disk driver is mandatory. Optional drivers need a matching PCI function.
 # Test-only drivers such as edud are launched by opt-in smoke configurations.
@@ -550,18 +551,22 @@ def prepare_iso(
     )
 
 
-def _stage_rootfs_on_disk(paths: BuildPaths) -> None:
+def _stage_rootfs_on_disk(paths: BuildPaths, *, is_ext4: bool = False) -> None:
     if not paths.rootfs_dir.is_dir():
         raise FileNotFoundError(f"{paths.rootfs_dir} does not exist; build the system root first")
     for guest in OPTIONAL_ROOTFS_FILES:
         if not (paths.rootfs_dir / guest.lstrip("/")).is_file():
             disk.remove_file(paths.disk_image, guest)
+    deferred_links: list[tuple[Path, str]] = []
     for source in sorted(paths.rootfs_dir.rglob("*")):
         relative = source.relative_to(paths.rootfs_dir).as_posix()
         guest = f"/{relative}"
         if guest in LEGACY_BOOT_PATHS:
             continue
         if source.is_symlink():
+            if is_ext4:
+                deferred_links.append((source, guest))
+                continue
             # FAT32 has no symbolic links. Stage applet aliases from the
             # build tree without dereferencing paths in the host filesystem.
             target = source.resolve()
@@ -574,24 +579,29 @@ def _stage_rootfs_on_disk(paths: BuildPaths) -> None:
             disk.ensure_directory(paths.disk_image, str(Path(guest).parent))
             disk.add_file(paths.disk_image, source, guest, replace=True)
 
+    for source, guest in deferred_links:
+        disk.ensure_directory(paths.disk_image, str(Path(guest).parent))
+        resolved = source.resolve()
+        if resolved.is_relative_to(paths.rootfs_dir) and resolved.is_file():
+            target_guest = f"/{resolved.relative_to(paths.rootfs_dir).as_posix()}"
+            disk.add_hardlink(paths.disk_image, target_guest, guest, replace=True)
+        else:
+            disk.add_symlink(paths.disk_image, os.readlink(source), guest, replace=True)
+
 
 def prepare_disk_image(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -> None:
     """Stage the system root and install GRUB on the build-local disk image."""
     if not paths.disk_image.is_file():
         disk.create(paths.disk_image)
-        disk.mkfat(paths.disk_image)
+        disk.mkext4(paths.disk_image)
     kind = disk.filesystem_kind(paths.disk_image)
-    if kind not in {"fat32", "vfat"}:
+    if kind not in {"ext4", "fat32", "vfat"}:
         raise RunError(
-            f"p1 must be FAT32 for the supported FAT root worker (found {kind or 'unformatted'}); "
-            "format it explicitly with util/disk.py mkfat"
+            f"p1 must be ext4 (default) or FAT32 (found {kind or 'unformatted'}); "
+            "format it explicitly with util/disk.py mkext4"
         )
+    is_ext4 = kind == "ext4"
     disk.mount(paths.disk_image)
-    for guest_path in LEGACY_BOOT_PATHS:
-        disk.remove_file(paths.disk_image, guest_path)
-    if not (paths.system_dir / "lib/libdlopendep.so").is_file():
-        disk.remove_file(paths.disk_image, "/bin/sys/lib/libdlopendep.so")
-    _stage_rootfs_on_disk(paths)
     modules = boot_module_sources(system_dir=paths.system_dir)
     staged_modules = tuple(
         (token, source_name)
@@ -607,28 +617,41 @@ def prepare_disk_image(paths: BuildPaths, allow_missing: tuple[str, ...] = ()) -
         raise FileNotFoundError(
             f"{paths.system_dir / source_name} does not exist; build NaOS before starting QEMU"
         )
-    # Stage system boot files via the direct image API after ensuring their dirs.
-    for source_name in ("kernel",) + tuple(source_name for _, source_name in modules):
-        source = paths.system_dir / source_name
-        if not source.is_file():
-            continue
-        guest = module_guest_path(source_name)
-        disk.ensure_directory(paths.disk_image, str(Path(guest).parent))
-        disk.add_file(paths.disk_image, source, guest, replace=True)
-    generated_manifest = _boot_manifest_path(paths, modules)
-    disk.ensure_directory(paths.disk_image, "/etc/service")
-    disk.add_file(
-        paths.disk_image,
-        generated_manifest,
-        module_guest_path("services.toml"),
-        replace=True,
-    )
-    disk.ensure_directory(paths.disk_image, "/boot/grub")
-    config = (REPOSITORY_ROOT / "run/iso/boot/grub/grub.cfg").read_text(encoding="utf-8")
-    config = _remove_missing_module_entries(config, modules, paths.system_dir, allow_missing)
-    config = _append_pci_driver_modules(config, staged_modules)
-    config = _append_system_library_modules(config, staged_modules)
-    disk.install_bios_grub(paths.disk_image, config.encode("utf-8"))
+
+    def _populate() -> None:
+        for guest_path in LEGACY_BOOT_PATHS:
+            disk.remove_file(paths.disk_image, guest_path)
+        if not (paths.system_dir / "lib/libdlopendep.so").is_file():
+            disk.remove_file(paths.disk_image, "/bin/sys/lib/libdlopendep.so")
+        _stage_rootfs_on_disk(paths, is_ext4=is_ext4)
+        # Stage system boot files via the direct image API after ensuring their dirs.
+        for source_name in ("kernel",) + tuple(source_name for _, source_name in modules):
+            source = paths.system_dir / source_name
+            if not source.is_file():
+                continue
+            guest = module_guest_path(source_name)
+            disk.ensure_directory(paths.disk_image, str(Path(guest).parent))
+            disk.add_file(paths.disk_image, source, guest, replace=True)
+        generated_manifest = _boot_manifest_path(paths, modules)
+        disk.ensure_directory(paths.disk_image, "/etc/service")
+        disk.add_file(
+            paths.disk_image,
+            generated_manifest,
+            module_guest_path("services.toml"),
+            replace=True,
+        )
+        disk.ensure_directory(paths.disk_image, "/boot/grub")
+        config = (REPOSITORY_ROOT / "run/iso/boot/grub/grub.cfg").read_text(encoding="utf-8")
+        config = _remove_missing_module_entries(config, modules, paths.system_dir, allow_missing)
+        config = _append_pci_driver_modules(config, staged_modules)
+        config = _append_system_library_modules(config, staged_modules)
+        disk.install_bios_grub(paths.disk_image, config.encode("utf-8"))
+
+    if is_ext4:
+        with disk.ext4_batch(paths.disk_image):
+            _populate()
+    else:
+        _populate()
     disk.umount(paths.disk_image)
 
 
@@ -972,7 +995,7 @@ def run_with_init_script(args: argparse.Namespace, paths: BuildPaths) -> int:
         disk_init_backup: bytes | None = None
         disk_shell_exists = False
         disk_shell_backup: bytes | None = None
-        if paths.disk_image.is_file() and disk.filesystem_kind(paths.disk_image) in {"fat32", "vfat"}:
+        if paths.disk_image.is_file() and disk.filesystem_kind(paths.disk_image) in {"ext4", "fat32", "vfat"}:
             disk_init_exists = disk.entry_exists(paths.disk_image, "/etc/init.sh")
             if disk_init_exists:
                 disk_init_backup = disk.read_file(paths.disk_image, "/etc/init.sh")
@@ -1011,7 +1034,7 @@ def run_with_init_script(args: argparse.Namespace, paths: BuildPaths) -> int:
             try:
                 prepare_disk_image(paths, tuple(getattr(args, "allow_missing_artifact", ())))
             finally:
-                if paths.disk_image.is_file() and disk.filesystem_kind(paths.disk_image) in {"fat32", "vfat"}:
+                if paths.disk_image.is_file() and disk.filesystem_kind(paths.disk_image) in {"ext4", "fat32", "vfat"}:
                     if disk_init_backup is not None:
                         disk_restore = temporary_dir / "disk-init.sh"
                         disk_restore.write_bytes(disk_init_backup)

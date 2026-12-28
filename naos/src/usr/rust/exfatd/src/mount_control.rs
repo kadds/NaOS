@@ -1036,6 +1036,11 @@ impl<D: BlockClient + Clone> control::MountControlHandler for MountControlServer
                 sample_sequence: self.metrics_sequence,
                 sample_time_ns,
                 clock_domain,
+                block_size: 0,
+                total_blocks: 0,
+                free_blocks: 0,
+                total_inodes: 0,
+                free_inodes: 0,
             },
         }))
     }

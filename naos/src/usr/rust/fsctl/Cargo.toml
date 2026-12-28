@@ -1,0 +1,24 @@
+[package]
+name = "fsctl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "fsctl"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+naos-sys = { path = "../naos-sys" }
+naos-idl = { path = "../naos-idl", features = ["alloc", "internal"] }
+servicekit = { path = "../servicekit" }
+tokio = { version = "1.47", default-features = false, features = [
+    "macros",
+    "rt",
+] }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-memory = { path = "../naos-memory" }
+naos-runtime = { path = "../naos-runtime", features = ["cli"] }

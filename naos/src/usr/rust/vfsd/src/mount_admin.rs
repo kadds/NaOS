@@ -487,7 +487,7 @@ impl VfsAdminService<'_> {
         if !wait_invocation(&invocation) {
             return Err(Errno::ENodev);
         }
-        let mut response_wire = [0_u8; 256];
+        let mut response_wire = [0_u8; 512];
         mc_wire::take_get_metrics(&mut invocation, &mut response_wire)
             .map(|response| response.value)
             .map_err(lifecycle_error)
@@ -1073,6 +1073,11 @@ impl vfs::VfsHandler for VfsAdminService<'_> {
                     sample_sequence: 0,
                     sample_time_ns: 0,
                     clock_domain: 0,
+                    block_size: 0,
+                    total_blocks: 0,
+                    free_blocks: 0,
+                    total_inodes: 0,
+                    free_inodes: 0,
                 })
         } else if self.external_workers {
             let source = self.worker_metrics(request.mount_id).map_err(fail)?;
@@ -1106,6 +1111,11 @@ impl vfs::VfsHandler for VfsAdminService<'_> {
                 sample_sequence: 0,
                 sample_time_ns: 0,
                 clock_domain: 0,
+                block_size: 0,
+                total_blocks: 0,
+                free_blocks: 0,
+                total_inodes: 0,
+                free_inodes: 0,
             }
         };
         Ok(MethodReply::new(vfs::get_mount_metrics_response {
@@ -1134,6 +1144,11 @@ impl vfs::VfsHandler for VfsAdminService<'_> {
                 sample_sequence: source.sample_sequence,
                 sample_time_ns: source.sample_time_ns,
                 clock_domain: source.clock_domain,
+                block_size: source.block_size,
+                total_blocks: source.total_blocks,
+                free_blocks: source.free_blocks,
+                total_inodes: source.total_inodes,
+                free_inodes: source.free_inodes,
             },
         }))
     }
@@ -1327,7 +1342,9 @@ impl vfs::VfsHandler for VfsAdminService<'_> {
             let mut path = [0_u8; 128];
             let path_len = path_bytes.len().min(path.len());
             path[..path_len].copy_from_slice(&path_bytes[..path_len]);
-            let fs_name: &[u8] = if mount_id == ROOT_MOUNT_ID {
+            let fs_name: &[u8] = if record.fs_type_len > 0 {
+                &record.fs_type[..record.fs_type_len.min(record.fs_type.len())]
+            } else if mount_id == ROOT_MOUNT_ID {
                 b"ramfs"
             } else if path_bytes.starts_with(b"/tmp") {
                 b"tmpfs"
@@ -1612,6 +1629,11 @@ impl mt_wire::MountTicketHandler for MountTicketService<'_> {
                 request.root_generation,
             )
             .map_err(fail)?;
+        let fs_type_len = (request.fs_type_len as usize).min(request.fs_type.len());
+        if fs_type_len > 0 {
+            self.topology
+                .set_mount_fs_type(info.mount_id, &request.fs_type[..fs_type_len]);
+        }
         // Promote the embedded worker's placeholder backend to the published
         // mount id so data-plane endpoints resolve through `backends`.
         if let Some(backend) = self.pending_backends.remove(&self.ticket) {
@@ -2465,6 +2487,11 @@ impl mc_wire::MountControlHandler for MountControlService<'_> {
                 sample_sequence: 0,
                 sample_time_ns: 0,
                 clock_domain: 0,
+                block_size: 0,
+                total_blocks: 0,
+                free_blocks: 0,
+                total_inodes: 0,
+                free_inodes: 0,
             },
         }))
     }
@@ -3091,6 +3118,8 @@ mod tests {
         let commit = mt_wire::commit_request {
             root_node: 77,
             root_generation: 42,
+            fs_type_len: 0,
+            fs_type: [0_u8; 32],
         };
         let mut commit_invocation = mt_wire::submit_commit(
             &ticket_client,

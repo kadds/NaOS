@@ -52,7 +52,7 @@ observe = [
   { uri = "naos://kernel/memory/pressure", protocol = "Stream" },
   { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog" },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs" },
-  { uri = "naos://service/fs/exfat", protocol = "Directory" },
+  { uri = "naos://service/fs/ext4", protocol = "Directory" },
   { uri = "naos://service/terminal/driver", protocol = "TerminalDriverFactory" },
   { uri = "naos://system/terminal", protocol = "TerminalManager" },
   { uri = "naos://kernel/input/ps2", protocol = "InputDevice" },
@@ -202,9 +202,9 @@ phase = "early"
 image = { module = "rootfsd" }
 requires = ["naos://system/pci/block-device-catalog", "naos://service/fs/vfs/admin"]
 provides = [
-  { uri = "naos://service/fs/exfat", protocol = "Directory" },
+  { uri = "naos://service/fs/ext4", protocol = "Directory" },
 ]
-ready = { uris = ["naos://service/fs/exfat"] }
+ready = { uris = ["naos://service/fs/ext4"] }
 
 [services.namespace]
 resolve = [

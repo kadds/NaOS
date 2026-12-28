@@ -15,8 +15,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 
 from build_paths import build_paths, resolve_build_directory
@@ -27,6 +28,7 @@ PARTITION_NUMBER = 1
 FSTOOL_INSTALL_HINT = "cargo install --git https://github.com/KarpelesLab/fstool --locked --force fstool"
 GRUB_I386_PC_DIRECTORY = Path("/usr/lib/grub/i386-pc")
 GRUB_CORE_LBA = 1
+_EXT4_ACTIVE_BATCH: dict[Path, Path] = {}
 
 
 class DiskError(RuntimeError):
@@ -106,12 +108,115 @@ def image_target(image_file: str | Path, partition: int = PARTITION_NUMBER) -> s
 
 
 def filesystem_kind(image_file: str | Path, partition: int = PARTITION_NUMBER) -> str | None:
-    """Probe a filesystem through fstool; an unformatted partition returns None."""
-    process = run([fstool_command(), "info", image_target(image_file, partition)], check=False)
+    """Probe a partition filesystem (ext4 superblock first, then fstool for FAT/exFAT)."""
+    image = image_path(image_file)
+    try:
+        offset, size = partition_geometry(image, partition)
+    except DiskError:
+        return None
+    if size >= 2048 and image.is_file() and image.stat().st_size >= offset + 2048:
+        with image.open("rb") as f:
+            f.seek(offset + 1024 + 0x38)
+            if f.read(2) == b"\x53\xef":
+                return "ext4"
+    process = run([fstool_command(), "info", image_target(image, partition)], check=False)
     if process.returncode != 0:
         return None
     match = re.search(r"^fs kind:\s+(\S+)", process.stdout, flags=re.MULTILINE)
     return match.group(1).lower() if match else None
+
+
+def extract_partition(image_file: Path, destination_file: Path, offset: int, size: int) -> None:
+    """Extract a partition slice from an image file using regular-file I/O."""
+    if image_file.stat().st_size < offset + size:
+        raise DiskError(f"partition extends beyond image size: {image_file}")
+    with image_file.open("rb") as source, destination_file.open("wb") as destination:
+        source.seek(offset)
+        remaining = size
+        while remaining:
+            chunk = source.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise DiskError("short read while extracting partition")
+            destination.write(chunk)
+            remaining -= len(chunk)
+
+
+@contextmanager
+def ext4_batch(image_file: str | Path, partition: int = PARTITION_NUMBER) -> Iterator[Path]:
+    """Extract an ext4 partition once, apply multiple debugfs ops, and commit once."""
+    image = image_path(image_file)
+    if image in _EXT4_ACTIVE_BATCH:
+        yield _EXT4_ACTIVE_BATCH[image]
+        return
+    offset, size = partition_geometry(image, partition)
+    with tempfile.TemporaryDirectory(prefix="naos-ext4-batch-", dir=image.parent) as directory:
+        part_img = Path(directory) / "p1.ext4"
+        extract_partition(image, part_img, offset, size)
+        _EXT4_ACTIVE_BATCH[image] = part_img
+        try:
+            yield part_img
+        finally:
+            _EXT4_ACTIVE_BATCH.pop(image, None)
+        copy_into_partition(image, part_img, offset, size)
+
+
+def _debugfs_run(part_img: Path, commands: str, *, write: bool = False, check: bool = True) -> subprocess.CompletedProcess[str]:
+    debugfs = require_command("debugfs", "e2fsprogs")
+    cmd = [debugfs]
+    if write:
+        cmd.append("-w")
+    cmd.append(str(part_img))
+    return run(cmd, input_text=commands, check=check)
+
+
+def _debugfs_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _ext4_stat(part_img: Path, guest_path: str) -> str | None:
+    proc = _debugfs_run(part_img, f"stat {_debugfs_quote(guest_path)}\n", write=False, check=False)
+    if proc.returncode != 0 or "File not found" in proc.stderr or "Inode:" not in proc.stdout:
+        return None
+    return proc.stdout
+
+
+def mkext4(image_file: str | Path, label: str = "NAOS_ROOT") -> None:
+    """Format p1 as ext4 without root privileges or loop devices."""
+    image = image_path(image_file)
+    if not image.is_file():
+        raise DiskError(f"disk image does not exist: {image}; run 'disk.py create' first")
+    offset, size = partition_geometry(image)
+    current = filesystem_kind(image)
+    if current == "ext4":
+        print("p1 is already ext4; leaving it unchanged")
+        return
+    if current is not None:
+        raise DiskError(f"refusing to replace existing {current} filesystem on p1")
+
+    mkfs = require_command("mkfs.ext4", "e2fsprogs")
+    with tempfile.TemporaryDirectory(prefix="naos-ext4-format-", dir=image.parent) as directory:
+        formatted = Path(directory) / "filesystem.ext4"
+        with formatted.open("wb") as f:
+            f.truncate(size)
+        run(
+            [
+                mkfs,
+                "-F",
+                "-q",
+                "-b",
+                "4096",
+                "-L",
+                label,
+                "-O",
+                "^orphan_file,^metadata_csum_seed",
+                "-E",
+                "root_owner=0:0",
+                str(formatted),
+            ]
+        )
+        copy_into_partition(image, formatted, offset, size)
+    print(f"formatted p1 as ext4 at byte offset {offset} ({size} bytes)")
 
 
 def copy_into_partition(image_file: Path, source_file: Path, offset: int, size: int) -> None:
@@ -192,6 +297,19 @@ def add_file(
     source = Path(host_file).expanduser().resolve()
     if not source.is_file():
         raise DiskError(f"host source is not a file: {source}")
+    image = image_path(image_file)
+    if image in _EXT4_ACTIVE_BATCH or filesystem_kind(image) == "ext4":
+        mode = 0o100755 if os.access(source, os.X_OK) else 0o100644
+        with ext4_batch(image) as part_img:
+            cmds: list[str] = []
+            if replace and _ext4_stat(part_img, guest_path) is not None:
+                cmds.append(f"rm {_debugfs_quote(guest_path)}")
+            cmds.append(f"write {_debugfs_quote(str(source))} {_debugfs_quote(guest_path)}")
+            cmds.append(f"set_inode_field {_debugfs_quote(guest_path)} uid 0")
+            cmds.append(f"set_inode_field {_debugfs_quote(guest_path)} gid 0")
+            cmds.append(f"set_inode_field {_debugfs_quote(guest_path)} mode 0{mode:o}")
+            _debugfs_run(part_img, "\n".join(cmds) + "\n", write=True)
+        return
     if replace and entry_exists(image_file, guest_path):
         if read_file(image_file, guest_path) == source.read_bytes():
             return
@@ -199,10 +317,85 @@ def add_file(
     run([fstool_command(), "add", image_target(image_file), str(source), guest_path])
 
 
+def add_symlink(
+    image_file: str | Path,
+    target: str,
+    guest_path: str,
+    *,
+    replace: bool = True,
+) -> None:
+    """Create a symbolic link inside an ext4 p1 partition."""
+    if not guest_path.startswith("/"):
+        raise DiskError(f"guest path must be absolute: {guest_path}")
+    image = image_path(image_file)
+    with ext4_batch(image) as part_img:
+        cmds: list[str] = []
+        if replace and _ext4_stat(part_img, guest_path) is not None:
+            cmds.append(f"rm {_debugfs_quote(guest_path)}")
+        cmds.append(f"symlink {_debugfs_quote(guest_path)} {_debugfs_quote(target)}")
+        cmds.append(f"set_inode_field {_debugfs_quote(guest_path)} uid 0")
+        cmds.append(f"set_inode_field {_debugfs_quote(guest_path)} gid 0")
+        _debugfs_run(part_img, "\n".join(cmds) + "\n", write=True)
+
+
+def _ext4_stat_inode_and_links(stat_out: str) -> tuple[int, int] | None:
+    ino_match = re.search(r"Inode:\s+(\d+)", stat_out)
+    links_match = re.search(r"Links:\s+(\d+)", stat_out)
+    if ino_match is None or links_match is None:
+        return None
+    return int(ino_match.group(1)), int(links_match.group(1))
+
+
+def add_hardlink(
+    image_file: str | Path,
+    target_guest_path: str,
+    link_guest_path: str,
+    *,
+    replace: bool = True,
+) -> None:
+    """Create a hard link inside an ext4 p1 partition and maintain i_links_count."""
+    if not target_guest_path.startswith("/") or not link_guest_path.startswith("/"):
+        raise DiskError(
+            f"hardlink paths must be absolute: {target_guest_path} -> {link_guest_path}"
+        )
+    image = image_path(image_file)
+    with ext4_batch(image) as part_img:
+        target_stat = _ext4_stat(part_img, target_guest_path)
+        if target_stat is None:
+            raise DiskError(f"hardlink target does not exist: {target_guest_path}")
+        target_info = _ext4_stat_inode_and_links(target_stat)
+        if target_info is None:
+            raise DiskError(f"failed to parse stat for hardlink target: {target_guest_path}")
+        target_ino, target_links = target_info
+
+        existing_stat = _ext4_stat(part_img, link_guest_path)
+        if existing_stat is not None:
+            existing_info = _ext4_stat_inode_and_links(existing_stat)
+            if existing_info is not None and existing_info[0] == target_ino:
+                return
+            if not replace:
+                raise DiskError(f"hardlink destination already exists: {link_guest_path}")
+            _debugfs_run(part_img, f"rm {_debugfs_quote(link_guest_path)}\n", write=True)
+
+        # debugfs `ln` creates the directory entry without bumping i_links_count,
+        # so update links_count explicitly to keep the filesystem e2fsck-clean.
+        cmds = [
+            f"ln {_debugfs_quote(target_guest_path)} {_debugfs_quote(link_guest_path)}",
+            f"set_inode_field {_debugfs_quote(target_guest_path)} links_count {target_links + 1}",
+        ]
+        _debugfs_run(part_img, "\n".join(cmds) + "\n", write=True)
+
+
 def remove_file(image_file: str | Path, guest_path: str) -> None:
     """Remove a file from an image partition when it exists."""
     if not guest_path.startswith("/"):
         raise DiskError(f"guest path must be absolute: {guest_path}")
+    image = image_path(image_file)
+    if image in _EXT4_ACTIVE_BATCH or filesystem_kind(image) == "ext4":
+        with ext4_batch(image) as part_img:
+            if _ext4_stat(part_img, guest_path) is not None:
+                _debugfs_run(part_img, f"rm {_debugfs_quote(guest_path)}\n", write=True)
+        return
     if entry_exists(image_file, guest_path):
         run([fstool_command(), "rm", image_target(image_file), guest_path])
 
@@ -211,6 +404,20 @@ def read_file(image_file: str | Path, guest_path: str) -> bytes:
     """Read a file from an image partition without mounting it."""
     if not guest_path.startswith("/"):
         raise DiskError(f"guest path must be absolute: {guest_path}")
+    image = image_path(image_file)
+    if image in _EXT4_ACTIVE_BATCH or filesystem_kind(image) == "ext4":
+        with ext4_batch(image) as part_img:
+            with tempfile.NamedTemporaryFile(prefix="naos-ext4-cat-", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+            try:
+                _debugfs_run(
+                    part_img,
+                    f"dump {_debugfs_quote(guest_path)} {_debugfs_quote(str(tmp_path))}\n",
+                    write=False,
+                )
+                return tmp_path.read_bytes()
+            finally:
+                tmp_path.unlink(missing_ok=True)
     command = [fstool_command(), "cat", image_target(image_file), guest_path]
     print(f"> {command_text(command)}")
     process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -221,12 +428,13 @@ def read_file(image_file: str | Path, guest_path: str) -> bytes:
     return process.stdout
 
 
-def create(image_file: str | Path, size: str = "384M") -> None:
+def create(image_file: str | Path, size: str = "384M", fs_type: str = "ext4") -> None:
     """Create a raw image with a DOS partition table and a single p1 slot."""
     image = image_path(image_file)
     if image.exists():
         print(f"disk image already exists: {image}")
         return
+    part_type = "83" if fs_type == "ext4" else "c"
     qemu_img = require_command("qemu-img", "qemu-img")
     sfdisk = require_command("sfdisk", "util-linux")
     image.parent.mkdir(parents=True, exist_ok=True)
@@ -234,12 +442,12 @@ def create(image_file: str | Path, size: str = "384M") -> None:
     try:
         run(
             [sfdisk, "--no-reread", "--no-tell-kernel", str(image)],
-            input_text="label: dos\nunit: sectors\n\nstart=2048, type=c, bootable\n",
+            input_text=f"label: dos\nunit: sectors\n\nstart=2048, type={part_type}, bootable\n",
         )
     except DiskError:
         image.unlink(missing_ok=True)
         raise
-    print(f"created {image} ({size}) with DOS partition p1")
+    print(f"created {image} ({size}) with DOS partition p1 (type={part_type})")
 
 
 def mount(image_file: str | Path) -> None:
@@ -247,7 +455,7 @@ def mount(image_file: str | Path) -> None:
     image = image_path(image_file)
     kind = filesystem_kind(image)
     if kind is None:
-        raise DiskError(f"p1 is not a recognized filesystem in {image}; run mkfat or mkexfat first")
+        raise DiskError(f"p1 is not a recognized filesystem in {image}; run mkext4, mkfat, or mkexfat first")
     print(f"direct image mode: p1 is {kind}; no loop device or host mount is needed")
 
 
@@ -255,6 +463,11 @@ def directory_exists(image_file: str | Path, guest_path: str) -> bool:
     """Return whether ``guest_path`` names a directory in the image."""
     if not guest_path.startswith("/"):
         raise DiskError(f"guest path must be absolute: {guest_path}")
+    image = image_path(image_file)
+    if image in _EXT4_ACTIVE_BATCH or filesystem_kind(image) == "ext4":
+        with ext4_batch(image) as part_img:
+            st = _ext4_stat(part_img, guest_path)
+            return st is not None and "Type: directory" in st
     process = run(
         [fstool_command(), "ls", image_target(image_file), guest_path],
         check=False,
@@ -266,6 +479,24 @@ def ensure_directory(image_file: str | Path, guest_path: str) -> None:
     """Create each missing component of an absolute image directory path."""
     if not guest_path.startswith("/"):
         raise DiskError(f"guest path must be absolute: {guest_path}")
+    image = image_path(image_file)
+    if image in _EXT4_ACTIVE_BATCH or filesystem_kind(image) == "ext4":
+        with ext4_batch(image) as part_img:
+            current = ""
+            cmds: list[str] = []
+            for component in guest_path.strip("/").split("/"):
+                if not component:
+                    continue
+                current += f"/{component}"
+                if _ext4_stat(part_img, current) is not None:
+                    continue
+                cmds.append(f"mkdir {_debugfs_quote(current)}")
+                cmds.append(f"set_inode_field {_debugfs_quote(current)} uid 0")
+                cmds.append(f"set_inode_field {_debugfs_quote(current)} gid 0")
+                cmds.append(f"set_inode_field {_debugfs_quote(current)} mode 040755")
+            if cmds:
+                _debugfs_run(part_img, "\n".join(cmds) + "\n", write=True)
+        return
     current = ""
     for component in guest_path.strip("/").split("/"):
         if not component:
@@ -286,8 +517,9 @@ def install_bios_grub(image_file: str | Path, config: bytes) -> None:
     image = image_path(image_file)
     if not image.is_file():
         raise DiskError(f"disk image does not exist: {image}")
-    if filesystem_kind(image) not in {"fat32", "vfat", "exfat"}:
-        raise DiskError(f"p1 is not a FAT filesystem in {image}; format it before installing GRUB")
+    kind = "ext4" if image in _EXT4_ACTIVE_BATCH else filesystem_kind(image)
+    if kind not in {"ext4", "fat32", "vfat", "exfat"}:
+        raise DiskError(f"p1 is not a supported filesystem in {image}; format it before installing GRUB")
 
     grub_mkimage = shutil.which("grub-mkimage")
     if grub_mkimage is None or not GRUB_I386_PC_DIRECTORY.is_dir():
@@ -307,6 +539,7 @@ def install_bios_grub(image_file: str | Path, config: bytes) -> None:
                 "(hd0,msdos1)/boot/grub",
                 "biosdisk",
                 "part_msdos",
+                "ext2",
                 "exfat",
                 "fat",
                 "multiboot2",
@@ -349,9 +582,23 @@ def install_bios_grub(image_file: str | Path, config: bytes) -> None:
 
         # normal.mod loads additional commands and filesystem helpers from
         # this directory at boot, so retain the complete platform module set.
-        for module in sorted(GRUB_I386_PC_DIRECTORY.iterdir()):
-            if module.is_file():
-                add_file(image, module, f"/boot/grub/i386-pc/{module.name}", replace=True)
+        if kind == "ext4":
+            with ext4_batch(image) as part_img:
+                cmds: list[str] = []
+                for module in sorted(GRUB_I386_PC_DIRECTORY.iterdir()):
+                    if module.is_file():
+                        dst = f"/boot/grub/i386-pc/{module.name}"
+                        if _ext4_stat(part_img, dst) is not None:
+                            cmds.append(f"rm {_debugfs_quote(dst)}")
+                        cmds.append(f"write {_debugfs_quote(str(module))} {_debugfs_quote(dst)}")
+                        cmds.append(f"set_inode_field {_debugfs_quote(dst)} uid 0")
+                        cmds.append(f"set_inode_field {_debugfs_quote(dst)} gid 0")
+                if cmds:
+                    _debugfs_run(part_img, "\n".join(cmds) + "\n", write=True)
+        else:
+            for module in sorted(GRUB_I386_PC_DIRECTORY.iterdir()):
+                if module.is_file():
+                    add_file(image, module, f"/boot/grub/i386-pc/{module.name}", replace=True)
 
 
 def entry_exists(image_file: str | Path, guest_path: str) -> bool:
@@ -361,6 +608,10 @@ def entry_exists(image_file: str | Path, guest_path: str) -> bool:
     normalized = posixpath.normpath(guest_path)
     if normalized == "/":
         return True
+    image = image_path(image_file)
+    if image in _EXT4_ACTIVE_BATCH or filesystem_kind(image) == "ext4":
+        with ext4_batch(image) as part_img:
+            return _ext4_stat(part_img, normalized) is not None
     parent = posixpath.dirname(normalized) or "/"
     name = posixpath.basename(normalized)
     process = run(
@@ -409,6 +660,7 @@ def parse_arguments() -> argparse.Namespace:
     create_parser.add_argument("--size", default="96M", help="raw image size for a new disk (default: 96M)")
 
     commands = (
+        ("mkext4", "format p1 as ext4"),
         ("mkfat", "format p1 as FAT32"),
         ("mkexfat", "format p1 as exFAT"),
         ("add", "copy a host file into p1"),
@@ -433,6 +685,8 @@ def main() -> int:
         image = image_argument(args)
         if args.command == "create":
             create(image, args.size)
+        elif args.command == "mkext4":
+            mkext4(image)
         elif args.command == "mkfat":
             mkfat(image)
         elif args.command == "mkexfat":

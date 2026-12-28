@@ -112,8 +112,8 @@ fn early_image_admission_is_fixed_but_grants_follow_the_manifest() {
 #[test]
 fn memory_object_publications_must_be_resources() {
     let source = production().replace(
-        "provides = [\n  { uri = \"naos://service/fs/exfat\", protocol = \"Directory\" },",
-        "provides = [\n  { uri = \"naos://service/fs/exfat\", protocol = \"Directory\" },\n  { uri = \"naos://service/test/image\", protocol = \"MemoryObject\", kind = \"listener\" },",
+        "provides = [\n  { uri = \"naos://service/fs/ext4\", protocol = \"Directory\" },",
+        "provides = [\n  { uri = \"naos://service/fs/ext4\", protocol = \"Directory\" },\n  { uri = \"naos://service/test/image\", protocol = \"MemoryObject\", kind = \"listener\" },",
     );
     assert_error(
         &source,
