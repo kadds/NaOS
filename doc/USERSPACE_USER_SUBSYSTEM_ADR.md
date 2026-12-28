@@ -1,6 +1,6 @@
-# PRD：NaOS 用户子系统与文件系统权限架构（`authd`、内核凭证与 `vfsd` DAC）
+# ADR：NaOS 用户子系统与文件系统权限架构（`authd`、内核凭证与 `vfsd` DAC）
 
-- 状态：Draft / Review Ready（核心架构与边界已收敛，待最终审阅后进入 M1 实施）
+- 状态：Accepted（已实施）
 - 日期：2026-12-27
 - 适用范围：NaOS x86-64 内核进程凭证与 IPC 身份打标、用户态认证与用户管理服务 `authd`、公共 DAC 判定库 `naos-dac`、`vfsd` / `tmpfsd` / `exfatd` 文件系统权限、`ServiceDirectory` 视图隔离、`mlibc` POSIX 适配、`gettyd` / `ttyd` / `initd` 及基础用户态工具
 - 关联文档：
@@ -9,7 +9,7 @@
   - [用户态文件系统架构](USERSPACE_FILESYSTEM_ADR.md)
   - [VFS 与块设备架构](VFS_BLOCK_DEVICE_ADR.md)
   - [用户态 TTY / PTY 架构](TTY_PTY_USERSPACE_ADR.md)
-  - [用户态输入子系统 PRD](USERSPACE_INPUT_PRD.md)
+  - [用户态输入子系统 ADR](USERSPACE_INPUT_ADR.md)
 
 ---
 

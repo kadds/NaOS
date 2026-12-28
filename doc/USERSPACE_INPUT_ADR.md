@@ -1,6 +1,6 @@
-# PRD：NaOS 用户态输入子系统重构（`inputd`、Linux evdev 与多 Seat/多端支持）
+# ADR：NaOS 用户态输入子系统重构（`inputd`、Linux evdev 与多 Seat/多端支持）
 
-- 状态：Draft / Review Ready（架构与协议细节已收敛，待确认后进入 M1 实施）
+- 状态：Accepted（已实施）
 - 日期：2026-12-27
 - 适用范围：NaOS x86-64 内核 PS/2 (8042) 驱动、VirtIO-Input 驱动、用户态输入汇聚服务 `inputd`、NaoIDL 输入/显示协议、`consoled` 与未来图形合成器（`compositor`）
 - 关联文档：

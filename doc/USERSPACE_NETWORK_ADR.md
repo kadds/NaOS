@@ -1,6 +1,6 @@
-# PRD：NaOS 用户态网络栈（基于 `smoltcp` 与 VirtIO-net）
+# ADR：NaOS 用户态网络栈（基于 `smoltcp` 与 VirtIO-net）
 
-- 状态：Review Ready（核心决策已锁定，可进入 M1 实施）
+- 状态：Accepted（已实施）
 - 日期：2026-12-23
 - 适用范围：NaOS x86-64 用户态网络服务 `netd`、NaoIDL 网络协议、`mlibc` / `rust-naos` 网络适配及基础网络工具
 - 关联文档：
@@ -16,7 +16,7 @@ NaOS 已在用户态完成现代 VirtIO 网卡驱动 `virtionetd`（[virtio_net.
 
 但目前系统尚无 L2/L3/L4 协议栈、Socket 服务与域名解析能力，用户态程序无法进行 TCP/UDP 通信或访问网络服务。
 
-本 PRD 定义 NaOS 用户态网络栈 **`netd`** 的产品与技术需求，核心目标为：
+本 ADR 定义 NaOS 用户态网络栈 **`netd`** 的架构与技术设计，核心目标为：
 
 1. **优先打通 VirtIO-net 后端**：复用现有 `virtionetd` / `NetworkDevice` 接口，在不修改内核驱动边界的前提下构建完整可用的用户态网络栈。
 2. **引入成熟开源协议栈 `smoltcp`**：覆盖 L2（Ethernet / ARP）、L3（IPv4 / ICMPv4）、L4（UDP / TCP）及基础网络配置协议（DHCPv4 / DNS 客户端），避免从零手写复杂 TCP 状态机。
@@ -46,7 +46,7 @@ NaOS 已在用户态完成现代 VirtIO 网卡驱动 `virtionetd`（[virtio_net.
 
 ### 2.2 明确非目标（Non-Goals / 后续期次）
 
-以下能力不纳入本 PRD 首版，避免范围膨胀：
+以下能力不纳入本 ADR 首版，避免范围膨胀：
 
 - **非 VirtIO 物理网卡驱动**（如 e1000 / RTL8139 / Wi-Fi）：后续新增驱动只需实现同一 `NetworkDevice` 协议即可接入 `netd`。
 - **IPv6 实现期次分离**：**NaoIDL 协议从首版起即按双栈（IPv4/IPv6）一次设计到位**，但 M1/M2 先启用 IPv4 实现，完整 IPv6（NDP/SLAAC/ICMPv6/AAAA）在 P2 阶段零 ABI 破坏开启。
