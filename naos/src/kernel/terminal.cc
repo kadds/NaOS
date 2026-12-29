@@ -552,8 +552,8 @@ bool terminal_manager::switch_term(int index)
         return true;
     }
 
-    framebuffer_user_enabled_state.store(false, std::memory_order_release);
-    if (framebuffer_user_writer.load(std::memory_order_acquire))
+    framebuffer_user_enabled_state.store(false, std::memory_order_seq_cst);
+    if (framebuffer_user_writer.load(std::memory_order_seq_cst))
     {
         bool notify = false;
         {
@@ -710,14 +710,14 @@ bool try_acquire_framebuffer_user_writer()
     if (!framebuffer_user_enabled_state.load(std::memory_order_acquire))
         return false;
     bool expected = false;
-    if (!framebuffer_user_writer.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+    if (!framebuffer_user_writer.compare_exchange_strong(expected, true, std::memory_order_seq_cst))
         return false;
     if (framebuffer_kernel_rendering.load(std::memory_order_acquire))
     {
         framebuffer_render_wait.do_wait([] { return !framebuffer_kernel_rendering.load(std::memory_order_acquire); },
                                         nullptr, nullptr, nullptr, false, task::block_reason::mutex);
     }
-    if (!framebuffer_user_enabled_state.load(std::memory_order_acquire))
+    if (!framebuffer_user_enabled_state.load(std::memory_order_seq_cst))
     {
         set_framebuffer_user_writer(false);
         return false;
