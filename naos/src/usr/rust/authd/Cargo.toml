@@ -51,6 +51,12 @@ path = "src/bin/id.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "whoami"
+path = "src/bin/whoami.rs"
+test = false
+bench = false
+
 [dependencies]
 naos-sys = { path = "../naos-sys" }
 naos-runtime = { path = "../naos-runtime" }

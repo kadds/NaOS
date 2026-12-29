@@ -250,6 +250,56 @@ mod naos_boot {
         )
     }
 
+    /// Prepare an unmanaged session process with distinct stdin, stdout, and
+    /// stderr capabilities (for example separate pipes for non-interactive
+    /// `exec`, or duplicated PTY slave handles for an interactive shell).
+    #[cfg(target_os = "naos")]
+    pub fn prepare_unmanaged_session_process_with_stdio(
+        executable: OwnedHandle,
+        path: &CStr,
+        argv: &[&CStr],
+        env: &[&CStr],
+        root_and_cwd: [OwnedHandle; 2],
+        service_directory: OwnedHandle,
+        stdio: [OwnedHandle; 3],
+    ) -> Result<(u64, OwnedHandle), SpawnError> {
+        let [root, cwd] = root_and_cwd;
+        let [stdin, stdout, stderr] = stdio;
+        let PreparedEarlyService {
+            pid,
+            process,
+            parent,
+        } = prepare_process_image_with_flags(
+            executable,
+            path,
+            argv,
+            env,
+            sys::PROCESS_SPAWN_UNMANAGED,
+        )?;
+        let message = BootstrapMessage {
+            struct_size: size_of::<BootstrapMessage>() as u32,
+            flags: 0,
+            version: 5,
+            resource_count: 6,
+            root_directory: 0,
+            current_directory: 1,
+            service_directory: 2,
+            stdin_stream: 3,
+            stdout_stream: 4,
+            stderr_stream: 5,
+            argc: argv.len() as u64,
+            envc: env.len() as u64,
+            reserved0: 0,
+            reserved1: 0,
+        };
+        send_bootstrap(
+            &parent,
+            &message,
+            [root, cwd, service_directory, stdin, stdout, stderr],
+        )?;
+        Ok((pid, process))
+    }
+
     fn prepare_session_process_flags(
         executable: OwnedHandle,
         path: &CStr,
@@ -501,7 +551,8 @@ mod naos_boot {
 #[cfg(target_os = "naos")]
 pub use naos_boot::{
     PreparedEarlyService, open_executable_module, open_module, prepare_early_service, prepare_init,
-    prepare_session_process, prepare_unmanaged_session_process, read_module,
+    prepare_session_process, prepare_unmanaged_session_process,
+    prepare_unmanaged_session_process_with_stdio, read_module,
 };
 
 #[cfg(test)]

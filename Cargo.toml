@@ -19,6 +19,7 @@ members = [
     "naos/src/usr/rust/tmpfsd",
     "naos/src/usr/rust/gettyd",
     "naos/src/usr/rust/authd",
+    "naos/src/usr/rust/sshd",
     "naos/src/usr/rust/naos-bpf-agent",
     "naos/src/usr/rust/ld-naos",
     "naos/src/usr/rust/naos-idl",
@@ -55,6 +56,8 @@ exclude = [
 mio = { path = "naos/third_party/mio" }
 tokio = { path = "naos/third_party/tokio/tokio" }
 libc = { path = "naos/third_party/libc" }
+home = { path = "naos/third_party/home" }
+russh-cryptovec = { path = "naos/third_party/russh-cryptovec" }
 
 [patch."https://github.com/qmonnet/rbpf"]
 rbpf = { path = "naos/third_party/rbpf" }

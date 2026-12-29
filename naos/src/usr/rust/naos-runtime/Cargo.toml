@@ -11,6 +11,10 @@ entry = []
 cli = ["alloc", "entry"]
 alloc = []
 loader-tls-bootstrap = []
+getrandom-custom = ["dep:getrandom"]
 
 [dependencies]
 naos-sys = { path = "../naos-sys" }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+getrandom = { version = "0.2", default-features = false, features = ["custom"], optional = true }

@@ -34,7 +34,7 @@ fn production_config_parses_and_hash_changes_when_the_source_changes() {
     let parsed = Manifest::parse(source.as_bytes()).unwrap();
     let validated = parsed.validate(&SystemProtocolCatalog).unwrap();
 
-    assert_eq!(validated.manifest.services.len(), 14);
+    assert_eq!(validated.manifest.services.len(), 15);
     assert!(
         validated
             .manifest

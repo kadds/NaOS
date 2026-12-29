@@ -48,6 +48,7 @@ set(NAOS_LOGIN_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/login)
 set(NAOS_SU_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/su)
 set(NAOS_SUDO_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/sudo)
 set(NAOS_NAOS_ID_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/id)
+set(NAOS_WHOAMI_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/whoami)
 set(NAOS_FIFOD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/fifod)
 set(NAOS_UDSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/udsd)
 set(NAOS_NETD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/netd)
@@ -57,6 +58,7 @@ set(NAOS_PING_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/ping)
 set(NAOS_NETCTL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/netctl)
 set(NAOS_TMPFSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/tmpfsd)
 set(NAOS_GETTYD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/gettyd)
+set(NAOS_SSHD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/sshd)
 set(NAOS_TOP_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/naos-top)
 set(NAOS_LD_NAOS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/loader-cargo-target)
 set(NAOS_SHARED_TARGET_JSON ${NAOS_RUST_ROOT}/targets/x86_64-unknown-naos-shared.json)
@@ -77,6 +79,7 @@ set(NAOS_LOGIN_INSTALL ${ROOT_FS_DIR}/bin/login)
 set(NAOS_SU_INSTALL ${ROOT_FS_DIR}/bin/su)
 set(NAOS_SUDO_INSTALL ${ROOT_FS_DIR}/bin/sudo)
 set(NAOS_NAOS_ID_INSTALL ${ROOT_FS_DIR}/bin/naos-id)
+set(NAOS_WHOAMI_INSTALL ${ROOT_FS_DIR}/bin/whoami)
 set(NAOS_FIFOD_INSTALL ${ROOT_FS_DIR}/bin/sys/fifod)
 set(NAOS_UDSD_INSTALL ${ROOT_FS_DIR}/bin/sys/udsd)
 set(NAOS_NETD_INSTALL ${ROOT_FS_DIR}/bin/sys/netd)
@@ -86,6 +89,7 @@ set(NAOS_PING_INSTALL ${ROOT_FS_DIR}/bin/ping)
 set(NAOS_NETCTL_INSTALL ${ROOT_FS_DIR}/bin/netctl)
 set(NAOS_TMPFSD_INSTALL ${ROOT_FS_DIR}/bin/sys/tmpfsd)
 set(NAOS_GETTYD_INSTALL ${ROOT_FS_DIR}/bin/sys/gettyd)
+set(NAOS_SSHD_INSTALL ${ROOT_FS_DIR}/bin/sys/sshd)
 set(NAOS_TOP_INSTALL ${ROOT_FS_DIR}/bin/naos-top)
 set(NAOS_SERVICES_MANIFEST "${NAOS_RUST_ROOT}/initd-config/services.toml" CACHE FILEPATH
     "Service manifest to package as the boot configset")
@@ -287,8 +291,8 @@ list(APPEND NAOS_RUST_SOURCES ${NAOS_RUST_IDL_SCHEMAS})
 set(NAOS_RUST_BYPRODUCTS
     ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY} ${NAOS_EXT4D_BINARY} ${NAOS_FSCTL_BINARY}
     ${NAOS_INITD_BINARY}
-    ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_AUTHD_BINARY} ${NAOS_USERCTL_BINARY} ${NAOS_PASSWD_BINARY} ${NAOS_LOGIN_BINARY} ${NAOS_SU_BINARY} ${NAOS_SUDO_BINARY} ${NAOS_NAOS_ID_BINARY} ${NAOS_FIFOD_BINARY}
-    ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY}
+    ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_AUTHD_BINARY} ${NAOS_USERCTL_BINARY} ${NAOS_PASSWD_BINARY} ${NAOS_LOGIN_BINARY} ${NAOS_SU_BINARY} ${NAOS_SUDO_BINARY} ${NAOS_NAOS_ID_BINARY} ${NAOS_WHOAMI_BINARY} ${NAOS_FIFOD_BINARY}
+    ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY} ${NAOS_SSHD_BINARY}
     ${NAOS_TOP_BINARY}
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_VIRTIOIOD_BINARY}
     ${NAOS_RUST_MAP})
@@ -345,6 +349,7 @@ add_custom_command(
             --package inputd
             --package tmpfsd
             --package gettyd
+            --package sshd
             --package naos-top
             --package platformd
             --package pcied
@@ -734,6 +739,7 @@ add_naos_special_service(netd ${NAOS_NETD_BINARY} ${NAOS_NETD_INSTALL})
 add_naos_special_service(inputd ${NAOS_INPUTD_BINARY} ${NAOS_INPUTD_INSTALL})
 add_naos_special_service(tmpfsd ${NAOS_TMPFSD_BINARY} ${NAOS_TMPFSD_INSTALL})
 add_naos_special_service(gettyd ${NAOS_GETTYD_BINARY} ${NAOS_GETTYD_INSTALL})
+add_naos_special_service(sshd ${NAOS_SSHD_BINARY} ${NAOS_SSHD_INSTALL})
 
 add_custom_command(
     OUTPUT ${NAOS_TOP_INSTALL}
@@ -781,7 +787,8 @@ foreach(_auth_tool IN ITEMS
     "login;${NAOS_LOGIN_BINARY};${NAOS_LOGIN_INSTALL}"
     "su;${NAOS_SU_BINARY};${NAOS_SU_INSTALL}"
     "sudo;${NAOS_SUDO_BINARY};${NAOS_SUDO_INSTALL}"
-    "naos-id;${NAOS_NAOS_ID_BINARY};${NAOS_NAOS_ID_INSTALL}")
+    "naos-id;${NAOS_NAOS_ID_BINARY};${NAOS_NAOS_ID_INSTALL}"
+    "whoami;${NAOS_WHOAMI_BINARY};${NAOS_WHOAMI_INSTALL}")
     list(GET _auth_tool 0 _tool_name)
     list(GET _auth_tool 1 _tool_bin)
     list(GET _auth_tool 2 _tool_dst)

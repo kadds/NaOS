@@ -16,10 +16,14 @@ while IFS= read -r entry || [ -n "${entry}" ]; do
             ;;
         CONFIG_*=*)
             key=${entry%%=*}
-            sed -i \
-                -e "s|^# ${key} is not set$|${entry}|" \
-                -e "s|^${key}=.*$|${entry}|" \
-                "${build_dir}/.config"
+            if grep -qE "^(# ${key} is not set|${key}=.*)$" "${build_dir}/.config"; then
+                sed -i \
+                    -e "s|^# ${key} is not set$|${entry}|" \
+                    -e "s|^${key}=.*$|${entry}|" \
+                    "${build_dir}/.config"
+            else
+                printf '%s\n' "${entry}" >> "${build_dir}/.config"
+            fi
             ;;
     esac
 done < "${config_fragment}"

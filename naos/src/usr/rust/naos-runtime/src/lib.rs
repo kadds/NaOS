@@ -157,6 +157,28 @@ pub unsafe extern "C" fn __naos_runtime_current_tid() -> i64 {
     unsafe { sys::_s_current_tid() }
 }
 
+#[cfg(all(feature = "alloc", target_os = "naos", not(test)))]
+#[unsafe(no_mangle)]
+pub extern "C" fn __naos_runtime_service_directory() -> sys::Handle {
+    with_context(|_, boot| boot.service_directory.raw()).unwrap_or(sys::HANDLE_INVALID)
+}
+
+#[cfg(all(target_os = "naos", feature = "getrandom-custom", not(test)))]
+fn naos_getrandom_v02(dest: &mut [u8]) -> Result<(), getrandom::Error> {
+    if dest.is_empty() {
+        return Ok(());
+    }
+    let rc = unsafe { sys::_s_getrandom(dest.as_mut_ptr(), dest.len(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(getrandom::Error::UNEXPECTED)
+    }
+}
+
+#[cfg(all(target_os = "naos", feature = "getrandom-custom", not(test)))]
+getrandom::register_custom_getrandom!(naos_getrandom_v02);
+
 #[cfg(all(feature = "alloc", not(test)))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __naos_runtime_current_pid() -> i64 {

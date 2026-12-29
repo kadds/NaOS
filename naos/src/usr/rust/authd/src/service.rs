@@ -271,6 +271,7 @@ impl AuthServiceHandler for AuthSvcCtx {
             .take(request.cwd)
             .ok_or_else(|| FailInvocation::domain(-EINVAL))?;
 
+        let interactive_login = (request.flags & 1) != 0;
         let child_proc = spawn_with_credentials(
             self.state.borrow().root_directory,
             self.state.borrow().service_directory,
@@ -278,6 +279,7 @@ impl AuthServiceHandler for AuthSvcCtx {
             &groups,
             &exec_path,
             request.argv_bytes,
+            interactive_login,
             stdin_h,
             stdout_h,
             stderr_h,
@@ -444,9 +446,10 @@ fn spawn_with_credentials(
     groups: &[u32],
     exec_path: &str,
     argv_bytes: &[u8],
+    interactive_login: bool,
     stdin_h: OwnedHandle,
-    _stdout_h: OwnedHandle,
-    _stderr_h: OwnedHandle,
+    stdout_h: OwnedHandle,
+    stderr_h: OwnedHandle,
     cwd_h: OwnedHandle,
 ) -> Result<OwnedHandle, i64> {
     // Open executable via root_dir.
@@ -537,14 +540,14 @@ fn spawn_with_credentials(
     let argv_refs: Vec<&std::ffi::CStr> = argv_owned.iter().map(|s| s.as_c_str()).collect();
     let env_refs: Vec<&std::ffi::CStr> = env_owned.iter().map(|s| s.as_c_str()).collect();
 
-    let (_pid, proc_h) = servicekit::boot::prepare_unmanaged_session_process(
+    let (_pid, proc_h) = servicekit::boot::prepare_unmanaged_session_process_with_stdio(
         exec_handle,
         path_c.as_c_str(),
         &argv_refs,
         &env_refs,
         [root_clone, cwd_h],
         sdir_owned,
-        stdin_h,
+        [stdin_h, stdout_h, stderr_h],
     )
     .map_err(|_| EINVAL)?;
 
@@ -579,6 +582,21 @@ fn spawn_with_credentials(
     servicekit::wait_for_completion(cred_inv.get(), 5_000_000);
     let mut cred_resp = [0u8; 64];
     process::take_set_credentials(&mut cred_inv, &mut cred_resp).map_err(|_| EPERM)?;
+
+    if interactive_login {
+        let mut sess_wire = [0u8; 32];
+        if let Ok(mut sess_inv) = process::submit_set_session(
+            &proc_ep,
+            &process::set_session_request {},
+            ResourceTransferBuilder::new(),
+            &mut sess_wire,
+            0,
+        ) {
+            servicekit::wait_for_completion(sess_inv.get(), 5_000_000);
+            let mut sess_resp = [0u8; 64];
+            let _ = process::take_set_session(&mut sess_inv, &mut sess_resp);
+        }
+    }
 
     // Start the deferred child.
     let mut start_wire = [0u8; 32];

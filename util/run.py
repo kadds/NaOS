@@ -764,7 +764,16 @@ def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> No
     if default_p0_full:
         klog_path = paths.build_dir / "virtio_klog.log"
         klog_path.parent.mkdir(parents=True, exist_ok=True)
-        args.qemu_netdev = [*getattr(args, "qemu_netdev", ()), "user,id=naos-net0"]
+        netdev_spec = "user,id=naos-net0"
+        if not getattr(args, "no_ssh_port", False):
+            ssh_port = getattr(args, "ssh_port", 2222)
+            if ssh_port is None:
+                ssh_port = 2222
+            if ssh_port != 0:
+                if not (1 <= ssh_port <= 65535):
+                    raise ValueError(f"--ssh-port must be 0 or in 1..65535, got {ssh_port}")
+                netdev_spec = f"{netdev_spec},hostfwd=tcp:127.0.0.1:{ssh_port}-:22"
+        args.qemu_netdev = [*getattr(args, "qemu_netdev", ()), netdev_spec]
         if getattr(args, "no_vcon_socket", False):
             vcon_socket_path = None
         else:
@@ -920,6 +929,18 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-vcon-socket",
         action="store_true",
         help="disable the default Unix socket backend on the VirtioConsole shell",
+    )
+    ssh_group = parser.add_mutually_exclusive_group()
+    ssh_group.add_argument(
+        "--ssh-port",
+        type=int,
+        default=2222,
+        help="forward host TCP 127.0.0.1:<PORT> to guest port 22 (SSH) on naos-net0 (default: 2222; 0 disables)",
+    )
+    ssh_group.add_argument(
+        "--no-ssh-port",
+        action="store_true",
+        help="disable the default host SSH port forwarding on naos-net0",
     )
     parser.add_argument("--qemu-start-time-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--no-reboot", action="store_true", help="keep QEMU stopped after guest shutdown or reset")

@@ -14,7 +14,7 @@ for link in "$r"/*; do
     fi
 done
 
-for applet in sh grep sed find xargs time vi; do
+for applet in sh grep sed find xargs time vi clear reset stty which; do
     ln -sf busybox "${r}/${applet}"
 done
 

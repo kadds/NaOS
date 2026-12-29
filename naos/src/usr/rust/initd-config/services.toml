@@ -332,15 +332,30 @@ root = "system"
 [services.namespace]
 connect = [
   { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
+  { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_inspect"] },
+  { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog", rights = ["invoke", "pci_block_catalog_list", "pci_block_catalog_open"] },
+  { uri = "naos://system/platform/power/control", protocol = "PlatformPowerControl", rights = ["invoke"] },
   { uri = "naos://system/user-dir", protocol = "UserDirectory", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/auth", protocol = "AuthService", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/auth/admin", protocol = "AuthAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/dev/null", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/dev/zero", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/full", protocol = "PseudoDevice", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/dev/urandom", protocol = "EntropySource", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/random", protocol = "EntropySource", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/rtc", protocol = "RtcClock", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/dev/rtc0", protocol = "RtcClock", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/shm", protocol = "SharedMemoryManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/fifo", protocol = "FifoManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+]
+resolve = [
+  { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
+  { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list", "system_status_process_control"] },
+  { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
+  { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
 ]
 
 [[services]]
@@ -468,4 +483,31 @@ resolve = [
   { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list", "system_status_process_control"] },
   { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
   { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
+]
+
+[[services]]
+name = "sshd"
+oom_protect = true
+phase = "system"
+image = { path = "/bin/sys/sshd" }
+requires = [
+  "naos://system/net",
+  "naos://system/auth",
+  "naos://system/terminal",
+  "naos://service/fs/vfs",
+]
+provides = []
+ready = { uris = [] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "klog", stderr = "klog" }
+root = "system"
+
+[services.namespace]
+connect = [
+  { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"] },
+  { uri = "naos://system/auth", protocol = "AuthService", rights = ["invoke"] },
+  { uri = "naos://system/user-dir", protocol = "UserDirectory", rights = ["invoke"] },
+  { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke"] },
+  { uri = "naos://system/fifo", protocol = "FifoManager", rights = ["invoke"] },
+  { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
 ]
