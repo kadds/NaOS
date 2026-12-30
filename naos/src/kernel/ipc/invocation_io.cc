@@ -22,6 +22,8 @@
 #include "naos/generated/system/Framebuffer_kernel_dispatch.hpp"
 #include "naos/generated/system/InputDevice.hpp"
 #include "naos/generated/system/InputDevice_kernel_dispatch.hpp"
+#include "naos/generated/system/KernelLog.hpp"
+#include "naos/generated/system/KernelLog_kernel_dispatch.hpp"
 #include "naos/generated/system/MemoryObject.hpp"
 #include "naos/generated/system/MemoryObject_kernel_dispatch.hpp"
 #include "naos/generated/system/Stream.hpp"
@@ -638,6 +640,117 @@ na_status_t publish_stream_call(invocation_state &state, Stream &stream, u64 met
     return naos::system::Stream::StreamKernelDispatcher::dispatch(handler, state, method_id, request, resources);
 }
 
+struct kernel_log_kernel_handler
+{
+    invocation_state &state;
+    kernel_dispatch::kernel_view_context *view_context = nullptr;
+
+    na_status_t invalid_request() { return NA_STATUS_INVALID_MESSAGE; }
+
+    static bool fill_region(u64 cursor, data_plane::memory_object &region, u64 region_offset, u64 size, bool color,
+                            log::level min_level, u64 &next_cursor, u64 &total_written, u64 &total_dropped)
+    {
+        next_cursor = cursor;
+        total_written = 0;
+        total_dropped = 0;
+        byte bounce[region_copy_chunk];
+        while (total_written < size)
+        {
+            const u64 remaining = size - total_written;
+            const u64 chunk = remaining < region_copy_chunk ? remaining : region_copy_chunk;
+            const auto res = log::read_records_stateless(next_cursor, reinterpret_cast<char *>(bounce), chunk, color,
+                                                         min_level, total_written == 0);
+            next_cursor = res.next_cursor;
+            total_dropped += res.dropped;
+            if (res.written == 0)
+                break;
+            u64 written_bytes = 0;
+            const auto status = region.write(region_offset + total_written, bounce, res.written, written_bytes);
+            if (status != NA_STATUS_OK || written_bytes != res.written)
+                return false;
+            total_written += written_bytes;
+        }
+        return true;
+    }
+
+    kernel_dispatch::method_result read(const naos::system::KernelLog::read_request &request,
+                                        naos::system::KernelLog::read_response &response,
+                                        capability::transfer_record_list &resources, capability::transfer_record_list &)
+    {
+        if (request.size == 0 || request.min_level > static_cast<u8>(log::level::panic))
+            return kernel_dispatch::method_result::error(EINVAL);
+        u64 region_offset = 0;
+        auto *region =
+            request_region_object(resources, request.buffer.value, NA_MEMORY_RIGHT_MAP | NA_MEMORY_RIGHT_WRITE, 0,
+                                  request.size, region_offset);
+        if (region == nullptr || !region->writable(region_offset, request.size))
+            return kernel_dispatch::method_result::error(EINVAL);
+
+        const bool nonblock = (request.flags & 1) != 0;
+        const bool color = (request.flags & 2) != 0;
+        const auto min_level = static_cast<log::level>(request.min_level);
+
+        u64 next_cursor = request.cursor;
+        u64 total_written = 0;
+        u64 total_dropped = 0;
+        if (!fill_region(request.cursor, *region, region_offset, request.size, color, min_level, next_cursor,
+                         total_written, total_dropped))
+            return kernel_dispatch::method_result::error(EINVAL);
+
+        if (total_written == 0 && !nonblock && view_context != nullptr && view_context->defer_process_wait != nullptr)
+        {
+            if (!view_context->defer_process_wait(view_context->dispatch_context, log::klog_readers_wait_queue()))
+                return state.execution_interrupted() ? kernel_dispatch::method_result::interrupted()
+                                                     : kernel_dispatch::method_result::error(ENOMEM);
+            u64 retry_next = request.cursor;
+            u64 retry_written = 0;
+            u64 retry_dropped = 0;
+            if (!fill_region(request.cursor, *region, region_offset, request.size, color, min_level, retry_next,
+                             retry_written, retry_dropped))
+            {
+                if (view_context->cancel_process_wait != nullptr)
+                    view_context->cancel_process_wait(view_context->dispatch_context);
+                return kernel_dispatch::method_result::error(EINVAL);
+            }
+            if (retry_written == 0)
+                return kernel_dispatch::method_result::deferred_reply();
+            if (view_context->cancel_process_wait != nullptr)
+                view_context->cancel_process_wait(view_context->dispatch_context);
+            next_cursor = retry_next;
+            total_written = retry_written;
+            total_dropped = retry_dropped;
+        }
+
+        response.next_cursor = next_cursor;
+        response.count = total_written;
+        response.dropped = total_dropped;
+        return kernel_dispatch::method_result::success();
+    }
+
+    kernel_dispatch::method_result get_info(const naos::system::KernelLog::get_info_request &,
+                                            naos::system::KernelLog::get_info_response &response,
+                                            const capability::transfer_record_list &,
+                                            capability::transfer_record_list &)
+    {
+        const auto info = log::get_ring_info();
+        response.oldest_sequence = info.oldest_sequence;
+        response.committed_sequence = info.committed_sequence;
+        response.capacity_slots = info.capacity_slots;
+        response.retained_slots = info.retained_slots;
+        response.total_dropped = info.total_dropped;
+        return kernel_dispatch::method_result::success();
+    }
+};
+
+na_status_t publish_kernel_log_call(invocation_state &state, u64 method_id, const freelibcxx::vector<byte> &request,
+                                    capability::transfer_record_list &resources,
+                                    kernel_dispatch::kernel_view_context *view_context)
+{
+    state.mark_dispatched();
+    kernel_log_kernel_handler handler{state, view_context};
+    return naos::system::KernelLog::KernelLogKernelDispatcher::dispatch(handler, state, method_id, request, resources);
+}
+
 struct memory_object_kernel_handler
 {
     data_plane::memory_object &object;
@@ -1230,6 +1343,11 @@ na_status_t dispatch_klog_stream(kernel_dispatch::kernel_view_context &context, 
                                context.caller, khandle{}, &context);
 }
 
+na_status_t dispatch_kernel_log(kernel_dispatch::kernel_view_context &context, dev::tty::kernel_log_view &)
+{
+    return publish_kernel_log_call(context.state, context.method_id, context.request, context.resources, &context);
+}
+
 na_status_t dispatch_memory_pressure_stream(kernel_dispatch::kernel_view_context &context,
                                             memory::memory_pressure_stream &object)
 {
@@ -1290,6 +1408,8 @@ constexpr kernel_dispatch::kernel_view_route io_kernel_view_route_entries[] = {
         NA_SCOPE_STREAM, naos::system::Stream::descriptor),
     kernel_dispatch::make_kernel_view_route<dev::tty::klog_stream, dispatch_klog_stream>(
         NA_SCOPE_STREAM, naos::system::Stream::descriptor),
+    kernel_dispatch::make_kernel_view_route<dev::tty::kernel_log_view, dispatch_kernel_log>(
+        NA_SCOPE_KERNEL_LOG, naos::system::KernelLog::descriptor),
     kernel_dispatch::make_kernel_view_route<memory::memory_pressure_stream, dispatch_memory_pressure_stream>(
         NA_SCOPE_STREAM, naos::system::Stream::descriptor),
     kernel_dispatch::make_kernel_view_route<dev::pipe::stream_endpoint, dispatch_pipe_stream>(

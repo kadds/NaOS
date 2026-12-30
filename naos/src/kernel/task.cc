@@ -47,6 +47,7 @@
 #include "naos/generated/system/FirmwareRoot.hpp"
 #include "naos/generated/system/Framebuffer.hpp"
 #include "naos/generated/system/InputDevice.hpp"
+#include "naos/generated/system/KernelLog.hpp"
 #include "naos/generated/system/PciDiscoveryFabric.hpp"
 #include "naos/generated/system/SystemInfo.hpp"
 #include "naos/generated/system/SystemStatus.hpp"
@@ -1004,6 +1005,20 @@ void init()
         if (service::register_kernel_service(service::kernel_log_stream_uri, sizeof(service::kernel_log_stream_uri) - 1,
                                              handle_t<kobject>(klog_read_handle.get_control()), klog_meta) != 0)
             KLOG_PANIC("unable to publish kernel log stream service");
+
+        auto kernel_log_handle = handle_t<dev::tty::kernel_log_view>::make();
+        kassert(kernel_log_handle, "unable to create kernel log service");
+        capability::metadata kernel_log_meta;
+        kernel_log_meta.binding = NA_BINDING_KERNEL_VIEW;
+        kernel_log_meta.protocol_uuid = naos::system::KernelLog::protocol_uuid;
+        kernel_log_meta.scope = NA_SCOPE_KERNEL_LOG;
+        kernel_log_meta.revision = naos::system::KernelLog::revision;
+        kernel_log_meta.meta_rights = NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT;
+        kernel_log_meta.protocol_rights =
+            NA_RIGHT_DUPLICATE | NA_RIGHT_TRANSFER | NA_RIGHT_WAIT | NA_RIGHT_INSPECT | NA_PROTOCOL_RIGHT_INVOKE;
+        if (service::register_kernel_service(service::kernel_log_uri, sizeof(service::kernel_log_uri) - 1,
+                                             handle_t<kobject>(kernel_log_handle.get_control()), kernel_log_meta) != 0)
+            KLOG_PANIC("unable to publish kernel log service");
 
         auto pressure_handle = handle_t<memory::memory_pressure_stream>::make();
         kassert(pressure_handle, "unable to create memory pressure stream service");

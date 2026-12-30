@@ -33,6 +33,8 @@ pub const INPUT_SEAT: &str = "naos://system/input";
 pub const INPUT_ADMIN: &str = "naos://system/input/admin";
 /// Kernel-owned framebuffer service capability.
 pub const FRAMEBUFFER: &str = "naos://service/framebuffer";
+/// Kernel-owned stateless read-only kernel log ring capability.
+pub const KERNEL_LOG: &str = "naos://kernel/log";
 /// Prefix for block-device providers.
 pub const BLOCK_PREFIX: &str = "naos://service/block";
 /// Prefix for filesystem providers.

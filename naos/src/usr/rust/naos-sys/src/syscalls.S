@@ -26,6 +26,7 @@ naos_syscall _s_sleep, 6
 naos_syscall _s_current_pid, 7
 naos_syscall _s_current_tid, 8
 naos_syscall _s_sigsend, 9
+naos_syscall _s_sigmask, 10
 naos_syscall _s_futex, 3
 naos_syscall _s_tcb_set, 11
 naos_syscall _s_clone, 13

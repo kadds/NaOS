@@ -1064,12 +1064,12 @@ const configuration &config() { return current_configuration; }
 void init()
 {
     load_configuration();
-    u64 configured_size = 32 * 1024;
+    u64 configured_size = 512 * 1024;
     char *value = nullptr;
     u64 length = 0;
     if (read_early("kernel_log_buffer_size", value, length) &&
         !parse_size_value(value, length, 8 * 1024, runtime_storage_size, configured_size))
-        configured_size = 32 * 1024;
+        configured_size = 512 * 1024;
     runtime_slots = configured_size / record_size;
     if (runtime_slots == 0)
         runtime_slots = 1;
@@ -1499,6 +1499,122 @@ i64 read_records(u64 &cursor, char *buffer, u64 capacity)
     }
 
     return static_cast<i64>(written);
+}
+
+read_result read_records_stateless(u64 cursor, char *buffer, u64 capacity, bool color, level min_level,
+                                   bool allow_truncate_first)
+{
+    read_result result{};
+    if (buffer == nullptr || capacity == 0 || !early::runtime_started())
+    {
+        result.next_cursor = cursor == 0 ? 1 : cursor;
+        return result;
+    }
+
+    u64 current = cursor;
+    u64 written = 0;
+    u64 dropped = 0;
+    char rendered[max_rendered_record + 128]{};
+    char plain[max_rendered_record + 128]{};
+
+    while (written < capacity)
+    {
+        record item{};
+        bool found = false;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(core_lock);
+            const u64 committed = committed_sequence.load(std::memory_order_acquire);
+            const u64 oldest = oldest_sequence_locked();
+            if (oldest == 0)
+            {
+                if (current == 0)
+                    current = 1;
+                break;
+            }
+            if (current == 0)
+            {
+                if (oldest > 1)
+                    dropped += oldest - 1;
+                current = oldest;
+            }
+            else if (current < oldest)
+            {
+                dropped += oldest - current;
+                current = oldest;
+            }
+            if (current > committed)
+                break;
+            for (u64 index = 0; index < runtime_slots; index++)
+            {
+                if (runtime_ring[index].header.sequence == current)
+                {
+                    item = runtime_ring[index];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                if (oldest > current)
+                {
+                    dropped += oldest - current;
+                    current = oldest;
+                }
+                else
+                {
+                    current++;
+                }
+                continue;
+            }
+        }
+
+        if (!level_at_least(static_cast<level>(item.header.level), min_level))
+        {
+            current++;
+            continue;
+        }
+
+        u64 line_length = render_record(item, rendered, sizeof(rendered), color);
+        const char *line_data = rendered;
+        if (!color)
+        {
+            line_length = strip_ansi(rendered, line_length, plain, sizeof(plain));
+            line_data = plain;
+        }
+        if (line_length == 0)
+        {
+            current++;
+            continue;
+        }
+        if (line_length > capacity - written)
+        {
+            if (written > 0 || !allow_truncate_first)
+                break;
+            line_length = capacity;
+        }
+        memcpy(buffer + written, line_data, line_length);
+        written += line_length;
+        current++;
+    }
+
+    result.next_cursor = current;
+    result.written = written;
+    result.dropped = dropped;
+    return result;
+}
+
+ring_info get_ring_info()
+{
+    ring_info info{};
+    if (!early::runtime_started())
+        return info;
+    uctx::RawSpinLockUninterruptibleContext guard(core_lock);
+    info.oldest_sequence = oldest_sequence_locked();
+    info.committed_sequence = committed_sequence.load(std::memory_order_acquire);
+    info.capacity_slots = runtime_slots;
+    info.retained_slots = runtime_count;
+    info.total_dropped = total_dropped.load(std::memory_order_relaxed);
+    return info;
 }
 
 void keep_panic(const regs_t *regs)

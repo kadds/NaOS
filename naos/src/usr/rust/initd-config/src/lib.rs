@@ -664,6 +664,11 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::auth_admin::PROTOCOL_REVISION,
                 naos_idl::auth_admin::PROTOCOL_FEATURES,
             ),
+            "KernelLog" => (
+                naos_idl::kernel_log::PROTOCOL_UUID,
+                naos_idl::kernel_log::PROTOCOL_REVISION,
+                naos_idl::kernel_log::PROTOCOL_FEATURES,
+            ),
             "UnixSocketManager" => (
                 naos_idl::unix_socket_manager::PROTOCOL_UUID,
                 naos_idl::unix_socket_manager::PROTOCOL_REVISION,

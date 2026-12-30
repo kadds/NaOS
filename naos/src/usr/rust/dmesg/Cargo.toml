@@ -1,0 +1,14 @@
+[package]
+name = "dmesg"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+naos-sys = { path = "../naos-sys" }
+naos-idl = { path = "../naos-idl", features = ["alloc", "internal"] }
+servicekit = { path = "../servicekit" }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-memory = { path = "../naos-memory" }
+naos-runtime = { path = "../naos-runtime", features = ["cli"] }

@@ -17,8 +17,8 @@ surface, and verification evidence for `doc/TICKLESS_CLOCK_ADR.md`.
   selected, periods beyond half the 24-bit PM timer range (about 2.3 s) log a
   wrap-risk warning; periods beyond the full range (about 4.7 s) log a wrap-loss
   risk error.
-- `nohz_log_interval` defaults to 10 seconds; values `<= 0` disable the
-  periodic `nohz-stats` summary.
+- `nohz_log_interval` defaults to `0` (disabled); positive values enable the
+  periodic `nohz-stats` summary in seconds.
 
 The effective mode, requested mode, degradation reason, clock, timer source,
 and fallback-tick policy are printed in the `nohz: ...` startup line. The

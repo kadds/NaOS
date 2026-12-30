@@ -6,6 +6,7 @@ externals = [
   { uri = "naos://kernel/hw/acpi-resource-authority", protocol = "AcpiResourceAuthority", kind = "resource", phase = "early" },
   { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric", kind = "resource", phase = "early" },
   { uri = "naos://kernel/log/stream", protocol = "Stream", kind = "resource", phase = "early" },
+  { uri = "naos://kernel/log", protocol = "KernelLog", kind = "resource", phase = "early" },
   { uri = "naos://kernel/memory/pressure", protocol = "Stream", kind = "resource", phase = "early" },
   { uri = "naos://kernel/null", protocol = "Stream", kind = "resource", phase = "early" },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", kind = "listener", phase = "early" },
@@ -49,6 +50,7 @@ observe = [
   { uri = "naos://system/platform/pci-topology", protocol = "PlatformPciTopology" },
   { uri = "naos://kernel/hw/pci-discovery", protocol = "PciDiscoveryFabric" },
   { uri = "naos://kernel/log/stream", protocol = "Stream" },
+  { uri = "naos://kernel/log", protocol = "KernelLog" },
   { uri = "naos://kernel/memory/pressure", protocol = "Stream" },
   { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog" },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs" },
@@ -131,6 +133,7 @@ connect = [
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
+  { uri = "naos://kernel/log", protocol = "KernelLog", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list", "system_status_process_control"] },
   { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
   { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
@@ -353,6 +356,7 @@ connect = [
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
+  { uri = "naos://kernel/log", protocol = "KernelLog", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list", "system_status_process_control"] },
   { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
   { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
@@ -480,6 +484,7 @@ connect = [
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
+  { uri = "naos://kernel/log", protocol = "KernelLog", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://service/system/status", protocol = "SystemStatus", rights = ["invoke", "system_status_inspect", "system_status_process_list", "system_status_process_control"] },
   { uri = "naos://service/system/observation", protocol = "ProcessObservation", rights = ["invoke"] },
   { uri = "naos://service/system/info", protocol = "SystemInfo", rights = ["invoke", "system_info_inspect"] },
@@ -510,4 +515,7 @@ connect = [
   { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke"] },
   { uri = "naos://system/fifo", protocol = "FifoManager", rights = ["invoke"] },
   { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
+]
+resolve = [
+  { uri = "naos://kernel/log", protocol = "KernelLog", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
 ]

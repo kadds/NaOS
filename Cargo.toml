@@ -31,6 +31,7 @@ members = [
     "naos/src/usr/rust/exfatd",
     "naos/src/usr/rust/ext4d",
     "naos/src/usr/rust/fsctl",
+    "naos/src/usr/rust/dmesg",
     "naos/src/usr/rust/platformd",
     "naos/src/usr/rust/rust-acpi-naos",
     "naos/src/usr/rust/pcied",

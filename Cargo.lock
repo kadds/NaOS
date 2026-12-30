@@ -605,6 +605,17 @@ name = "dlopen-rust-plugin"
 version = "0.1.0"
 
 [[package]]
+name = "dmesg"
+version = "0.1.0"
+dependencies = [
+ "naos-idl",
+ "naos-memory",
+ "naos-runtime",
+ "naos-sys",
+ "servicekit",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

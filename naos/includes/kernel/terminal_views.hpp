@@ -62,6 +62,20 @@ class klog_stream final : public kobject
     u64 read_cursor_ = 1;
 };
 
+/// Read-only stateless view over the kernel retention ring (`naos://kernel/log`).
+class kernel_log_view final : public kobject
+{
+  public:
+    static constexpr kobject::type_e type_of() { return kobject::type_e::kernel_log_view; }
+
+    kernel_log_view()
+        : kobject(kobject::type_e::kernel_log_view)
+    {
+    }
+
+    bool capability_is_unique() const override { return false; }
+};
+
 class terminal_job_control final : public kobject
 {
   public:

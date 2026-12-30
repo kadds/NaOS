@@ -320,7 +320,7 @@ std::atomic_uint64_t source_arm_failures{0};
 std::atomic_bool fast_event_clocks_ready{false};
 nohz_mode requested_nohz_mode = nohz_mode::idle;
 nohz_mode active_nohz_mode = nohz_mode::idle;
-u64 summary_interval_ns = 10'000'000'000ULL;
+u64 summary_interval_ns = 0;
 bool summary_interval_configured = false;
 const char *requested_lapic_timer_text = "auto";
 const char *lapic_timer_selection_reason = nullptr;
@@ -696,7 +696,7 @@ u64 parse_housekeeping_period_ns() noexcept
 
 u64 parse_summary_interval_ns() noexcept
 {
-    const auto seconds = cmdline::get_int("nohz_log_interval", 10);
+    const auto seconds = cmdline::get_int("nohz_log_interval", 0);
     if (seconds <= 0)
         return 0;
     return static_cast<u64>(seconds) * 1'000'000'000ULL;

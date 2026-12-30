@@ -172,7 +172,11 @@ pub const AT_NAOS_EXEC_GENERATION: u64 = 0x6000_0003;
 pub const BOOTSTRAP_RESOURCE_NONE: u32 = u32::MAX;
 pub const BOOTSTRAP_EARLY_MIN_RESOURCE_COUNT: u32 = 4;
 pub const SIGNAL_TARGET_PROCESS: i64 = 1;
+pub const SIGINT: i32 = 2;
 pub const SIGKILL: i32 = 9;
+pub const SIGTERM: i32 = 15;
+pub const SIGOPT_GET: i32 = 1;
+pub const SIGOPT_SET: i32 = 2;
 
 pub const SYSCALL_LOG: u64 = 1;
 pub const SYSCALL_EXIT: u64 = 4;
@@ -631,6 +635,12 @@ unsafe extern "C" {
     pub fn _s_current_pid() -> i64;
     pub fn _s_current_tid() -> i64;
     pub fn _s_sigsend(target: *const SignalTarget, signal: i32, info: *const SignalInfo) -> i32;
+    pub fn _s_sigmask(
+        opt: i32,
+        valid: *mut u64,
+        block: *mut u64,
+        ignore: *mut u64,
+    ) -> i32;
     pub fn _s_yield() -> i32;
     pub fn _s_tcb_set(pointer: *mut u8) -> i32;
     pub fn _s_clone(entry: *mut u8, argument: *mut u8, tcb: *mut u8) -> i32;

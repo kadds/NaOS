@@ -340,9 +340,30 @@ assert_runtime(const char *expression, const char *file, u32 line,
 }
 } // namespace detail
 
+struct read_result
+{
+    u64 next_cursor = 0;
+    u64 written = 0;
+    u64 dropped = 0;
+};
+
+struct ring_info
+{
+    u64 oldest_sequence = 0;
+    u64 committed_sequence = 0;
+    u64 capacity_slots = 0;
+    u64 retained_slots = 0;
+    u64 total_dropped = 0;
+};
+
 /// Read formatted plain-text records from the runtime retention ring starting
 /// at `cursor`, advancing `cursor` past each record written into `buffer`.
 i64 read_records(u64 &cursor, char *buffer, u64 capacity);
+/// Stateless multi-reader scan of the runtime retention ring.
+read_result read_records_stateless(u64 cursor, char *buffer, u64 capacity, bool color, level min_level,
+                                   bool allow_truncate_first = true);
+/// Inspect runtime retention ring bounds and drop counters.
+ring_info get_ring_info();
 /// Wait queue notified whenever a new runtime log record is committed.
 task::wait_queue_t &klog_readers_wait_queue() noexcept;
 } // namespace log
