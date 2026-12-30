@@ -65,12 +65,28 @@ impl ChannelDevice {
         self.tx_queue.pop_front()
     }
 
+    /// Push a pre-built L2 frame directly into the TX queue (for forwarding, ICMP errors, RS/DAD).
+    pub fn push_rx_tx_bypass(&mut self, frame: Vec<u8>) -> bool {
+        if self.tx_queue.len() >= self.max_tx {
+            self.stats.tx_drops += 1;
+            return false;
+        }
+        self.stats.tx_packets += 1;
+        self.stats.tx_bytes += frame.len() as u64;
+        self.tx_queue.push_back(frame);
+        true
+    }
+
     pub fn has_tx(&self) -> bool {
         !self.tx_queue.is_empty()
     }
 
     pub fn mtu(&self) -> usize {
         self.mtu
+    }
+
+    pub fn set_mtu(&mut self, mtu: usize) {
+        self.mtu = mtu.clamp(68, 9000);
     }
 }
 
@@ -142,7 +158,6 @@ impl Device for ChannelDevice {
         caps.max_transmission_unit = match self.medium {
             Medium::Ethernet => self.mtu + ETHERNET_HEADER_LEN,
             Medium::Ip => self.mtu,
-            _ => self.mtu,
         };
         caps.checksum = ChecksumCapabilities::default();
         caps

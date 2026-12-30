@@ -28,11 +28,17 @@ test = false
 bench = false
 
 [dependencies]
+dhcproto = { version = "0.14", default-features = false }
+etherparse = "0.17"
+ipnet = "2"
 naos-sys = { path = "../naos-sys" }
 naos-idl = { path = "../naos-idl", features = ["alloc"] }
 naos-runtime = { path = "../naos-runtime" }
+prefix-trie = "0.7"
+serde = { version = "1.0", features = ["derive"] }
 servicekit = { path = "../servicekit" }
 smoltcp = { workspace = true }
+toml = "0.8"
 log = { version = "0.4.34", default-features = false }
 tokio = { version = "1.47", default-features = false, features = [
     "macros",

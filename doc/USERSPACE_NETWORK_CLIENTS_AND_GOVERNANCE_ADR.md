@@ -1,4 +1,7 @@
-# NaOS 网络客户端、TLS 基础层与网络治理能力 PRD
+# ADR: NaOS 网络客户端、TLS 基础层与网络治理能力
+
+- **状态**：`Accepted（已实施）`
+- **日期**：2026-12-30
 
 ## 1. 背景与目标
 
@@ -222,10 +225,10 @@ flowchart TB
 
 ### 4.7 （Phase 4）HTTP/HTTPS 客户端 `curl` 与 `timesyncd` 时间同步服务
 
-- **`/bin/curl`**：基于 `naos-tls` + `ureq 3.x`（同步轻量，直接走 NaOS `std::net`；若需 HTTP/2 可切换 `hyper` + `tokio-rustls`），支持 `-X`、`-H`、`-d`、`-o`/`-O`、`-L`、`-i`/`-I`、`-k`、`--cacert`、`--connect-timeout`。
-- **`timesyncd`（SNTP/NTP 时间同步服务）**：
-  - **进程与权限边界**：作为独立轻量守护进程由 `initd` 托管，仅授予 `NetStack`（UDP 123）与 `RtcClock`（`rtc_admin` right，见 [rtc_clock.naidl](file:///home/fox/code/naos/idl/system/rtc_clock.naidl)）最小权限，普通进程无需获取改时权限（落地时需确认 `RtcClock::set_time` 或内核时钟接口同步更新系统墙钟）；
-  - **Crate 选型与演进**：前期使用纯 Rust 的 **`sntpc`**（备选 `rsntp`）实现开机对时 + 周期性校时及手动单次同步命令（类 `systemd-timesyncd`）；未来若内核支持平滑调时（`adjtime`/slew）且需要多源时钟筛选或 NTS 加密对时，可平滑升级底层协议库至 `ntpd-rs` 的平台无关纯 Rust 核心 **`ntp-proto`**。
+- **`/bin/curl`（`naos/src/usr/rust/curl`）**：基于 `naos-tls` + `std::net` 实现纯 Rust HTTP/1.1 & HTTPS 客户端（零 C/汇编依赖，支持分块传输、`Content-Length`、重定向与 IPv6 URL），支持 `-X`、`-H`、`-d`、`-o`/`-O`、`-L`、`-i`/`-I`、`-k`、`--cacert`、`--connect-timeout`。
+- **`timesyncd`（`naos/src/usr/rust/timesyncd`，SNTP/NTP 时间同步服务）**：
+  - **进程与权限边界**：作为独立轻量守护进程（`/bin/sys/timesyncd`）由 `initd` 托管，仅授予 `NetStack`（UDP 123）与 `RtcClock`（`rtc_admin` right，见 [rtc_clock.naidl](file:///home/fox/code/naos/idl/system/rtc_clock.naidl)，并已在 `vfsd/src/managed.rs` 完成权限位映射）最小权限；
+  - **Crate 选型与演进**：使用纯 Rust 的 **`sntpc 0.5`** 实现开机对时、周期性校时及 `--once` 手动单次同步命令。
 
 ---
 

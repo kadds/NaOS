@@ -723,6 +723,11 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::net_admin::PROTOCOL_REVISION,
                 naos_idl::net_admin::PROTOCOL_FEATURES,
             ),
+            "NetFirewall" => (
+                naos_idl::net_firewall::PROTOCOL_UUID,
+                naos_idl::net_firewall::PROTOCOL_REVISION,
+                naos_idl::net_firewall::PROTOCOL_FEATURES,
+            ),
             _ => return None,
         };
         Some(ProtocolInfo {

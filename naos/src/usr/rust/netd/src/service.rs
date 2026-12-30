@@ -13,7 +13,7 @@ use crate::types::{
 use naos_idl::transport::{RpcMethodReply, RpcOutcome};
 use naos_idl::{
     OwnedHandle, ProtocolClientEndpoint, ResourceSlot, ResourceTransferBuilder, entropy_source,
-    net_admin, net_stack, network_device, tcp_listener, tcp_stream, udp_socket,
+    net_admin, net_firewall, net_stack, network_device, tcp_listener, tcp_stream, udp_socket,
     virtio_device_access,
 };
 use naos_sys as sys;
@@ -28,6 +28,8 @@ use tokio::time::Instant;
 
 pub const NET_STACK_URI: &str = "naos://system/net";
 pub const NET_ADMIN_URI: &str = "naos://system/net/admin";
+pub const NET_FIREWALL_URI: &str = "naos://system/net/firewall";
+const FIREWALL_CONFIG_PATH: &str = "/etc/netd/firewall.toml";
 const PCI_NET_URI: &str = "naos://system/pci/net";
 const URANDOM_URI: &str = "naos://system/dev/urandom";
 const FRAME_BUF_SIZE: usize = 4096;
@@ -191,6 +193,89 @@ enum CoreCommand {
     },
     GetMetrics {
         reply: oneshot::Sender<StackMetrics>,
+    },
+    SetIfaceState {
+        iface_name: String,
+        up: Option<bool>,
+        mtu: Option<u32>,
+        reply: oneshot::Sender<Result<(), i64>>,
+    },
+    SetIpv6Autoconf {
+        iface_name: String,
+        slaac_enabled: bool,
+        dhcpv6_enabled: bool,
+        reply: oneshot::Sender<Result<(), i64>>,
+    },
+    ListRoutes {
+        cursor: u32,
+        reply: oneshot::Sender<(Vec<net_admin::NetRouteInfo>, u32)>,
+    },
+    AddRoute {
+        prefix: IpAddrRepr,
+        prefix_len: u32,
+        next_hop: IpAddrRepr,
+        iface_name: String,
+        metric: u32,
+        reply: oneshot::Sender<Result<(), i64>>,
+    },
+    DelRoute {
+        prefix: IpAddrRepr,
+        prefix_len: u32,
+        iface_name: String,
+        metric: u32,
+        reply: oneshot::Sender<Result<(), i64>>,
+    },
+    GetForwarding {
+        reply: oneshot::Sender<(bool, bool)>,
+    },
+    SetForwarding {
+        ipv4: bool,
+        ipv6: bool,
+        reply: oneshot::Sender<()>,
+    },
+    // Firewall / NAT / Conntrack
+    GetChainPolicies {
+        reply: oneshot::Sender<net_firewall::NetChainPolicies>,
+    },
+    SetChainPolicy {
+        chain: u32,
+        action: u32,
+        reply: oneshot::Sender<Result<(), i64>>,
+    },
+    ListFwRules {
+        cursor: u32,
+        reply: oneshot::Sender<(Vec<net_firewall::NetFwRule>, u32)>,
+    },
+    AddFwRule {
+        rule: net_firewall::NetFwRule,
+        reply: oneshot::Sender<Result<u32, i64>>,
+    },
+    DelFwRule {
+        id: u32,
+        reply: oneshot::Sender<Result<(), i64>>,
+    },
+    FlushFwRules {
+        chain: u32,
+        reply: oneshot::Sender<Result<(), i64>>,
+    },
+    ListNatRules {
+        cursor: u32,
+        reply: oneshot::Sender<(Vec<net_firewall::NetNatRule>, u32)>,
+    },
+    AddNatRule {
+        rule: net_firewall::NetNatRule,
+        reply: oneshot::Sender<Result<u32, i64>>,
+    },
+    DelNatRule {
+        id: u32,
+        reply: oneshot::Sender<Result<(), i64>>,
+    },
+    ListConntrack {
+        cursor: u32,
+        reply: oneshot::Sender<(Vec<net_firewall::NetConntrackEntry>, u32)>,
+    },
+    FlushConntrack {
+        reply: oneshot::Sender<()>,
     },
     // TCP Stream
     OpenTcpStream {
@@ -1604,6 +1689,401 @@ impl net_admin::NetAdminServiceKitHandler<()> for NetAdminHandler {
             value: metrics.to_idl(),
         }))
     }
+
+    async fn set_iface_state<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_admin::set_iface_state_request<'_>,
+    ) -> Result<RpcMethodReply<net_admin::set_iface_state_response, Self::Resource>, RpcOutcome> {
+        let iface_name = core::str::from_utf8(value.iface_name)
+            .map_err(|_| failure(EINVAL))?
+            .to_string();
+        let up = match value.up {
+            0 => Some(false),
+            1 => Some(true),
+            2 => None,
+            _ => return Err(failure(EINVAL)),
+        };
+        let mtu = if value.mtu == 0 {
+            None
+        } else {
+            Some(value.mtu)
+        };
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::SetIfaceState {
+                iface_name,
+                up,
+                mtu,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_admin::set_iface_state_response {}))
+    }
+
+    async fn set_ipv6_autoconf<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_admin::set_ipv6_autoconf_request<'_>,
+    ) -> Result<RpcMethodReply<net_admin::set_ipv6_autoconf_response, Self::Resource>, RpcOutcome> {
+        let iface_name = core::str::from_utf8(value.iface_name)
+            .map_err(|_| failure(EINVAL))?
+            .to_string();
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::SetIpv6Autoconf {
+                iface_name,
+                slaac_enabled: value.slaac_enabled != 0,
+                dhcpv6_enabled: value.dhcpv6_enabled != 0,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_admin::set_ipv6_autoconf_response {}))
+    }
+
+    async fn list_routes<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_admin::list_routes_request,
+    ) -> Result<RpcMethodReply<net_admin::list_routes_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::ListRoutes {
+                cursor: value.cursor,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let (list, next_cursor) = rx.await.map_err(|_| failure(EIO))?;
+        let mut routes = [net_admin::NetRouteInfo::default(); 32];
+        let count = list.len().min(32);
+        for (dst, src) in routes.iter_mut().zip(list.into_iter().take(count)) {
+            *dst = src;
+        }
+        Ok(RpcMethodReply::new(net_admin::list_routes_response {
+            count: count as u32,
+            next_cursor,
+            routes,
+        }))
+    }
+
+    async fn add_route<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_admin::add_route_request<'_>,
+    ) -> Result<RpcMethodReply<net_admin::add_route_response, Self::Resource>, RpcOutcome> {
+        let iface_name = core::str::from_utf8(value.iface_name)
+            .map_err(|_| failure(EINVAL))?
+            .to_string();
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::AddRoute {
+                prefix: value.prefix.into(),
+                prefix_len: value.prefix_len,
+                next_hop: value.next_hop.into(),
+                iface_name,
+                metric: value.metric,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_admin::add_route_response {}))
+    }
+
+    async fn del_route<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_admin::del_route_request<'_>,
+    ) -> Result<RpcMethodReply<net_admin::del_route_response, Self::Resource>, RpcOutcome> {
+        let iface_name = core::str::from_utf8(value.iface_name)
+            .map_err(|_| failure(EINVAL))?
+            .to_string();
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::DelRoute {
+                prefix: value.prefix.into(),
+                prefix_len: value.prefix_len,
+                iface_name,
+                metric: value.metric,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_admin::del_route_response {}))
+    }
+
+    async fn get_forwarding<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        _value: net_admin::get_forwarding_request,
+    ) -> Result<RpcMethodReply<net_admin::get_forwarding_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::GetForwarding { reply })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let (v4, v6) = rx.await.map_err(|_| failure(EIO))?;
+        Ok(RpcMethodReply::new(net_admin::get_forwarding_response {
+            ipv4_forwarding: u32::from(v4),
+            ipv6_forwarding: u32::from(v6),
+        }))
+    }
+
+    async fn set_forwarding<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_admin::set_forwarding_request,
+    ) -> Result<RpcMethodReply<net_admin::set_forwarding_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::SetForwarding {
+                ipv4: value.ipv4_forwarding != 0,
+                ipv6: value.ipv6_forwarding != 0,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let _ = rx.await;
+        Ok(RpcMethodReply::new(net_admin::set_forwarding_response {}))
+    }
+}
+
+struct NetFirewallHandler {
+    cmd_tx: mpsc::Sender<CoreCommand>,
+}
+
+struct NetFirewallServer {
+    handler: NetFirewallHandler,
+}
+
+impl ServeHandler for NetFirewallServer {
+    async fn handle(&mut self, server: &mut Server, request: Request) {
+        let rpc = request.rpc_request();
+        let mut ctx = ();
+        let result = net_firewall::dispatch_servicekit(&rpc, &mut ctx, &mut self.handler).await;
+        let _ = server.respond_dispatch(request, result).await;
+    }
+}
+
+impl net_firewall::NetFirewallServiceKitHandler<()> for NetFirewallHandler {
+    type Resource = EndpointResource;
+
+    async fn get_chain_policies<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        _value: net_firewall::get_chain_policies_request,
+    ) -> Result<RpcMethodReply<net_firewall::get_chain_policies_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::GetChainPolicies { reply })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let policies = rx.await.map_err(|_| failure(EIO))?;
+        Ok(RpcMethodReply::new(
+            net_firewall::get_chain_policies_response { policies },
+        ))
+    }
+
+    async fn set_chain_policy<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_firewall::set_chain_policy_request,
+    ) -> Result<RpcMethodReply<net_firewall::set_chain_policy_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::SetChainPolicy {
+                chain: value.chain,
+                action: value.action,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_firewall::set_chain_policy_response {}))
+    }
+
+    async fn list_fw_rules<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_firewall::list_fw_rules_request,
+    ) -> Result<RpcMethodReply<net_firewall::list_fw_rules_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::ListFwRules {
+                cursor: value.cursor,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let (list, next_cursor) = rx.await.map_err(|_| failure(EIO))?;
+        let mut rules = [net_firewall::NetFwRule::default(); 16];
+        let count = list.len().min(16);
+        for (dst, src) in rules.iter_mut().zip(list.into_iter().take(count)) {
+            *dst = src;
+        }
+        Ok(RpcMethodReply::new(net_firewall::list_fw_rules_response {
+            count: count as u32,
+            next_cursor,
+            rules,
+        }))
+    }
+
+    async fn add_fw_rule<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_firewall::add_fw_rule_request,
+    ) -> Result<RpcMethodReply<net_firewall::add_fw_rule_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::AddFwRule {
+                rule: value.rule,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let id = rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_firewall::add_fw_rule_response { id }))
+    }
+
+    async fn del_fw_rule<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_firewall::del_fw_rule_request,
+    ) -> Result<RpcMethodReply<net_firewall::del_fw_rule_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::DelFwRule {
+                id: value.id,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_firewall::del_fw_rule_response {}))
+    }
+
+    async fn flush_fw_rules<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_firewall::flush_fw_rules_request,
+    ) -> Result<RpcMethodReply<net_firewall::flush_fw_rules_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::FlushFwRules {
+                chain: value.chain,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_firewall::flush_fw_rules_response {}))
+    }
+
+    async fn list_nat_rules<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_firewall::list_nat_rules_request,
+    ) -> Result<RpcMethodReply<net_firewall::list_nat_rules_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::ListNatRules {
+                cursor: value.cursor,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let (list, next_cursor) = rx.await.map_err(|_| failure(EIO))?;
+        let mut rules = [net_firewall::NetNatRule::default(); 16];
+        let count = list.len().min(16);
+        for (dst, src) in rules.iter_mut().zip(list.into_iter().take(count)) {
+            *dst = src;
+        }
+        Ok(RpcMethodReply::new(net_firewall::list_nat_rules_response {
+            count: count as u32,
+            next_cursor,
+            rules,
+        }))
+    }
+
+    async fn add_nat_rule<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_firewall::add_nat_rule_request,
+    ) -> Result<RpcMethodReply<net_firewall::add_nat_rule_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::AddNatRule {
+                rule: value.rule,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let id = rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_firewall::add_nat_rule_response { id }))
+    }
+
+    async fn del_nat_rule<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_firewall::del_nat_rule_request,
+    ) -> Result<RpcMethodReply<net_firewall::del_nat_rule_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::DelNatRule {
+                id: value.id,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        rx.await.map_err(|_| failure(EIO))?.map_err(failure)?;
+        Ok(RpcMethodReply::new(net_firewall::del_nat_rule_response {}))
+    }
+
+    async fn list_conntrack<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        value: net_firewall::list_conntrack_request,
+    ) -> Result<RpcMethodReply<net_firewall::list_conntrack_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::ListConntrack {
+                cursor: value.cursor,
+                reply,
+            })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let (list, next_cursor) = rx.await.map_err(|_| failure(EIO))?;
+        let mut entries = [net_firewall::NetConntrackEntry::default(); 16];
+        let count = list.len().min(16);
+        for (dst, src) in entries.iter_mut().zip(list.into_iter().take(count)) {
+            *dst = src;
+        }
+        Ok(RpcMethodReply::new(net_firewall::list_conntrack_response {
+            count: count as u32,
+            next_cursor,
+            entries,
+        }))
+    }
+
+    async fn flush_conntrack<'s>(
+        &'s mut self,
+        _ctx: &mut (),
+        _value: net_firewall::flush_conntrack_request,
+    ) -> Result<RpcMethodReply<net_firewall::flush_conntrack_response, Self::Resource>, RpcOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(CoreCommand::FlushConntrack { reply })
+            .await
+            .map_err(|_| failure(EIO))?;
+        let _ = rx.await;
+        Ok(RpcMethodReply::new(net_firewall::flush_conntrack_response {}))
+    }
 }
 
 async fn wait_readable(handle: sys::Handle) -> bool {
@@ -1869,13 +2349,21 @@ async fn run_core_actor(mut core: NetCore, mut cmd_rx: mpsc::Receiver<CoreComman
     let mut tx_sink: Option<mpsc::Sender<Vec<u8>>> = None;
     let mut hosts_stamp = read_hosts_stamp();
 
+    if let Ok(content) = std::fs::read_to_string(FIREWALL_CONFIG_PATH) {
+        match core.firewall.apply_toml(&content) {
+            Ok(()) => log::info!("netd: loaded firewall rules from {FIREWALL_CONFIG_PATH}"),
+            Err(e) => log::warn!("netd: failed to load {FIREWALL_CONFIG_PATH}: {e}"),
+        }
+    }
+
     let now_ms =
         |epoch: Instant| -> i64 { epoch.elapsed().as_millis().min(i64::MAX as u128) as i64 };
 
     loop {
-        let outcome = core.poll(now_ms(epoch));
+        let cur_t = now_ms(epoch);
+        let outcome = core.poll(cur_t);
         if let Some(ref sink) = tx_sink {
-            while let Some(frame) = core.pop_eth_tx() {
+            while let Some(frame) = core.pop_iface_tx(1, cur_t.max(0) as u64) {
                 if sink.try_send(frame).is_err() {
                     core.record_eth_tx_drop();
                 }
@@ -1906,7 +2394,7 @@ async fn run_core_actor(mut core: NetCore, mut cmd_rx: mpsc::Receiver<CoreComman
                         core.detach_eth0();
                     }
                     CoreCommand::EthRxFrame(frame) => {
-                        core.push_eth_rx(frame);
+                        core.push_iface_rx(1, frame, t.max(0) as u64);
                     }
                     CoreCommand::Ping { target, seq, timeout_ms, payload_len, reply } => {
                         core.start_ping(target, seq, timeout_ms, payload_len, t, reply);
@@ -1954,6 +2442,104 @@ async fn run_core_actor(mut core: NetCore, mut cmd_rx: mpsc::Receiver<CoreComman
                     }
                     CoreCommand::GetMetrics { reply } => {
                         let _ = reply.send(core.get_metrics());
+                    }
+                    CoreCommand::SetIfaceState {
+                        iface_name,
+                        up,
+                        mtu,
+                        reply,
+                    } => {
+                        let _ = reply.send(core.set_iface_state(&iface_name, up, mtu));
+                    }
+                    CoreCommand::SetIpv6Autoconf {
+                        iface_name,
+                        slaac_enabled,
+                        dhcpv6_enabled,
+                        reply,
+                    } => {
+                        let _ = reply.send(core.set_ipv6_autoconf(
+                            &iface_name,
+                            slaac_enabled,
+                            dhcpv6_enabled,
+                        ));
+                    }
+                    CoreCommand::ListRoutes { cursor, reply } => {
+                        let _ = reply.send(core.list_routes_idl(cursor));
+                    }
+                    CoreCommand::AddRoute {
+                        prefix,
+                        prefix_len,
+                        next_hop,
+                        iface_name,
+                        metric,
+                        reply,
+                    } => {
+                        let _ = reply.send(core.add_route_admin(
+                            prefix,
+                            prefix_len,
+                            next_hop,
+                            &iface_name,
+                            metric,
+                        ));
+                    }
+                    CoreCommand::DelRoute {
+                        prefix,
+                        prefix_len,
+                        iface_name,
+                        metric,
+                        reply,
+                    } => {
+                        let _ = reply.send(core.del_route_admin(
+                            prefix,
+                            prefix_len,
+                            &iface_name,
+                            metric,
+                        ));
+                    }
+                    CoreCommand::GetForwarding { reply } => {
+                        let _ = reply.send(core.get_forwarding());
+                    }
+                    CoreCommand::SetForwarding { ipv4, ipv6, reply } => {
+                        core.set_forwarding(ipv4, ipv6);
+                        let _ = reply.send(());
+                    }
+                    CoreCommand::GetChainPolicies { reply } => {
+                        let _ = reply.send(core.get_chain_policies_idl());
+                    }
+                    CoreCommand::SetChainPolicy {
+                        chain,
+                        action,
+                        reply,
+                    } => {
+                        let _ = reply.send(core.set_chain_policy_admin(chain, action));
+                    }
+                    CoreCommand::ListFwRules { cursor, reply } => {
+                        let _ = reply.send(core.list_fw_rules_idl(cursor));
+                    }
+                    CoreCommand::AddFwRule { rule, reply } => {
+                        let _ = reply.send(core.add_fw_rule_idl(&rule));
+                    }
+                    CoreCommand::DelFwRule { id, reply } => {
+                        let _ = reply.send(core.del_fw_rule_admin(id));
+                    }
+                    CoreCommand::FlushFwRules { chain, reply } => {
+                        let _ = reply.send(core.flush_fw_rules_admin(chain));
+                    }
+                    CoreCommand::ListNatRules { cursor, reply } => {
+                        let _ = reply.send(core.list_nat_rules_idl(cursor));
+                    }
+                    CoreCommand::AddNatRule { rule, reply } => {
+                        let _ = reply.send(core.add_nat_rule_idl(&rule));
+                    }
+                    CoreCommand::DelNatRule { id, reply } => {
+                        let _ = reply.send(core.del_nat_rule_admin(id));
+                    }
+                    CoreCommand::ListConntrack { cursor, reply } => {
+                        let _ = reply.send(core.list_conntrack_idl(cursor, t.max(0) as u64));
+                    }
+                    CoreCommand::FlushConntrack { reply } => {
+                        core.flush_conntrack_admin();
+                        let _ = reply.send(());
                     }
                     CoreCommand::OpenTcpStream { family, readiness, reply } => {
                         let _ = reply.send(core.open_tcp_stream(family, readiness));
@@ -2093,7 +2679,23 @@ pub async fn run(context: Context) -> i64 {
     };
     admin_server.set_max_in_flight(8);
 
-    log::info!("netd ready uris={NET_STACK_URI},{NET_ADMIN_URI}");
+    let mut fw_server = match Server::publish(
+        &dir_endpoint,
+        NET_FIREWALL_URI,
+        &net_firewall::protocol_descriptor(),
+        net_firewall::validate_request_transport_resources,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            log::error!("netd: publish {NET_FIREWALL_URI} failed: {err:?}");
+            return 1;
+        }
+    };
+    fw_server.set_max_in_flight(8);
+
+    log::info!("netd ready uris={NET_STACK_URI},{NET_ADMIN_URI},{NET_FIREWALL_URI}");
 
     let stack_cmd = cmd_tx.clone();
     let stack_task = tokio::spawn(async move {
@@ -2105,14 +2707,23 @@ pub async fn run(context: Context) -> i64 {
         log::error!("netd: NetStack server stopped status={status}");
     });
 
+    let admin_cmd = cmd_tx.clone();
     let admin_task = tokio::spawn(async move {
         let mut handler = NetAdminServer {
-            handler: NetAdminHandler { cmd_tx },
+            handler: NetAdminHandler { cmd_tx: admin_cmd },
         };
         let status = admin_server.serve(&mut handler).await;
         log::error!("netd: NetAdmin server stopped status={status}");
     });
 
-    let _ = tokio::join!(stack_task, admin_task);
+    let fw_task = tokio::spawn(async move {
+        let mut handler = NetFirewallServer {
+            handler: NetFirewallHandler { cmd_tx },
+        };
+        let status = fw_server.serve(&mut handler).await;
+        log::error!("netd: NetFirewall server stopped status={status}");
+    });
+
+    let _ = tokio::join!(stack_task, admin_task, fw_task);
     0
 }

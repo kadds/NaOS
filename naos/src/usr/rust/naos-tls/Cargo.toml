@@ -1,0 +1,22 @@
+[package]
+name = "naos-tls"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+tokio = ["dep:tokio", "dep:tokio-rustls"]
+
+[dependencies]
+log = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-rustcrypto = "0.0.2-alpha"
+webpki-roots = "0.26"
+tokio = { version = "1.47", default-features = false, features = ["io-util", "net"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"], optional = true }
+
+[dev-dependencies]
+rcgen = { version = "0.13", features = ["pem"] }
+time = "0.3"

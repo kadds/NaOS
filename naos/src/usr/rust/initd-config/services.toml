@@ -84,6 +84,7 @@ observe = [
   { uri = "naos://system/uds", protocol = "UnixSocketManager" },
   { uri = "naos://system/net", protocol = "NetStack" },
   { uri = "naos://system/net/admin", protocol = "NetAdmin" },
+  { uri = "naos://system/net/firewall", protocol = "NetFirewall" },
   { uri = "naos://service/fs/tmpfs", protocol = "Directory" },
   { uri = "naos://system/pci/console", protocol = "VirtioDeviceAccess" },
   { uri = "naos://system/log", protocol = "LogService" },
@@ -130,6 +131,7 @@ connect = [
   { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/net/firewall", protocol = "NetFirewall", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke", "input_monitor"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/input/admin", protocol = "InputAdmin", rights = ["invoke", "input_admin"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/user-dir", protocol = "UserDirectory", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
@@ -360,6 +362,7 @@ connect = [
   { uri = "naos://system/dev/rtc0", protocol = "RtcClock", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/net/firewall", protocol = "NetFirewall", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/shm", protocol = "SharedMemoryManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/fifo", protocol = "FifoManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
@@ -420,8 +423,9 @@ requires = ["naos://service/fs/vfs"]
 provides = [
   { uri = "naos://system/net", protocol = "NetStack" },
   { uri = "naos://system/net/admin", protocol = "NetAdmin" },
+  { uri = "naos://system/net/firewall", protocol = "NetFirewall" },
 ]
-ready = { uris = ["naos://system/net", "naos://system/net/admin"] }
+ready = { uris = ["naos://system/net", "naos://system/net/admin", "naos://system/net/firewall"] }
 restart = { policy = "always" }
 stdio = { stdin = "eof", stdout = "logd", stderr = "logd" }
 root = "system"
@@ -486,6 +490,7 @@ connect = [
   { uri = "naos://system/uds", protocol = "UnixSocketManager", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/net/firewall", protocol = "NetFirewall", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke", "input_monitor"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/input/admin", protocol = "InputAdmin", rights = ["invoke", "input_admin"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/user-dir", protocol = "UserDirectory", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
@@ -553,4 +558,30 @@ resolve = [
 ]
 connect = [
   { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
+]
+
+[[services]]
+name = "timesyncd"
+oom_protect = false
+phase = "system"
+image = { path = "/bin/sys/timesyncd" }
+requires = [
+  "naos://system/net",
+  "naos://system/dev/rtc",
+  "naos://service/fs/vfs",
+]
+provides = []
+ready = { uris = [] }
+restart = { policy = "always", initial_ms = 2000, max_ms = 30000 }
+stdio = { stdin = "eof", stdout = "logd", stderr = "logd" }
+root = "system"
+
+[services.namespace]
+connect = [
+  { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"] },
+  { uri = "naos://system/dev/rtc", protocol = "RtcClock", rights = ["invoke", "rtc_admin"] },
+  { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
+]
+resolve = [
+  { uri = "naos://kernel/log", protocol = "KernelLog", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
 ]

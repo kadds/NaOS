@@ -296,6 +296,7 @@ macro_rules! impl_net_ip_conv {
 
 impl_net_ip_conv!(net_stack);
 impl_net_ip_conv!(net_admin);
+impl_net_ip_conv!(net_firewall);
 impl_net_ip_conv!(tcp_listener);
 impl_net_ip_conv!(tcp_stream);
 impl_net_ip_conv!(udp_socket);

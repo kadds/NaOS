@@ -62,6 +62,10 @@ set(NAOS_NETCTL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/netct
 set(NAOS_TMPFSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/tmpfsd)
 set(NAOS_GETTYD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/gettyd)
 set(NAOS_SSHD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/sshd)
+set(NAOS_SFTP_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/sftp)
+set(NAOS_SCP_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/scp)
+set(NAOS_CURL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/curl)
+set(NAOS_TIMESYNCD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/timesyncd)
 set(NAOS_TOP_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/naos-top)
 set(NAOS_LD_NAOS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/loader-cargo-target)
 set(NAOS_SHARED_TARGET_JSON ${NAOS_RUST_ROOT}/targets/x86_64-unknown-naos-shared.json)
@@ -93,6 +97,10 @@ set(NAOS_NETCTL_INSTALL ${ROOT_FS_DIR}/bin/netctl)
 set(NAOS_TMPFSD_INSTALL ${ROOT_FS_DIR}/bin/sys/tmpfsd)
 set(NAOS_GETTYD_INSTALL ${ROOT_FS_DIR}/bin/sys/gettyd)
 set(NAOS_SSHD_INSTALL ${ROOT_FS_DIR}/bin/sys/sshd)
+set(NAOS_SFTP_INSTALL ${ROOT_FS_DIR}/bin/sftp)
+set(NAOS_SCP_INSTALL ${ROOT_FS_DIR}/bin/scp)
+set(NAOS_CURL_INSTALL ${ROOT_FS_DIR}/bin/curl)
+set(NAOS_TIMESYNCD_INSTALL ${ROOT_FS_DIR}/bin/sys/timesyncd)
 set(NAOS_TOP_INSTALL ${ROOT_FS_DIR}/bin/naos-top)
 set(NAOS_SERVICES_MANIFEST "${NAOS_RUST_ROOT}/initd-config/services.toml" CACHE FILEPATH
     "Service manifest to package as the boot configset")
@@ -299,6 +307,7 @@ set(NAOS_RUST_BYPRODUCTS
     ${NAOS_INITD_BINARY}
     ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_AUTHD_BINARY} ${NAOS_USERCTL_BINARY} ${NAOS_PASSWD_BINARY} ${NAOS_LOGIN_BINARY} ${NAOS_SU_BINARY} ${NAOS_SUDO_BINARY} ${NAOS_NAOS_ID_BINARY} ${NAOS_WHOAMI_BINARY} ${NAOS_FIFOD_BINARY}
     ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY} ${NAOS_SSHD_BINARY}
+    ${NAOS_SFTP_BINARY} ${NAOS_SCP_BINARY} ${NAOS_CURL_BINARY} ${NAOS_TIMESYNCD_BINARY}
     ${NAOS_TOP_BINARY}
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_VIRTIOIOD_BINARY}
     ${NAOS_RUST_MAP})
@@ -321,7 +330,7 @@ add_custom_command(
             # The locally built stage1 rustc reports a release channel but
             # must accept -Z build-std flags for the custom target.
             "RUSTC_BOOTSTRAP=1"
-            "RUSTFLAGS=-C link-arg=-Wl,-Map,${NAOS_RUST_MAP} -C link-arg=-Wl,-T,${NAOS_RUST_ROOT}/link.ld -C link-arg=${NAOS_MIMALLOC_ARCHIVE}"
+            "RUSTFLAGS=--cfg getrandom_backend=\"custom\" -C link-arg=-Wl,-Map,${NAOS_RUST_MAP} -C link-arg=-Wl,-T,${NAOS_RUST_ROOT}/link.ld -C link-arg=${NAOS_MIMALLOC_ARCHIVE}"
             "NAOS_IDL_COMPILER=${NAOS_IDL_COMPILER}"
             "NAOS_PYTHON=${Python3_EXECUTABLE}"
             ${Python3_EXECUTABLE} ${NAOS_RUST_BUILD_HELPER}
@@ -359,6 +368,9 @@ add_custom_command(
             --package tmpfsd
             --package gettyd
             --package sshd
+            --package ssh-tools
+            --package naos-curl
+            --package timesyncd
             --package naos-top
             --package platformd
             --package pcied
@@ -766,6 +778,7 @@ add_naos_special_service(tmpfsd ${NAOS_TMPFSD_BINARY} ${NAOS_TMPFSD_INSTALL})
 add_naos_special_service(gettyd ${NAOS_GETTYD_BINARY} ${NAOS_GETTYD_INSTALL})
 add_naos_special_service(sshd ${NAOS_SSHD_BINARY} ${NAOS_SSHD_INSTALL})
 add_naos_special_service(logd ${NAOS_LOGD_BINARY} ${NAOS_LOGD_INSTALL})
+add_naos_special_service(timesyncd ${NAOS_TIMESYNCD_BINARY} ${NAOS_TIMESYNCD_INSTALL})
 
 add_custom_command(
     OUTPUT ${NAOS_TOP_INSTALL}
@@ -814,7 +827,10 @@ foreach(_auth_tool IN ITEMS
     "su;${NAOS_SU_BINARY};${NAOS_SU_INSTALL}"
     "sudo;${NAOS_SUDO_BINARY};${NAOS_SUDO_INSTALL}"
     "naos-id;${NAOS_NAOS_ID_BINARY};${NAOS_NAOS_ID_INSTALL}"
-    "whoami;${NAOS_WHOAMI_BINARY};${NAOS_WHOAMI_INSTALL}")
+    "whoami;${NAOS_WHOAMI_BINARY};${NAOS_WHOAMI_INSTALL}"
+    "sftp;${NAOS_SFTP_BINARY};${NAOS_SFTP_INSTALL}"
+    "scp;${NAOS_SCP_BINARY};${NAOS_SCP_INSTALL}"
+    "curl;${NAOS_CURL_BINARY};${NAOS_CURL_INSTALL}")
     list(GET _auth_tool 0 _tool_name)
     list(GET _auth_tool 1 _tool_bin)
     list(GET _auth_tool 2 _tool_dst)

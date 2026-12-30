@@ -186,6 +186,23 @@ fn naos_getrandom_v02(dest: &mut [u8]) -> Result<(), getrandom::Error> {
 #[cfg(all(target_os = "naos", feature = "getrandom-custom", not(test)))]
 getrandom::register_custom_getrandom!(naos_getrandom_v02);
 
+#[cfg(all(target_os = "naos", feature = "alloc", not(test)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn __getrandom_v03_custom(
+    dest: *mut u8,
+    len: usize,
+) -> Result<(), core::num::NonZeroU32> {
+    if len == 0 {
+        return Ok(());
+    }
+    let rc = unsafe { sys::_s_getrandom(dest, len, 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(core::num::NonZeroU32::new(1).unwrap())
+    }
+}
+
 #[cfg(all(feature = "alloc", not(test)))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __naos_runtime_current_pid() -> i64 {

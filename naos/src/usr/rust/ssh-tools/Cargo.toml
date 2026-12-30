@@ -1,0 +1,49 @@
+[package]
+name = "ssh-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "ssh_tools"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "sftp"
+path = "src/bin/sftp.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "scp"
+path = "src/bin/scp.rs"
+test = false
+bench = false
+
+[dependencies]
+base64 = "0.22"
+log = "0.4"
+russh = { version = "0.51.1", default-features = false }
+russh-sftp = "4.0.0"
+sha2 = "0.10"
+tokio = { version = "1.47", default-features = false, features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+zeroize = "1.7"
+
+[dev-dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
+sshd = { path = "../sshd" }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-runtime = { path = "../naos-runtime", features = ["getrandom-custom"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(target_os, values("naos"))'] }

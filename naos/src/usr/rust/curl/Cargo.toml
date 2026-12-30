@@ -1,0 +1,30 @@
+[package]
+name = "naos-curl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "naos_curl"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "curl"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+log = "0.4"
+naos-tls = { path = "../naos-tls" }
+
+[dev-dependencies]
+rcgen = { version = "0.13", features = ["pem"] }
+time = "0.3"
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-runtime = { path = "../naos-runtime", features = ["getrandom-custom"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(target_os, values("naos"))'] }

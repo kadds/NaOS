@@ -3,15 +3,17 @@
 #[cfg(target_os = "naos")]
 mod app {
     use naos_idl::{
-        OwnedHandle, ProtocolClientEndpoint, ResourceTransferBuilder, net_admin, net_stack,
-        tcp_listener, tcp_stream, udp_socket,
+        OwnedHandle, ProtocolClientEndpoint, ResourceTransferBuilder, net_admin, net_firewall,
+        net_stack, tcp_listener, tcp_stream, udp_socket,
     };
     use naos_sys as sys;
+    use netd::fib::RouteSource;
+    use netd::firewall::{Chain, FirewallEngine, FwAction, NatKind};
     use netd::types::{
         FAMILY_IPV4, FAMILY_UNSPEC, FLAG_NONBLOCK, IFF_DHCP_ENABLED, IFF_LOOPBACK, IFF_RUNNING,
         IFF_UP, IpAddrRepr, PROTO_TCP, SHUTDOWN_WR, SOCK_STATE_CLOSE_WAIT, SOCK_STATE_CLOSED,
         SOCK_STATE_ESTABLISHED, SOCK_STATE_FIN_WAIT, SOCK_STATE_LISTEN, SOCK_STATE_SYN_SENT,
-        SOCK_STATE_TIME_WAIT, SocketAddrRepr, parse_ip_str, parse_ipv4_str,
+        SOCK_STATE_TIME_WAIT, SocketAddrRepr, copy_name_fixed, parse_ip_str, parse_ipv4_str,
     };
     use servicekit::memory::MemoryObject;
     use std::env;
@@ -20,6 +22,7 @@ mod app {
 
     const NET_STACK_URI: &str = "naos://system/net";
     const NET_ADMIN_URI: &str = "naos://system/net/admin";
+    const NET_FIREWALL_URI: &str = "naos://system/net/firewall";
 
     async fn wait_readable(handle: sys::Handle) -> bool {
         servicekit::wait_ready_async(&[handle], None)
@@ -1095,6 +1098,1025 @@ mod app {
         0
     }
 
+    async fn connect_firewall(sd: sys::Handle) -> Result<ProtocolClientEndpoint, String> {
+        servicekit::connect_until(
+            sd,
+            NET_FIREWALL_URI,
+            net_firewall::PROTOCOL_UUID,
+            net_firewall::PROTOCOL_RIGHTS,
+            net_firewall::PROTOCOL_REVISION,
+            net_firewall::PROTOCOL_FEATURES,
+            Duration::from_secs(3),
+        )
+        .await
+        .map_err(|e| format!("cannot connect to {NET_FIREWALL_URI}: {e:?}"))
+    }
+
+    async fn cmd_iface(sd: sys::Handle, args: &[String]) -> i32 {
+        if args.len() < 2 {
+            eprintln!("usage: netctl iface <up|down|mtu> <ifname> [mtu]");
+            return 2;
+        }
+        let (up, iface, mtu) = match args[0].as_str() {
+            "up" => (1u32, args[1].as_str(), 0u32),
+            "down" => (0u32, args[1].as_str(), 0u32),
+            "mtu" if args.len() == 3 => {
+                let Ok(m) = args[2].parse::<u32>() else {
+                    eprintln!("netctl: invalid mtu: {}", args[2]);
+                    return 2;
+                };
+                (2u32, args[1].as_str(), m)
+            }
+            _ => {
+                eprintln!("usage: netctl iface <up|down|mtu> <ifname> [mtu]");
+                return 2;
+            }
+        };
+        let admin = match connect_admin(sd).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("netctl: {e}");
+                return 1;
+            }
+        };
+        let mut req_wire = [0u8; 128];
+        let mut call = match net_admin::submit_set_iface_state(
+            &admin,
+            &net_admin::set_iface_state_request {
+                iface_name: iface.as_bytes(),
+                up,
+                mtu,
+            },
+            ResourceTransferBuilder::new(),
+            &mut req_wire,
+            0,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("netctl: set_iface_state submit failed: {e:?}");
+                return 1;
+            }
+        };
+        if !wait_readable(call.get()).await {
+            return 1;
+        }
+        match net_admin::take_set_iface_state(&mut call, &mut [0u8; 64]) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("netctl: set_iface_state failed: {e:?}");
+                1
+            }
+        }
+    }
+
+    async fn cmd_ipv6(sd: sys::Handle, args: &[String]) -> i32 {
+        if args.len() < 3 || args[0] != "autoconf" {
+            eprintln!("usage: netctl ipv6 autoconf <ifname> <on|off>");
+            return 2;
+        }
+        let iface = args[1].as_str();
+        let on = u32::from(matches!(args[2].as_str(), "on" | "1" | "true"));
+        let admin = match connect_admin(sd).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("netctl: {e}");
+                return 1;
+            }
+        };
+        let mut req_wire = [0u8; 128];
+        let mut call = match net_admin::submit_set_ipv6_autoconf(
+            &admin,
+            &net_admin::set_ipv6_autoconf_request {
+                iface_name: iface.as_bytes(),
+                slaac_enabled: on,
+                dhcpv6_enabled: on,
+            },
+            ResourceTransferBuilder::new(),
+            &mut req_wire,
+            0,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("netctl: set_ipv6_autoconf submit failed: {e:?}");
+                return 1;
+            }
+        };
+        if !wait_readable(call.get()).await {
+            return 1;
+        }
+        match net_admin::take_set_ipv6_autoconf(&mut call, &mut [0u8; 64]) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("netctl: set_ipv6_autoconf failed: {e:?}");
+                1
+            }
+        }
+    }
+
+    async fn cmd_route(sd: sys::Handle, args: &[String]) -> i32 {
+        let admin = match connect_admin(sd).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("netctl: {e}");
+                return 1;
+            }
+        };
+        match args.first().map(|s| s.as_str()) {
+            None | Some("list") => {
+                let mut cursor = 0u32;
+                println!("{:<28} {:<24} {:<8} {:<8} {}", "PREFIX", "NEXT_HOP", "DEV", "METRIC", "SRC");
+                loop {
+                    let mut req_wire = [0u8; 64];
+                    let mut call = match net_admin::submit_list_routes(
+                        &admin,
+                        &net_admin::list_routes_request { cursor },
+                        ResourceTransferBuilder::new(),
+                        &mut req_wire,
+                        0,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("netctl: list_routes failed: {e:?}");
+                            return 1;
+                        }
+                    };
+                    if !wait_readable(call.get()).await {
+                        return 1;
+                    }
+                    let mut resp_wire = [0u8; 4096];
+                    let resp = match net_admin::take_list_routes(&mut call, &mut resp_wire) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("netctl: list_routes take failed: {e:?}");
+                            return 1;
+                        }
+                    };
+                    for r in resp.routes.iter().take(resp.count as usize) {
+                        let pfx = format!(
+                            "{}/{}",
+                            IpAddrRepr::from(r.prefix).format_string(),
+                            r.prefix_len
+                        );
+                        let nh_repr = IpAddrRepr::from(r.next_hop);
+                        let nh = if nh_repr.family == 0 {
+                            String::from("direct")
+                        } else {
+                            nh_repr.format_string()
+                        };
+                        let nlen = (r.iface_name_len as usize).min(r.iface_name.len());
+                        let dev = core::str::from_utf8(&r.iface_name[..nlen]).unwrap_or("?");
+                        let src = RouteSource::from_u32(r.source)
+                            .map(|s| s.label())
+                            .unwrap_or("?");
+                        println!("{pfx:<28} {nh:<24} {dev:<8} {:<8} {src}", r.metric);
+                    }
+                    if resp.next_cursor == 0 {
+                        break;
+                    }
+                    cursor = resp.next_cursor;
+                }
+                0
+            }
+            Some("add") if args.len() >= 4 => {
+                // netctl route add <prefix/len> [via <gw>] dev <ifname> [metric <m>]
+                let Some((ip_s, pfx_s)) = args[1].split_once('/') else {
+                    eprintln!("netctl: expected <ip>/<prefix>");
+                    return 2;
+                };
+                let Some(prefix) = parse_ip_str(ip_s) else {
+                    eprintln!("netctl: invalid prefix IP: {ip_s}");
+                    return 2;
+                };
+                let Ok(prefix_len) = pfx_s.parse::<u32>() else {
+                    eprintln!("netctl: invalid prefix len");
+                    return 2;
+                };
+                let mut next_hop = IpAddrRepr::unspecified();
+                let mut dev = String::from("eth0");
+                let mut metric = 100u32;
+                let mut i = 2;
+                while i + 1 < args.len() {
+                    match args[i].as_str() {
+                        "via" => {
+                            let Some(g) = parse_ip_str(&args[i + 1]) else {
+                                eprintln!("netctl: invalid gateway: {}", args[i + 1]);
+                                return 2;
+                            };
+                            next_hop = g;
+                        }
+                        "dev" => dev = args[i + 1].clone(),
+                        "metric" => metric = args[i + 1].parse().unwrap_or(100),
+                        _ => {}
+                    }
+                    i += 2;
+                }
+                let mut req_wire = [0u8; 256];
+                let mut call = match net_admin::submit_add_route(
+                    &admin,
+                    &net_admin::add_route_request {
+                        prefix: prefix.into(),
+                        prefix_len,
+                        next_hop: next_hop.into(),
+                        iface_name: dev.as_bytes(),
+                        metric,
+                    },
+                    ResourceTransferBuilder::new(),
+                    &mut req_wire,
+                    0,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("netctl: add_route failed: {e:?}");
+                        return 1;
+                    }
+                };
+                if !wait_readable(call.get()).await {
+                    return 1;
+                }
+                match net_admin::take_add_route(&mut call, &mut [0u8; 64]) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("netctl: add_route error: {e:?}");
+                        1
+                    }
+                }
+            }
+            Some("del") if args.len() >= 2 => {
+                let Some((ip_s, pfx_s)) = args[1].split_once('/') else {
+                    eprintln!("netctl: expected <ip>/<prefix>");
+                    return 2;
+                };
+                let Some(prefix) = parse_ip_str(ip_s) else {
+                    eprintln!("netctl: invalid prefix IP: {ip_s}");
+                    return 2;
+                };
+                let Ok(prefix_len) = pfx_s.parse::<u32>() else {
+                    return 2;
+                };
+                let mut dev = String::new();
+                let mut metric = 0u32;
+                let mut i = 2;
+                while i + 1 < args.len() {
+                    match args[i].as_str() {
+                        "dev" => dev = args[i + 1].clone(),
+                        "metric" => metric = args[i + 1].parse().unwrap_or(0),
+                        _ => {}
+                    }
+                    i += 2;
+                }
+                let mut req_wire = [0u8; 256];
+                let mut call = match net_admin::submit_del_route(
+                    &admin,
+                    &net_admin::del_route_request {
+                        prefix: prefix.into(),
+                        prefix_len,
+                        iface_name: dev.as_bytes(),
+                        metric,
+                    },
+                    ResourceTransferBuilder::new(),
+                    &mut req_wire,
+                    0,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("netctl: del_route failed: {e:?}");
+                        return 1;
+                    }
+                };
+                if !wait_readable(call.get()).await {
+                    return 1;
+                }
+                match net_admin::take_del_route(&mut call, &mut [0u8; 64]) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("netctl: del_route error: {e:?}");
+                        1
+                    }
+                }
+            }
+            _ => {
+                eprintln!("usage: netctl route <list|add <cidr> [via <gw>] dev <if> [metric <n>]|del <cidr> [dev <if>]>");
+                2
+            }
+        }
+    }
+
+    async fn cmd_forward(sd: sys::Handle, args: &[String]) -> i32 {
+        let admin = match connect_admin(sd).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("netctl: {e}");
+                return 1;
+            }
+        };
+        let mut req_wire = [0u8; 64];
+        let mut get_call = match net_admin::submit_get_forwarding(
+            &admin,
+            &net_admin::get_forwarding_request {},
+            ResourceTransferBuilder::new(),
+            &mut req_wire,
+            0,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("netctl: get_forwarding failed: {e:?}");
+                return 1;
+            }
+        };
+        if !wait_readable(get_call.get()).await {
+            return 1;
+        }
+        let cur = match net_admin::take_get_forwarding(&mut get_call, &mut [0u8; 64]) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("netctl: get_forwarding take failed: {e:?}");
+                return 1;
+            }
+        };
+        if args.is_empty() {
+            println!(
+                "ipv4_forwarding={} ipv6_forwarding={}",
+                cur.ipv4_forwarding, cur.ipv6_forwarding
+            );
+            return 0;
+        }
+        if args.len() != 2 {
+            eprintln!("usage: netctl forward [ipv4|ipv6 <on|off>]");
+            return 2;
+        }
+        let on = u32::from(matches!(args[1].as_str(), "on" | "1" | "true"));
+        let (v4, v6) = match args[0].as_str() {
+            "ipv4" => (on, cur.ipv6_forwarding),
+            "ipv6" => (cur.ipv4_forwarding, on),
+            _ => {
+                eprintln!("usage: netctl forward [ipv4|ipv6 <on|off>]");
+                return 2;
+            }
+        };
+        let mut set_wire = [0u8; 64];
+        let mut set_call = match net_admin::submit_set_forwarding(
+            &admin,
+            &net_admin::set_forwarding_request {
+                ipv4_forwarding: v4,
+                ipv6_forwarding: v6,
+            },
+            ResourceTransferBuilder::new(),
+            &mut set_wire,
+            0,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("netctl: set_forwarding failed: {e:?}");
+                return 1;
+            }
+        };
+        if !wait_readable(set_call.get()).await {
+            return 1;
+        }
+        match net_admin::take_set_forwarding(&mut set_call, &mut [0u8; 64]) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("netctl: set_forwarding error: {e:?}");
+                1
+            }
+        }
+    }
+
+    async fn cmd_fw(sd: sys::Handle, args: &[String]) -> i32 {
+        let fw = match connect_firewall(sd).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("netctl: {e}");
+                return 1;
+            }
+        };
+        match args.first().map(|s| s.as_str()) {
+            None | Some("list") => {
+                let mut pol_wire = [0u8; 64];
+                if let Ok(mut c) = net_firewall::submit_get_chain_policies(
+                    &fw,
+                    &net_firewall::get_chain_policies_request {},
+                    ResourceTransferBuilder::new(),
+                    &mut pol_wire,
+                    0,
+                ) {
+                    if wait_readable(c.get()).await {
+                        if let Ok(p) = net_firewall::take_get_chain_policies(&mut c, &mut [0u8; 64]) {
+                            let pol = p.policies;
+                            println!(
+                                "policies: INPUT={} FORWARD={} OUTPUT={}",
+                                FwAction::from_u32(pol.input_policy).map_or("?", |a| a.label()),
+                                FwAction::from_u32(pol.forward_policy).map_or("?", |a| a.label()),
+                                FwAction::from_u32(pol.output_policy).map_or("?", |a| a.label()),
+                            );
+                        }
+                    }
+                }
+                let mut cursor = 0u32;
+                println!("{:<4} {:<10} {:<6} {:<6} {:<8} {:<10} {}", "ID", "CHAIN", "PRIO", "PROTO", "ACTION", "PKTS", "BYTES");
+                loop {
+                    let mut req_wire = [0u8; 64];
+                    let Ok(mut call) = net_firewall::submit_list_fw_rules(
+                        &fw,
+                        &net_firewall::list_fw_rules_request { cursor },
+                        ResourceTransferBuilder::new(),
+                        &mut req_wire,
+                        0,
+                    ) else {
+                        return 1;
+                    };
+                    if !wait_readable(call.get()).await {
+                        return 1;
+                    }
+                    let mut resp_wire = [0u8; 4096];
+                    let Ok(resp) = net_firewall::take_list_fw_rules(&mut call, &mut resp_wire) else {
+                        return 1;
+                    };
+                    for r in resp.rules.iter().take(resp.count as usize) {
+                        let chain = Chain::from_u32(r.chain).map_or("?", |c| c.label());
+                        let action = FwAction::from_u32(r.action).map_or("?", |a| a.label());
+                        println!(
+                            "{:<4} {:<10} {:<6} {:<6} {:<8} {:<10} {}",
+                            r.id, chain, r.priority, r.proto, action, r.hit_packets, r.hit_bytes
+                        );
+                    }
+                    if resp.next_cursor == 0 {
+                        break;
+                    }
+                    cursor = resp.next_cursor;
+                }
+                0
+            }
+            Some("policy") if args.len() == 3 => {
+                let Some(c) = Chain::from_str_name(&args[1]) else {
+                    eprintln!("netctl: invalid chain: {}", args[1]);
+                    return 2;
+                };
+                let Some(a) = FwAction::from_str_name(&args[2]) else {
+                    eprintln!("netctl: invalid action: {}", args[2]);
+                    return 2;
+                };
+                let mut req_wire = [0u8; 64];
+                let Ok(mut call) = net_firewall::submit_set_chain_policy(
+                    &fw,
+                    &net_firewall::set_chain_policy_request {
+                        chain: c as u32,
+                        action: a as u32,
+                    },
+                    ResourceTransferBuilder::new(),
+                    &mut req_wire,
+                    0,
+                ) else {
+                    return 1;
+                };
+                if !wait_readable(call.get()).await {
+                    return 1;
+                }
+                match net_firewall::take_set_chain_policy(&mut call, &mut [0u8; 64]) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("netctl: set_chain_policy failed: {e:?}");
+                        1
+                    }
+                }
+            }
+            Some("add") if args.len() >= 3 => {
+                // netctl fw add <CHAIN> <ACTION> [proto tcp|udp|icmp] [dport <p>] [in <if>] [out <if>] [prio <n>]
+                let Some(c) = Chain::from_str_name(&args[1]) else {
+                    eprintln!("netctl: invalid chain: {}", args[1]);
+                    return 2;
+                };
+                let Some(a) = FwAction::from_str_name(&args[2]) else {
+                    eprintln!("netctl: invalid action: {}", args[2]);
+                    return 2;
+                };
+                let mut rule = net_firewall::NetFwRule {
+                    chain: c as u32,
+                    action: a as u32,
+                    priority: 100,
+                    ..Default::default()
+                };
+                let mut i = 3;
+                while i + 1 < args.len() {
+                    match args[i].as_str() {
+                        "proto" => {
+                            rule.proto = match args[i + 1].to_ascii_lowercase().as_str() {
+                                "tcp" => 6,
+                                "udp" => 17,
+                                "icmp" => 1,
+                                "icmpv6" => 58,
+                                other => other.parse().unwrap_or(0),
+                            };
+                        }
+                        "dport" => {
+                            let p = args[i + 1].parse().unwrap_or(0);
+                            rule.dst_port_min = p;
+                            rule.dst_port_max = p;
+                        }
+                        "sport" => {
+                            let p = args[i + 1].parse().unwrap_or(0);
+                            rule.src_port_min = p;
+                            rule.src_port_max = p;
+                        }
+                        "in" => {
+                            let (buf, len) = copy_name_fixed(&args[i + 1]);
+                            rule.in_iface = buf;
+                            rule.in_iface_len = len;
+                        }
+                        "out" => {
+                            let (buf, len) = copy_name_fixed(&args[i + 1]);
+                            rule.out_iface = buf;
+                            rule.out_iface_len = len;
+                        }
+                        "prio" => rule.priority = args[i + 1].parse().unwrap_or(100),
+                        _ => {}
+                    }
+                    i += 2;
+                }
+                let mut req_wire = [0u8; 512];
+                let Ok(mut call) = net_firewall::submit_add_fw_rule(
+                    &fw,
+                    &net_firewall::add_fw_rule_request { rule },
+                    ResourceTransferBuilder::new(),
+                    &mut req_wire,
+                    0,
+                ) else {
+                    return 1;
+                };
+                if !wait_readable(call.get()).await {
+                    return 1;
+                }
+                match net_firewall::take_add_fw_rule(&mut call, &mut [0u8; 64]) {
+                    Ok(r) => {
+                        println!("added rule id={}", r.id);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("netctl: add_fw_rule failed: {e:?}");
+                        1
+                    }
+                }
+            }
+            Some("del") if args.len() == 2 => {
+                let Ok(id) = args[1].parse::<u32>() else {
+                    return 2;
+                };
+                let mut req_wire = [0u8; 64];
+                let Ok(mut call) = net_firewall::submit_del_fw_rule(
+                    &fw,
+                    &net_firewall::del_fw_rule_request { id },
+                    ResourceTransferBuilder::new(),
+                    &mut req_wire,
+                    0,
+                ) else {
+                    return 1;
+                };
+                if !wait_readable(call.get()).await {
+                    return 1;
+                }
+                match net_firewall::take_del_fw_rule(&mut call, &mut [0u8; 64]) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("netctl: del_fw_rule failed: {e:?}");
+                        1
+                    }
+                }
+            }
+            Some("flush") => {
+                let chain = args
+                    .get(1)
+                    .and_then(|s| Chain::from_str_name(s))
+                    .map_or(0, |c| c as u32);
+                let mut req_wire = [0u8; 64];
+                let Ok(mut call) = net_firewall::submit_flush_fw_rules(
+                    &fw,
+                    &net_firewall::flush_fw_rules_request { chain },
+                    ResourceTransferBuilder::new(),
+                    &mut req_wire,
+                    0,
+                ) else {
+                    return 1;
+                };
+                if !wait_readable(call.get()).await {
+                    return 1;
+                }
+                match net_firewall::take_flush_fw_rules(&mut call, &mut [0u8; 64]) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("netctl: flush_fw_rules failed: {e:?}");
+                        1
+                    }
+                }
+            }
+            Some("apply") => {
+                let path = args
+                    .get(1)
+                    .map(|s| s.as_str())
+                    .unwrap_or("/etc/netd/firewall.toml");
+                let content = match std::fs::read_to_string(path) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("netctl: cannot read {path}: {e}");
+                        return 1;
+                    }
+                };
+                let mut parsed = FirewallEngine::new();
+                if let Err(e) = parsed.apply_toml(&content) {
+                    eprintln!("netctl: {e}");
+                    return 1;
+                }
+                // Apply default policies
+                for (chain, action) in [
+                    (Chain::Input as u32, parsed.policies.input as u32),
+                    (Chain::Forward as u32, parsed.policies.forward as u32),
+                    (Chain::Output as u32, parsed.policies.output as u32),
+                ] {
+                    let mut req_wire = [0u8; 64];
+                    if let Ok(mut c) = net_firewall::submit_set_chain_policy(
+                        &fw,
+                        &net_firewall::set_chain_policy_request { chain, action },
+                        ResourceTransferBuilder::new(),
+                        &mut req_wire,
+                        0,
+                    ) {
+                        if wait_readable(c.get()).await {
+                            let _ = net_firewall::take_set_chain_policy(&mut c, &mut [0u8; 64]);
+                        }
+                    }
+                }
+                // Flush existing FW rules and push parsed FW rules
+                let mut flush_wire = [0u8; 64];
+                if let Ok(mut c) = net_firewall::submit_flush_fw_rules(
+                    &fw,
+                    &net_firewall::flush_fw_rules_request { chain: 0 },
+                    ResourceTransferBuilder::new(),
+                    &mut flush_wire,
+                    0,
+                ) {
+                    if wait_readable(c.get()).await {
+                        let _ = net_firewall::take_flush_fw_rules(&mut c, &mut [0u8; 64]);
+                    }
+                }
+                for r in &parsed.fw_rules {
+                    let (in_iface, in_iface_len) =
+                        copy_name_fixed(r.in_iface.as_deref().unwrap_or(""));
+                    let (out_iface, out_iface_len) =
+                        copy_name_fixed(r.out_iface.as_deref().unwrap_or(""));
+                    let (src_addr, src_prefix_len) = match r.src_cidr {
+                        Some(p) => (
+                            match p.addr() {
+                                std::net::IpAddr::V4(v4) => IpAddrRepr::from_ipv4(v4).into(),
+                                std::net::IpAddr::V6(v6) => IpAddrRepr::from_ipv6(v6).into(),
+                            },
+                            u32::from(p.prefix_len()),
+                        ),
+                        None => (IpAddrRepr::unspecified().into(), 0),
+                    };
+                    let (dst_addr, dst_prefix_len) = match r.dst_cidr {
+                        Some(p) => (
+                            match p.addr() {
+                                std::net::IpAddr::V4(v4) => IpAddrRepr::from_ipv4(v4).into(),
+                                std::net::IpAddr::V6(v6) => IpAddrRepr::from_ipv6(v6).into(),
+                            },
+                            u32::from(p.prefix_len()),
+                        ),
+                        None => (IpAddrRepr::unspecified().into(), 0),
+                    };
+                    let rule = net_firewall::NetFwRule {
+                        id: 0,
+                        chain: r.chain as u32,
+                        priority: r.priority,
+                        in_iface,
+                        in_iface_len,
+                        out_iface,
+                        out_iface_len,
+                        family: r.family,
+                        proto: u32::from(r.proto),
+                        src_addr,
+                        src_prefix_len,
+                        dst_addr,
+                        dst_prefix_len,
+                        src_port_min: r.src_port_range.map_or(0, |p| p.0),
+                        src_port_max: r.src_port_range.map_or(0, |p| p.1),
+                        dst_port_min: r.dst_port_range.map_or(0, |p| p.0),
+                        dst_port_max: r.dst_port_range.map_or(0, |p| p.1),
+                        ct_state_mask: r.ct_state_mask,
+                        action: r.action as u32,
+                        hit_packets: 0,
+                        hit_bytes: 0,
+                    };
+                    let mut req_wire = [0u8; 512];
+                    if let Ok(mut c) = net_firewall::submit_add_fw_rule(
+                        &fw,
+                        &net_firewall::add_fw_rule_request { rule },
+                        ResourceTransferBuilder::new(),
+                        &mut req_wire,
+                        0,
+                    ) {
+                        if wait_readable(c.get()).await {
+                            let _ = net_firewall::take_add_fw_rule(&mut c, &mut [0u8; 64]);
+                        }
+                    }
+                }
+                for n in &parsed.nat_rules {
+                    let (in_iface, in_iface_len) =
+                        copy_name_fixed(n.in_iface.as_deref().unwrap_or(""));
+                    let (out_iface, out_iface_len) =
+                        copy_name_fixed(n.out_iface.as_deref().unwrap_or(""));
+                    let translate_ip = match n.translate_ip {
+                        Some(std::net::IpAddr::V4(v4)) => IpAddrRepr::from_ipv4(v4).into(),
+                        Some(std::net::IpAddr::V6(v6)) => IpAddrRepr::from_ipv6(v6).into(),
+                        None => IpAddrRepr::unspecified().into(),
+                    };
+                    let (match_src_addr, match_src_prefix_len) = match n.match_src_cidr {
+                        Some(p) => (
+                            match p.addr() {
+                                std::net::IpAddr::V4(v4) => IpAddrRepr::from_ipv4(v4).into(),
+                                std::net::IpAddr::V6(v6) => IpAddrRepr::from_ipv6(v6).into(),
+                            },
+                            u32::from(p.prefix_len()),
+                        ),
+                        None => (IpAddrRepr::unspecified().into(), 0),
+                    };
+                    let (match_dst_addr, match_dst_prefix_len) = match n.match_dst_cidr {
+                        Some(p) => (
+                            match p.addr() {
+                                std::net::IpAddr::V4(v4) => IpAddrRepr::from_ipv4(v4).into(),
+                                std::net::IpAddr::V6(v6) => IpAddrRepr::from_ipv6(v6).into(),
+                            },
+                            u32::from(p.prefix_len()),
+                        ),
+                        None => (IpAddrRepr::unspecified().into(), 0),
+                    };
+                    let rule = net_firewall::NetNatRule {
+                        id: 0,
+                        chain: n.chain as u32,
+                        in_iface,
+                        in_iface_len,
+                        out_iface,
+                        out_iface_len,
+                        proto: u32::from(n.proto),
+                        match_src_addr,
+                        match_src_prefix_len,
+                        match_dst_addr,
+                        match_dst_prefix_len,
+                        match_dst_port: n.match_dst_port.unwrap_or(0),
+                        kind: n.kind as u32,
+                        translate_ip,
+                        translate_port_min: n.translate_port_range.map_or(0, |p| p.0),
+                        translate_port_max: n.translate_port_range.map_or(0, |p| p.1),
+                        hit_packets: 0,
+                    };
+                    let mut req_wire = [0u8; 512];
+                    if let Ok(mut c) = net_firewall::submit_add_nat_rule(
+                        &fw,
+                        &net_firewall::add_nat_rule_request { rule },
+                        ResourceTransferBuilder::new(),
+                        &mut req_wire,
+                        0,
+                    ) {
+                        if wait_readable(c.get()).await {
+                            let _ = net_firewall::take_add_nat_rule(&mut c, &mut [0u8; 64]);
+                        }
+                    }
+                }
+                println!(
+                    "applied {path} ({} fw rules, {} nat rules)",
+                    parsed.fw_rules.len(),
+                    parsed.nat_rules.len()
+                );
+                0
+            }
+            _ => {
+                eprintln!("usage: netctl fw <list|policy <chain> <action>|add <chain> <action> ...|del <id>|flush [chain]|apply [path]>");
+                2
+            }
+        }
+    }
+
+    async fn cmd_nat(sd: sys::Handle, args: &[String]) -> i32 {
+        let fw = match connect_firewall(sd).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("netctl: {e}");
+                return 1;
+            }
+        };
+        match args.first().map(|s| s.as_str()) {
+            None | Some("list") => {
+                let mut cursor = 0u32;
+                println!("{:<4} {:<12} {:<12} {:<6} {}", "ID", "CHAIN", "KIND", "PROTO", "PKTS");
+                loop {
+                    let mut req_wire = [0u8; 64];
+                    let Ok(mut call) = net_firewall::submit_list_nat_rules(
+                        &fw,
+                        &net_firewall::list_nat_rules_request { cursor },
+                        ResourceTransferBuilder::new(),
+                        &mut req_wire,
+                        0,
+                    ) else {
+                        return 1;
+                    };
+                    if !wait_readable(call.get()).await {
+                        return 1;
+                    }
+                    let mut resp_wire = [0u8; 4096];
+                    let Ok(resp) = net_firewall::take_list_nat_rules(&mut call, &mut resp_wire)
+                    else {
+                        return 1;
+                    };
+                    for r in resp.rules.iter().take(resp.count as usize) {
+                        let chain = Chain::from_u32(r.chain).map_or("?", |c| c.label());
+                        let kind = NatKind::from_u32(r.kind).map_or("?", |k| k.label());
+                        println!("{:<4} {:<12} {:<12} {:<6} {}", r.id, chain, kind, r.proto, r.hit_packets);
+                    }
+                    if resp.next_cursor == 0 {
+                        break;
+                    }
+                    cursor = resp.next_cursor;
+                }
+                0
+            }
+            Some("add") if args.len() >= 3 => {
+                // netctl nat add <POSTROUTING|PREROUTING> <MASQUERADE|SNAT|DNAT> [out <if>] [in <if>] [to <ip>] [dport <p>] [toport <p>]
+                let Some(c) = Chain::from_str_name(&args[1]) else {
+                    return 2;
+                };
+                let Some(k) = NatKind::from_str_name(&args[2]) else {
+                    return 2;
+                };
+                let mut rule = net_firewall::NetNatRule {
+                    chain: c as u32,
+                    kind: k as u32,
+                    ..Default::default()
+                };
+                let mut i = 3;
+                while i + 1 < args.len() {
+                    match args[i].as_str() {
+                        "out" => {
+                            let (buf, len) = copy_name_fixed(&args[i + 1]);
+                            rule.out_iface = buf;
+                            rule.out_iface_len = len;
+                        }
+                        "in" => {
+                            let (buf, len) = copy_name_fixed(&args[i + 1]);
+                            rule.in_iface = buf;
+                            rule.in_iface_len = len;
+                        }
+                        "to" => {
+                            if let Some(ip) = parse_ip_str(&args[i + 1]) {
+                                rule.translate_ip = ip.into();
+                            }
+                        }
+                        "dport" => rule.match_dst_port = args[i + 1].parse().unwrap_or(0),
+                        "toport" => {
+                            let p = args[i + 1].parse().unwrap_or(0);
+                            rule.translate_port_min = p;
+                            rule.translate_port_max = p;
+                        }
+                        _ => {}
+                    }
+                    i += 2;
+                }
+                let mut req_wire = [0u8; 512];
+                let Ok(mut call) = net_firewall::submit_add_nat_rule(
+                    &fw,
+                    &net_firewall::add_nat_rule_request { rule },
+                    ResourceTransferBuilder::new(),
+                    &mut req_wire,
+                    0,
+                ) else {
+                    return 1;
+                };
+                if !wait_readable(call.get()).await {
+                    return 1;
+                }
+                match net_firewall::take_add_nat_rule(&mut call, &mut [0u8; 64]) {
+                    Ok(r) => {
+                        println!("added nat rule id={}", r.id);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("netctl: add_nat_rule failed: {e:?}");
+                        1
+                    }
+                }
+            }
+            Some("del") if args.len() == 2 => {
+                let Ok(id) = args[1].parse::<u32>() else {
+                    return 2;
+                };
+                let mut req_wire = [0u8; 64];
+                let Ok(mut call) = net_firewall::submit_del_nat_rule(
+                    &fw,
+                    &net_firewall::del_nat_rule_request { id },
+                    ResourceTransferBuilder::new(),
+                    &mut req_wire,
+                    0,
+                ) else {
+                    return 1;
+                };
+                if !wait_readable(call.get()).await {
+                    return 1;
+                }
+                match net_firewall::take_del_nat_rule(&mut call, &mut [0u8; 64]) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("netctl: del_nat_rule failed: {e:?}");
+                        1
+                    }
+                }
+            }
+            _ => {
+                eprintln!("usage: netctl nat <list|add <chain> <kind> ...|del <id>>");
+                2
+            }
+        }
+    }
+
+    async fn cmd_conntrack(sd: sys::Handle, args: &[String]) -> i32 {
+        let fw = match connect_firewall(sd).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("netctl: {e}");
+                return 1;
+            }
+        };
+        match args.first().map(|s| s.as_str()) {
+            None | Some("list") => {
+                let mut cursor = 0u32;
+                println!("{:<6} {:<6} {:<24} {:<24} {:<8} {}", "PROTO", "STATE", "ORIG_SRC", "ORIG_DST", "PKTS", "TTL");
+                loop {
+                    let mut req_wire = [0u8; 64];
+                    let Ok(mut call) = net_firewall::submit_list_conntrack(
+                        &fw,
+                        &net_firewall::list_conntrack_request { cursor },
+                        ResourceTransferBuilder::new(),
+                        &mut req_wire,
+                        0,
+                    ) else {
+                        return 1;
+                    };
+                    if !wait_readable(call.get()).await {
+                        return 1;
+                    }
+                    let mut resp_wire = [0u8; 4096];
+                    let Ok(resp) = net_firewall::take_list_conntrack(&mut call, &mut resp_wire)
+                    else {
+                        return 1;
+                    };
+                    for e in resp.entries.iter().take(resp.count as usize) {
+                        let s = format!(
+                            "{}:{}",
+                            IpAddrRepr::from(e.orig_src).format_string(),
+                            e.orig_src_port
+                        );
+                        let d = format!(
+                            "{}:{}",
+                            IpAddrRepr::from(e.orig_dst).format_string(),
+                            e.orig_dst_port
+                        );
+                        println!(
+                            "{:<6} {:<6} {:<24} {:<24} {:<8} {}s",
+                            e.proto, e.state, s, d, e.packets, e.ttl_remaining_secs
+                        );
+                    }
+                    if resp.next_cursor == 0 {
+                        break;
+                    }
+                    cursor = resp.next_cursor;
+                }
+                0
+            }
+            Some("flush") => {
+                let mut req_wire = [0u8; 64];
+                let Ok(mut call) = net_firewall::submit_flush_conntrack(
+                    &fw,
+                    &net_firewall::flush_conntrack_request {},
+                    ResourceTransferBuilder::new(),
+                    &mut req_wire,
+                    0,
+                ) else {
+                    return 1;
+                };
+                if !wait_readable(call.get()).await {
+                    return 1;
+                }
+                match net_firewall::take_flush_conntrack(&mut call, &mut [0u8; 64]) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("netctl: flush_conntrack failed: {e:?}");
+                        1
+                    }
+                }
+            }
+            _ => {
+                eprintln!("usage: netctl conntrack <list|flush>");
+                2
+            }
+        }
+    }
+
     pub async fn run() -> i32 {
         if let Err(err) = naos_runtime::init_cli() {
             eprintln!("netctl: init_cli failed: {err}");
@@ -1131,8 +2153,15 @@ mod app {
                 cmd_dhcp(sd, &args[1], on).await
             }
             Some("set-dns") => cmd_set_dns(sd, &args[1..]).await,
+            Some("iface") => cmd_iface(sd, &args[1..]).await,
+            Some("ipv6") => cmd_ipv6(sd, &args[1..]).await,
+            Some("route") => cmd_route(sd, &args[1..]).await,
+            Some("forward") => cmd_forward(sd, &args[1..]).await,
+            Some("fw") => cmd_fw(sd, &args[1..]).await,
+            Some("nat") => cmd_nat(sd, &args[1..]).await,
+            Some("conntrack") => cmd_conntrack(sd, &args[1..]).await,
             _ => {
-                eprintln!("usage: netctl <status|addr|sockets|resolve <host>|http-get <host> <port> [path]|tcp-smoke|std-net-smoke|set-ip <iface> <ip/prefix> [gw]|dhcp <iface> <on|off>|set-dns [ip...]>");
+                eprintln!("usage: netctl <status|addr|sockets|resolve <host>|http-get <host> <port> [path]|tcp-smoke|std-net-smoke|set-ip <iface> <ip/prefix> [gw]|dhcp <iface> <on|off>|set-dns [ip...]|iface|ipv6|route|forward|fw|nat|conntrack>");
                 2
             }
         }

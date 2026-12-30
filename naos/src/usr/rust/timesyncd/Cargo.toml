@@ -1,0 +1,35 @@
+[package]
+name = "timesyncd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "timesyncd"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "timesyncd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+log = "0.4"
+sntpc = { version = "0.5", default-features = false, features = ["std", "sync"] }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-idl = { path = "../naos-idl", features = ["alloc"] }
+naos-runtime = { path = "../naos-runtime", features = ["getrandom-custom"] }
+naos-sys = { path = "../naos-sys" }
+servicekit = { path = "../servicekit" }
+tokio = { version = "1.47", default-features = false, features = [
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "time",
+] }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(target_os, values("naos"))'] }
