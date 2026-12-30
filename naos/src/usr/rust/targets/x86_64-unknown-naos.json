@@ -18,7 +18,8 @@
     "static-position-independent-executables": false,
     "crt-static-default": false,
     "crt-static-respected": true,
-    "panic-strategy": "abort",
+    "panic-strategy": "unwind",
+    "eh-frame-header": true,
     "code-model": "small",
     "disable-redzone": false,
     "features": "+sse2",
@@ -34,12 +35,12 @@
             "-nodefaultlibs",
             "-pie",
             "-Wl,--dynamic-linker=/bin/ld-naos",
-            "-Wl,-z,text,-z,now,--hash-style=sysv,--build-id=sha1,--export-dynamic-symbol=_start"
+            "-Wl,-z,text,-z,now,--eh-frame-hdr,--hash-style=sysv,--build-id=sha1,--export-dynamic-symbol=_start"
         ]
     },
     "metadata": {
         "description": "NaOS x86-64 freestanding native userland",
         "host_tools": false,
-        "std": false
+        "std": true
     }
 }

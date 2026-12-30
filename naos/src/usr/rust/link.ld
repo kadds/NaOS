@@ -10,6 +10,7 @@ PHDRS
     data PT_LOAD FLAGS(6);
     dynamic PT_DYNAMIC FLAGS(6);
     tls PT_TLS FLAGS(6);
+    eh_frame PT_GNU_EH_FRAME FLAGS(4);
     stack PT_GNU_STACK FLAGS(6);
 }
 
@@ -64,6 +65,21 @@ SECTIONS
     .rodata :
     {
         *(.rodata .rodata.*)
+    } :rodata
+
+    .eh_frame_hdr :
+    {
+        *(.eh_frame_hdr .eh_frame_entry .eh_frame_entry.*)
+    } :rodata :eh_frame
+
+    .eh_frame :
+    {
+        KEEP(*(.eh_frame .eh_frame.*))
+    } :rodata
+
+    .gcc_except_table :
+    {
+        *(.gcc_except_table .gcc_except_table.*)
     } :rodata
 
     . = ALIGN(0x1000);
@@ -126,8 +142,6 @@ SECTIONS
 
     /DISCARD/ :
     {
-        *(.eh_frame .eh_frame.*)
-        *(.gcc_except_table .gcc_except_table.*)
         *(.comment)
         *(.note .note.*)
     }

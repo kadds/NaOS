@@ -634,6 +634,29 @@ int set_tcb(void *p)
     return 0;
 }
 
+int set_thread_name(const char *name, u64 len)
+{
+    auto *thread = task::current();
+    if (thread == nullptr)
+        return EFAILED;
+    if (len == 0)
+    {
+        thread->name[0] = '\0';
+        return OK;
+    }
+    if (name == nullptr)
+        return EFAULT;
+    const u64 copy_len = len < sizeof(thread->name) - 1 ? len : sizeof(thread->name) - 1;
+    if (!is_user_space_range(name, copy_len))
+        return EFAULT;
+    char buf[sizeof(thread->name)]{};
+    if (naos::usercopy::copy_from(buf, reinterpret_cast<u64>(name), copy_len) != NA_STATUS_OK)
+        return EFAULT;
+    buf[copy_len] = '\0';
+    memcpy(thread->name, buf, sizeof(thread->name));
+    return OK;
+}
+
 int fork() { return task::current_process()->managed_daemon ? EACCES : task::fork(); }
 
 int clone(void *entry, void *arg, void *tcb)
@@ -1075,6 +1098,7 @@ SYSCALL(NA_SYSCALL_PROCESS_HANDLE_OPEN, process_handle_open)
 SYSCALL(NA_SYSCALL_PROCESS_SPAWN, process_spawn)
 SYSCALL(NA_SYSCALL_IMAGE_ENTER, image_enter)
 SYSCALL(NA_SYSCALL_PIPE_CREATE, pipe_create)
+SYSCALL(NA_SYSCALL_SET_THREAD_NAME, set_thread_name)
 
 END_SYSCALL
 

@@ -120,7 +120,8 @@ pub const SYSCALL_TIMERFD_READ: u64 = 60;
 pub const SYSCALL_SIGNALFD_CREATE: u64 = 61;
 pub const SYSCALL_SIGNALFD_READ: u64 = 62;
 pub const SYSCALL_MEMORY_RESIZE: u64 = 63;
-pub const SYSCALL_COUNT: u64 = 64;
+pub const SYSCALL_SET_THREAD_NAME: u64 = 64;
+pub const SYSCALL_COUNT: u64 = 65;
 pub const MEMORY_MAP_MAX_BYTES: u64 = 1 << 30;
 pub const MEMORY_RIGHT_READ: u64 = 1 << 0;
 pub const MEMORY_RIGHT_WRITE: u64 = 1 << 1;
@@ -644,6 +645,7 @@ unsafe extern "C" {
     pub fn _s_yield() -> i32;
     pub fn _s_tcb_set(pointer: *mut u8) -> i32;
     pub fn _s_clone(entry: *mut u8, argument: *mut u8, tcb: *mut u8) -> i32;
+    pub fn _s_set_thread_name(name: *const u8, len: usize) -> i32;
     pub fn _s_getrandom(buffer: *mut u8, length: usize, flags: u32) -> i32;
 
     pub fn _na_handle_close(handle: Handle) -> Status;
@@ -736,9 +738,10 @@ core::arch::global_asm!(include_str!("syscalls.S"), options(att_syntax));
 mod tests {
     use super::{
         MemoryProtectFrame, MemoryReleaseReservationFrame, MemoryReserveFrame, SYSCALL_COUNT,
-        SYSCALL_IMAGE_ENTER, SYSCALL_MEMORY_PROTECT, SYSCALL_MEMORY_RELEASE_RESERVATION,
-        SYSCALL_MEMORY_RESERVE, SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL,
-        SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET,
+        SYSCALL_EVENTFD_CREATE, SYSCALL_IMAGE_ENTER, SYSCALL_MEMORY_PROTECT,
+        SYSCALL_MEMORY_RELEASE_RESERVATION, SYSCALL_MEMORY_RESERVE, SYSCALL_MEMORY_RESIZE,
+        SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL, SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET,
+        SYSCALL_SET_THREAD_NAME, SYSCALL_SIGACTION, SYSCALL_SIGNALFD_READ, SYSCALL_SIGRETURN,
     };
     use core::mem::{offset_of, size_of};
 
@@ -766,7 +769,8 @@ mod tests {
         assert_eq!(SYSCALL_EVENTFD_CREATE, 54);
         assert_eq!(SYSCALL_SIGNALFD_READ, 62);
         assert_eq!(SYSCALL_MEMORY_RESIZE, 63);
-        assert_eq!(SYSCALL_COUNT, 64);
+        assert_eq!(SYSCALL_SET_THREAD_NAME, 64);
+        assert_eq!(SYSCALL_COUNT, 65);
     }
 
     #[test]

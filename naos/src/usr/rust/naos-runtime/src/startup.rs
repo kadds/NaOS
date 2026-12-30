@@ -4,10 +4,12 @@ use core::cell::UnsafeCell;
 use super::InitialStack;
 
 const MAX_ENTRY_BYTES: usize = 1 << 20;
+const AT_EXECFN: usize = 31;
 
 struct Snapshot {
     args: Vec<Vec<u8>>,
     env: Vec<Vec<u8>>,
+    exe: Option<Vec<u8>>,
 }
 
 struct SnapshotCell(UnsafeCell<Option<Snapshot>>);
@@ -66,7 +68,13 @@ pub fn capture(stack: &InitialStack) -> bool {
         env.push(value);
     }
 
-    unsafe { *SNAPSHOT.0.get() = Some(Snapshot { args, env }) };
+    let exe = stack
+        .auxv_value(AT_EXECFN)
+        .filter(|&addr| addr != 0)
+        .and_then(|addr| copy_string(addr as *const u8))
+        .or_else(|| args.first().cloned());
+
+    unsafe { *SNAPSHOT.0.get() = Some(Snapshot { args, env, exe }) };
     true
 }
 
@@ -113,6 +121,21 @@ pub unsafe extern "C" fn __naos_runtime_arg(index: usize) -> SnapshotSlice {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __naos_runtime_env(index: usize) -> SnapshotSlice {
     get(index, true)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __naos_runtime_current_exe() -> SnapshotSlice {
+    let snapshot = unsafe { &*SNAPSHOT.0.get() };
+    let Some(exe) = snapshot.as_ref().and_then(|value| value.exe.as_ref()) else {
+        return SnapshotSlice {
+            pointer: core::ptr::null(),
+            length: 0,
+        };
+    };
+    SnapshotSlice {
+        pointer: exe.as_ptr(),
+        length: exe.len(),
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +192,29 @@ mod tests {
         assert_eq!(
             unsafe { core::slice::from_raw_parts(pointer, length) },
             b"KEY=value"
+        );
+
+        let SnapshotSlice { pointer, length } = unsafe { super::__naos_runtime_current_exe() };
+        assert_eq!(
+            unsafe { core::slice::from_raw_parts(pointer, length) },
+            b"app"
+        );
+
+        let execfn = b"/bin/real-exe\0";
+        let auxv = [super::AT_EXECFN, execfn.as_ptr() as usize, 0, 0];
+        let stack_with_execfn = InitialStack {
+            argc: 1,
+            argv: argv.as_ptr(),
+            envp: envp.as_ptr(),
+            auxv: auxv.as_ptr(),
+            env_count: 1,
+            auxv_count: 1,
+        };
+        assert!(capture(&stack_with_execfn));
+        let SnapshotSlice { pointer, length } = unsafe { super::__naos_runtime_current_exe() };
+        assert_eq!(
+            unsafe { core::slice::from_raw_parts(pointer, length) },
+            b"/bin/real-exe"
         );
     }
 }

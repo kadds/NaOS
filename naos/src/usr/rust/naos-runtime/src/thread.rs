@@ -91,6 +91,10 @@ struct ThreadControlBlock {
     child_entry: Option<extern "C" fn(*mut u8) -> i64>,
     child_argument: *mut u8,
     thread_exit_handlers: Vec<ThreadExitHandler>,
+    custom_stack_base: *mut u8,
+    custom_stack_size: usize,
+    custom_stack_top: usize,
+    custom_stack_reservation: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -458,13 +462,99 @@ pub enum ThreadError {
     Tls(TlsError),
 }
 
+pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
+
 pub fn spawn(
     entry: extern "C" fn(*mut u8) -> i64,
     argument: *mut u8,
 ) -> Result<JoinHandle, ThreadError> {
-    let tcb = allocate_tcb(load_template()).map_err(ThreadError::Tls)?;
+    spawn_with_stack(entry, argument, 0)
+}
+
+pub fn spawn_with_stack(
+    entry: extern "C" fn(*mut u8) -> i64,
+    argument: *mut u8,
+    stack_size: usize,
+) -> Result<JoinHandle, ThreadError> {
+    let custom_stack = if stack_size != 0 {
+        let usable = round_up(stack_size.max(DEFAULT_MIN_STACK_SIZE), PAGE_SIZE)
+            .ok_or(ThreadError::AllocationFailed)?;
+        let reserve_len = usable
+            .checked_add(PAGE_SIZE)
+            .ok_or(ThreadError::AllocationFailed)?;
+        if reserve_len as u64 > sys::MEMORY_MAP_MAX_BYTES {
+            return Err(ThreadError::AllocationFailed);
+        }
+        let mut mem_obj = sys::HANDLE_INVALID;
+        let cstatus = unsafe { sys::_na_memory_create(usable as u64, 0, &mut mem_obj) };
+        if cstatus != sys::STATUS_OK || mem_obj == sys::HANDLE_INVALID {
+            return Err(ThreadError::AllocationFailed);
+        }
+        let mut reserve = sys::MemoryReserveFrame {
+            struct_size: size_of::<sys::MemoryReserveFrame>() as u32,
+            flags: 0,
+            hint: 0,
+            length: reserve_len as u64,
+            address: 0,
+            token: 0,
+            reserved0: 0,
+            reserved1: 0,
+        };
+        let rstatus = unsafe { sys::_na_memory_reserve(&mut reserve) };
+        if rstatus != sys::STATUS_OK || reserve.address == 0 || reserve.token == 0 {
+            unsafe {
+                let _ = sys::_na_handle_close(mem_obj);
+            }
+            return Err(ThreadError::AllocationFailed);
+        }
+        let Some(stack_addr) = (reserve.address as usize).checked_add(PAGE_SIZE) else {
+            unsafe {
+                let _ = sys::_na_handle_close(mem_obj);
+                release_reservation(reserve.token);
+            }
+            return Err(ThreadError::AllocationFailed);
+        };
+        let mut frame = sys::MemoryMapFrame {
+            struct_size: size_of::<sys::MemoryMapFrame>() as u32,
+            flags: sys::MEMORY_MAP_READ | sys::MEMORY_MAP_WRITE | sys::MEMORY_MAP_RESERVED,
+            hint: stack_addr as u64,
+            object: mem_obj,
+            length: usable as u64,
+            reserved0: reserve.token,
+            ..sys::MemoryMapFrame::default()
+        };
+        let status = unsafe { sys::_na_memory_map(&mut frame) };
+        unsafe {
+            let _ = sys::_na_handle_close(mem_obj);
+        }
+        if status != sys::STATUS_OK || frame.address == 0 {
+            unsafe { release_reservation(reserve.token) };
+            return Err(ThreadError::AllocationFailed);
+        }
+        let Some(top_raw) = (frame.address as usize).checked_add(usable) else {
+            unsafe { release_reservation(reserve.token) };
+            return Err(ThreadError::AllocationFailed);
+        };
+        let top = top_raw & !15;
+        Some((frame.address as *mut u8, usable, top, reserve.token))
+    } else {
+        None
+    };
+
+    let tcb = match allocate_tcb(load_template()) {
+        Ok(tcb) => tcb,
+        Err(error) => {
+            if let Some((_, _, _, token)) = custom_stack {
+                unsafe { release_reservation(token) };
+            }
+            return Err(ThreadError::Tls(error));
+        }
+    };
     #[cfg(target_os = "naos")]
     if !crate::loader::thread_event(sys::loader::THREAD_PREPARE, tcb as usize) {
+        if let Some((_, _, _, token)) = custom_stack {
+            unsafe { release_reservation(token) };
+        }
         unsafe { free_tcb(tcb) };
         return Err(ThreadError::AllocationFailed);
     }
@@ -473,11 +563,20 @@ pub fn spawn(
         (*tcb).child_state = state;
         (*tcb).child_entry = Some(entry);
         (*tcb).child_argument = argument;
+        if let Some((base, map_len, top, token)) = custom_stack {
+            (*tcb).custom_stack_base = base;
+            (*tcb).custom_stack_size = map_len;
+            (*tcb).custom_stack_top = top;
+            (*tcb).custom_stack_reservation = token;
+        }
     }
     let result = unsafe { sys::_s_clone(thread_entry as *mut u8, tcb as *mut u8, tcb as *mut u8) };
     if result < 0 {
         #[cfg(target_os = "naos")]
         crate::loader::thread_event(sys::loader::THREAD_CANCEL, tcb as usize);
+        if let Some((_, _, _, token)) = custom_stack {
+            unsafe { release_reservation(token) };
+        }
         unsafe {
             free_tcb(tcb);
             release_state(state);
@@ -494,10 +593,20 @@ pub unsafe extern "C" fn __naos_runtime_thread_spawn(
     argument: *mut u8,
     output: *mut *mut u8,
 ) -> i32 {
+    unsafe { __naos_runtime_thread_spawn_with_stack(entry, argument, 0, output) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __naos_runtime_thread_spawn_with_stack(
+    entry: extern "C" fn(*mut u8) -> i64,
+    argument: *mut u8,
+    stack_size: usize,
+    output: *mut *mut u8,
+) -> i32 {
     if output.is_null() {
         return -1;
     }
-    match spawn(entry, argument) {
+    match spawn_with_stack(entry, argument, stack_size) {
         Ok(handle) => {
             unsafe { output.write(Box::into_raw(Box::new(handle)) as *mut u8) };
             0
@@ -550,25 +659,76 @@ impl JoinState {
     }
 }
 
+#[inline(never)]
+unsafe fn call_on_stack(
+    entry: extern "C" fn(*mut u8) -> i64,
+    argument: *mut u8,
+    stack_top: usize,
+) -> i64 {
+    let result: i64;
+    unsafe {
+        core::arch::asm!(
+            "movq %rsp, %r12",
+            "movq {stack_top}, %rsp",
+            "andq $-16, %rsp",
+            "callq *{entry}",
+            "movq %r12, %rsp",
+            stack_top = in(reg) stack_top,
+            entry = in(reg) entry,
+            in("rdi") argument,
+            lateout("rax") result,
+            out("r12") _,
+            clobber_abi("C"),
+            options(att_syntax),
+        );
+    }
+    result
+}
+
 unsafe extern "C" fn thread_entry(raw: *mut u8) -> ! {
     let tcb = raw as *mut ThreadControlBlock;
     set_thread_metadata(tcb);
-    let (state, entry, argument) = unsafe {
+    let (
+        state,
+        entry,
+        argument,
+        custom_stack_base,
+        custom_stack_size,
+        custom_stack_top,
+        custom_stack_reservation,
+    ) = unsafe {
         let tcb_ref = &*tcb;
         let Some(entry) = tcb_ref.child_entry else {
             sys::_s_exit_thread(-1);
         };
-        (tcb_ref.child_state, entry, tcb_ref.child_argument)
+        (
+            tcb_ref.child_state,
+            entry,
+            tcb_ref.child_argument,
+            tcb_ref.custom_stack_base,
+            tcb_ref.custom_stack_size,
+            tcb_ref.custom_stack_top,
+            tcb_ref.custom_stack_reservation,
+        )
     };
     #[cfg(target_os = "naos")]
     let registered = crate::loader::thread_event(sys::loader::THREAD_START, tcb as usize);
     #[cfg(not(target_os = "naos"))]
     let registered = true;
     let result = if registered && current_tcb() == Some(tcb) {
-        entry(argument)
+        if custom_stack_top != 0 {
+            unsafe { call_on_stack(entry, argument, custom_stack_top) }
+        } else {
+            entry(argument)
+        }
     } else {
         -1
     };
+    if custom_stack_reservation != 0 {
+        unsafe { release_reservation(custom_stack_reservation) };
+    } else if !custom_stack_base.is_null() && custom_stack_size != 0 {
+        unsafe { unmap(custom_stack_base, custom_stack_size) };
+    }
     #[cfg(target_os = "naos")]
     if registered {
         run_thread_exit_handlers(tcb);
@@ -759,6 +919,10 @@ fn allocate_tcb_with_reserve(
                 child_entry: None,
                 child_argument: ptr::null_mut(),
                 thread_exit_handlers: Vec::new(),
+                custom_stack_base: ptr::null_mut(),
+                custom_stack_size: 0,
+                custom_stack_top: 0,
+                custom_stack_reservation: 0,
             },
         );
     }
@@ -796,6 +960,17 @@ unsafe fn unmap(address: *mut u8, length: usize) {
         ..sys::MemoryUnmapFrame::default()
     };
     let _ = unsafe { sys::_na_memory_unmap(&mut frame) };
+}
+
+unsafe fn release_reservation(token: u64) {
+    let mut frame = sys::MemoryReleaseReservationFrame {
+        struct_size: size_of::<sys::MemoryReleaseReservationFrame>() as u32,
+        flags: 0,
+        token,
+        reserved0: 0,
+        reserved1: 0,
+    };
+    let _ = unsafe { sys::_na_memory_release_reservation(&mut frame) };
 }
 
 fn align_up(value: usize, alignment: usize) -> Option<usize> {

@@ -29,7 +29,8 @@ mod startup;
 
 #[cfg(feature = "alloc")]
 pub use startup::{
-    __naos_runtime_arg, __naos_runtime_arg_count, __naos_runtime_env, __naos_runtime_env_count,
+    __naos_runtime_arg, __naos_runtime_arg_count, __naos_runtime_current_exe, __naos_runtime_env,
+    __naos_runtime_env_count,
 };
 
 pub mod loader;
@@ -42,7 +43,7 @@ pub use wait::{BlockingWaiter, ReadyEvent, wait_for_completion, wait_ready};
 pub use thread::{
     JoinHandle, ThreadError, ThreadLocal, TlsError, TlsTcbPrefix, TlsTemplate, adopt_main_tls,
     discover_static_tls, discover_static_tls_with_bias, install_initial_tcb, populate_initial_tls,
-    spawn,
+    spawn, spawn_with_stack,
 };
 
 #[cfg(all(feature = "alloc", target_os = "naos"))]
@@ -155,6 +156,12 @@ pub unsafe extern "C" fn __naos_runtime_yield() -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __naos_runtime_current_tid() -> i64 {
     unsafe { sys::_s_current_tid() }
+}
+
+#[cfg(all(feature = "alloc", not(test)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __naos_runtime_thread_set_name(name: *const u8, len: usize) -> i32 {
+    unsafe { sys::_s_set_thread_name(name, len) }
 }
 
 #[cfg(all(feature = "alloc", target_os = "naos", not(test)))]

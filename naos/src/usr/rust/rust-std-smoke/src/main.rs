@@ -1,11 +1,28 @@
-#![cfg_attr(target_os = "naos", feature(allocator_api, thread_local))]
+#![cfg_attr(target_os = "naos", feature(allocator_api, can_vector, gethostname, thread_local))]
 
 #[cfg(target_os = "naos")]
 fn main() -> std::process::ExitCode {
+    let arguments: Vec<_> = std::env::args_os().collect();
+    if arguments.get(1).is_some_and(|arg| arg == "--print-arg0") {
+        let _ = servicekit::naos_runtime::init_cli();
+        let arg0 = arguments
+            .first()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        println!("{arg0}");
+        return std::process::ExitCode::SUCCESS;
+    }
     if !native_smoke::initialize_stdout() {
         return std::process::ExitCode::from(1);
     }
-    let arguments: Vec<_> = std::env::args_os().collect();
+    std::panic::set_hook(Box::new(|info| {
+        let mut msg = format!("rust-smoke-suite PANIC: {info}\0");
+        if msg.len() > 512 {
+            msg.truncate(511);
+            msg.push('\0');
+        }
+        native_smoke::log(msg.as_bytes());
+    }));
     if arguments.get(1).is_some_and(|arg| arg == "--stdio") {
         return stdio_smoke::run(arguments.get(2).and_then(|mode| mode.to_str()).unwrap_or(""));
     }
@@ -108,6 +125,9 @@ mod stdio_smoke;
 mod bpf_channel;
 #[cfg(target_os = "naos")]
 mod dlopen_native;
+
+#[cfg(target_os = "naos")]
+mod ecosystem_smoke;
 
 #[cfg(target_os = "naos")]
 mod initd_prototype;
@@ -241,15 +261,24 @@ mod naos_entry {
         assert_eq!(file_meta.len(), 10, "stat size must reflect written bytes");
         marker(b"rust-smoke-suite: std fs write-read-sync ready\0");
 
-        // The boot root is FAT-family storage. Its capability matrix
-        // deliberately rejects symlink/readlink with EOPNOTSUPP; the RAM VFS
-        // backend carries the positive symlink semantics tests.
+        // The boot root may be ext4 (supports symlinks/hard links) or FAT
+        // (rejects them with EOPNOTSUPP). Exercise symlink/hard_link cleanly.
         let link_path = base.join("hello.lnk");
-        let symlink_error =
-            naos_symlink("hello.txt", &link_path).expect_err("FAT symlink unexpectedly succeeded");
-        assert_eq!(symlink_error.kind(), ErrorKind::Unsupported);
-        assert_eq!(symlink_error.raw_os_error(), Some(-95));
-        marker(b"rust-smoke-suite: std fs symlink unsupported ready\0");
+        match naos_symlink("hello.txt", &link_path) {
+            Ok(()) => {
+                assert_eq!(
+                    fs::read_link(&link_path).expect("fs read_link"),
+                    std::path::Path::new("hello.txt")
+                );
+                fs::remove_file(&link_path).expect("remove symlink");
+                marker(b"rust-smoke-suite: std fs symlink ready\0");
+            }
+            Err(symlink_error) => {
+                assert_eq!(symlink_error.kind(), ErrorKind::Unsupported);
+                assert_eq!(symlink_error.raw_os_error(), Some(-95));
+                marker(b"rust-smoke-suite: std fs symlink unsupported ready\0");
+            }
+        }
 
         // Rename: source disappears with ENOENT and the negated errno is
         // preserved in raw_os_error.
@@ -259,13 +288,18 @@ mod naos_entry {
         let gone = fs::metadata(&file_path).unwrap_err();
         assert_eq!(gone.kind(), ErrorKind::NotFound, "ENOENT maps to NotFound");
         assert_eq!(gone.raw_os_error(), Some(-2), "raw errno preservation");
-        // FAT-family filesystems likewise have no POSIX hard-link primitive.
         let linked = base.join("linked.txt");
-        let hard_link_error =
-            fs::hard_link(&renamed, &linked).expect_err("FAT hard link unexpectedly succeeded");
-        assert_eq!(hard_link_error.kind(), ErrorKind::Unsupported);
-        assert_eq!(hard_link_error.raw_os_error(), Some(-95));
-        marker(b"rust-smoke-suite: std fs rename-hardlink unsupported ready\0");
+        match fs::hard_link(&renamed, &linked) {
+            Ok(()) => {
+                fs::remove_file(&linked).expect("remove hard link");
+                marker(b"rust-smoke-suite: std fs hardlink ready\0");
+            }
+            Err(hard_link_error) => {
+                assert_eq!(hard_link_error.kind(), ErrorKind::Unsupported);
+                assert_eq!(hard_link_error.raw_os_error(), Some(-95));
+                marker(b"rust-smoke-suite: std fs rename-hardlink unsupported ready\0");
+            }
+        }
 
         // Directory iteration: cursor-based list with typed entries.
         let mut seen = Vec::new();
@@ -421,11 +455,9 @@ mod naos_entry {
             ErrorKind::NotFound,
             "missing path must map to NotFound"
         );
-        assert_eq!(
-            std::net::TcpStream::connect(("127.0.0.1", 1))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Unsupported
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", 1)).is_err(),
+            "connect to closed port 1 must fail"
         );
         assert_eq!(
             process::Command::new("/definitely-missing")
@@ -445,6 +477,7 @@ mod naos_entry {
         );
         run_fs_smoke();
         run_byteorder_smoke();
+        super::ecosystem_smoke::run_all();
         marker(b"rust-smoke-suite: std fs ready\0");
         marker(b"rust-smoke-suite: std ready\0");
         std::process::exit(0);

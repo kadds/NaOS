@@ -283,6 +283,13 @@ pub(crate) unsafe fn install_from_stack(stack: &crate::InitialStack) -> bool {
         false
     }
 
+    MAIN_LOAD_BIAS.store(
+        stack.auxv_value(naos_sys::AT_NAOS_EXEC_BASE as usize).unwrap_or(0),
+        Ordering::Release,
+    );
+    MAIN_PHDR.store(stack.auxv_value(crate::AT_PHDR).unwrap_or(0), Ordering::Release);
+    MAIN_PHNUM.store(stack.auxv_value(crate::AT_PHNUM).unwrap_or(0), Ordering::Release);
+
     let Some(descriptor) = stack.auxv_value(abi::AT_NAOS_RUNTIME) else {
         return invalid(b"naos-runtime: missing loader descriptor\0");
     };
@@ -361,6 +368,88 @@ pub(crate) unsafe fn install_from_stack(stack: &crate::InitialStack) -> bool {
     PROCESS_LIFECYCLE.store(lifecycle.cast_mut(), Ordering::Release);
     PROCESS_API.store(core::ptr::from_ref(api).cast_mut(), Ordering::Release);
     true
+}
+
+#[cfg(all(target_os = "naos", feature = "alloc"))]
+static MAIN_LOAD_BIAS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(target_os = "naos", feature = "alloc"))]
+static MAIN_PHDR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(target_os = "naos", feature = "alloc"))]
+static MAIN_PHNUM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RuntimePhdrInfo {
+    pub load_bias: usize,
+    pub name: *const u8,
+    pub phdr: *const u8,
+    pub phnum: u32,
+}
+
+pub type RuntimePhdrCallback =
+    unsafe extern "C" fn(*const RuntimePhdrInfo, *mut c_void) -> i32;
+
+#[cfg(all(target_os = "naos", feature = "alloc", not(test)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __naos_runtime_iterate_phdr(
+    callback: Option<RuntimePhdrCallback>,
+    data: *mut c_void,
+) -> i32 {
+    use core::sync::atomic::Ordering;
+
+    let Some(callback) = callback else {
+        return 0;
+    };
+
+    if let Ok(loader) = Loader::current()
+        && let Some(iterate) = loader.api.iterate_phdr
+    {
+        struct Bridge {
+            callback: RuntimePhdrCallback,
+            data: *mut c_void,
+        }
+
+        unsafe extern "C" fn trampoline(phdr: *const abi::Phdr, raw: *mut c_void) -> i32 {
+            let Some(phdr) = (unsafe { phdr.as_ref() }) else {
+                return 0;
+            };
+            let bridge = unsafe { &*(raw as *const Bridge) };
+            let info = RuntimePhdrInfo {
+                load_bias: phdr.load_bias,
+                name: phdr.name.cast(),
+                phdr: phdr.phdr.cast(),
+                phnum: phdr.phnum,
+            };
+            unsafe { (bridge.callback)(&info, bridge.data) }
+        }
+
+        let mut bridge = Bridge { callback, data };
+        let mut result = 0;
+        let outcome = unsafe {
+            iterate(
+                loader.api.context,
+                Some(trampoline),
+                (&mut bridge as *mut Bridge).cast(),
+                &mut result,
+            )
+        };
+        if outcome == Outcome::OK {
+            return result;
+        }
+    }
+
+    let phdr = MAIN_PHDR.load(Ordering::Acquire);
+    let phnum = MAIN_PHNUM.load(Ordering::Acquire);
+    if phdr != 0 && phnum != 0 {
+        let info = RuntimePhdrInfo {
+            load_bias: MAIN_LOAD_BIAS.load(Ordering::Acquire),
+            name: core::ptr::null(),
+            phdr: phdr as *const u8,
+            phnum: phnum as u32,
+        };
+        return unsafe { callback(&info, data) };
+    }
+    0
 }
 
 #[cfg(all(target_os = "naos", feature = "alloc"))]
