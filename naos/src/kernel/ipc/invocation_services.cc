@@ -1474,7 +1474,9 @@ struct boot_launch_handler
     static bool valid_stream_resource(const capability::transferred_resource &resource)
     {
         return resource.valid() &&
-               ((resource.meta().binding == NA_BINDING_KERNEL_VIEW && resource.meta().scope == NA_SCOPE_STREAM &&
+               (((resource.meta().binding == NA_BINDING_KERNEL_VIEW ||
+                  resource.meta().binding == NA_BINDING_CLIENT_END) &&
+                 resource.meta().scope == NA_SCOPE_STREAM &&
                  memcmp(resource.meta().protocol_uuid.bytes, naos::system::Stream::protocol_uuid.bytes,
                         sizeof(na_uuid_t)) == 0) ||
                 (resource.meta().binding == NA_BINDING_CLIENT_END && resource.meta().scope == NA_SCOPE_TERMINAL_SLAVE &&

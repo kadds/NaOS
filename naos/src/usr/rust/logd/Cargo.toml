@@ -1,0 +1,15 @@
+[package]
+name = "logd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+log = "0.4"
+naos-idl = { path = "../naos-idl", features = ["alloc", "internal"] }
+naos-sys = { path = "../naos-sys" }
+servicekit = { path = "../servicekit" }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-memory = { path = "../naos-memory" }

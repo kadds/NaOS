@@ -31,6 +31,8 @@ set(NAOS_EXFATD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/exfat
 set(NAOS_EXT4D_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/ext4d)
 set(NAOS_FSCTL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/fsctl)
 set(NAOS_DMESG_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/dmesg)
+set(NAOS_LOGD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/logd)
+set(NAOS_LOGCTL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/logctl)
 set(NAOS_PLATFORMD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/platformd)
 set(NAOS_PCIED_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/pcied)
 set(NAOS_EDUD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/edud)
@@ -102,6 +104,8 @@ set(NAOS_EXFATD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/exfatd)
 set(NAOS_EXT4D_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/ext4d)
 set(NAOS_FSCTL_INSTALL ${ROOT_FS_DIR}/bin/fsctl)
 set(NAOS_DMESG_INSTALL ${ROOT_FS_DIR}/bin/dmesg)
+set(NAOS_LOGD_INSTALL ${ROOT_FS_DIR}/bin/sys/logd)
+set(NAOS_LOGCTL_INSTALL ${ROOT_FS_DIR}/bin/logctl)
 set(NAOS_PLATFORMD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/platformd)
 set(NAOS_PCIED_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/pcied)
 set(NAOS_EDUD_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/edud)
@@ -291,7 +295,7 @@ file(GLOB NAOS_RUST_IDL_SCHEMAS CONFIGURE_DEPENDS
 list(APPEND NAOS_RUST_SOURCES ${NAOS_RUST_IDL_SCHEMAS})
 
 set(NAOS_RUST_BYPRODUCTS
-    ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY} ${NAOS_EXT4D_BINARY} ${NAOS_FSCTL_BINARY} ${NAOS_DMESG_BINARY}
+    ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY} ${NAOS_EXT4D_BINARY} ${NAOS_FSCTL_BINARY} ${NAOS_DMESG_BINARY} ${NAOS_LOGD_BINARY} ${NAOS_LOGCTL_BINARY}
     ${NAOS_INITD_BINARY}
     ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_AUTHD_BINARY} ${NAOS_USERCTL_BINARY} ${NAOS_PASSWD_BINARY} ${NAOS_LOGIN_BINARY} ${NAOS_SU_BINARY} ${NAOS_SUDO_BINARY} ${NAOS_NAOS_ID_BINARY} ${NAOS_WHOAMI_BINARY} ${NAOS_FIFOD_BINARY}
     ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY} ${NAOS_SSHD_BINARY}
@@ -343,6 +347,8 @@ add_custom_command(
             --package ext4d
             --package fsctl
             --package dmesg
+            --package logd
+            --package logctl
             --package vdevd
             --package shmd
             --package authd
@@ -585,6 +591,13 @@ add_custom_command(
     VERBATIM)
 
 add_custom_command(
+    OUTPUT ${NAOS_LOGCTL_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_LOGCTL_BINARY} ${NAOS_LOGCTL_INSTALL}
+    DEPENDS naos_rust_build ${NAOS_LOGCTL_BINARY} ${NAOS_RUST_BUILD_CONFIG}
+    VERBATIM)
+
+add_custom_command(
     OUTPUT ${NAOS_PLATFORMD_INSTALL}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system
     COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_PLATFORMD_BINARY} ${NAOS_PLATFORMD_INSTALL}
@@ -660,6 +673,7 @@ add_custom_target(exfatd ALL DEPENDS ${NAOS_EXFATD_INSTALL})
 add_custom_target(ext4d ALL DEPENDS ${NAOS_EXT4D_INSTALL})
 add_custom_target(naos-fsctl ALL DEPENDS ${NAOS_FSCTL_INSTALL})
 add_custom_target(naos-dmesg ALL DEPENDS ${NAOS_DMESG_INSTALL})
+add_custom_target(naos-logctl ALL DEPENDS ${NAOS_LOGCTL_INSTALL})
 add_custom_target(platformd ALL DEPENDS ${NAOS_PLATFORMD_INSTALL})
 add_custom_target(pcied ALL DEPENDS ${NAOS_PCIED_INSTALL})
 
@@ -751,6 +765,7 @@ add_naos_special_service(inputd ${NAOS_INPUTD_BINARY} ${NAOS_INPUTD_INSTALL})
 add_naos_special_service(tmpfsd ${NAOS_TMPFSD_BINARY} ${NAOS_TMPFSD_INSTALL})
 add_naos_special_service(gettyd ${NAOS_GETTYD_BINARY} ${NAOS_GETTYD_INSTALL})
 add_naos_special_service(sshd ${NAOS_SSHD_BINARY} ${NAOS_SSHD_INSTALL})
+add_naos_special_service(logd ${NAOS_LOGD_BINARY} ${NAOS_LOGD_INSTALL})
 
 add_custom_command(
     OUTPUT ${NAOS_TOP_INSTALL}

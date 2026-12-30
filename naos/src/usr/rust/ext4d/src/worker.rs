@@ -550,12 +550,15 @@ impl<D: BlockClient + 'static> Ext4Worker<D> {
         if data.is_empty() {
             return Ok(0);
         }
-        let written = self.with_fs(|fs| {
+        // `rust_fs_ext4::Ext4::apply_pwrite_ino` returns the resulting file
+        // size rather than the byte count written; POSIX pwrite/write returns
+        // the number of bytes written (`data.len()`).
+        let _new_size = self.with_fs(|fs| {
             fs.apply_pwrite_ino(ino, offset, data)
                 .map_err(map_ext4_error)
         })?;
         self.bump_content_generation(ino);
-        Ok(written)
+        Ok(data.len() as u64)
     }
 
     pub fn truncate_ino(&self, ino: u32, new_size: u64) -> Result<(), FsError> {

@@ -176,7 +176,9 @@ pub enum RestartPolicy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StdioSource {
     Eof,
+    Null,
     Klog,
+    Logd,
     Inherit,
 }
 
@@ -456,10 +458,12 @@ pub enum StdinValue {
     Inherit,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputValue {
+    Null,
     Klog,
+    Logd,
     Inherit,
 }
 
@@ -668,6 +672,16 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::kernel_log::PROTOCOL_UUID,
                 naos_idl::kernel_log::PROTOCOL_REVISION,
                 naos_idl::kernel_log::PROTOCOL_FEATURES,
+            ),
+            "LogService" => (
+                naos_idl::log_service::PROTOCOL_UUID,
+                naos_idl::log_service::PROTOCOL_REVISION,
+                naos_idl::log_service::PROTOCOL_FEATURES,
+            ),
+            "LogAdmin" => (
+                naos_idl::log_admin::PROTOCOL_UUID,
+                naos_idl::log_admin::PROTOCOL_REVISION,
+                naos_idl::log_admin::PROTOCOL_FEATURES,
             ),
             "UnixSocketManager" => (
                 naos_idl::unix_socket_manager::PROTOCOL_UUID,

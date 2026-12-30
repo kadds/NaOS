@@ -10,7 +10,7 @@ use crate::hook_elf::kernel_accepts_hook_elf;
 use initd_config::{Manifest, PhaseValue, ProtocolCatalog, SystemProtocolCatalog};
 use naos_idl::{
     CallError, FailInvocation, MethodReply, OwnedHandle, ProtocolClientEndpoint,
-    ProtocolServerEndpoint, ResourceTransferBuilder, boot_launch_control, directory,
+    ProtocolServerEndpoint, ResourceTransferBuilder, boot_launch_control, directory, log_service,
     managed_service_launcher, service_directory, terminal_manager, terminal_slave,
 };
 use servicekit::{Context, managed_boot, managed_boot_call, sys};
@@ -873,6 +873,35 @@ pub async fn connect_vfs_root(
     .await
 }
 
+async fn open_logd_stream(
+    logd: &ProtocolClientEndpoint,
+    unit: &str,
+    stream_kind: u8,
+    default_level: u8,
+    deadline: Instant,
+) -> Result<OwnedHandle, CallError> {
+    let unit_bytes = &unit.as_bytes()[..unit.len().min(32)];
+    let request = log_service::open_stream_request {
+        pid: 0,
+        stream_kind,
+        default_level,
+        flags: 0,
+        unit: unit_bytes,
+    };
+    let (reply, mut resources) = managed_boot_call!(
+        log_service::submit_open_stream,
+        log_service::take_open_stream,
+        logd,
+        request,
+        deadline,
+        log_service::OPEN_STREAM_REQUEST_HEADER_BYTES + unit_bytes.len(),
+        log_service::OPEN_STREAM_RESPONSE_HEADER_BYTES
+    )?;
+    resources
+        .take(reply.stream)
+        .ok_or(CallError::Status(sys::STATUS_INVALID_HANDLE))
+}
+
 pub async fn materialize_path_from_root(
     filesystem_root: &ProtocolClientEndpoint,
     path: &str,
@@ -934,7 +963,9 @@ fn stdio_selectors(
         .unwrap_or(initd_config::OutputValue::Klog)
     {
         initd_config::OutputValue::Klog => 1,
-        initd_config::OutputValue::Inherit => 2,
+        initd_config::OutputValue::Inherit
+        | initd_config::OutputValue::Null
+        | initd_config::OutputValue::Logd => 2,
     };
     (stdin, output(stdout), output(stderr))
 }
@@ -1973,16 +2004,119 @@ impl LauncherHandler<'_> {
             stdio_index = [0; 3];
             stdio.push(boot_launch_control::LaunchStdio { stream: slot });
         } else if profile_kind == 1 || profile_kind == 4 {
+            let service_ref = service.map(|(_, s)| s);
+            let output_mode = |slot: usize| -> initd_config::OutputValue {
+                let Some(s) = service_ref else {
+                    return initd_config::OutputValue::Klog;
+                };
+                match slot {
+                    1 => s.stdio.stdout.unwrap_or(initd_config::OutputValue::Klog),
+                    _ => s.stdio.stderr.unwrap_or(initd_config::OutputValue::Klog),
+                }
+            };
+            let mut logd_client: Option<ProtocolClientEndpoint> = None;
+            let mut logd_failed = false;
+            let mut sdir_ep: Option<ProtocolClientEndpoint> = None;
             for (index, source) in [sources.0, sources.1, sources.2].into_iter().enumerate() {
                 if source != 2 {
                     continue;
                 }
-                let raw = match index {
-                    0 => self.state.context.stdin_stream(),
-                    1 => self.state.context.stdout_stream(),
-                    _ => self.state.context.stderr_stream(),
+                let stream = if index == 0 {
+                    managed_boot::duplicate(self.state.context.stdin_stream()).map_err(fail_call)?
+                } else {
+                    match output_mode(index) {
+                        initd_config::OutputValue::Inherit => {
+                            let raw = if index == 1 {
+                                self.state.context.stdout_stream()
+                            } else {
+                                self.state.context.stderr_stream()
+                            };
+                            managed_boot::duplicate(raw).map_err(fail_call)?
+                        }
+                        initd_config::OutputValue::Null => {
+                            if sdir_ep.is_none() {
+                                sdir_ep = Some(
+                                    service_directory_endpoint(&self.state.context)
+                                        .map_err(fail_call)?,
+                                );
+                            }
+                            let dir = sdir_ep.as_ref().expect("sdir_ep");
+                            managed_boot::resolve(dir, servicekit::uri::KERNEL_NULL, deadline)
+                                .await
+                                .map_err(fail_call)?
+                        }
+                        initd_config::OutputValue::Logd => {
+                            if sdir_ep.is_none() {
+                                sdir_ep = Some(
+                                    service_directory_endpoint(&self.state.context)
+                                        .map_err(fail_call)?,
+                                );
+                            }
+                            let dir = sdir_ep.as_ref().expect("sdir_ep");
+                            let unit_name = service_ref.map_or("", |s| s.name.as_str());
+                            let stream_kind = if index == 1 { 1u8 } else { 2u8 };
+                            let default_level = if index == 1 { 2u8 } else { 3u8 };
+                            let logd_deadline =
+                                deadline.min(Instant::now() + Duration::from_secs(2));
+                            let opened = if !logd_failed {
+                                if logd_client.is_none() {
+                                    match managed_boot::connect(
+                                        dir,
+                                        servicekit::uri::SYSTEM_LOG,
+                                        &log_service::protocol_descriptor(),
+                                        sys::PROTOCOL_RIGHT_INVOKE,
+                                        logd_deadline,
+                                    )
+                                    .await
+                                    {
+                                        Ok(ep) => logd_client = Some(ep),
+                                        Err(error) => {
+                                            log::warn!(
+                                                "logd unavailable for service={unit_name} slot={index}, falling back to klog: {error:?}"
+                                            );
+                                            logd_failed = true;
+                                        }
+                                    }
+                                }
+                                if let Some(client) = logd_client.as_ref() {
+                                    match open_logd_stream(
+                                        client,
+                                        unit_name,
+                                        stream_kind,
+                                        default_level,
+                                        logd_deadline,
+                                    )
+                                    .await
+                                    {
+                                        Ok(handle) => Some(handle),
+                                        Err(error) => {
+                                            log::warn!(
+                                                "logd open_stream failed for service={unit_name} slot={index}, falling back to klog: {error:?}"
+                                            );
+                                            logd_failed = true;
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            match opened {
+                                Some(handle) => handle,
+                                None => managed_boot::resolve(
+                                    dir,
+                                    servicekit::uri::KERNEL_LOG_STREAM,
+                                    deadline,
+                                )
+                                .await
+                                .map_err(fail_call)?,
+                            }
+                        }
+                        initd_config::OutputValue::Klog => unreachable!(),
+                    }
                 };
-                let stream = managed_boot::duplicate(raw).map_err(fail_call)?;
                 let slot = resources
                     .push_move(stream)
                     .map_err(|_| FailInvocation::domain(errno(crate::errno::Errno::EIo)))?;

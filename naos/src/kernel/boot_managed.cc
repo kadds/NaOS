@@ -113,6 +113,7 @@ bool binding_is(const capability::transferred_resource *ref, u32 binding, u64 sc
 bool valid_stdio(const capability::transferred_resource *ref)
 {
     return binding_is(ref, NA_BINDING_KERNEL_VIEW, NA_SCOPE_STREAM, naos::system::Stream::protocol_uuid) ||
+           binding_is(ref, NA_BINDING_CLIENT_END, NA_SCOPE_STREAM, naos::system::Stream::protocol_uuid) ||
            binding_is(ref, NA_BINDING_CLIENT_END, NA_SCOPE_TERMINAL_SLAVE, naos::system::TerminalSlave::protocol_uuid);
 }
 } // namespace

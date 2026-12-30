@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use initd_config::{
-    Manifest, PhaseValue, ProtocolCatalog, PublicationKindValue, SystemProtocolCatalog,
-    ValidatedManifest,
+    Manifest, OutputValue, PhaseValue, ProtocolCatalog, PublicationKindValue,
+    SystemProtocolCatalog, ValidatedManifest,
 };
 use naos_idl::{CallError, ProtocolClientEndpoint, managed_service_launcher, service_directory};
 use servicekit::managed_boot::{self as boot, Dependency};
@@ -60,12 +60,14 @@ struct Service {
     grace: Duration,
     restart: Restart,
     oom_protect: bool,
+    uses_logd: bool,
 }
 
 struct Plan {
     services: Vec<Service>,
     publications: BTreeMap<String, Publication>,
     session: Option<SessionPlan>,
+    logd_slot: Option<usize>,
 }
 
 type Snapshots = BTreeMap<String, service_directory::PublicationSnapshot>;
@@ -328,6 +330,8 @@ impl Plan {
                 continue;
             }
             index_map.insert(index, services.len());
+            let uses_logd = matches!(service.stdio.stdout, Some(OutputValue::Logd))
+                || matches!(service.stdio.stderr, Some(OutputValue::Logd));
             services.push(Service {
                 name: service.name.clone(),
                 inputs: service
@@ -342,6 +346,7 @@ impl Plan {
                 grace: milliseconds(service.stop_grace_ms, 2000),
                 restart: Restart::from_config(&service.restart),
                 oom_protect: service.oom_protect,
+                uses_logd,
             });
         }
         let session = manifest.session.as_ref().map(SessionPlan::from_config);
@@ -417,10 +422,14 @@ impl Plan {
                 },
             );
         }
+        let logd_slot = publications
+            .get(servicekit::uri::SYSTEM_LOG)
+            .and_then(|pub_entry| pub_entry.provider);
         Ok(Self {
             services,
             publications,
             session,
+            logd_slot,
         })
     }
 
@@ -602,6 +611,20 @@ async fn supervise(
             }
             if !matches!(slots[index].state, State::Idle) || plan.active_dependent(&slots, index) {
                 continue;
+            }
+            if plan.services[index].uses_logd {
+                if let Some(logd_slot) = plan.logd_slot {
+                    if logd_slot != index
+                        && !healthy[logd_slot]
+                        && slots[logd_slot].generation <= 1
+                        && matches!(
+                            slots[logd_slot].state,
+                            State::Idle | State::Active { ready_at: None, .. }
+                        )
+                    {
+                        continue;
+                    }
+                }
             }
             let Some(inputs) = plan.collect_inputs(&slots, &healthy, &snapshots, index) else {
                 continue;

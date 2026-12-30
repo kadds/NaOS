@@ -34,7 +34,23 @@ fn production_config_parses_and_hash_changes_when_the_source_changes() {
     let parsed = Manifest::parse(source.as_bytes()).unwrap();
     let validated = parsed.validate(&SystemProtocolCatalog).unwrap();
 
-    assert_eq!(validated.manifest.services.len(), 15);
+    assert_eq!(validated.manifest.services.len(), 16);
+    let logd = validated
+        .manifest
+        .services
+        .iter()
+        .find(|service| service.name == "logd")
+        .expect("logd service present");
+    assert_eq!(logd.stdio.stdout, Some(initd_config::OutputValue::Null));
+    assert_eq!(logd.stdio.stderr, Some(initd_config::OutputValue::Null));
+    let sshd = validated
+        .manifest
+        .services
+        .iter()
+        .find(|service| service.name == "sshd")
+        .expect("sshd service present");
+    assert_eq!(sshd.stdio.stdout, Some(initd_config::OutputValue::Logd));
+    assert_eq!(sshd.stdio.stderr, Some(initd_config::OutputValue::Logd));
     assert!(
         validated
             .manifest

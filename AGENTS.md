@@ -210,6 +210,8 @@ serial log there; do not add a generic marker-checking option to `run.py`.
 
 Prefer concise imperative subjects using the existing Conventional Commit style, such as `feat: add ...`, `fix: ...`, or `docs: ...`. PRs should describe the behavior change, affected architecture or subsystem, exact build/test commands, and emulator results. Include serial logs or screenshots for boot, driver, or UI changes, and call out any submodule pointer updates. Do not commit generated build products, disk images, or logs.
 
+When development for a PRD under `doc/` (`doc/*_PRD.md`) is completed, convert the corresponding PRD into ADR format before committing: rename `doc/*_PRD.md` to `doc/*_ADR.md`, update the heading to ADR format and the status to `Accepted（已实施）` (or `Accepted`), align the content with the actual implementation, and update any references to the old PRD filename.
+
 ## Configuration & Safety
 
 Review compiler paths in `naos/libc/mlibc/cross_file.txt` and the OVMF path in `util/run.py` for your machine. Disk mounting and boot-image creation can require elevated privileges; verify image and mount paths before running those commands.

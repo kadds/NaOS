@@ -35,6 +35,14 @@ pub const INPUT_ADMIN: &str = "naos://system/input/admin";
 pub const FRAMEBUFFER: &str = "naos://service/framebuffer";
 /// Kernel-owned stateless read-only kernel log ring capability.
 pub const KERNEL_LOG: &str = "naos://kernel/log";
+/// Kernel-owned klog write stream capability.
+pub const KERNEL_LOG_STREAM: &str = "naos://kernel/log/stream";
+/// Kernel-owned null stream capability.
+pub const KERNEL_NULL: &str = "naos://kernel/null";
+/// Userspace unified logging service published by logd.
+pub const SYSTEM_LOG: &str = "naos://system/log";
+/// Userspace privileged logging administration service published by logd.
+pub const SYSTEM_LOG_ADMIN: &str = "naos://system/log/admin";
 /// Prefix for block-device providers.
 pub const BLOCK_PREFIX: &str = "naos://service/block";
 /// Prefix for filesystem providers.

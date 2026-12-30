@@ -1,8 +1,8 @@
-# NaOS 用户态统一日志服务（`logd` / `logctl`）PRD
+# ADR：NaOS 用户态统一日志服务（`logd` / `logctl`）
 
-- 状态：Draft
-- 日期：2026-12-29
-- 范围：NaOS 用户态系统日志服务 `/bin/sys/logd`、查询工具 `/bin/logctl`、`initd` / `initd-config` 托管集成、`idl/system/log_service.naidl` & `log_admin.naidl`
+- 状态：Accepted（已实施）
+- 日期：2026-12-30
+- 适用范围：NaOS 用户态系统日志服务 `/bin/sys/logd`、查询工具 `/bin/logctl`、内核 `BootLaunchControl`、`vfsd` / `initd` / `initd-config` 托管集成、`idl/system/log_service.naidl` & `log_admin.naidl`
 - 相关文档：[`KERNEL_LOG_DMESG_PRD.md`](KERNEL_LOG_DMESG_PRD.md)、[`ADR_KERNEL_LOG.md`](ADR_KERNEL_LOG.md)、[`USERSPACE_INITD_ADR.md`](USERSPACE_INITD_ADR.md)、[`INITRAMFS_BOOT_ADR.md`](INITRAMFS_BOOT_ADR.md)
 
 ---
@@ -264,23 +264,23 @@ protocol LogAdmin
    - 批量刷盘：采用短缓冲（如累计 `8 KiB` 或 `200 ms` 定时 flush）降低 ext4 小写放大；`LogAdmin.flush` 立即落盘。
    - **只读/异常降级**：`/var/log` 创建或写入失败时，`disk_healthy = 0`、`disk_write_errors++`，按指数退避（`1s -> 5s -> 30s`）重试，期间内存环形缓冲与 `logctl` 实时查询仍正常工作，绝不崩溃退出。
 
-### 5.2 `initd` 与 `services.toml` 集成
+### 5.2 `initd` / `vfsd` 与 `services.toml` 集成
 
 1. **`logd` 自身配置**（`naos/src/usr/rust/initd-config/services.toml`）：
-   - `phase = "system"`，`image = { path = "/bin/sys/logd" }`
+   - `phase = "system"`，`image = { path = "/bin/sys/logd" }`，`root = "system"`
    - `requires = ["naos://service/fs/vfs", "naos://kernel/log"]`
    - `provides = [{ uri = "naos://system/log", protocol = "LogService" }, { uri = "naos://system/log/admin", protocol = "LogAdmin" }]`
-   - `ready = { uris = ["naos://system/log"], timeout_ms = 10000 }`
+   - `ready = { uris = ["naos://system/log", "naos://system/log/admin"], timeout_ms = 10000 }`
    - **`stdio = { stdin = "eof", stdout = "null", stderr = "null" }`**（严禁接回 `klog` 或 `logd` 自身，彻底杜绝日志反馈死循环）。
    - `restart = { policy = "always", initial_ms = 500, max_ms = 10000 }`
 2. **其他服务接入**：
-   - 在 `initd-config` 的 `StdioSource` 枚举中新增 `"logd"` 选项（与现有 `"eof"`、`"null"`、`"klog"`、`"inherit"` 并列）。
-   - 在 `initd` 拉起配置了 `stdout = "logd"` / `stderr = "logd"` 的服务时：
-     - 优先向 `naos://system/log` 调用 `open_stream(unit = service.name, pid = 0, stream_kind)` 获取 `Stream` 句柄绑定给子进程；
-     - **容错回退**：若 `logd` 当前不可达或超时，自动降级绑定 `klog`（并记录一条 warning），保证 `ttyd`/`gettyd`/`sshd`/`netd` 等关键服务绝不因日志服务故障而启动失败。
+   - 内核 `BootLaunchControl`（`boot_managed.cc` / `invocation_services.cc`）允许接受用户态 `client_end<stream>` 作为托管进程 bootstrap `stdio`；`servicekit::tidy_log` 在 `Stream` 句柄不具备 `RIGHT_DUPLICATE` 时直接借用进程级 `stdout` 句柄写盘。
+   - 在 `initd-config` 的 `StdioSource` / `OutputValue` 枚举中新增 `"null"` 与 `"logd"` 选项。
+   - `initd` 在首次启动配置了 `stdout/stderr = "logd"` 的服务前等待 `logd` 首次就绪（不将 `naos://system/log` 加入硬依赖，保证 `logd` 重启时不拖垮已运行服务）；`vfsd` 托管启动器负责向 `naos://system/log` 调用 `open_stream(unit = service.name, pid = 0, stream_kind)` 获取 `Stream` 句柄绑定给子进程。
+   - **容错回退**：若 `logd` 当前不可达或超时，`vfsd` 自动降级绑定 `naos://kernel/log/stream`（并记录 warning），保证 `ttyd`/`gettyd`/`sshd`/`netd` 等关键服务绝不因日志服务故障而启动失败。
    - **分级迁移策略**：
      - `early` 阶段服务（`platformd`、`pcied`、`rootfsd`、`vfsd`）保持 `klog`；
-     - `system` 阶段服务（`netd`、`authd`、`sshd`、`inputd`、`vdevd`、`shmd`、`fifod`、`udsd`、`gettyd`、`consoled` 等）在 `services.toml` 中将 `when_present = ["naos://system/log"]`（或软依赖）并切为 `stdout = "logd", stderr = "logd"`。
+     - `system` 阶段服务（`ttyd`、`inputd`、`consoled`、`vdevd`、`authd`、`shmd`、`fifod`、`udsd`、`netd`、`tmpfsd`、`gettyd`、`sshd`）均在 `services.toml` 中切为 `stdout = "logd", stderr = "logd"`。
 
 ### 5.3 Rust 用户态 `/bin/logctl` 设计（`naos/src/usr/rust/logctl`）
 
@@ -296,6 +296,7 @@ protocol LogAdmin
 | `--units` | 调用 `list_units` 以表格打印所有已记录服务的条数、丢弃数与级别 | 关闭 |
 | `--stats` | 调用 `get_stats` 打印内存环与落盘健康状态 | 关闭 |
 | `--rotate [all\|dmesg\|system]` | 调用 `LogAdmin.rotate` 手动触发轮转（需 `LogAdmin` 权限） | 关闭 |
+| `--flush` | 调用 `LogAdmin.flush` 立即将缓冲日志刷盘（需 `LogAdmin` 权限） | 关闭 |
 | `--set-level <lvl> [unit]` | 调用 `LogAdmin.set_level` 动态调整级别（需 `LogAdmin` 权限） | 关闭 |
 
 ---

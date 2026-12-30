@@ -3,7 +3,7 @@
 - 状态：Draft
 - 日期：2026-12-29
 - 范围：NaOS x86-64 Kernel（`log` / `KernelLog` 协议）、`initd` 权限配置、Rust 用户态 `/bin/dmesg`
-- 相关文档：[`ADR_KERNEL_LOG.md`](ADR_KERNEL_LOG.md)、[`USERSPACE_LOGD_PRD.md`](USERSPACE_LOGD_PRD.md)、[`USERSPACE_INITD_ADR.md`](USERSPACE_INITD_ADR.md)、[`USERSPACE_VIRTIO_VALIDATION.md`](USERSPACE_VIRTIO_VALIDATION.md)
+- 相关文档：[`ADR_KERNEL_LOG.md`](ADR_KERNEL_LOG.md)、[`USERSPACE_LOGD_ADR.md`](USERSPACE_LOGD_ADR.md)、[`USERSPACE_INITD_ADR.md`](USERSPACE_INITD_ADR.md)、[`USERSPACE_VIRTIO_VALIDATION.md`](USERSPACE_VIRTIO_VALIDATION.md)
 
 ---
 
@@ -18,10 +18,10 @@ NaOS 内核日志体系已在 [`ADR_KERNEL_LOG.md`](ADR_KERNEL_LOG.md) 中确立
 3. **权限与读写边界缺失**：`naos://kernel/log/stream` 仅在 `services.toml` 中授权给 `pcied`，普通 shell session 无权访问；且 `Stream` 协议同时包含 `read` 与 `write`，不利于按只读能力隔离。
 4. **渲染与过滤能力受限**：`log::read_records()` 当前硬编码 `color = true`，无法按 TTY/管道自动切换纯文本，也不支持按日志级别过滤。
 
-### 1.2 与 `USERSPACE_LOGD_PRD.md` 的边界划分
+### 1.2 与 `USERSPACE_LOGD_ADR.md` 的边界划分
 
 - **本 PRD 负责**：内核只读日志协议 `KernelLog`（`naos://kernel/log`）、内核 retention ring 默认容量调优、以及原生 Rust `/bin/dmesg` 命令。`/bin/dmesg` 直接读取内核内存 ring，**不依赖任何用户态日志服务或磁盘/VFS**，在早期启动、只读根分区或用户态服务异常时始终可用。
-- **[`USERSPACE_LOGD_PRD.md`](USERSPACE_LOGD_PRD.md) 负责**：用户态统一日志服务 `logd`（消费 `naos://kernel/log` 并将内核日志持久化落盘到 `/var/log/dmesg`、接管用户态系统服务日志与轮转）及 `/bin/logctl` 查询工具。
+- **[`USERSPACE_LOGD_ADR.md`](USERSPACE_LOGD_ADR.md) 负责**：用户态统一日志服务 `logd`（消费 `naos://kernel/log` 并将内核日志持久化落盘到 `/var/log/dmesg`、接管用户态系统服务日志与轮转）及 `/bin/logctl` 查询工具。
 
 ### 1.3 核心目标
 
@@ -40,7 +40,7 @@ NaOS 内核日志体系已在 [`ADR_KERNEL_LOG.md`](ADR_KERNEL_LOG.md) 中确立
 
 ### 非目标（Out of Scope）
 
-- 不在内核态直接操作 VFS 或写入 `/var/log/dmesg`（持久化落盘归属 [`USERSPACE_LOGD_PRD.md`](USERSPACE_LOGD_PRD.md) 中的 `logd`）。
+- 不在内核态直接操作 VFS 或写入 `/var/log/dmesg`（持久化落盘归属 [`USERSPACE_LOGD_ADR.md`](USERSPACE_LOGD_ADR.md) 中的 `logd`）。
 - 不引入 Linux `syslog(2)` / `klogctl(2)` syscall 或启用 BusyBox `CONFIG_DMESG`。
 - 不在 `bootstrap` 契约中新增内核日志专属能力（统一通过 `ServiceDirectory` 解析 `naos://kernel/log`）。
 
@@ -62,7 +62,7 @@ flowchart TB
 
     subgraph Userspace["NaOS Userspace"]
         Dmesg["/bin/dmesg (Rust CLI)"]
-        Logd["/bin/sys/logd (见 USERSPACE_LOGD_PRD.md)"]
+        Logd["/bin/sys/logd (见 USERSPACE_LOGD_ADR.md)"]
         Vcon["pcied virtio_console (Phase 2 统一)"]
     end
 

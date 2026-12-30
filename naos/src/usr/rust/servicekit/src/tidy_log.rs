@@ -151,16 +151,25 @@ impl StreamOps for NativeStreamOps {
         let mut duplicate = sys::HANDLE_INVALID;
         // SAFETY: syscall wrapper with out-pointer contract.
         let status = unsafe { sys::_na_handle_duplicate(handle, 0, &mut duplicate) };
-        if status != sys::STATUS_OK || duplicate == sys::HANDLE_INVALID {
-            return Err(WriteFailure::DuplicateFailed(status));
+        if status == sys::STATUS_OK && duplicate != sys::HANDLE_INVALID {
+            return Ok(duplicate);
         }
-        Ok(duplicate)
+        if status == sys::STATUS_ACCESS_DENIED
+            && handle == GLOBAL_LOGGER.stdout.load(Ordering::Relaxed)
+        {
+            // Userspace Stream client_end handles (such as logd's open_stream)
+            // do not carry RIGHT_DUPLICATE; borrow the process-lifetime handle.
+            return Ok(handle);
+        }
+        Err(WriteFailure::DuplicateFailed(status))
     }
 
     fn write(&self, endpoint: sys::Handle, data: &[u8]) -> Result<(), WriteFailure> {
-        // SAFETY: `endpoint` is a freshly duplicated client end uniquely
-        // owned for this call; the wrapper below closes it on drop.
-        let client = unsafe { ProtocolClientEndpoint::from_raw(endpoint) };
+        // SAFETY: `endpoint` is borrowed for the duration of this call; the
+        // caller owns its lifecycle (either closing a duplicate or keeping the
+        // process-lifetime bootstrap handle open).
+        let client =
+            core::mem::ManuallyDrop::new(unsafe { ProtocolClientEndpoint::from_raw(endpoint) });
         // The window is the chunk itself; the object may be larger from an
         // earlier line, and a window inside the object is all the service
         // needs.
@@ -212,6 +221,9 @@ impl StreamOps for NativeStreamOps {
     }
 
     fn close(&self, handle: sys::Handle) {
+        if handle == GLOBAL_LOGGER.stdout.load(Ordering::Relaxed) {
+            return;
+        }
         // SAFETY: plain close syscall; invalid handles are rejected, not fatal.
         unsafe { sys::_na_handle_close(handle) };
     }
