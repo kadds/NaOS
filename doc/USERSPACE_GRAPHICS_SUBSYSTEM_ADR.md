@@ -1,8 +1,16 @@
-# NaOS 用户态图形子系统与现代显示栈 PRD
+# ADR：NaOS 用户态图形子系统与现代 2D 显示栈
 
-- 状态：Draft（规划中）
-- 日期：2026-12-29
-- 适用范围：NaOS x86-64 内核显存映射/同步原语、用户态显示与 GPU 驱动（`virtio-gpud` / `SimpleFB`）、用户态窗口合成器（`displayd`）、NaoIDL 显示与窗口协议、2D/字体/桌面基础栈及未来 Venus（Vulkan）硬件加速与生态兼容层
+- 状态：Accepted（已实施 — Phase 1–2：2D 显示后端、用户态合成器与鼠标指针；Phase 3–6 / 3D Venus 留作后续演进）
+- 日期：2026-12-30
+- 适用范围：NaOS x86-64 内核 PAT Write-Combining 映射原语、用户态 2D 显示驱动（`pcied`/`virtio-gpu` 2D 与 `SimpleFB` 回退）、用户态 2D 窗口合成器（`displayd`）、NaoIDL 显示与窗口协议（`DisplayDevice` / `DisplayCompositor` / `DisplaySurface`）及鼠标指针合成/硬件光标支持
+
+> **实施摘要（2026-12-30）**：
+> - **内核最小增量**：在 `naos/src/kernel/arch/paging_bootstrap_ops.cc` 初始化 x86-64 `IA32_PAT`（PA4 = Write-Combining），并在 `abi.h`、`naos-sys`、`mm/vm` 与 `syscall/data_plane.cc` 实现 `NA_MEMORY_MAP_WRITE_COMBINING`（仅允许物理设备/帧缓冲映射）。
+> - **NaoIDL 协议**：落地 `idl/system/fragments/display_types.naidl`、`idl/system/display_device.naidl`（`@scope(90)`）、`idl/system/display_compositor.naidl`（`@scope(91)`）与 `idl/system/display_surface.naidl`（`@scope(92)`），并在 `initd-config` 注册。
+> - **VirtIO-GPU 2D 驱动**：在 `naos/src/usr/rust/pcied/src/virtio_gpu.rs` 实现现代 VirtIO-GPU（`0x1AF4:0x1050`）2D 扫描输出（`controlq`）与硬件光标（`cursorq`），通过 `naos://system/pci/gpu` 发布。
+> - **合成器与鼠标指针（`displayd`）**：新增 `naos/src/usr/rust/displayd`（安装为 `/bin/sys/displayd`，发布 `naos://system/display`），支持 VirtIO-GPU 2D（硬件光标）与 SimpleFB（PAT WC + VT2 懒获取/释放 + 软件箭头光标）自动切换、Z-order 场景图、脏矩形去重合并、ARGB8888 Alpha 混合、窗口标题栏拖动与剪贴板，以及 `inputd` VT2 鼠标/键盘与 `DISPLAY_SUSPEND`/`DISPLAY_RESUME` 协同；附带 `/bin/display-smoke` 验收与演示程序。
+> - **QEMU 启动参数**：`util/run.py` 新增 `--gpu <simplefb|virtio-2d|virtio-vga>`。
+> - **未实施范围**：3D / Venus（Vulkan）、`SyncFence`、`GpuDevice` 及 Phase 3–6 外部生态兼容不在本次交付范围内。
 - 关联文档：
   - [总体架构](ARCHITECTURE.md)
   - [用户态输入子系统重构 ADR](USERSPACE_INPUT_ADR.md)

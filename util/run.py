@@ -352,8 +352,13 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
         argv.extend(["-display", "none", "-vnc", vnc])
     else:
         argv.extend(QEMU_GRAPHIC_ARGS)
-    if getattr(args, "no_vga", False):
+    gpu_mode = getattr(args, "gpu", "simplefb")
+    if getattr(args, "no_vga", False) or gpu_mode == "virtio-vga":
         argv.extend(["-vga", "none"])
+    if gpu_mode == "virtio-vga":
+        argv.extend(["-device", "virtio-vga,disable-legacy=on,iommu_platform=on"])
+    elif gpu_mode == "virtio-2d":
+        argv.extend(["-device", "virtio-gpu-pci,disable-legacy=on,iommu_platform=on"])
     if args.iso:
         # A prepared system disk also contains BIOS GRUB. Select the DVD
         # explicitly so the ISO's module list is the one that runs.
@@ -898,6 +903,12 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="expose QEMU display over VNC (for example ':0,websocket=5700')",
     )
     parser.add_argument("--no-vga", action="store_true", help="disable the guest VGA device")
+    parser.add_argument(
+        "--gpu",
+        choices=("simplefb", "virtio-2d", "virtio-vga"),
+        default="simplefb",
+        help="graphics backend device (default: simplefb; virtio-2d / virtio-vga for VirtIO-GPU 2D)",
+    )
     parser.add_argument("-u", "--uefi", action="store_true", help="boot QEMU with UEFI firmware")
     parser.add_argument("--iso", action="store_true", help="build and boot an ISO from this build")
     parser.add_argument(

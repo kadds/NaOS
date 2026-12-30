@@ -52,6 +52,8 @@ enum flags : u64
     jit_publishing = 1ul << 25,
     /// Excluded from child address space on fork().
     dont_fork = 1ul << 26,
+    /// Map physical device/framebuffer pages with PAT Write-Combining (WC).
+    write_combining = 1ul << 27,
 };
 } // namespace flags
 
@@ -64,7 +66,9 @@ constexpr u64 to_paging_flags(u64 vm_flags) noexcept
         paging_flags |= arch::paging::flags::writable;
     if ((vm_flags & flags::user_mode) != 0)
         paging_flags |= arch::paging::flags::user_mode;
-    if ((vm_flags & flags::disable_cache) != 0)
+    if ((vm_flags & flags::write_combining) != 0)
+        paging_flags |= arch::paging::flags::attribute_ext;
+    else if ((vm_flags & flags::disable_cache) != 0)
         paging_flags |= arch::paging::flags::cache_disable;
     if ((vm_flags & flags::executeable) == 0)
         paging_flags |= arch::paging::flags::no_execute;

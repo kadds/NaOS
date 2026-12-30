@@ -213,6 +213,7 @@ pub async fn run(context: Context) -> i64 {
                 virtio_drivers::device::console::FEATURE_SIZE
                     | virtio_drivers::device::console::FEATURE_MULTIPORT,
             ),
+            0x1050 => Some(0),
             0x1052 => Some(0),
             _ => None,
         })
@@ -221,6 +222,7 @@ pub async fn run(context: Context) -> i64 {
             0x1044 => serve_entropy(context, &mut session).await,
             0x1000 | 0x1041 => crate::virtio_net::serve(context, &mut session).await,
             0x1003 | 0x1043 => crate::virtio_console::serve(context, &mut session).await,
+            0x1050 => crate::virtio_gpu::serve(context, &mut session).await,
             0x1052 => crate::virtio_input::serve(context, &mut session).await,
             other => Err(format!("unsupported optional VirtIO PCI device {other:#x}")),
         }

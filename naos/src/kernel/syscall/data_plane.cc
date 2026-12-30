@@ -32,11 +32,12 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
     if (status != NA_STATUS_OK)
         return status;
     constexpr u32 normal_flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC | NA_MEMORY_MAP_SHARED;
-    constexpr u32 supported_flags =
-        normal_flags | NA_MEMORY_MAP_COMMIT | NA_MEMORY_MAP_RESERVED | NA_MEMORY_MAP_IMMUTABLE | NA_MEMORY_MAP_JIT;
+    constexpr u32 supported_flags = normal_flags | NA_MEMORY_MAP_COMMIT | NA_MEMORY_MAP_RESERVED |
+                                    NA_MEMORY_MAP_IMMUTABLE | NA_MEMORY_MAP_JIT | NA_MEMORY_MAP_WRITE_COMBINING;
     const bool reserved_map = (values.flags & NA_MEMORY_MAP_RESERVED) != 0;
     const bool immutable_map = (values.flags & NA_MEMORY_MAP_IMMUTABLE) != 0;
     const bool jit_map = (values.flags & NA_MEMORY_MAP_JIT) != 0;
+    const bool wc_map = (values.flags & NA_MEMORY_MAP_WRITE_COMBINING) != 0;
     if (values.struct_size != sizeof(values) || values.flags & ~supported_flags ||
         (values.flags & (NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC)) == (NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC) ||
         (values.object == NA_HANDLE_INVALID && values.offset != 0) || values.length == 0 || values.address != 0 ||
@@ -47,6 +48,9 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         return NA_STATUS_INVALID_ARGUMENT;
     if (immutable_map && (values.object == NA_HANDLE_INVALID || values.pager != NA_HANDLE_INVALID ||
                           (values.flags & (NA_MEMORY_MAP_SHARED | NA_MEMORY_MAP_WRITE)) != NA_MEMORY_MAP_SHARED))
+        return NA_STATUS_INVALID_ARGUMENT;
+    if (wc_map && (values.object == NA_HANDLE_INVALID || values.pager != NA_HANDLE_INVALID || immutable_map ||
+                   jit_map || (values.flags & NA_MEMORY_MAP_SHARED) == 0 || (values.flags & NA_MEMORY_MAP_EXEC) != 0))
         return NA_STATUS_INVALID_ARGUMENT;
     if (jit_map)
     {
@@ -113,6 +117,8 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
             }
             if (!naos::data_plane::memory_object_device_mmio_mapping_is_allowed(memory_object->flags(), values.flags))
                 return NA_STATUS_ACCESS_DENIED;
+            if (wc_map && memory_object->physical().get() == nullptr)
+                return NA_STATUS_INVALID_ARGUMENT;
             if (immutable_map && !memory_object->immutable())
                 return NA_STATUS_ACCESS_DENIED;
             backing = entry.object;
@@ -147,6 +153,8 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         vm_flags |= memory::vm::flags::shared;
     if (jit_map)
         vm_flags |= memory::vm::flags::jit | memory::vm::flags::dont_fork;
+    if (wc_map)
+        vm_flags |= memory::vm::flags::write_combining;
     auto *vm_info = reinterpret_cast<memory::vm::info_t *>(task::current_process()->mm_info);
     u64 object_offset = values.offset;
     u64 data_offset = 0;

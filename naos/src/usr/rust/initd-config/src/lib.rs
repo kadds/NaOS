@@ -578,6 +578,21 @@ impl ProtocolCatalog for SystemProtocolCatalog {
                 naos_idl::framebuffer::PROTOCOL_REVISION,
                 naos_idl::framebuffer::PROTOCOL_FEATURES,
             ),
+            "DisplayDevice" => (
+                naos_idl::display_device::PROTOCOL_UUID,
+                naos_idl::display_device::PROTOCOL_REVISION,
+                naos_idl::display_device::PROTOCOL_FEATURES,
+            ),
+            "DisplayCompositor" => (
+                naos_idl::display_compositor::PROTOCOL_UUID,
+                naos_idl::display_compositor::PROTOCOL_REVISION,
+                naos_idl::display_compositor::PROTOCOL_FEATURES,
+            ),
+            "DisplaySurface" => (
+                naos_idl::display_surface::PROTOCOL_UUID,
+                naos_idl::display_surface::PROTOCOL_REVISION,
+                naos_idl::display_surface::PROTOCOL_FEATURES,
+            ),
             "PlatformPciTopology" => (
                 naos_idl::platform_pci_topology::PROTOCOL_UUID,
                 naos_idl::platform_pci_topology::PROTOCOL_REVISION,

@@ -100,6 +100,25 @@ NAOS_KASAN_NOSAN bool enable_nx()
     return true;
 }
 
+NAOS_KASAN_NOSAN bool enable_pat()
+{
+    u32 eax = 1;
+    u32 ebx = 0;
+    u32 ecx = 0;
+    u32 edx = 0;
+    __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    constexpr u32 pat_feature_bit = 1u << 16;
+    if ((edx & pat_feature_bit) == 0)
+        return false;
+
+    // Preserve reset defaults in PA0..PA3 (WB, WT, UC-, UC) and configure
+    // PA4 = WC (0x01), PA5 = WP (0x05), PA6 = UC- (0x07), PA7 = UC (0x00).
+    constexpr u32 pat_msr = 0x277;
+    constexpr u64 pat_value = 0x0007050100070406ULL;
+    _wrmsr(pat_msr, pat_value);
+    return true;
+}
+
 NAOS_KASAN_NOSAN page_table_t::page_table_t(bootstrap_tag_t)
     : base_(allocate_table<pml4t>())
     , self_(true)
@@ -219,6 +238,7 @@ NAOS_KASAN_NOSAN bool page_table_t::bootstrap_has_flags(void *virt_start, u64 re
 NAOS_KASAN_NOSAN void init()
 {
     (void)enable_nx();
+    (void)enable_pat();
     auto &kernel_paging = memory::kernel_vm_info->paging();
     kernel_paging.bootstrap_prepare_kernel_space();
 
@@ -247,6 +267,7 @@ NAOS_KASAN_NOSAN void init()
 NAOS_KASAN_NOSAN void init_ap()
 {
     (void)enable_nx();
+    (void)enable_pat();
     auto &kernel_paging = memory::kernel_vm_info->paging();
     __asm__ __volatile__("mfence\n\twbinvd\n\tmfence" : : : "memory");
     kernel_paging.load_bootstrap();

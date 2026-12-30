@@ -1330,8 +1330,10 @@ bool info_t::expand_memory_object(u64 alignment_page, u64 access_address, vm_t *
             return false;
         if (mapping->file_offset > std::numeric_limits<u64>::max() - relative)
             return false;
-        const u64 page_flags =
-            to_paging_flags(item->flags) | arch::paging::flags::write_through | arch::paging::flags::cache_disable;
+        const u64 cache_flags = (item->flags & flags::write_combining) != 0
+                                    ? arch::paging::flags::attribute_ext
+                                    : (arch::paging::flags::write_through | arch::paging::flags::cache_disable);
+        const u64 page_flags = to_paging_flags(item->flags) | cache_flags;
         paging_lock_guard icu(paging_spin_);
         paging_.map_to(reinterpret_cast<void *>(alignment_page), 1, physical + mapping->file_offset + relative,
                        page_flags, arch::paging::action_flags::override);
@@ -2262,8 +2264,10 @@ bool info_t::copy_at(u64 virt_addr)
                 const u64 relative = address - vm->start;
                 if (relative >= mapping->file_length || mapping->file_offset > ~u64{0} - relative)
                     return false;
-                const u64 page_flags = to_paging_flags(vm->flags) | arch::paging::flags::write_through |
-                                       arch::paging::flags::cache_disable;
+                const u64 cache_flags = (vm->flags & flags::write_combining) != 0
+                                            ? arch::paging::flags::attribute_ext
+                                            : (arch::paging::flags::write_through | arch::paging::flags::cache_disable);
+                const u64 page_flags = to_paging_flags(vm->flags) | cache_flags;
                 paging_.map_to(reinterpret_cast<void *>(address), 1,
                                mapping->memory_object->physical() + mapping->file_offset + relative, page_flags,
                                arch::paging::action_flags::override);

@@ -87,6 +87,8 @@ observe = [
   { uri = "naos://system/net/firewall", protocol = "NetFirewall" },
   { uri = "naos://service/fs/tmpfs", protocol = "Directory" },
   { uri = "naos://system/pci/console", protocol = "VirtioDeviceAccess" },
+  { uri = "naos://system/pci/gpu", protocol = "VirtioDeviceAccess" },
+  { uri = "naos://system/display", protocol = "DisplayCompositor" },
   { uri = "naos://system/log", protocol = "LogService" },
   { uri = "naos://system/log/admin", protocol = "LogAdmin" },
 ]
@@ -134,6 +136,7 @@ connect = [
   { uri = "naos://system/net/firewall", protocol = "NetFirewall", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke", "input_monitor"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/input/admin", protocol = "InputAdmin", rights = ["invoke", "input_admin"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/display", protocol = "DisplayCompositor", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/user-dir", protocol = "UserDirectory", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/auth", protocol = "AuthService", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/auth/admin", protocol = "AuthAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
@@ -190,6 +193,7 @@ provides = [
   { uri = "naos://system/pci/net", protocol = "VirtioDeviceAccess" },
   { uri = "naos://system/pci/console", protocol = "VirtioDeviceAccess" },
   { uri = "naos://system/pci/input", protocol = "VirtioDeviceAccess" },
+  { uri = "naos://system/pci/gpu", protocol = "VirtioDeviceAccess" },
   { uri = "naos://system/pci/block-device-catalog", protocol = "PciBlockDeviceCatalog" },
 ]
 ready = { uris = ["naos://system/pci/block-device-catalog"] }
@@ -291,6 +295,30 @@ resolve = [
 ]
 connect = [
   { uri = "naos://system/terminal", protocol = "TerminalManager", rights = ["invoke", "terminal_console_master"] },
+  { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke"] },
+]
+
+[[services]]
+name = "displayd"
+oom_protect = true
+phase = "system"
+image = { path = "/bin/sys/displayd" }
+requires = ["naos://system/input"]
+when_present = ["naos://service/framebuffer"]
+provides = [
+  { uri = "naos://system/display", protocol = "DisplayCompositor" },
+]
+ready = { uris = ["naos://system/display"] }
+restart = { policy = "always" }
+stdio = { stdin = "eof", stdout = "logd", stderr = "logd" }
+root = "none"
+
+[services.namespace]
+resolve = [
+  { uri = "naos://service/framebuffer", protocol = "Framebuffer", rights = ["invoke", "display_writer"] },
+]
+connect = [
+  { uri = "naos://system/pci/gpu", protocol = "VirtioDeviceAccess", rights = ["invoke"] },
   { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke"] },
 ]
 
@@ -493,6 +521,7 @@ connect = [
   { uri = "naos://system/net/firewall", protocol = "NetFirewall", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke", "input_monitor"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/input/admin", protocol = "InputAdmin", rights = ["invoke", "input_admin"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/display", protocol = "DisplayCompositor", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/user-dir", protocol = "UserDirectory", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/auth", protocol = "AuthService", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/auth/admin", protocol = "AuthAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },

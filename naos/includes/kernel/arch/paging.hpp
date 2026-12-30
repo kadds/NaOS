@@ -222,6 +222,8 @@ void init();
 void init_ap();
 /// Enable EFER.NXE when supported; safe before shadow initialization.
 bool enable_nx();
+/// Program IA32_PAT so PA4 (PAT=1, PCD=0, PWT=0) maps to Write-Combining (WC).
+bool enable_pat();
 void initialize_non_available_aliases();
 void enable_new_paging();
 void flush_caches_for_kernel_mapping_transition();

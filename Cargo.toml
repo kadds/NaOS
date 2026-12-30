@@ -16,6 +16,7 @@ members = [
     "naos/src/usr/rust/udsd",
     "naos/src/usr/rust/netd",
     "naos/src/usr/rust/inputd",
+    "naos/src/usr/rust/displayd",
     "naos/src/usr/rust/tmpfsd",
     "naos/src/usr/rust/gettyd",
     "naos/src/usr/rust/authd",

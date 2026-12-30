@@ -1,7 +1,7 @@
 use super::*;
 use naos_idl::{
-    ResourceSlot, directory, entropy_source as entropy, input_device as input_idl,
-    network_device as net_idl, stream,
+    ResourceSlot, directory, display_device as display_idl, entropy_source as entropy,
+    input_device as input_idl, network_device as net_idl, stream,
     transport::{RpcMethodReply, RpcOutcome},
     virtio_console as vcon_idl, virtio_device_access as access,
 };
@@ -59,6 +59,14 @@ const OPTIONAL_CLASSES: &[OptionalClass] = &[
         private_uri: crate::virtio_input::INPUT_URI,
         public_uri: "naos://system/pci/input",
         descriptor: input_idl::protocol_descriptor,
+    },
+    OptionalClass {
+        name: "gpu",
+        executable_path: "/bin/drive/virtio-gpud",
+        device_ids: &[0x1050],
+        private_uri: crate::virtio_gpu::GPU_URI,
+        public_uri: "naos://system/pci/gpu",
+        descriptor: display_idl::protocol_descriptor,
     },
 ];
 

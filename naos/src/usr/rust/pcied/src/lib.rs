@@ -33,6 +33,7 @@ pub async fn run_driver(context: servicekit::Context) -> i64 {
 }
 
 mod virtio_console;
+mod virtio_gpu;
 mod virtio_input;
 #[cfg(target_os = "naos")]
 mod virtio_io;

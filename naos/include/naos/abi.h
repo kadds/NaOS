@@ -851,6 +851,8 @@ enum
     NA_MEMORY_MAP_IMMUTABLE = ((uint32_t)1 << 6),
     /* Private anonymous JIT buffer (RW initially; one-shot RX publish when authorized). */
     NA_MEMORY_MAP_JIT = ((uint32_t)1 << 7),
+    /* Request x86 PAT Write-Combining cache attribute for physical device/framebuffer mappings. */
+    NA_MEMORY_MAP_WRITE_COMBINING = ((uint32_t)1 << 8),
 };
 
 enum

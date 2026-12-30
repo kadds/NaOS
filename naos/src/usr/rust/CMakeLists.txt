@@ -57,6 +57,8 @@ set(NAOS_UDSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/udsd)
 set(NAOS_NETD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/netd)
 set(NAOS_INPUTD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/inputd)
 set(NAOS_EVTEST_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/evtest)
+set(NAOS_DISPLAYD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/displayd)
+set(NAOS_DISPLAY_SMOKE_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/display-smoke)
 set(NAOS_PING_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/ping)
 set(NAOS_NETCTL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/netctl)
 set(NAOS_TMPFSD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/tmpfsd)
@@ -92,6 +94,8 @@ set(NAOS_UDSD_INSTALL ${ROOT_FS_DIR}/bin/sys/udsd)
 set(NAOS_NETD_INSTALL ${ROOT_FS_DIR}/bin/sys/netd)
 set(NAOS_INPUTD_INSTALL ${ROOT_FS_DIR}/bin/sys/inputd)
 set(NAOS_EVTEST_INSTALL ${ROOT_FS_DIR}/bin/evtest)
+set(NAOS_DISPLAYD_INSTALL ${ROOT_FS_DIR}/bin/sys/displayd)
+set(NAOS_DISPLAY_SMOKE_INSTALL ${ROOT_FS_DIR}/bin/display-smoke)
 set(NAOS_PING_INSTALL ${ROOT_FS_DIR}/bin/ping)
 set(NAOS_NETCTL_INSTALL ${ROOT_FS_DIR}/bin/netctl)
 set(NAOS_TMPFSD_INSTALL ${ROOT_FS_DIR}/bin/sys/tmpfsd)
@@ -306,7 +310,7 @@ set(NAOS_RUST_BYPRODUCTS
     ${NAOS_VFS_BINARY} ${NAOS_RAMDISKD_BINARY} ${NAOS_EXFATD_BINARY} ${NAOS_EXT4D_BINARY} ${NAOS_FSCTL_BINARY} ${NAOS_DMESG_BINARY} ${NAOS_LOGD_BINARY} ${NAOS_LOGCTL_BINARY}
     ${NAOS_INITD_BINARY}
     ${NAOS_VDEVD_BINARY} ${NAOS_SHMD_BINARY} ${NAOS_AUTHD_BINARY} ${NAOS_USERCTL_BINARY} ${NAOS_PASSWD_BINARY} ${NAOS_LOGIN_BINARY} ${NAOS_SU_BINARY} ${NAOS_SUDO_BINARY} ${NAOS_NAOS_ID_BINARY} ${NAOS_WHOAMI_BINARY} ${NAOS_FIFOD_BINARY}
-    ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY} ${NAOS_SSHD_BINARY}
+    ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_DISPLAYD_BINARY} ${NAOS_DISPLAY_SMOKE_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY} ${NAOS_SSHD_BINARY}
     ${NAOS_SFTP_BINARY} ${NAOS_SCP_BINARY} ${NAOS_CURL_BINARY} ${NAOS_TIMESYNCD_BINARY}
     ${NAOS_TOP_BINARY}
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_VIRTIOIOD_BINARY}
@@ -365,6 +369,7 @@ add_custom_command(
             --package udsd
             --package netd
             --package inputd
+            --package displayd
             --package tmpfsd
             --package gettyd
             --package sshd
@@ -774,6 +779,7 @@ add_naos_special_service(fifod ${NAOS_FIFOD_BINARY} ${NAOS_FIFOD_INSTALL})
 add_naos_special_service(udsd ${NAOS_UDSD_BINARY} ${NAOS_UDSD_INSTALL})
 add_naos_special_service(netd ${NAOS_NETD_BINARY} ${NAOS_NETD_INSTALL})
 add_naos_special_service(inputd ${NAOS_INPUTD_BINARY} ${NAOS_INPUTD_INSTALL})
+add_naos_special_service(displayd ${NAOS_DISPLAYD_BINARY} ${NAOS_DISPLAYD_INSTALL})
 add_naos_special_service(tmpfsd ${NAOS_TMPFSD_BINARY} ${NAOS_TMPFSD_INSTALL})
 add_naos_special_service(gettyd ${NAOS_GETTYD_BINARY} ${NAOS_GETTYD_INSTALL})
 add_naos_special_service(sshd ${NAOS_SSHD_BINARY} ${NAOS_SSHD_INSTALL})
@@ -819,6 +825,14 @@ add_custom_command(
     DEPENDS naos_rust_build ${NAOS_EVTEST_BINARY} ${NAOS_RUST_BUILD_CONFIG}
     VERBATIM)
 add_custom_target(naos-evtest ALL DEPENDS ${NAOS_EVTEST_INSTALL})
+
+add_custom_command(
+    OUTPUT ${NAOS_DISPLAY_SMOKE_INSTALL}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ROOT_FS_DIR}/bin
+    COMMAND ${CMAKE_COMMAND} -E copy ${NAOS_DISPLAY_SMOKE_BINARY} ${NAOS_DISPLAY_SMOKE_INSTALL}
+    DEPENDS naos_rust_build ${NAOS_DISPLAY_SMOKE_BINARY} ${NAOS_RUST_BUILD_CONFIG}
+    VERBATIM)
+add_custom_target(naos-display-smoke ALL DEPENDS ${NAOS_DISPLAY_SMOKE_INSTALL})
 
 foreach(_auth_tool IN ITEMS
     "userctl;${NAOS_USERCTL_BINARY};${NAOS_USERCTL_INSTALL}"
