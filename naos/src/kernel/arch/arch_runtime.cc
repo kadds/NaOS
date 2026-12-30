@@ -13,7 +13,6 @@
 #include "kernel/cmdline.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/memory.hpp"
-#include "kernel/mm/msg_queue.hpp"
 #include "kernel/syscall.hpp"
 #include "kernel/terminal.hpp"
 
@@ -28,7 +27,6 @@ void finish_init(const kernel_start_args *args)
     if (args != nullptr)
     {
         log::init();
-        memory::msg_queue_init();
         idt::enable();
 
         if (cmdline::get_bool("acpi", false))

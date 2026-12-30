@@ -42,8 +42,6 @@ void init()
     auto fb = early_backend->fb();
 
     KLOG_INFO("VGA graphics mode. {}X{}. {}bit. frame bytes {}KiB", fb.width, fb.height, fb.bbp, bytes >> 10);
-
-    test();
 }
 
 void test()

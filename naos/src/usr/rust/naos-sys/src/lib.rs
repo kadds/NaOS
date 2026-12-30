@@ -648,6 +648,7 @@ unsafe extern "C" {
     pub fn _s_clone(entry: *mut u8, argument: *mut u8, tcb: *mut u8) -> i32;
     pub fn _s_set_thread_name(name: *const u8, len: usize) -> i32;
     pub fn _s_getrandom(buffer: *mut u8, length: usize, flags: u32) -> i32;
+    pub fn _s_clock_set(clock_index: i32, clock: *const TimeClock) -> i32;
 
     pub fn _na_handle_close(handle: Handle) -> Status;
     pub fn _na_channel_create(

@@ -11,5 +11,6 @@ void init();
 
 microsecond_t get_current_clock();
 microsecond_t get_startup_clock();
+void set_current_clock(microsecond_t utc_microseconds);
 
 } // namespace timeclock

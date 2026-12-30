@@ -67,6 +67,11 @@ SECTIONS
         *(.rodata .rodata.*)
     } :rodata
 
+    .note.gnu.build-id :
+    {
+        KEEP(*(.note.gnu.build-id))
+    } :rodata
+
     .eh_frame_hdr :
     {
         *(.eh_frame_hdr .eh_frame_entry .eh_frame_entry.*)

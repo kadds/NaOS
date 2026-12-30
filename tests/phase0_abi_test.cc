@@ -14,7 +14,7 @@ namespace
 {
 constexpr bool syscall_numbers_are_dense()
 {
-    constexpr std::array<std::uint32_t, 46> numbers = {
+    constexpr std::array<std::uint32_t, 65> numbers = {
         NA_SYSCALL_LOG,
         NA_SYSCALL_CLOCK_GET,
         NA_SYSCALL_FUTEX,
@@ -51,7 +51,7 @@ constexpr bool syscall_numbers_are_dense()
         NA_SYSCALL_RESPONDER_REPLY,
         NA_SYSCALL_RESPONDER_FAIL,
         NA_SYSCALL_BOOTSTRAP,
-        NA_SYSCALL_TTY_CONTROL_ACQUIRE,
+        37, /* reserved slot (former TTY_CONTROL_ACQUIRE removed) */
         NA_SYSCALL_MEMORY_MAP,
         NA_SYSCALL_MEMORY_UNMAP,
         NA_SYSCALL_PROCESS_EXEC,
@@ -61,7 +61,28 @@ constexpr bool syscall_numbers_are_dense()
         NA_SYSCALL_MEMORY_CREATE,
         NA_SYSCALL_GETRANDOM,
         NA_SYSCALL_MEMORY_PROTECT,
+        NA_SYSCALL_MEMORY_RESERVE,
+        NA_SYSCALL_MEMORY_RELEASE_RESERVATION,
+        NA_SYSCALL_IMAGE_ENTER,
+        NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET,
+        NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL,
+        NA_SYSCALL_SIGACTION,
+        NA_SYSCALL_SIGRETURN,
+        NA_SYSCALL_EVENTFD_CREATE,
+        NA_SYSCALL_EVENTFD_READ,
+        NA_SYSCALL_EVENTFD_WRITE,
+        NA_SYSCALL_TIMERFD_CREATE,
+        NA_SYSCALL_TIMERFD_SETTIME,
+        NA_SYSCALL_TIMERFD_GETTIME,
+        NA_SYSCALL_TIMERFD_READ,
+        NA_SYSCALL_SIGNALFD_CREATE,
+        NA_SYSCALL_SIGNALFD_READ,
+        NA_SYSCALL_MEMORY_RESIZE,
+        NA_SYSCALL_SET_THREAD_NAME,
+        NA_SYSCALL_CLOCK_SET,
     };
+    if (NA_SYSCALL_COUNT != numbers.size() + 1)
+        return false;
     for (std::uint32_t index = 0; index < numbers.size(); index++)
     {
         const auto expected = index + 1;
@@ -115,7 +136,7 @@ void test_layouts()
     static_assert(NA_HANDLE_INVALID == 0);
     static_assert(NA_SYSCALL_NONE == 0);
     static_assert(NA_SYSCALL_SET_THREAD_NAME == 64);
-    static_assert(NA_SYSCALL_COUNT == 65);
+    static_assert(NA_SYSCALL_COUNT == 66);
     static_assert(NA_SYSCALL_IMAGE_ENTER == 49);
     static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET == 50);
     static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL == 51);

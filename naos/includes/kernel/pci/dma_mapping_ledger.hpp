@@ -213,7 +213,8 @@ template <typename Resource, u32 Capacity> class dma_mapping_ledger
     record records_[Capacity]{};
 };
 
-// Keep the fixed KObject plus its mapping ledger below the kernel's 8 KiB
-// allocation ceiling while still allowing nearly 1 MiB of DMA pages.
-inline constexpr u32 max_dma_mappings_per_domain = 240;
+// Allow up to 8 MiB of 4 KiB DMA page mappings per domain (e.g. 1920x1080x32bpp
+// scanout = 2025 pages plus virtqueues and cursor). The ledger array is allocated
+// out-of-line via vmalloc so dma_domain itself stays well below the 8 KiB slab limit.
+inline constexpr u32 max_dma_mappings_per_domain = 2048;
 } // namespace pci

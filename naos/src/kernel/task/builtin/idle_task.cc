@@ -16,7 +16,6 @@
 #include "kernel/smp.hpp"
 #include "kernel/task.hpp"
 #include "kernel/task/binary_handle/elf_format.hpp"
-#include "kernel/task/builtin/input_task.hpp"
 #include "kernel/task/builtin/soft_irq_task.hpp"
 #include "kernel/timer.hpp"
 #include "naos/generated/system/BootLaunchControl.hpp"

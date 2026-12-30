@@ -24,6 +24,16 @@ def digest(path: Path) -> bytes:
     return sha.digest()
 
 
+def damaged_ext4(image: Path) -> None:
+    disk.create(image)
+    disk.mkext4(image)
+    offset, _ = disk.partition_geometry(image)
+    with image.open("r+b") as stream:
+        # Corrupt the primary ext4 superblock magic (at offset + 1024 + 0x38).
+        stream.seek(offset + 1024 + 0x38)
+        stream.write(b"\0\0")
+
+
 def damaged_fat(image: Path) -> None:
     disk.create(image)
     disk.mkfat(image)
@@ -42,10 +52,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--timeout", type=int)
-    parser.add_argument("case", choices=("missing", "damaged-fat", "worker-exit", "driver-exit"))
+    parser.add_argument(
+        "case",
+        choices=("missing", "damaged-ext4", "damaged-fat", "worker-exit", "driver-exit"),
+    )
     args = parser.parse_args()
     build = args.build_dir.resolve()
-    early_failure = args.case in {"missing", "damaged-fat"}
+    early_failure = args.case in {"missing", "damaged-ext4", "damaged-fat"}
     timeout = args.timeout if args.timeout is not None else (25 if early_failure else 45)
     command = [
         sys.executable,
@@ -64,9 +77,12 @@ def main() -> int:
         if args.case == "missing":
             command.append("--no-system-disk")
             expect("PCI block catalog online entries=0")
-        elif args.case == "damaged-fat":
+        elif args.case in {"damaged-ext4", "damaged-fat"}:
             image = scratch / "damaged.img"
-            damaged_fat(image)
+            if args.case == "damaged-ext4":
+                damaged_ext4(image)
+            else:
+                damaged_fat(image)
             initial_digest = digest(image)
             prefix = scratch / "root-virtio"
             subprocess.run(
@@ -79,9 +95,9 @@ def main() -> int:
                 "--qemu-drive", f"file={image},format=raw,if=none,id=damaged",
                 "--qemu-device", "virtio-blk-pci,drive=damaged,disable-legacy=on,iommu_platform=on",
             ))
-            expect("FAT volume mount failed")
+            expect("ext4d failed to acquire block volume")
         else:
-            daemon = "exfatd" if args.case == "worker-exit" else "virtioblkd"
+            daemon = "ext4d" if args.case == "worker-exit" else "virtioblkd"
             script = scratch / "init.sh"
             script.write_text(
                 f"#!/bin/sh\n/bin/naos-smoke-suite --root-peer-exit {daemon}\n",

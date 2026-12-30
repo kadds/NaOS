@@ -1325,74 +1325,6 @@ NoReturn void enter_userland_start(thread_start_info_t *info)
                    start.tcb);
 }
 
-void before_run_process(process_args_t *initial_args, void *entry)
-{
-    thread_t *thd = current();
-    process_args_ptr args(initial_args);
-    thd->pending_start_arguments = nullptr;
-    byte *base = reinterpret_cast<byte *>(thd->user_stack_top);
-    u64 argument_size = args->data.size();
-    u64 stack_data_size = argument_size + aux_data_size;
-    byte *base_array = base - stack_data_size;
-    memcpy(base_array, args->data.data(), argument_size);
-
-    byte *aux_data = base_array + argument_size;
-    memcpy(aux_data, aux_platform, sizeof(aux_platform));
-    byte *random = aux_data + aux_random_offset;
-    u64 random_value0 = _rdtsc() ^ reinterpret_cast<u64>(base) ^ current()->process->pid;
-    u64 random_value1 = _rdtsc() ^ random_value0 ^ (random_value0 << 17);
-    memory::intrinsic::copy(random, &random_value0, sizeof(random_value0));
-    memory::intrinsic::copy(random + sizeof(random_value0), &random_value1, sizeof(random_value1));
-    const char *execfn = reinterpret_cast<const char *>(base_array);
-
-    // bytes
-    // env[0], env[1], nullptr
-    // argv[0], argv[1], nullptr
-    // AT_NULL, 0
-    // argv_pointer
-    // argc
-    // Keep the initial stack in the usual ELF form. mlibc parses the
-    // auxiliary vector after envp, even for statically linked binaries.
-    u64 base_bytes = sizeof(void *) * (args->argv.size() + args->env.size() + 1 + 1 + 1 + aux_vector_entries * 2);
-    u64 size = stack_data_size;
-    // crt1 calls into mlibc immediately, so the stack pointer at the ELF
-    // entry point must be 16-byte aligned to satisfy the x86-64 call ABI.
-    base_bytes += (-((size + base_bytes) & 0xF)) & 0xF;
-
-    byte **tail = reinterpret_cast<byte **>(base_array - base_bytes);
-    // argc
-    *(reinterpret_cast<u64 *>(tail)) = args->argv.size();
-    tail++;
-    // argv_pointer
-    for (auto item : args->argv)
-    {
-        char *ptr = reinterpret_cast<char *>(base_array + item.offset);
-        *(reinterpret_cast<char **>(tail)) = ptr;
-        tail++;
-    }
-    // nullptr
-    *(reinterpret_cast<byte **>(tail)) = nullptr;
-    tail++;
-    // envp
-    for (auto item : args->env)
-    {
-        char *ptr = reinterpret_cast<char *>(base_array + item.offset);
-        *(reinterpret_cast<char **>(tail)) = ptr;
-        tail++;
-    }
-    // nullptr
-    *(reinterpret_cast<byte **>(tail)) = nullptr;
-    tail++;
-
-    fill_auxiliary_vector(tail, *args, entry, reinterpret_cast<const char *>(aux_data), random, execfn);
-
-    args.reset();
-
-    // An exec replaces the address space and must let the new runtime build a
-    // fresh TLS/TCB. Do not carry an old TCB into this image.
-    enter_userland(thd, size + base_bytes, entry, 0, nullptr);
-}
-
 void process_args_deleter::operator()(process_args_t *args) const
 {
     if (args != nullptr)
@@ -1752,14 +1684,10 @@ process_t *create_process(handle_t<naos::data_plane::memory_object> object, khan
     process_args->base_address = exec_info.base_address;
     process_args->hwcap = exec_info.hwcap;
 
+    kassert(interpreter_first, "all userland processes must start via ld-naos");
     thd->pending_start_arguments = process_args.release();
-    if (interpreter_first)
-        arch::task::create_thread(thd, reinterpret_cast<void *>(before_run_loader),
-                                  reinterpret_cast<u64>(exec_info.entry_start_address), 0, 0, 0);
-    else
-        arch::task::create_thread(thd, reinterpret_cast<void *>(before_run_process),
-                                  reinterpret_cast<u64>(thd->pending_start_arguments),
-                                  reinterpret_cast<u64>(exec_info.entry_start_address), 0, 0);
+    arch::task::create_thread(thd, reinterpret_cast<void *>(before_run_loader),
+                              reinterpret_cast<u64>(exec_info.entry_start_address), 0, 0, 0);
 
     thd->user_stack_top = exec_info.stack_top;
     thd->user_stack_bottom = exec_info.stack_bottom;

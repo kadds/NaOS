@@ -75,3 +75,4 @@ naos_syscall _na_signalfd_create, 61
 naos_syscall _na_signalfd_read, 62
 naos_syscall _na_memory_resize, 63
 naos_syscall _s_set_thread_name, 64
+naos_syscall _s_clock_set, 65

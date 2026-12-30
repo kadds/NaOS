@@ -159,12 +159,12 @@ impl fifo_manager::FifoManagerServiceKitHandler<naos_dac::Credentials> for FifoH
 
     async fn unlink<'s>(
         &'s mut self,
-        _ctx: &mut naos_dac::Credentials,
+        cred: &mut naos_dac::Credentials,
         request: fifo_manager::unlink_request<'_>,
     ) -> Result<RpcMethodReply<fifo_manager::unlink_response, Self::Resource>, RpcOutcome>
     {
         let mut table = self.table.lock().map_err(|_| failure(EIO))?;
-        table.unlink(request.name).map_err(failure)?;
+        table.unlink_with_cred(request.name, cred).map_err(failure)?;
         Ok(RpcMethodReply::new(fifo_manager::unlink_response {}))
     }
 

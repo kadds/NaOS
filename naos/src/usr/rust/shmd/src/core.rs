@@ -230,6 +230,22 @@ impl<R: SharedRegion> SharedMemoryManager<R> {
         self.entries.remove(&name).map(|_| ()).ok_or(ENOENT)
     }
 
+    pub fn unlink_with_cred(
+        &mut self,
+        raw_name: &[u8],
+        cred: &naos_dac::Credentials,
+    ) -> Result<(), i64> {
+        let name = normalize_name(raw_name)?;
+        let Some(entry) = self.entries.get(&name) else {
+            return Err(ENOENT);
+        };
+        if cred.euid != 0 && cred.euid != entry.uid {
+            return Err(EACCES);
+        }
+        self.entries.remove(&name);
+        Ok(())
+    }
+
     /// Creator/cleanup check used by the daemon after an unlinked object has
     /// no open capabilities left (the backing is already released by Drop).
     pub fn trim_empty(&mut self) {

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import contextlib
 import pathlib
 import shutil
 import sys
@@ -95,7 +96,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as directory:
         module_paths = build_paths(pathlib.Path(directory))
         module_paths.system_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("kernel", "ld-naos", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
+        for name in ("kernel", "ld-naos", "platformd", "pcied", "virtioblkd", "vfsd", "ext4d"):
             module_paths.system_dir.joinpath(name).write_bytes(b"ELF")
         module_paths.system_dir.joinpath("services.toml").write_text("version = 1\n[boot]\n", encoding="utf-8")
         module_paths.rootfs_dir.joinpath("etc").mkdir(parents=True, exist_ok=True)
@@ -109,14 +110,14 @@ def main() -> int:
         module_paths.rootfs_dir.joinpath("boot", "kernel").write_bytes(b"old-kernel")
         module_paths.rootfs_dir.joinpath("boot", "user-data").write_bytes(b"keep")
         run.require_boot_artifacts(module_paths)
-        module_paths.system_dir.joinpath("exfatd").unlink()
+        module_paths.system_dir.joinpath("ext4d").unlink()
         try:
             run.require_boot_artifacts(module_paths)
         except run.RunError:
             pass
         else:
             raise AssertionError("missing rootfsd boot module must reject the boot")
-        module_paths.system_dir.joinpath("exfatd").write_bytes(b"ELF")
+        module_paths.system_dir.joinpath("ext4d").write_bytes(b"ELF")
         module_paths.system_dir.joinpath("ld-naos").unlink()
         try:
             run.require_boot_artifacts(module_paths)
@@ -140,14 +141,14 @@ def main() -> int:
         finally:
             run.subprocess.run = original_subprocess_run
         for path in ("bin/sys/kernel", "bin/sys/ld-naos", "etc/service/boot.toml", "bin/sys/platformd", "bin/sys/pcied", "bin/sys/vfsd",
-                     "bin/sys/exfatd", "bin/drive/virtioblkd"):
+                     "bin/sys/ext4d", "bin/drive/virtioblkd"):
             assert module_paths.iso_dir.joinpath(path).is_file(), path
         grub_config = module_paths.iso_dir / "boot" / "grub" / "grub.cfg"
         config_text = grub_config.read_text(encoding="utf-8")
         assert config_text.count("module2 /bin/sys/ld-naos ld-naos\n") == 2
         assert config_text.count("module2 /etc/service/boot.toml configset\n") == 2
         assert "module2 /bin/drive/virtioblkd pdrv-vblk" in config_text
-        assert "module2 /bin/sys/exfatd rootfsd" in config_text
+        assert "module2 /bin/sys/ext4d rootfsd" in config_text
         assert "blockd" not in config_text
         assert "rootimage" not in config_text
         assert "module2 /bin/sys/initd initd" not in config_text
@@ -213,13 +214,13 @@ def main() -> int:
         disk_paths.rootfs_dir.joinpath("bin", "init").write_bytes(b"user-owned executable")
         disk_paths.rootfs_dir.joinpath("bin", "ld-naos").write_bytes(b"loader command")
         disk_paths.rootfs_dir.joinpath("bin", "naos-smoke-suite").write_bytes(b"enabled smoke")
-        for name in ("kernel", "ld-naos", "platformd", "pcied", "virtioblkd", "vfsd", "exfatd"):
+        for name in ("kernel", "ld-naos", "platformd", "pcied", "virtioblkd", "vfsd", "ext4d"):
             disk_paths.system_dir.joinpath(name).write_bytes(b"ELF")
         disk_paths.system_dir.joinpath("services.toml").write_text("version = 1\n[boot]\n", encoding="utf-8")
         original_disk_functions = {
             name: getattr(run.disk, name)
-            for name in ("create", "mkfat", "filesystem_kind", "mount", "ensure_directory",
-                         "add_file", "remove_file", "install_bios_grub", "umount")
+            for name in ("create", "mkext4", "filesystem_kind", "mount", "ext4_batch", "ensure_directory",
+                         "add_file", "add_hardlink", "add_symlink", "remove_file", "install_bios_grub", "umount")
         }
         disk_events = []
         try:
@@ -229,16 +230,19 @@ def main() -> int:
                 disk_events.append("create")
 
             run.disk.create = fake_create
-            run.disk.mkfat = lambda _image: disk_events.append("mkfat")
-            run.disk.filesystem_kind = lambda _image: "fat32"
+            run.disk.mkext4 = lambda _image: disk_events.append("mkext4")
+            run.disk.filesystem_kind = lambda _image: "ext4"
             run.disk.mount = lambda _image: disk_events.append("mount")
+            run.disk.ext4_batch = lambda _image: contextlib.nullcontext()
             run.disk.ensure_directory = lambda _image, guest: disk_events.append(("mkdir", guest))
             run.disk.add_file = lambda _image, _source, guest, **_kwargs: disk_events.append(("add", guest))
+            run.disk.add_hardlink = lambda _image, _target, guest, **_kwargs: disk_events.append(("hardlink", guest))
+            run.disk.add_symlink = lambda _image, _target, guest, **_kwargs: disk_events.append(("symlink", guest))
             run.disk.remove_file = lambda _image, guest: disk_events.append(("remove", guest))
             run.disk.install_bios_grub = lambda _image, config: disk_events.append(("grub", config.decode()))
             run.disk.umount = lambda _image: disk_events.append("umount")
             run.prepare_disk_image(disk_paths)
-            assert disk_events.count("mkfat") == 1
+            assert disk_events.count("mkext4") == 1
             added = {event[1] for event in disk_events if isinstance(event, tuple) and event[0] == "add"}
             assert "/etc/hostname" in added
             assert "/bin/sys/kernel" in added
@@ -246,7 +250,7 @@ def main() -> int:
             assert "/bin/naos-smoke-suite" in added
             assert "/bin/sys/ld-naos" in added
             assert "/etc/service/boot.toml" in added
-            assert "/bin/sys/exfatd" in added
+            assert "/bin/sys/ext4d" in added
             assert "/bin/sys/rootfsd" not in added
             assert "/bin/drive/virtioblkd" in added
             assert "/bin/consoled" not in added
@@ -259,7 +263,7 @@ def main() -> int:
             assert disk_events.index(("remove", "/bin/consoled")) < disk_events.index(("add", "/etc/hostname"))
             grub = next(event[1] for event in disk_events if isinstance(event, tuple) and event[0] == "grub")
             assert grub.count("module2 /bin/sys/ld-naos ld-naos\n") == 2
-            assert "module2 /bin/sys/exfatd rootfsd" in grub
+            assert "module2 /bin/sys/ext4d rootfsd" in grub
             assert "module2 /bin/drive/virtioblkd pdrv-vblk" in grub
             assert "rootimage" not in grub
         finally:
@@ -271,21 +275,21 @@ def main() -> int:
         disk_paths.image_dir.mkdir(parents=True, exist_ok=True)
         disk_paths.disk_image.touch()
         original_kind = run.disk.filesystem_kind
-        original_mkfat = run.disk.mkfat
+        original_mkext4 = run.disk.mkext4
         original_mount = run.disk.mount
         try:
             run.disk.filesystem_kind = lambda _image: "exfat"
-            run.disk.mkfat = lambda _image: (_ for _ in ()).throw(AssertionError("existing disk reformatted"))
+            run.disk.mkext4 = lambda _image: (_ for _ in ()).throw(AssertionError("existing disk reformatted"))
             run.disk.mount = lambda _image: (_ for _ in ()).throw(AssertionError("unsupported disk mounted"))
             try:
                 run.prepare_disk_image(disk_paths)
             except run.RunError as error:
-                assert "FAT32" in str(error)
+                assert "ext4" in str(error)
             else:
                 raise AssertionError("existing exFAT root volume must be refused")
         finally:
             run.disk.filesystem_kind = original_kind
-            run.disk.mkfat = original_mkfat
+            run.disk.mkext4 = original_mkext4
             run.disk.mount = original_mount
 
     default = build_qemu_argv(options(), paths)
@@ -303,7 +307,7 @@ def main() -> int:
     assert f"file={paths.disk_image},format=raw,if=none,id=naos-root,readonly=on" in read_only
     assert default[default.index("-machine") + 1] == "q35"
     assert default[default.index("-display") + 1] == "none"
-    expected_cpu = "host" if run.kvm_available() else "Haswell-v4,pdpe1gb"
+    expected_cpu = "host,migratable=off,+invtsc" if run.kvm_available() else "Haswell-v4,pdpe1gb"
     assert default[default.index("-cpu") + 1] == expected_cpu
     if run.kvm_available():
         assert default[default.index("-accel") + 1] == "kvm"

@@ -794,11 +794,12 @@ fn is_protected_process_name(raw_name: &str, protected_names: &[String]) -> bool
     let base = raw_name.rsplit('/').next().unwrap_or(raw_name);
     protected_names
         .iter()
-        .any(|p| p == raw_name || p == base || (p == "rootfsd" && base == "exfatd"))
+        .any(|p| p == raw_name || p == base || (p == "rootfsd" && matches!(base, "ext4d" | "exfatd")))
         || matches!(
             base,
             "initd"
                 | "vfsd"
+                | "ext4d"
                 | "exfatd"
                 | "platformd"
                 | "pcied"

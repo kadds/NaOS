@@ -1107,12 +1107,27 @@ impl ProcessControl for NaosTelemetrySource {
             .take(resp.view)
             .ok_or_else(|| ObsError("ProcessObservation missing view handle".into()))?;
         let proc_ep = endpoint_of(proc_view.get());
+        let mut snap_req_wire = [0u8; 32];
+        let mut snap_inv = process::submit_snapshot_images(
+            &proc_ep,
+            &process::snapshot_images_request {},
+            ResourceTransferBuilder::new(),
+            &mut snap_req_wire,
+            0,
+        )
+        .map_err(|e| ObsError(format!("Process.snapshot_images submit: {e:?}")))?;
+        if !servicekit::wait_for_completion(snap_inv.get(), RPC_TIMEOUT_US) {
+            return Err(ObsError("Process.snapshot_images timeout".into()));
+        }
+        let mut snap_resp_wire = [0u8; 128];
+        let (snap_resp, _snap_res) = process::take_snapshot_images(&mut snap_inv, &mut snap_resp_wire)
+            .map_err(|e| ObsError(format!("Process.snapshot_images failed: {e:?}")))?;
         let mut p_wire = [0u8; 512];
         let mut p_inv = process::submit_open_profile(
             &proc_ep,
             &process::open_profile_request {
-                exec_generation: 0,
-                mapping_generation: 0,
+                exec_generation: snap_resp.exec_generation,
+                mapping_generation: snap_resp.mapping_generation,
                 sample_hz: 99,
                 duration_ns: 60_000_000_000,
                 tids: Vec::new(),

@@ -63,6 +63,8 @@ void *KernelAllocator::allocate(u64 size, u64 alignment) noexcept
 }
 
 void KernelAllocator::deallocate(void *allocation) noexcept { ::free(allocation); }
+void *try_vmalloc(u64 size, u64 alignment) noexcept { return allocator.allocate(size, alignment); }
+void vfree(void *allocation) noexcept { allocator.deallocate(allocation); }
 void record_dma_mapping(u64) { test_metrics_for_dma_domain.record_mapping(true); }
 void release_dma_mapping(u64)
 {

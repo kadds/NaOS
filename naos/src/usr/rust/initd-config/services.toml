@@ -134,14 +134,12 @@ connect = [
   { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net/firewall", protocol = "NetFirewall", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
-  { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke", "input_monitor"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
-  { uri = "naos://system/input/admin", protocol = "InputAdmin", rights = ["invoke", "input_admin"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/display", protocol = "DisplayCompositor", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/user-dir", protocol = "UserDirectory", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/auth", protocol = "AuthService", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/auth/admin", protocol = "AuthAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/log", protocol = "LogService", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
-  { uri = "naos://system/log/admin", protocol = "LogAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },
@@ -304,12 +302,11 @@ oom_protect = true
 phase = "system"
 image = { path = "/bin/sys/displayd" }
 requires = ["naos://system/input"]
-when_present = ["naos://service/framebuffer"]
 provides = [
   { uri = "naos://system/display", protocol = "DisplayCompositor" },
 ]
 ready = { uris = ["naos://system/display"] }
-restart = { policy = "always" }
+restart = { policy = "on-failure" }
 stdio = { stdin = "eof", stdout = "logd", stderr = "logd" }
 root = "none"
 
@@ -371,6 +368,7 @@ stdio = { stdin = "eof", stdout = "logd", stderr = "logd" }
 root = "system"
 
 [services.namespace]
+derive_views = true
 connect = [
   { uri = "naos://service/fs/vfs", protocol = "Directory", rights = ["invoke"] },
   { uri = "naos://service/fs/vfs/admin", protocol = "Vfs", rights = ["invoke", "vfs_inspect"] },
@@ -519,14 +517,12 @@ connect = [
   { uri = "naos://system/net", protocol = "NetStack", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net/admin", protocol = "NetAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/net/firewall", protocol = "NetFirewall", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
-  { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke", "input_monitor"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
-  { uri = "naos://system/input/admin", protocol = "InputAdmin", rights = ["invoke", "input_admin"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
+  { uri = "naos://system/input", protocol = "InputSeat", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/display", protocol = "DisplayCompositor", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/user-dir", protocol = "UserDirectory", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/auth", protocol = "AuthService", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/auth/admin", protocol = "AuthAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
   { uri = "naos://system/log", protocol = "LogService", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
-  { uri = "naos://system/log/admin", protocol = "LogAdmin", rights = ["invoke"], meta_rights = ["duplicate", "transfer", "inspect", "wait"] },
 ]
 resolve = [
   { uri = "naos://kernel/null", protocol = "Stream", rights = ["invoke"], meta_rights = ["transfer", "duplicate", "inspect", "wait"] },

@@ -84,6 +84,8 @@ class dma_domain final : public kobject
     void teardown_noexcept();
     void quarantine_mappings();
 
+    using mapping_ledger_t = dma_mapping_ledger<handle_t<naos::data_plane::memory_object>, max_dma_mappings_per_domain>;
+
     process_id owner_;
     function_identity identity_;
     backend_ops operations_;
@@ -91,7 +93,7 @@ class dma_domain final : public kobject
     void *backend_state_;
     configuration configuration_;
     physical_resource::root *resource_root_;
-    dma_mapping_ledger<handle_t<naos::data_plane::memory_object>, max_dma_mappings_per_domain> mappings_;
+    mapping_ledger_t *mappings_ = nullptr;
     std::atomic_flag operation_in_progress_ = ATOMIC_FLAG_INIT;
     std::atomic_bool state_uncertain_{false};
     bool bus_master_enabled_ = false;

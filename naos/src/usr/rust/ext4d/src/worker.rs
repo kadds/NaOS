@@ -148,8 +148,12 @@ impl<D: BlockClient + 'static> Ext4Worker<D> {
                 .map_err(|_| FsError::new(Errno::EIo))?,
         );
         let device_id = adapter.info().medium_id.max(1);
-        let fs = Filesystem::mount_with_cache(adapter.clone(), cache_blocks.max(64))
-            .map_err(map_ext4_error)?;
+        let fs = if adapter.is_read_only() {
+            Filesystem::mount_with_cache(adapter.clone(), cache_blocks.max(64))
+        } else {
+            Filesystem::mount_recovering(adapter.clone())
+        }
+        .map_err(map_ext4_error)?;
         let root_inode = fs.stat_ino(ROOT_INO).map_err(map_ext4_error)?;
         if NodeKind::from_mode(root_inode.mode) != NodeKind::Directory {
             return Err(FsError::new(Errno::EIo));

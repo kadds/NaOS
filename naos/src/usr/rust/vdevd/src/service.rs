@@ -209,9 +209,33 @@ impl rtc_clock::RtcClockServiceKitHandler<Ctx<'_>> for RtcHandler {
         _context: &mut Ctx<'_>,
         request: rtc_clock::set_time_request,
     ) -> Result<RpcMethodReply<rtc_clock::set_time_response, Self::Resource>, RpcOutcome> {
-        let mut core = self.core.lock().map_err(|_| failure(-5))?;
-        core.set_rtc(to_core_time(request.time), true)
-            .map_err(failure)?;
+        let rtc_time = to_core_time(request.time);
+        {
+            let mut core = self.core.lock().map_err(|_| failure(-5))?;
+            core.set_rtc(rtc_time, true).map_err(failure)?;
+        }
+        #[cfg(target_os = "naos")]
+        {
+            let days = crate::rtc::days_from_civil(
+                i64::from(rtc_time.year),
+                i64::from(rtc_time.month),
+                i64::from(rtc_time.day),
+            );
+            let secs = days * 86_400
+                + i64::from(rtc_time.hour) * 3_600
+                + i64::from(rtc_time.minute) * 60
+                + i64::from(rtc_time.second);
+            if secs >= 0 {
+                let ts = naos_sys::TimeClock {
+                    tv_sec: secs,
+                    tv_nsec: 0,
+                };
+                let rc = unsafe { naos_sys::_s_clock_set(0, &ts) };
+                if rc != 0 {
+                    log::warn!("vdevd: _s_clock_set(CLOCK_REALTIME, {secs}) failed rc={rc}");
+                }
+            }
+        }
         Ok(RpcMethodReply::new(rtc_clock::set_time_response {}))
     }
 

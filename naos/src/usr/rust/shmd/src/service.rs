@@ -194,7 +194,7 @@ impl shared_memory_manager::SharedMemoryManagerServiceKitHandler<naos_dac::Crede
 
     async fn unlink<'s>(
         &'s mut self,
-        _cred: &mut naos_dac::Credentials,
+        cred: &mut naos_dac::Credentials,
         request: shared_memory_manager::unlink_request<'_>,
     ) -> Result<
         RpcMethodReply<shared_memory_manager::unlink_response, Self::Resource>,
@@ -204,7 +204,7 @@ impl shared_memory_manager::SharedMemoryManagerServiceKitHandler<naos_dac::Crede
             .manager
             .lock()
             .map_err(|_| failure(EIO))?;
-        manager.unlink(request.name).map_err(failure)?;
+        manager.unlink_with_cred(request.name, cred).map_err(failure)?;
         Ok(RpcMethodReply::new(
             shared_memory_manager::unlink_response {},
         ))

@@ -355,10 +355,11 @@ def build_qemu_argv(args: argparse.Namespace, paths: BuildPaths | None = None) -
     gpu_mode = getattr(args, "gpu", "simplefb")
     if getattr(args, "no_vga", False) or gpu_mode == "virtio-vga":
         argv.extend(["-vga", "none"])
+    gpu_addr = ",addr=07.0" if getattr(args, "root_virtio_profile", False) and not getattr(args, "no_vga", False) else ""
     if gpu_mode == "virtio-vga":
-        argv.extend(["-device", "virtio-vga,disable-legacy=on,iommu_platform=on"])
+        argv.extend(["-device", f"virtio-vga{gpu_addr},disable-legacy=on,iommu_platform=on"])
     elif gpu_mode == "virtio-2d":
-        argv.extend(["-device", "virtio-gpu-pci,disable-legacy=on,iommu_platform=on"])
+        argv.extend(["-device", f"virtio-gpu-pci{gpu_addr},disable-legacy=on,iommu_platform=on"])
     if args.iso:
         # A prepared system disk also contains BIOS GRUB. Select the DVD
         # explicitly so the ISO's module list is the one that runs.
@@ -759,6 +760,8 @@ def prepare_qemu_root_profile(args: argparse.Namespace, paths: BuildPaths) -> No
         command.extend(["-D", "NAOS_OVMF"])
     if default_p0_full:
         command.extend(["-D", "NAOS_P0_FULL"])
+        if getattr(args, "gpu", "simplefb") in ("virtio-2d", "virtio-vga"):
+            command.extend(["-D", "NAOS_VIRTIO_GPU"])
     for define in Q35_TEST_ROOT_LAYOUTS.get(layout, ()):
         command.extend(["-D", define])
     try:

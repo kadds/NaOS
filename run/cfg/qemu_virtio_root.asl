@@ -6,6 +6,9 @@ DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
     External (\_SB.PCI0.S20_, DeviceObj)
     External (\_SB.PCI0.S28_, DeviceObj)
     External (\_SB.PCI0.S30_, DeviceObj)
+#ifdef NAOS_VIRTIO_GPU
+    External (\_SB.PCI0.S38_, DeviceObj)
+#endif
 
 #ifdef NAOS_OVMF
     // OVMF 32-bit PCI aperture (X-PciMmio64Mb=0) for default 5-device Q35 boot:
@@ -30,6 +33,10 @@ DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
 #define P0_BAR4_4_MAX 0x81023FFF
 #define P0_BAR1_4_MIN 0x81029000
 #define P0_BAR1_4_MAX 0x81029FFF
+#define P0_BAR4_5_MIN 0x81024000
+#define P0_BAR4_5_MAX 0x81027FFF
+#define P0_BAR1_5_MIN 0x8102A000
+#define P0_BAR1_5_MAX 0x8102AFFF
 #else
     // SeaBIOS BAR layout for default 5-device Q35 boot:
     //   00:02.0 (blk), 00:03.0 (rng), 00:04.0 (net), 00:05.0 (console), 00:06.0 (input)
@@ -53,6 +60,10 @@ DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
 #define P0_BAR4_4_MAX 0xFE013FFF
 #define P0_BAR1_4_MIN 0xFEBF5000
 #define P0_BAR1_4_MAX 0xFEBF5FFF
+#define P0_BAR4_5_MIN 0xFE014000
+#define P0_BAR4_5_MAX 0xFE017FFF
+#define P0_BAR1_5_MIN 0xFEBF6000
+#define P0_BAR1_5_MAX 0xFEBF6FFF
 #endif
 
     Scope (\_SB.PCI0.S10_)
@@ -119,6 +130,20 @@ DefinitionBlock ("", "SSDT", 2, "NAOS  ", "QEMUVBLK", 1)
                 0, P0_BAR1_4_MIN, P0_BAR1_4_MAX, 0, 0x1000)
         })
     }
+#ifdef NAOS_VIRTIO_GPU
+    Scope (\_SB.PCI0.S38_)
+    {
+        Name (_CRS, ResourceTemplate ()
+        {
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR4_5_MIN, P0_BAR4_5_MAX, 0, 0x4000)
+            QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                NonCacheable, ReadWrite,
+                0, P0_BAR1_5_MIN, P0_BAR1_5_MAX, 0, 0x1000)
+        })
+    }
+#endif
 #else
 #ifdef NAOS_EDU_MULTI
 #define ROOT_DEVICE \_SB.PCI0.S28_

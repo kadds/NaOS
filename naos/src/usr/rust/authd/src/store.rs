@@ -304,6 +304,56 @@ impl AuthStore {
         Ok(uid)
     }
 
+    pub fn update_user(
+        &mut self,
+        uid: u32,
+        mask: u32,
+        primary_gid: u32,
+        flags: u32,
+        name: &str,
+        home: &str,
+        shell: &str,
+    ) -> Result<(), i64> {
+        const MASK_PRIMARY_GID: u32 = 1 << 0;
+        const MASK_HOME: u32 = 1 << 1;
+        const MASK_SHELL: u32 = 1 << 2;
+        const MASK_FLAGS: u32 = 1 << 3;
+        const MASK_NAME: u32 = 1 << 4;
+
+        if !self.users.contains_key(&uid) {
+            return Err(ENOENT);
+        }
+        if (mask & MASK_NAME) != 0 {
+            if name.is_empty() || name.len() > 64 {
+                return Err(EINVAL);
+            }
+            if self
+                .users
+                .values()
+                .any(|u| u.uid != uid && u.name == name)
+            {
+                return Err(EEXIST);
+            }
+        }
+        let user = self.users.get_mut(&uid).ok_or(ENOENT)?;
+        if (mask & MASK_PRIMARY_GID) != 0 {
+            user.primary_gid = primary_gid;
+        }
+        if (mask & MASK_HOME) != 0 && !home.is_empty() {
+            user.home = home.to_string();
+        }
+        if (mask & MASK_SHELL) != 0 && !shell.is_empty() {
+            user.shell = shell.to_string();
+        }
+        if (mask & MASK_FLAGS) != 0 {
+            user.flags = flags;
+        }
+        if (mask & MASK_NAME) != 0 {
+            user.name = name.to_string();
+        }
+        Ok(())
+    }
+
     pub fn delete_user(&mut self, uid: u32) -> Result<(), i64> {
         if uid == 0 {
             return Err(EBUSY);

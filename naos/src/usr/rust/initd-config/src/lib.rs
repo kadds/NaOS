@@ -1120,10 +1120,10 @@ fn validate_service<C: ProtocolCatalog>(
             "service namespace supports resolve and connect grants only",
         ));
     }
-    if !early && service.namespace.derive_views {
+    if !early && service.namespace.derive_views && service.name != "authd" {
         return Err(ConfigError::field(
             format!("{prefix}.namespace.derive_views"),
-            "only early services may derive ServiceDirectory views",
+            "only early services and authd may derive ServiceDirectory views",
         ));
     }
     let mut unique = BTreeSet::new();

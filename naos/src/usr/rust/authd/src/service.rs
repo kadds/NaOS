@@ -10,12 +10,24 @@ use naos_idl::{
     auth_admin::{self, AuthAdminHandler},
     auth_service::{self, AuthServiceHandler},
     directory,
+    entropy_source,
+    fifo_manager,
     file,
+    log_service,
+    net_stack,
     process,
+    pseudo_device,
+    rtc_clock,
+    service_directory,
+    shared_memory_manager,
+    stream,
+    system_info,
+    unix_socket_manager,
     user_directory::{self, UserDirectoryHandler},
 };
 use naos_sys as sys;
 use servicekit::Context;
+use servicekit::managed_boot::{Grant, GrantOperation, encode_grants};
 
 use crate::crypto;
 use crate::store::{AuthStore, GroupRecord, UserRecord, EINVAL, ENOENT, EPERM};
@@ -71,6 +83,13 @@ fn group_to_wire(g: &GroupRecord) -> user_directory::GroupInfo {
 
 fn generate_salt() -> [u8; 16] {
     let mut salt = [0u8; 16];
+    #[cfg(target_os = "naos")]
+    {
+        let rc = unsafe { sys::_s_getrandom(salt.as_mut_ptr(), salt.len(), 0) };
+        if rc == 0 {
+            return salt;
+        }
+    }
     let mut seed = servicekit::monotonic_ticks() ^ 0x9e37_79b9_7f4a_7c15;
     for chunk in salt.chunks_exact_mut(8) {
         seed = seed
@@ -396,11 +415,21 @@ impl AuthAdminHandler for AuthAdminCtx {
         if self.caller_euid != 0 {
             return Err(FailInvocation::domain(-EPERM));
         }
-        let st = self.state.borrow_mut();
-        let _ = st
-            .store
-            .lookup_user_by_uid(request.uid)
-            .ok_or_else(|| FailInvocation::domain(-ENOENT))?;
+        let name = str_from_fixed(&request.spec.name, request.spec.name_len)?.to_string();
+        let home = str_from_fixed(&request.spec.home, request.spec.home_len)?.to_string();
+        let shell = str_from_fixed(&request.spec.shell, request.spec.shell_len)?.to_string();
+        let mut st = self.state.borrow_mut();
+        st.store
+            .update_user(
+                request.uid,
+                request.mask,
+                request.spec.primary_gid,
+                request.spec.flags,
+                &name,
+                &home,
+                &shell,
+            )
+            .map_err(|e| FailInvocation::domain(-e))?;
         st.persist();
         Ok(MethodReply::new(auth_admin::update_user_response {}))
     }
@@ -436,6 +465,198 @@ impl AuthAdminHandler for AuthAdminCtx {
             auth_admin::set_group_membership_response {},
         ))
     }
+}
+
+fn derive_unprivileged_service_directory(service_dir: sys::Handle) -> Result<OwnedHandle, i64> {
+    let meta = sys::RIGHT_DUPLICATE | sys::RIGHT_TRANSFER | sys::RIGHT_INSPECT | sys::RIGHT_WAIT;
+    let invoke = sys::PROTOCOL_RIGHT_INVOKE;
+    let connect = |uri: &str, uuid: [u8; 16], rev: u64, feat: u64, rights: u64, mr: u64| Grant {
+        uri: uri.to_string(),
+        operation: GrantOperation::Connect,
+        binding: 0,
+        protocol_uuid: uuid,
+        min_revision: rev,
+        max_revision: rev,
+        features: feat,
+        protocol_rights: rights,
+        meta_rights: mr,
+    };
+    let resolve = |uri: &str, uuid: [u8; 16], rev: u64, feat: u64, rights: u64, mr: u64| Grant {
+        uri: uri.to_string(),
+        operation: GrantOperation::Resolve,
+        binding: 0,
+        protocol_uuid: uuid,
+        min_revision: rev,
+        max_revision: rev,
+        features: feat,
+        protocol_rights: rights,
+        meta_rights: mr,
+    };
+
+    let grants = vec![
+        connect(
+            "naos://service/fs/vfs",
+            directory::PROTOCOL_UUID,
+            directory::PROTOCOL_REVISION,
+            directory::PROTOCOL_FEATURES,
+            invoke,
+            0,
+        ),
+        connect(
+            "naos://system/user-dir",
+            user_directory::PROTOCOL_UUID,
+            user_directory::PROTOCOL_REVISION,
+            user_directory::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/auth",
+            auth_service::PROTOCOL_UUID,
+            auth_service::PROTOCOL_REVISION,
+            auth_service::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/log",
+            log_service::PROTOCOL_UUID,
+            log_service::PROTOCOL_REVISION,
+            log_service::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/dev/null",
+            pseudo_device::PROTOCOL_UUID,
+            pseudo_device::PROTOCOL_REVISION,
+            pseudo_device::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/dev/zero",
+            pseudo_device::PROTOCOL_UUID,
+            pseudo_device::PROTOCOL_REVISION,
+            pseudo_device::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/dev/full",
+            pseudo_device::PROTOCOL_UUID,
+            pseudo_device::PROTOCOL_REVISION,
+            pseudo_device::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/dev/urandom",
+            entropy_source::PROTOCOL_UUID,
+            entropy_source::PROTOCOL_REVISION,
+            entropy_source::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/dev/random",
+            entropy_source::PROTOCOL_UUID,
+            entropy_source::PROTOCOL_REVISION,
+            entropy_source::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/dev/rtc",
+            rtc_clock::PROTOCOL_UUID,
+            rtc_clock::PROTOCOL_REVISION,
+            rtc_clock::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/dev/rtc0",
+            rtc_clock::PROTOCOL_UUID,
+            rtc_clock::PROTOCOL_REVISION,
+            rtc_clock::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/net",
+            net_stack::PROTOCOL_UUID,
+            net_stack::PROTOCOL_REVISION,
+            net_stack::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/shm",
+            shared_memory_manager::PROTOCOL_UUID,
+            shared_memory_manager::PROTOCOL_REVISION,
+            shared_memory_manager::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/fifo",
+            fifo_manager::PROTOCOL_UUID,
+            fifo_manager::PROTOCOL_REVISION,
+            fifo_manager::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        connect(
+            "naos://system/uds",
+            unix_socket_manager::PROTOCOL_UUID,
+            unix_socket_manager::PROTOCOL_REVISION,
+            unix_socket_manager::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        resolve(
+            "naos://kernel/null",
+            stream::PROTOCOL_UUID,
+            stream::PROTOCOL_REVISION,
+            stream::PROTOCOL_FEATURES,
+            invoke,
+            meta,
+        ),
+        resolve(
+            "naos://service/system/info",
+            system_info::PROTOCOL_UUID,
+            system_info::PROTOCOL_REVISION,
+            system_info::PROTOCOL_FEATURES,
+            system_info::PROTOCOL_RIGHTS,
+            0,
+        ),
+    ];
+
+    let bytes = encode_grants(&grants).map_err(|_| EINVAL)?;
+    let table_bytes = bytes.len() as u32;
+    let table = servicekit::memory::create_and_fill_read_only(&bytes).map_err(|_| EINVAL)?;
+    let mut resources = ResourceTransferBuilder::new();
+    let object = resources.push_duplicate(&table).map_err(|_| EINVAL)?;
+    let sdir_ep =
+        core::mem::ManuallyDrop::new(unsafe { ProtocolClientEndpoint::from_raw(service_dir) });
+    let mut req_wire = [0u8; 128];
+    let mut inv = service_directory::submit_derive_view(
+        &sdir_ep,
+        &service_directory::derive_view_request {
+            entry_count: grants.len() as u32,
+            table_bytes,
+            table: vec![service_directory::UriGrantTable { object }],
+        },
+        resources,
+        &mut req_wire,
+        0,
+    )
+    .map_err(|_| EINVAL)?;
+    servicekit::wait_for_completion(inv.get(), 5_000_000);
+    let mut resp_wire = [0u8; 64];
+    let (resp, mut resp_res) =
+        service_directory::take_derive_view(&mut inv, &mut resp_wire).map_err(|_| EINVAL)?;
+    resp_res.take(resp.view).ok_or(EINVAL)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,12 +731,16 @@ fn spawn_with_credentials(
         directory::take_clone_binding(&mut clone_inv, &mut clone_resp).map_err(|_| EINVAL)?;
     let root_clone = clone_res.take(cloned.directory).ok_or(EINVAL)?;
 
-    let mut sdir_dup = sys::HANDLE_INVALID;
-    let dup_st = unsafe { sys::_na_handle_duplicate(service_dir, 0, &mut sdir_dup) };
-    if dup_st != sys::STATUS_OK || sdir_dup == sys::HANDLE_INVALID {
-        return Err(EINVAL);
-    }
-    let sdir_owned = unsafe { OwnedHandle::from_raw(sdir_dup) };
+    let sdir_owned = if target.uid == 0 {
+        let mut sdir_dup = sys::HANDLE_INVALID;
+        let dup_st = unsafe { sys::_na_handle_duplicate(service_dir, 0, &mut sdir_dup) };
+        if dup_st != sys::STATUS_OK || sdir_dup == sys::HANDLE_INVALID {
+            return Err(EINVAL);
+        }
+        unsafe { OwnedHandle::from_raw(sdir_dup) }
+    } else {
+        derive_unprivileged_service_directory(service_dir)?
+    };
 
     let path_c = std::ffi::CString::new(exec_path).map_err(|_| EINVAL)?;
     let mut argv_owned: Vec<std::ffi::CString> = Vec::new();

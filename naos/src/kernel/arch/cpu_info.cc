@@ -403,10 +403,10 @@ void trace_debug_info()
         KLOG_INFO("TSC CPUID.15H unavailable (max basic leaf {})", log::hex(max_basic_number));
     }
     KLOG_INFO("TSC invariant {} constant {} nonstop {} tsc-deadline {} arat {} monitor-mwait {} hypervisor {}",
-              has_feature(feature::constant_tsc) ? "yes" : "no", has_feature(feature::constant_tsc) ? "yes" : "no",
-              has_feature(feature::nostop_tsc) ? "yes" : "no", has_feature(feature::tsc_deadline) ? "yes" : "no",
-              has_feature(feature::arat) ? "yes" : "no", has_feature(feature::monitor_mwait) ? "yes" : "no",
-              has_feature(feature::hypervisor) ? "yes" : "no");
+              (has_feature(feature::constant_tsc) && has_feature(feature::nostop_tsc)) ? "yes" : "no",
+              has_feature(feature::constant_tsc) ? "yes" : "no", has_feature(feature::nostop_tsc) ? "yes" : "no",
+              has_feature(feature::tsc_deadline) ? "yes" : "no", has_feature(feature::arat) ? "yes" : "no",
+              has_feature(feature::monitor_mwait) ? "yes" : "no", has_feature(feature::hypervisor) ? "yes" : "no");
 
     if (max_basic_number >= 0x16)
     {
@@ -455,7 +455,28 @@ bool has_feature(feature f)
         case feature::tsc:
             ret_cpu_feature(0x1, edx, 4);
         case feature::constant_tsc:
-            ret_cpu_feature(0x80000007, edx, 8);
+            if (max_extend_number >= 0x80000007)
+            {
+                cpu_id(0x80000007, 0, eax, ebx, ecx, edx);
+                if (edx & (1u << 8))
+                    return true;
+            }
+            // Intel P4 (family 0x0F, model >= 0x03) and Core+ (family 0x06, model >= 0x0E)
+            // guarantee a constant-rate TSC even when CPUID.80000007H:EDX[8] is absent.
+            if (intel_cpu)
+            {
+                cpu_id(0x1, 0, eax, ebx, ecx, edx);
+                const u32 base_family = (eax >> 8) & 0xF;
+                const u32 ext_family = (eax >> 20) & 0xFF;
+                const u32 family = base_family == 0xF ? base_family + ext_family : base_family;
+                const u32 base_model = (eax >> 4) & 0xF;
+                const u32 ext_model = (eax >> 16) & 0xF;
+                const u32 model =
+                    (base_family == 0x6 || base_family == 0xF) ? ((ext_model << 4) | base_model) : base_model;
+                if ((family == 0x0F && model >= 0x03) || (family == 0x06 && model >= 0x0E))
+                    return true;
+            }
+            return false;
         case feature::nostop_tsc:
             ret_cpu_feature(0x80000007, edx, 8);
         case feature::tsc_deadline:

@@ -12,7 +12,6 @@
 #include "kernel/mm/dma_metrics.hpp"
 #include "kernel/mm/io_mapping_allocator.hpp"
 #include "kernel/mm/kasan.hpp"
-#include "kernel/mm/msg_queue.hpp"
 #include "kernel/mm/new.hpp"
 #include "kernel/mm/reclaim.hpp"
 #include "kernel/mm/slab.hpp"

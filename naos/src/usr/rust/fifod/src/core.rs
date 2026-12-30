@@ -157,6 +157,22 @@ impl<F: PipeFactory> FifoTable<F> {
         self.entries.remove(&name).map(|_| ()).ok_or(ENOENT)
     }
 
+    pub fn unlink_with_cred(
+        &mut self,
+        raw_name: &[u8],
+        cred: &naos_dac::Credentials,
+    ) -> Result<(), i64> {
+        let name = normalize_name(raw_name)?;
+        let Some(entry) = self.entries.get(&name) else {
+            return Err(ENOENT);
+        };
+        if cred.euid != 0 && cred.euid != entry.uid {
+            return Err(EACCES);
+        }
+        self.entries.remove(&name);
+        Ok(())
+    }
+
     pub fn stat(&self, raw_name: &[u8]) -> Result<(u32, u32), i64> {
         let name = normalize_name(raw_name)?;
         let entry = self.entries.get(&name).ok_or(ENOENT)?;

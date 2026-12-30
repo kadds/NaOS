@@ -856,7 +856,13 @@ async fn run_input_loop(
 }
 
 pub async fn run(context: Context) -> Result<(), String> {
-    let backend = DisplayBackend::open(&context).await?;
+    let backend = match DisplayBackend::open(&context).await {
+        Ok(backend) => backend,
+        Err(err) => {
+            log::info!("displayd: no display backend available ({err}); exiting cleanly");
+            return Ok(());
+        }
+    };
     let width = backend.width();
     let height = backend.height();
     let uses_hw_cursor = backend.uses_hw_cursor();

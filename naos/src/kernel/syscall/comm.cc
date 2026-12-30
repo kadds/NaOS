@@ -123,8 +123,30 @@ int clock_get(int clock_index, timeclock::time *time)
     return naos::usercopy::copy_to(reinterpret_cast<u64>(time), &value, sizeof(value)) == NA_STATUS_OK ? 0 : EFAULT;
 }
 
+int clock_set(int clock_index, const timeclock::time *time)
+{
+    if (clock_index != clock_realtime)
+        return EINVAL;
+    if (time == nullptr)
+        return EFAULT;
+    auto *process = task::has_init() ? task::current_process() : nullptr;
+    if (process == nullptr || process->credentials.euid != 0)
+        return EACCES;
+
+    timeclock::time value(0, 0);
+    if (naos::usercopy::copy_from(&value, reinterpret_cast<u64>(time), sizeof(value)) != NA_STATUS_OK)
+        return EFAULT;
+    if (value.tv_sec < 0 || value.tv_nsec < 0 || value.tv_nsec >= 1'000'000'000)
+        return EINVAL;
+
+    const u64 utc_us = static_cast<u64>(value.tv_sec) * 1'000'000ULL + static_cast<u64>(value.tv_nsec) / 1000ULL;
+    timeclock::set_current_clock(utc_us);
+    return 0;
+}
+
 BEGIN_SYSCALL
 SYSCALL(NA_SYSCALL_LOG, log)
 SYSCALL(NA_SYSCALL_CLOCK_GET, clock_get)
+SYSCALL(NA_SYSCALL_CLOCK_SET, clock_set)
 END_SYSCALL
 } // namespace naos::syscall

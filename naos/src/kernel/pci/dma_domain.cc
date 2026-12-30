@@ -2,6 +2,7 @@
 
 #include "kernel/log.hpp"
 #include "kernel/mm/memory.hpp"
+#include <new>
 
 KLOG_MODULE(kernel);
 
@@ -82,9 +83,21 @@ dma_domain::dma_domain(process_id owner, function_identity identity, backend_ops
     , resource_root_(resource_root)
     , state_uncertain_(config.state_uncertain)
 {
+    void *const storage = memory::try_vmalloc(sizeof(mapping_ledger_t), alignof(mapping_ledger_t));
+    if (storage != nullptr)
+        mappings_ = new (storage) mapping_ledger_t();
 }
 
-dma_domain::~dma_domain() { teardown_noexcept(); }
+dma_domain::~dma_domain()
+{
+    teardown_noexcept();
+    if (mappings_ != nullptr)
+    {
+        mappings_->~mapping_ledger_t();
+        memory::vfree(mappings_);
+        mappings_ = nullptr;
+    }
+}
 
 dma_operation_result dma_domain::map_page(process_id caller, handle_t<naos::data_plane::memory_object> backing,
                                           u64 iova, u64 object_offset, naos::data_plane::dma_direction direction)
@@ -104,9 +117,11 @@ dma_operation_result dma_domain::map_page(process_id caller, handle_t<naos::data
         return NA_STATUS_ACCESS_DENIED;
     if (!backing)
         return NA_STATUS_INVALID_HANDLE;
+    if (mappings_ == nullptr)
+        return NA_STATUS_RESOURCE_EXHAUSTED;
 
     u32 slot = 0;
-    const auto reservation = mappings_.reserve(iova, memory::page_size, configuration_.address_width, slot);
+    const auto reservation = mappings_->reserve(iova, memory::page_size, configuration_.address_width, slot);
     if (reservation != dma_mapping_error::none)
         return map_error_status(reservation);
 
@@ -114,20 +129,20 @@ dma_operation_result dma_domain::map_page(process_id caller, handle_t<naos::data
     const auto frame_status = backing->dma_page_frame(object_offset, direction, frame);
     if (frame_status != NA_STATUS_OK)
     {
-        (void)mappings_.cancel(slot);
+        (void)mappings_->cancel(slot);
         return frame_status;
     }
     const u64 physical_address = reinterpret_cast<u64>(frame.get());
     if (!configuration_.iommu_attached && iova != physical_address)
     {
-        (void)mappings_.cancel(slot);
+        (void)mappings_->cancel(slot);
         return NA_STATUS_ACCESS_DENIED;
     }
 
     bool lease_outcome_uncertain = false;
     if (!reserve_dma_window(physical_address, lease_outcome_uncertain))
     {
-        (void)mappings_.cancel(slot);
+        (void)mappings_->cancel(slot);
         if (lease_outcome_uncertain)
         {
             state_uncertain_.store(true, std::memory_order_release);
@@ -137,10 +152,10 @@ dma_operation_result dma_domain::map_page(process_id caller, handle_t<naos::data
         return NA_STATUS_ACCESS_DENIED;
     }
 
-    const auto commit = mappings_.commit(slot, physical_address, direction, std::move(backing));
+    const auto commit = mappings_->commit(slot, physical_address, direction, std::move(backing));
     if (commit != dma_mapping_error::none)
     {
-        (void)mappings_.cancel(slot);
+        (void)mappings_->cancel(slot);
         if (!revoke_dma_window(physical_address))
         {
             state_uncertain_.store(true, std::memory_order_release);
@@ -156,9 +171,9 @@ dma_operation_result dma_domain::map_page(process_id caller, handle_t<naos::data
     if (operations_.map_page == nullptr)
     {
         handle_t<naos::data_plane::memory_object> released;
-        if (mappings_.rollback_failed_map(iova, released) != dma_mapping_error::none)
+        if (mappings_->rollback_failed_map(iova, released) != dma_mapping_error::none)
         {
-            (void)mappings_.mark_uncertain(iova);
+            (void)mappings_->mark_uncertain(iova);
             state_uncertain_.store(true, std::memory_order_release);
             return NA_STATUS_IO_ERROR;
         }
@@ -179,16 +194,16 @@ dma_operation_result dma_domain::map_page(process_id caller, handle_t<naos::data
         return NA_STATUS_OK;
     if (outcome_uncertain)
     {
-        (void)mappings_.mark_uncertain(iova);
+        (void)mappings_->mark_uncertain(iova);
         state_uncertain_.store(true, std::memory_order_release);
         return {NA_STATUS_IO_ERROR, true};
     }
 
     handle_t<naos::data_plane::memory_object> released;
-    const auto rollback = mappings_.rollback_failed_map(iova, released);
+    const auto rollback = mappings_->rollback_failed_map(iova, released);
     if (rollback != dma_mapping_error::none)
     {
-        (void)mappings_.mark_uncertain(iova);
+        (void)mappings_->mark_uncertain(iova);
         state_uncertain_.store(true, std::memory_order_release);
         return NA_STATUS_IO_ERROR;
     }
@@ -215,8 +230,10 @@ dma_operation_result dma_domain::unmap_page(process_id caller, u64 iova)
         return NA_STATUS_IO_ERROR;
     if (bus_master_enabled_)
         return NA_STATUS_ACCESS_DENIED;
+    if (mappings_ == nullptr)
+        return NA_STATUS_INVALID_ARGUMENT;
 
-    const auto *mapping = mappings_.find(iova);
+    const auto *mapping = mappings_->find(iova);
     if (mapping == nullptr)
         return NA_STATUS_INVALID_ARGUMENT;
     if (mapping->state != dma_mapping_state::mapped)
@@ -233,7 +250,7 @@ dma_operation_result dma_domain::unmap_page(process_id caller, u64 iova)
         {
             if (outcome_uncertain)
             {
-                (void)mappings_.mark_uncertain(iova);
+                (void)mappings_->mark_uncertain(iova);
                 state_uncertain_.store(true, std::memory_order_release);
                 return {NA_STATUS_IO_ERROR, true};
             }
@@ -242,7 +259,7 @@ dma_operation_result dma_domain::unmap_page(process_id caller, u64 iova)
     }
 
     handle_t<naos::data_plane::memory_object> released;
-    const auto release = mappings_.release_after_unmap(iova, bus_master_enabled_, released);
+    const auto release = mappings_->release_after_unmap(iova, bus_master_enabled_, released);
     if (release != dma_mapping_error::none)
         return map_error_status(release);
     if (!revoke_dma_window(physical_address))
@@ -376,16 +393,18 @@ dma_operation_result dma_domain::close(process_id caller)
         if (status.status != NA_STATUS_OK || status.outcome_unknown)
             return status;
     }
-    if (mappings_.size() != 0)
+    if (mappings_ != nullptr && mappings_->size() != 0)
         return NA_STATUS_WOULD_BLOCK;
     return destroy_backend_locked();
 }
 
 void dma_domain::quarantine_mappings()
 {
+    if (mappings_ == nullptr)
+        return;
     for (u32 slot = 0; slot < max_dma_mappings_per_domain; ++slot)
     {
-        auto *mapping = mappings_.at(slot);
+        auto *mapping = mappings_->at(slot);
         if (mapping != nullptr && mapping->state != dma_mapping_state::free && mapping->resource)
             quarantine_backing(std::move(mapping->resource));
     }
@@ -425,10 +444,10 @@ void dma_domain::teardown_noexcept()
         return;
     }
 
-    const u32 unmapped_mappings = mappings_.size();
-    for (u32 slot = 0; slot < max_dma_mappings_per_domain; ++slot)
+    const u32 unmapped_mappings = mappings_ != nullptr ? mappings_->size() : 0;
+    for (u32 slot = 0; mappings_ != nullptr && slot < max_dma_mappings_per_domain; ++slot)
     {
-        auto *mapping = mappings_.at(slot);
+        auto *mapping = mappings_->at(slot);
         if (mapping == nullptr || mapping->state == dma_mapping_state::free)
             continue;
         if (mapping->state != dma_mapping_state::mapped)
@@ -449,7 +468,7 @@ void dma_domain::teardown_noexcept()
                                     : operations_.unmap_page(context_, backend_state_, mapping->iova, unmap_uncertain);
             if (status != NA_STATUS_OK || unmap_uncertain)
             {
-                (void)mappings_.mark_uncertain(mapping->iova);
+                (void)mappings_->mark_uncertain(mapping->iova);
                 state_uncertain_.store(true, std::memory_order_release);
                 quarantine_mappings();
                 backend_state_ = nullptr;
@@ -459,7 +478,7 @@ void dma_domain::teardown_noexcept()
         }
 
         handle_t<naos::data_plane::memory_object> released;
-        if (mappings_.release_after_unmap(mapping->iova, false, released) != dma_mapping_error::none)
+        if (mappings_->release_after_unmap(mapping->iova, false, released) != dma_mapping_error::none)
         {
             state_uncertain_.store(true, std::memory_order_release);
             quarantine_mappings();

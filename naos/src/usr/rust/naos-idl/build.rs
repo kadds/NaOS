@@ -74,6 +74,20 @@ fn main() {
         "cargo:rerun-if-changed={}",
         repository_root.join("idl/system").display()
     );
+    let system_fragments = repository_root.join("idl/system/fragments");
+    if system_fragments.is_dir() {
+        println!("cargo:rerun-if-changed={}", system_fragments.display());
+        if let Ok(entries) = fs::read_dir(&system_fragments) {
+            let mut fragment_paths: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "naidl"))
+                .collect();
+            fragment_paths.sort();
+            for fragment in fragment_paths {
+                println!("cargo:rerun-if-changed={}", fragment.display());
+            }
+        }
+    }
     if env::var_os("CARGO_FEATURE_INTERNAL").is_some() {
         println!(
             "cargo:rerun-if-changed={}",
