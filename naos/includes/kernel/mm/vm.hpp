@@ -244,6 +244,7 @@ class info_t
     /// On a deferred-unmap failure the token remains closed to new maps and
     /// may be retried; no address is made available prematurely.
     bool release_span_persistent(u64 token);
+    void prefault_shared_memory_object(u64 start, u64 length);
 
     bool unmap(u64 addr, u64 size);
     /// Change permissions on a page-aligned range within one VMA without replacing frames.
@@ -305,6 +306,15 @@ class info_t
     std::atomic_uint64_t status_generation_{1};
     u64 cached_status_generation_ = 0;
     status_t cached_status_{};
+    struct cpu_pcid_slot
+    {
+        u64 generation = 0;
+        u16 pcid = 0;
+        u64 tlb_gen = 0;
+    };
+    static constexpr u32 max_pcid_cpus = 64;
+    cpu_pcid_slot pcid_slots_[max_pcid_cpus]{};
+    std::atomic_uint64_t tlb_generation_{1};
 };
 
 /// map struct

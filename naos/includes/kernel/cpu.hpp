@@ -124,6 +124,8 @@ struct cpu_metrics_t
     std::atomic_uint64_t ipc_capabilities_transferred{0};
     std::atomic_uint64_t ipc_failures{0};
     std::atomic_uint64_t ipc_timeouts{0};
+    std::atomic_uint64_t fpu_xsave_count{0};
+    std::atomic_uint64_t memory_object_shared_faults{0};
     // Tickless clock observability counters.
     std::atomic_uint64_t timer_irqs{0};
     std::atomic_uint64_t timer_irqs_spurious{0};
@@ -184,6 +186,20 @@ struct allocator_cpu_metrics_t
     std::atomic_int64_t physical_category_pages[physical_category_count]{};
 };
 
+struct alignas(64) ipc_budget_cache_t
+{
+    u64 messages = 0;
+    u64 bytes = 0;
+    u64 resources = 0;
+    u64 domain_messages = 0;
+    u64 domain_bytes = 0;
+    u64 domain_resources = 0;
+    u64 next_kobject_id = 0;
+    u64 end_kobject_id = 0;
+    void *invocation_request_freelist = nullptr;
+    u32 invocation_request_freelist_count = 0;
+};
+
 /// per cpu data
 class cpu_data_t
 {
@@ -223,8 +239,13 @@ class cpu_data_t
     std::atomic_bool scheduler_ready{false};
     task::thread_t *switch_previous = nullptr;
     task::thread_t *cleanup_head = nullptr;
+    task::thread_t *ipc_handoff_hint = nullptr;
+    u32 inline_dispatch_depth = 0;
     bool affinity_pending = false;
     memory::vm::info_t *active_mm = nullptr;
+    ipc_budget_cache_t ipc_budget;
+    u64 pcid_generation = 1;
+    u16 next_pcid = 1;
     cpu_data_t(const cpu_data_t &) = delete;
     cpu_data_t &operator=(const cpu_data_t &) = delete;
 

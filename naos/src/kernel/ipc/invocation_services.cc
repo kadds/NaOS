@@ -2095,11 +2095,14 @@ na_status_t dispatch_service_directory(kernel_dispatch::kernel_view_context &con
 
 constexpr kernel_dispatch::kernel_view_route service_kernel_view_route_entries[] = {
     kernel_dispatch::make_kernel_view_route<system_status_service::object, dispatch_system_status>(
-        NA_SCOPE_SYSTEM_STATUS, naos::system::SystemStatus::descriptor),
+        NA_SCOPE_SYSTEM_STATUS, naos::system::SystemStatus::descriptor,
+        kernel_dispatch::kernel_dispatch_mode::inline_nonblocking),
     kernel_dispatch::make_kernel_view_route<system_info_service::object, dispatch_system_info>(
-        NA_SCOPE_SYSTEM_INFO, naos::system::SystemInfo::descriptor),
+        NA_SCOPE_SYSTEM_INFO, naos::system::SystemInfo::descriptor,
+        kernel_dispatch::kernel_dispatch_mode::inline_nonblocking),
     kernel_dispatch::make_kernel_view_route<service::directory, dispatch_service_directory>(
-        NA_SCOPE_SERVICE_DIRECTORY, naos::system::ServiceDirectory::descriptor),
+        NA_SCOPE_SERVICE_DIRECTORY, naos::system::ServiceDirectory::descriptor,
+        kernel_dispatch::kernel_dispatch_mode::inline_nonblocking),
 };
 constexpr kernel_dispatch::kernel_view_route boot_launch_control_route_entries[] = {
     kernel_dispatch::make_kernel_view_route<boot::launch_control, dispatch_boot_launch_control>(

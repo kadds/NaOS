@@ -82,6 +82,119 @@ naos_ipc_allocator_t invocation_control_allocator{nullptr, invocation_control_al
 naos_ipc_allocator_t invocation_payload_allocator{nullptr, invocation_payload_allocate, invocation_payload_deallocate};
 naos_ipc_lock_t invocation_domain_lock_api{&invocation_core_domain_lock, core_lock_acquire, core_lock_release};
 
+lock::spinlock_t invocation_domain_budget_lock;
+u64 invocation_domain_messages = 0;
+u64 invocation_domain_bytes = 0;
+u64 invocation_domain_resources = 0;
+
+constexpr u64 domain_budget_msg_batch = 32;
+constexpr u64 domain_budget_byte_batch = 512 * 1024;
+constexpr u64 domain_budget_res_batch = 256;
+constexpr u64 domain_budget_msg_high = 64;
+constexpr u64 domain_budget_byte_high = 1024 * 1024;
+constexpr u64 domain_budget_res_high = 512;
+
+int invocation_domain_budget_reserve(void *, uint64_t messages, uint64_t bytes, uint64_t resources) noexcept
+{
+    if (cpu::current_is_initialized())
+    {
+        uctx::UninterruptibleContext icu;
+        auto &cache = cpu::current().ipc_budget;
+        if (cache.domain_messages >= messages && cache.domain_bytes >= bytes && cache.domain_resources >= resources)
+        {
+            cache.domain_messages -= messages;
+            cache.domain_bytes -= bytes;
+            cache.domain_resources -= resources;
+            return 1;
+        }
+        const u64 need_msg = messages > cache.domain_messages ? messages - cache.domain_messages : 0;
+        const u64 need_bytes = bytes > cache.domain_bytes ? bytes - cache.domain_bytes : 0;
+        const u64 need_res = resources > cache.domain_resources ? resources - cache.domain_resources : 0;
+
+        const u64 want_msg =
+            need_msg == 0 ? 0 : (need_msg > domain_budget_msg_batch ? need_msg : domain_budget_msg_batch);
+        const u64 want_bytes =
+            need_bytes == 0 ? 0 : (need_bytes > domain_budget_byte_batch ? need_bytes : domain_budget_byte_batch);
+        const u64 want_res =
+            need_res == 0 ? 0 : (need_res > domain_budget_res_batch ? need_res : domain_budget_res_batch);
+
+        u64 got_msg = 0;
+        u64 got_bytes = 0;
+        u64 got_res = 0;
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(invocation_domain_budget_lock);
+            const u64 avail_msg = NA_CHANNEL_GLOBAL_MAX_MESSAGES - invocation_domain_messages;
+            const u64 avail_bytes = NA_CHANNEL_GLOBAL_MAX_BYTES - invocation_domain_bytes;
+            const u64 avail_res = NA_CHANNEL_GLOBAL_MAX_RESOURCES - invocation_domain_resources;
+            if (avail_msg >= need_msg && avail_bytes >= need_bytes && avail_res >= need_res)
+            {
+                got_msg = avail_msg < want_msg ? avail_msg : want_msg;
+                got_bytes = avail_bytes < want_bytes ? avail_bytes : want_bytes;
+                got_res = avail_res < want_res ? avail_res : want_res;
+                invocation_domain_messages += got_msg;
+                invocation_domain_bytes += got_bytes;
+                invocation_domain_resources += got_res;
+            }
+        }
+        if (got_msg < need_msg || got_bytes < need_bytes || got_res < need_res)
+            return 0;
+        cache.domain_messages = cache.domain_messages + got_msg - messages;
+        cache.domain_bytes = cache.domain_bytes + got_bytes - bytes;
+        cache.domain_resources = cache.domain_resources + got_res - resources;
+        return 1;
+    }
+
+    uctx::RawSpinLockUninterruptibleContext guard(invocation_domain_budget_lock);
+    if (messages > NA_CHANNEL_GLOBAL_MAX_MESSAGES - invocation_domain_messages ||
+        bytes > NA_CHANNEL_GLOBAL_MAX_BYTES - invocation_domain_bytes ||
+        resources > NA_CHANNEL_GLOBAL_MAX_RESOURCES - invocation_domain_resources)
+        return 0;
+    invocation_domain_messages += messages;
+    invocation_domain_bytes += bytes;
+    invocation_domain_resources += resources;
+    return 1;
+}
+
+void invocation_domain_budget_release(void *, uint64_t messages, uint64_t bytes, uint64_t resources) noexcept
+{
+    if (cpu::current_is_initialized())
+    {
+        uctx::UninterruptibleContext icu;
+        auto &cache = cpu::current().ipc_budget;
+        cache.domain_messages += messages;
+        cache.domain_bytes += bytes;
+        cache.domain_resources += resources;
+        if (cache.domain_messages <= domain_budget_msg_high && cache.domain_bytes <= domain_budget_byte_high &&
+            cache.domain_resources <= domain_budget_res_high)
+            return;
+        const u64 ret_msg =
+            cache.domain_messages > domain_budget_msg_batch ? cache.domain_messages - domain_budget_msg_batch : 0;
+        const u64 ret_bytes =
+            cache.domain_bytes > domain_budget_byte_batch ? cache.domain_bytes - domain_budget_byte_batch : 0;
+        const u64 ret_res =
+            cache.domain_resources > domain_budget_res_batch ? cache.domain_resources - domain_budget_res_batch : 0;
+        cache.domain_messages -= ret_msg;
+        cache.domain_bytes -= ret_bytes;
+        cache.domain_resources -= ret_res;
+        if (ret_msg != 0 || ret_bytes != 0 || ret_res != 0)
+        {
+            uctx::RawSpinLockUninterruptibleContext guard(invocation_domain_budget_lock);
+            invocation_domain_messages -= ret_msg;
+            invocation_domain_bytes -= ret_bytes;
+            invocation_domain_resources -= ret_res;
+        }
+        return;
+    }
+
+    uctx::RawSpinLockUninterruptibleContext guard(invocation_domain_budget_lock);
+    invocation_domain_messages -= messages;
+    invocation_domain_bytes -= bytes;
+    invocation_domain_resources -= resources;
+}
+
+naos_ipc_budget_hooks_t invocation_domain_budget_hooks{nullptr, invocation_domain_budget_reserve,
+                                                       invocation_domain_budget_release};
+
 naos_ipc_domain_t *get_invocation_core_domain()
 {
     auto *domain = invocation_core_domain.load(std::memory_order_acquire);
@@ -97,6 +210,7 @@ naos_ipc_domain_t *get_invocation_core_domain()
     auto *candidate = naos_ipc_domain_create(&config);
     if (candidate == nullptr)
         return nullptr;
+    naos_ipc_domain_set_budget_hooks(candidate, &invocation_domain_budget_hooks);
     domain = nullptr;
     if (invocation_core_domain.compare_exchange_strong(domain, candidate, std::memory_order_release,
                                                        std::memory_order_acquire))
@@ -216,14 +330,79 @@ invocation_state::invocation_state(u64 method_id, u64 operation_budget, u64 max_
     config.operation_deadline = calculate_deadline(operation_budget);
     config.max_response_bytes = max_response_bytes;
     config.max_response_resources = max_response_resources;
-    core_ = naos_ipc_invocation_create(&config);
+    if (naos_ipc_invocation_storage_size() <= sizeof(core_storage_) &&
+        naos_ipc_invocation_storage_alignment() <= alignof(decltype(core_storage_)))
+    {
+        core_ = naos_ipc_invocation_init_in_place(core_storage_, sizeof(core_storage_), &config);
+        core_in_place_ = (core_ != nullptr);
+    }
+    else
+    {
+        core_ = naos_ipc_invocation_create(&config);
+        core_in_place_ = false;
+    }
 }
 
 invocation_state::~invocation_state()
 {
     if (core_ != nullptr)
-        naos_ipc_invocation_destroy(core_);
+    {
+        if (core_in_place_)
+            naos_ipc_invocation_deinit_in_place(core_);
+        else
+            naos_ipc_invocation_destroy(core_);
+    }
     core_ = nullptr;
+}
+
+invocation_request *invocation_request::create(freelibcxx::Allocator *allocator, handle_t<invocation_state> state,
+                                               u64 method_id, u64 operation_deadline, process_id caller_pid,
+                                               u32 caller_cpu, u32 caller_euid, u32 caller_egid, u32 caller_ruid,
+                                               u32 caller_rgid, u64 caller_cred_generation)
+{
+    void *mem = nullptr;
+#ifndef NAOS_KASAN_SHADOW
+    if (cpu::current_is_initialized())
+    {
+        uctx::UninterruptibleContext icu;
+        auto &cache = cpu::current().ipc_budget;
+        if (cache.invocation_request_freelist != nullptr)
+        {
+            mem = cache.invocation_request_freelist;
+            cache.invocation_request_freelist = *reinterpret_cast<void **>(mem);
+            cache.invocation_request_freelist_count--;
+        }
+    }
+#endif
+    if (mem == nullptr)
+        mem = memory::KernelAllocatorV->allocate(sizeof(invocation_request), alignof(invocation_request));
+    if (mem == nullptr)
+        return nullptr;
+    return ::new (mem)
+        invocation_request(allocator, std::move(state), method_id, operation_deadline, caller_pid, caller_cpu,
+                           caller_euid, caller_egid, caller_ruid, caller_rgid, caller_cred_generation);
+}
+
+void invocation_request::destroy(invocation_request *request)
+{
+    if (request == nullptr)
+        return;
+    request->~invocation_request();
+#ifndef NAOS_KASAN_SHADOW
+    if (cpu::current_is_initialized())
+    {
+        uctx::UninterruptibleContext icu;
+        auto &cache = cpu::current().ipc_budget;
+        if (cache.invocation_request_freelist_count < 32)
+        {
+            *reinterpret_cast<void **>(request) = cache.invocation_request_freelist;
+            cache.invocation_request_freelist = request;
+            cache.invocation_request_freelist_count++;
+            return;
+        }
+    }
+#endif
+    memory::KernelAllocatorV->deallocate(request);
 }
 
 void invocation_state::deadline_fired()
@@ -520,12 +699,36 @@ bool invocation_state::remove_queued_from_core()
     if (request == nullptr)
         return false;
     clear_queue_owner();
-    memory::Delete<>(memory::KernelAllocatorV, request);
+    invocation_request::destroy(request);
     return true;
+}
+
+void invocation_state::set_completion_route(handle_t<protocol_state> target, u64 token)
+{
+    uctx::RawSpinLockUninterruptibleContext guard(lock_);
+    completion_target_ = std::move(target);
+    completion_token_ = token;
 }
 
 void invocation_state::notify_core_waiters()
 {
+    handle_t<protocol_state> target;
+    u64 token = 0;
+    if ((signals() & NA_SIGNAL_COMPLETED) != 0)
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        if (completion_target_ && !completion_enqueued_.exchange(true, std::memory_order_acq_rel))
+        {
+            target = std::move(completion_target_);
+            token = completion_token_;
+        }
+    }
+    if (target)
+    {
+        auto self = retain_self();
+        if (self)
+            target->enqueue_completed(std::move(self), token);
+    }
     wait_queue_.do_wake_up();
     notify_readiness();
 }
@@ -656,17 +859,29 @@ bool invocation_state::reserve_result_budget()
     return core_ != nullptr && naos_ipc_invocation_reserve_result_budget(core_) != 0;
 }
 
-bool invocation_state::complete_reply(freelibcxx::vector<byte> &bytes, capability::transfer_record_list &resources,
-                                      i64 protocol_error, task::resource_table_t *source_resources)
+std::uint8_t *invocation_state::allocate_reply_payload(u64 size)
 {
-    if (core_ == nullptr || !response_within_limits(bytes.size(), resources.size()))
+    if (size == 0)
+        return nullptr;
+    return static_cast<std::uint8_t *>(invocation_payload_allocate(nullptr, size, alignof(std::uint8_t)));
+}
+
+void invocation_state::free_reply_payload(std::uint8_t *ptr, u64 size)
+{
+    if (ptr != nullptr)
+        invocation_payload_deallocate(nullptr, ptr, size, alignof(std::uint8_t));
+}
+
+bool invocation_state::complete_reply_span(const byte *data, u64 size, capability::transfer_record_list &resources,
+                                           i64 protocol_error, task::resource_table_t *source_resources)
+{
+    if (core_ == nullptr || !response_within_limits(size, resources.size()))
         return false;
-    const auto reply_bytes = bytes.size();
     freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelAllocatorV);
     if (!make_invocation_resource_batch(resources, native_resources))
         return false;
     const int completed =
-        naos_ipc_invocation_complete_reply(core_, reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size(),
+        naos_ipc_invocation_complete_reply(core_, reinterpret_cast<const std::uint8_t *>(data), size,
                                            native_resources.data(), native_resources.size(), protocol_error);
     if (completed == 0)
     {
@@ -675,10 +890,42 @@ bool invocation_state::complete_reply(freelibcxx::vector<byte> &bytes, capabilit
     }
     if (source_resources != nullptr)
         source_resources->commit_native_batch(resources);
-    bytes.clear();
     resources.clear();
-    record_final_metrics(true, false, reply_bytes, 0);
+    record_final_metrics(true, false, size, 0);
     disarm_deadline();
+    return true;
+}
+
+bool invocation_state::complete_reply_adopt(std::uint8_t *owned_bytes, u64 size,
+                                            capability::transfer_record_list &resources, i64 protocol_error,
+                                            task::resource_table_t *source_resources)
+{
+    if (core_ == nullptr || !response_within_limits(size, resources.size()))
+        return false;
+    freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelAllocatorV);
+    if (!make_invocation_resource_batch(resources, native_resources))
+        return false;
+    const int completed = naos_ipc_invocation_complete_reply_adopt(core_, owned_bytes, size, native_resources.data(),
+                                                                   native_resources.size(), protocol_error);
+    if (completed == 0)
+    {
+        restore_invocation_resource_batch(resources, native_resources);
+        return false;
+    }
+    if (source_resources != nullptr)
+        source_resources->commit_native_batch(resources);
+    resources.clear();
+    record_final_metrics(true, false, size, 0);
+    disarm_deadline();
+    return true;
+}
+
+bool invocation_state::complete_reply(freelibcxx::vector<byte> &bytes, capability::transfer_record_list &resources,
+                                      i64 protocol_error, task::resource_table_t *source_resources)
+{
+    if (!complete_reply_span(bytes.data(), bytes.size(), resources, protocol_error, source_resources))
+        return false;
+    bytes.clear();
     return true;
 }
 
@@ -811,6 +1058,110 @@ na_status_t invocation_state::claim_result(na_result_frame_t &frame, freelibcxx:
         memory::Delete<>(memory::KernelAllocatorV, holder);
     }
     return NA_STATUS_OK;
+}
+
+na_status_t invocation_state::claim_result_peek(na_result_frame_t &frame, const byte *&bytes_ptr, u64 &byte_count,
+                                                capability::transfer_record_list &resources)
+{
+    bytes_ptr = nullptr;
+    byte_count = 0;
+    if (core_ == nullptr)
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    naos_ipc_invocation_result_info_t info{};
+    const auto claim_status = static_cast<na_status_t>(
+        naos_ipc_invocation_claim_result(core_, frame.byte_capacity, frame.resource_capacity, &info));
+    frame.method_id = info.method_id;
+    frame.actual_bytes = info.actual_bytes;
+    frame.actual_resources = info.actual_resources;
+    frame.required_bytes = info.required_bytes;
+    frame.required_resources = info.required_resources;
+    frame.execution_outcome = info.execution_outcome;
+    frame.outcome_reason = info.outcome_reason;
+    frame.protocol_error = info.protocol_error;
+    if (claim_status != NA_STATUS_OK)
+        return claim_status;
+
+    const std::uint8_t *peeked_bytes = nullptr;
+    std::uint64_t peeked_byte_count = 0;
+    auto status =
+        static_cast<na_status_t>(naos_ipc_invocation_peek_result_bytes(core_, &peeked_bytes, &peeked_byte_count));
+    if (status != NA_STATUS_OK)
+    {
+        naos_ipc_invocation_restore_result(core_, nullptr, 0, nullptr, 0);
+        return status;
+    }
+    bytes_ptr = reinterpret_cast<const byte *>(peeked_bytes);
+    byte_count = peeked_byte_count;
+
+    if (info.actual_resources == 0)
+        return NA_STATUS_OK;
+
+    freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelAllocatorV);
+    native_resources.ensure(info.actual_resources);
+    if (native_resources.data() == nullptr)
+    {
+        naos_ipc_invocation_restore_result(core_, nullptr, 0, nullptr, 0);
+        bytes_ptr = nullptr;
+        byte_count = 0;
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    }
+    for (u64 index = 0; index < info.actual_resources; index++)
+    {
+        naos_ipc_resource_t resource{};
+        status = static_cast<na_status_t>(naos_ipc_invocation_take_result_resource(core_, index, &resource));
+        if (status != NA_STATUS_OK)
+        {
+            naos_ipc_invocation_restore_result(core_, nullptr, 0, native_resources.data(), native_resources.size());
+            bytes_ptr = nullptr;
+            byte_count = 0;
+            return status;
+        }
+        native_resources.push_back(resource);
+    }
+
+    resources.ensure(info.actual_resources);
+    if (resources.data() == nullptr)
+    {
+        naos_ipc_invocation_restore_result(core_, nullptr, 0, native_resources.data(), native_resources.size());
+        bytes_ptr = nullptr;
+        byte_count = 0;
+        return NA_STATUS_RESOURCE_EXHAUSTED;
+    }
+    for (u64 index = 0; index < info.actual_resources; index++)
+    {
+        auto *holder = static_cast<invocation_resource_holder *>(native_resources[index].value);
+        if (holder == nullptr)
+        {
+            naos_ipc_invocation_restore_result(core_, nullptr, 0, native_resources.data(), native_resources.size());
+            bytes_ptr = nullptr;
+            byte_count = 0;
+            return NA_STATUS_IO_ERROR;
+        }
+        clear_invocation_resource(native_resources[index]);
+        resources.push_back(capability::transfer_record(NA_HANDLE_INVALID, false, std::move(holder->resource)));
+        memory::Delete<>(memory::KernelAllocatorV, holder);
+    }
+    return NA_STATUS_OK;
+}
+
+void invocation_state::restore_result_peek(capability::transfer_record_list &&resources)
+{
+    if (core_ == nullptr)
+        return;
+    if (resources.empty())
+    {
+        naos_ipc_invocation_restore_result(core_, nullptr, 0, nullptr, 0);
+        return;
+    }
+    freelibcxx::vector<naos_ipc_resource_t> native_resources(memory::KernelAllocatorV);
+    if (!make_invocation_resource_batch(resources, native_resources))
+        return;
+    const auto status =
+        naos_ipc_invocation_restore_result(core_, nullptr, 0, native_resources.data(), native_resources.size());
+    if (status != NA_STATUS_OK)
+        restore_invocation_resource_batch(resources, native_resources);
+    else
+        resources.clear();
 }
 
 void invocation_state::restore_result(freelibcxx::vector<byte> &&bytes, capability::transfer_record_list &&resources)

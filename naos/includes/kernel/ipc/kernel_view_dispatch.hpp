@@ -31,12 +31,19 @@ using kernel_view_handler = na_status_t (*)(kernel_view_context &context);
 template <typename Object>
 using typed_kernel_view_handler = na_status_t (*)(kernel_view_context &context, Object &object);
 
+enum class kernel_dispatch_mode : u8
+{
+    deferred_worker = 0,
+    inline_nonblocking = 1,
+};
+
 struct kernel_view_route
 {
     kobject::type_e object_type;
     u64 scope;
     const na_protocol_descriptor_t *descriptor; // IDL method availability and protocol-right policy.
     kernel_view_handler handler;
+    kernel_dispatch_mode dispatch_mode = kernel_dispatch_mode::deferred_worker;
 };
 
 struct kernel_view_route_table
@@ -55,9 +62,27 @@ na_status_t dispatch_typed_kernel_view(kernel_view_context &context)
 }
 
 template <typename Object, typed_kernel_view_handler<Object> Handler>
-constexpr kernel_view_route make_kernel_view_route(u64 scope, const na_protocol_descriptor_t &descriptor) noexcept
+constexpr kernel_view_route
+make_kernel_view_route(u64 scope, const na_protocol_descriptor_t &descriptor,
+                       kernel_dispatch_mode mode = kernel_dispatch_mode::deferred_worker) noexcept
 {
-    return {Object::type_of(), scope, &descriptor, dispatch_typed_kernel_view<Object, Handler>};
+    return {Object::type_of(), scope, &descriptor, dispatch_typed_kernel_view<Object, Handler>, mode};
+}
+
+template <u64 TableCount>
+bool route_is_inline_nonblocking(kobject::type_e object_type, u64 scope,
+                                 const kernel_view_route_table (&tables)[TableCount]) noexcept
+{
+    for (const auto &table : tables)
+    {
+        for (u64 index = 0; index < table.count; ++index)
+        {
+            const auto &route = table.routes[index];
+            if (route.object_type == object_type && route.scope == scope)
+                return route.dispatch_mode == kernel_dispatch_mode::inline_nonblocking;
+        }
+    }
+    return false;
 }
 
 template <u64 TableCount>

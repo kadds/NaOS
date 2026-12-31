@@ -853,6 +853,8 @@ enum
     NA_MEMORY_MAP_JIT = ((uint32_t)1 << 7),
     /* Request x86 PAT Write-Combining cache attribute for physical device/framebuffer mappings. */
     NA_MEMORY_MAP_WRITE_COMBINING = ((uint32_t)1 << 8),
+    /* Eagerly populate PTEs for shared page-backed MemoryObject mappings (<= 1 MiB). */
+    NA_MEMORY_MAP_POPULATE = ((uint32_t)1 << 9),
 };
 
 enum
@@ -951,6 +953,44 @@ typedef struct na_pipe_create_frame
     na_handle_t write_end;
 } na_pipe_create_frame_t;
 
+enum
+{
+    /* Route async completion to the ClientEnd completion queue instead of
+     * allocating a per-call Invocation handle (reserved0 = correlation_token). */
+    NA_CALL_FLAG_COMPLETE_ON_CLIENT = ((uint32_t)1 << 2),
+};
+
+enum
+{
+    /* If response buffer is too small, materialize an Invocation handle so the
+     * caller can resize and call _na_invocation_take_result without data loss. */
+    NA_INVOKE_CALL_FLAG_MATERIALIZE_ON_SMALL = ((uint32_t)1 << 0),
+};
+
+typedef struct na_invoke_call_frame
+{
+    uint32_t struct_size;
+    uint32_t flags;
+    uint64_t method_id;
+    uint64_t request_bytes_ptr;
+    uint64_t request_bytes_len;
+    uint64_t request_resources_ptr;
+    uint64_t request_resource_count;
+    uint64_t operation_budget_us;
+    uint64_t response_bytes_ptr;
+    uint64_t response_byte_capacity;
+    uint64_t response_resources_ptr;
+    uint64_t response_resource_capacity;
+    uint64_t actual_bytes;
+    uint64_t actual_resources;
+    uint64_t required_bytes;
+    uint64_t required_resources;
+    uint32_t execution_outcome;
+    uint32_t outcome_reason;
+    int64_t protocol_error;
+    na_handle_t materialized_invocation;
+} na_invoke_call_frame_t;
+
 /* Syscall numbers are compact v1 native ABI assignments. */
 enum
 {
@@ -1023,7 +1063,10 @@ enum
     NA_SYSCALL_MEMORY_RESIZE = 63,
     NA_SYSCALL_SET_THREAD_NAME = 64,
     NA_SYSCALL_CLOCK_SET = 65,
-    NA_SYSCALL_COUNT = 66,
+    NA_SYSCALL_INVOKE_CALL = 66,
+    NA_SYSCALL_CLIENT_TAKE_COMPLETED = 67,
+    NA_SYSCALL_CLIENT_CANCEL_TOKEN = 68,
+    NA_SYSCALL_COUNT = 69,
 };
 
 #ifdef __cplusplus

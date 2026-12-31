@@ -103,6 +103,7 @@ class invocation_state
     {
         metrics_started_at_ns_.store(sample_time_ns, std::memory_order_relaxed);
     }
+    void set_completion_route(handle_t<protocol_state> target, u64 token);
     void bind_self_control(handle_control *control);
     handle_t<invocation_state> retain_self();
     using deferred_cancel_callback = void (*)(void *context, u64 token);
@@ -141,10 +142,17 @@ class invocation_state
     bool remove_queued_from_core();
     void record_result_delivery(u64 bytes, u64 capabilities);
 
+    static std::uint8_t *allocate_reply_payload(u64 size);
+    static void free_reply_payload(std::uint8_t *ptr, u64 size);
+
     bool complete_reply(freelibcxx::vector<byte> &&bytes, capability::transfer_record_list &&resources,
                         i64 protocol_error = 0, task::resource_table_t *source_resources = nullptr);
     bool complete_reply(freelibcxx::vector<byte> &bytes, capability::transfer_record_list &resources,
                         i64 protocol_error = 0, task::resource_table_t *source_resources = nullptr);
+    bool complete_reply_span(const byte *data, u64 size, capability::transfer_record_list &resources,
+                             i64 protocol_error = 0, task::resource_table_t *source_resources = nullptr);
+    bool complete_reply_adopt(std::uint8_t *owned_bytes, u64 size, capability::transfer_record_list &resources,
+                              i64 protocol_error = 0, task::resource_table_t *source_resources = nullptr);
     bool complete_failure(na_execution_outcome_t outcome, na_outcome_reason_t reason, i64 protocol_error = 0);
     bool complete_not_delivered(na_outcome_reason_t reason);
     bool deadline_expired(bool dispatched_unknown);
@@ -152,7 +160,10 @@ class invocation_state
 
     na_status_t claim_result(na_result_frame_t &frame, freelibcxx::vector<byte> &bytes,
                              capability::transfer_record_list &resources);
+    na_status_t claim_result_peek(na_result_frame_t &frame, const byte *&bytes_ptr, u64 &byte_count,
+                                  capability::transfer_record_list &resources);
     void restore_result(freelibcxx::vector<byte> &&bytes, capability::transfer_record_list &&resources);
+    void restore_result_peek(capability::transfer_record_list &&resources);
     na_status_t commit_result();
 
     // Set by the sole kernel dispatcher before publishing a successful reply.
@@ -198,11 +209,16 @@ class invocation_state
     naos_ipc_wait_notifier_t core_notifier_api_{};
     naos_ipc_clock_t core_clock_api_{};
     naos_ipc_invocation_callbacks_t core_callbacks_{};
+    alignas(16) unsigned char core_storage_[768];
     naos_ipc_invocation_t *core_ = nullptr;
+    bool core_in_place_ = false;
     u64 deadline_watcher_ = 0;
     void *deadline_watch_ = nullptr;
     invocation_object *invocation_object_ = nullptr;
     responder_object *responder_object_ = nullptr;
+    handle_t<protocol_state> completion_target_;
+    u64 completion_token_ = 0;
+    std::atomic_bool completion_enqueued_{false};
 
     void disarm_deadline();
     void cancel_deferred_watch();
@@ -275,10 +291,23 @@ struct invocation_request
     // Queue accounting must survive delivery moving resources out of this
     // request into the receiver's table.
     u64 queued_resource_count = 0;
+    static constexpr u64 inline_byte_capacity = 256;
+    alignas(8) byte inline_bytes[inline_byte_capacity];
+    u64 inline_byte_len = 0;
     freelibcxx::vector<byte> bytes;
     capability::transfer_record_list resources;
     capability::transferred_resource responder;
     invocation_request *discard_next = nullptr;
+
+    const byte *payload_data() const { return inline_byte_len != 0 ? inline_bytes : bytes.data(); }
+    u64 payload_size() const { return inline_byte_len != 0 ? inline_byte_len : bytes.size(); }
+    bool payload_empty() const { return payload_size() == 0; }
+
+    static invocation_request *create(freelibcxx::Allocator *allocator, handle_t<invocation_state> state, u64 method_id,
+                                      u64 operation_deadline, process_id caller_pid, u32 caller_cpu,
+                                      u32 caller_euid = 0, u32 caller_egid = 0, u32 caller_ruid = 0,
+                                      u32 caller_rgid = 0, u64 caller_cred_generation = 0);
+    static void destroy(invocation_request *request);
 
     invocation_request(freelibcxx::Allocator *allocator, handle_t<invocation_state> state, u64 method_id,
                        u64 operation_deadline, process_id caller_pid, u32 caller_cpu, u32 caller_euid = 0,
@@ -339,6 +368,17 @@ class protocol_state
     void snapshot_metrics(na_ipc_endpoint_metrics_t &result) const;
     bool valid() const { return valid_; }
 
+    struct completed_entry
+    {
+        handle_t<invocation_state> state;
+        u64 token = 0;
+    };
+    bool register_routed_in_flight(handle_t<invocation_state> state, u64 token);
+    void enqueue_completed(handle_t<invocation_state> state, u64 token);
+    bool pop_completed(completed_entry &out);
+    void push_completed_front(completed_entry &&entry);
+    bool cancel_routed_token(u64 token);
+
   private:
     struct queue
     {
@@ -382,6 +422,8 @@ class protocol_state
     std::atomic_uint64_t metric_timed_out_calls_{0};
     std::atomic_bool metrics_histograms_enabled_{false};
     latency_histogram histograms_[NA_IPC_ENDPOINT_METRICS_HISTOGRAM_KIND_COUNT]{};
+    freelibcxx::vector<completed_entry> completed_queue_;
+    freelibcxx::vector<completed_entry> routed_in_flight_;
 };
 
 na_status_t create_protocol_descriptor(task::resource_table_t &resources, const na_protocol_descriptor_t *input,
@@ -398,6 +440,10 @@ handle_t<invocation_state> submit_kernel_invocation(const khandle &target, u64 m
                                                     capability::transfer_record_list &&resources);
 na_status_t invoke_submit(task::resource_table_t &resources, na_handle_t target, const na_submit_frame_t *frame,
                           na_handle_t *invocation, bool oneway);
+na_status_t invoke_call(task::resource_table_t &resources, na_handle_t target, na_invoke_call_frame_t *frame);
+na_status_t client_take_completed(task::resource_table_t &resources, na_handle_t client, na_result_frame_t *frame,
+                                  u64 *correlation_token);
+na_status_t client_cancel_token(task::resource_table_t &resources, na_handle_t client, u64 correlation_token);
 na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endpoint,
                              na_channel_receive_frame_t *frame);
 na_status_t invocation_cancel(task::resource_table_t &resources, na_handle_t invocation);

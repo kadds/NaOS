@@ -251,6 +251,119 @@ void test_deadline_publishes_not_delivered()
     claim_and_commit_empty(invocation, NAOS_IPC_EXECUTION_NOT_DELIVERED, NAOS_IPC_OUTCOME_REASON_OPERATION_DEADLINE);
     naos_ipc_invocation_destroy(invocation);
 }
+
+void test_reply_adopt_and_peek_with_restore()
+{
+    Fixture fixture;
+    naos_ipc_invocation_config_t config{
+        fixture.domain,
+        &fixture.allocator,
+        &fixture.allocator,
+        &fixture.invocation_lock_api,
+        &fixture.notifier,
+        &fixture.clock_api,
+        &fixture.invocation_callbacks,
+        77,
+        0,
+        1024,
+        4,
+    };
+    auto *invocation = naos_ipc_invocation_create(&config);
+    assert(invocation != nullptr);
+    assert(naos_ipc_invocation_reserve_result_budget(invocation) != 0);
+    dispatch(invocation);
+
+    // Adopt a heap-allocated 512-byte reply (exceeds 256B inline SBO).
+    constexpr std::size_t payload_len = 512;
+    auto *owned = static_cast<std::uint8_t *>(
+        fixture.allocator.allocate(fixture.allocator.context, payload_len, alignof(std::uint8_t)));
+    assert(owned != nullptr);
+    for (std::size_t i = 0; i < payload_len; ++i)
+        owned[i] = static_cast<std::uint8_t>(i & 0xFFu);
+
+    assert(naos_ipc_invocation_complete_reply_adopt(invocation, owned, payload_len, nullptr, 0, 0) != 0);
+
+    // Duplicate adopt must fail and leave caller's buffer untouched/owned by caller.
+    auto *dup = static_cast<std::uint8_t *>(
+        fixture.allocator.allocate(fixture.allocator.context, payload_len, alignof(std::uint8_t)));
+    assert(dup != nullptr);
+    assert(naos_ipc_invocation_complete_reply_adopt(invocation, dup, payload_len, nullptr, 0, 0) == 0);
+    fixture.allocator.deallocate(fixture.allocator.context, dup, payload_len, alignof(std::uint8_t));
+
+    // Claim + peek + restore (simulating EFAULT retry) + re-claim + peek + commit.
+    naos_ipc_invocation_result_info_t info{};
+    assert(naos_ipc_invocation_claim_result(invocation, payload_len, 0, &info) == NAOS_IPC_STATUS_OK);
+    const std::uint8_t *peeked = nullptr;
+    std::uint64_t peeked_len = 0;
+    assert(naos_ipc_invocation_peek_result_bytes(invocation, &peeked, &peeked_len) == NAOS_IPC_STATUS_OK);
+    assert(peeked == owned);
+    assert(peeked_len == payload_len);
+    assert(peeked[0] == 0 && peeked[255] == 255);
+
+    assert(naos_ipc_invocation_restore_result(invocation, nullptr, 0, nullptr, 0) == NAOS_IPC_STATUS_OK);
+    assert(naos_ipc_invocation_claim_result(invocation, payload_len, 0, &info) == NAOS_IPC_STATUS_OK);
+    peeked = nullptr;
+    peeked_len = 0;
+    assert(naos_ipc_invocation_peek_result_bytes(invocation, &peeked, &peeked_len) == NAOS_IPC_STATUS_OK);
+    assert(peeked == owned && peeked_len == payload_len);
+    assert(naos_ipc_invocation_commit_result(invocation) == NAOS_IPC_STATUS_OK);
+    naos_ipc_invocation_destroy(invocation);
+}
+
+void test_in_place_and_budget_hooks()
+{
+    Fixture fixture;
+    struct BudgetCounters
+    {
+        std::uint64_t reserves = 0;
+        std::uint64_t releases = 0;
+    } counters{};
+    naos_ipc_budget_hooks_t hooks{
+        &counters,
+        [](void *ctx, std::uint64_t, std::uint64_t, std::uint64_t) -> int {
+            static_cast<BudgetCounters *>(ctx)->reserves++;
+            return 1;
+        },
+        [](void *ctx, std::uint64_t, std::uint64_t, std::uint64_t) { static_cast<BudgetCounters *>(ctx)->releases++; },
+    };
+    naos_ipc_domain_set_budget_hooks(fixture.domain, &hooks);
+
+    const std::size_t size = naos_ipc_invocation_storage_size();
+    const std::size_t align = naos_ipc_invocation_storage_alignment();
+    assert(size > 0 && size <= 768);
+    assert(align > 0 && align <= 16);
+
+    alignas(16) unsigned char storage[768];
+    naos_ipc_invocation_config_t config{
+        fixture.domain,
+        &fixture.allocator,
+        &fixture.allocator,
+        &fixture.invocation_lock_api,
+        &fixture.notifier,
+        &fixture.clock_api,
+        &fixture.invocation_callbacks,
+        88,
+        0,
+        256,
+        2,
+    };
+    auto *inv = naos_ipc_invocation_init_in_place(storage, sizeof(storage), &config);
+    assert(inv != nullptr);
+    assert(naos_ipc_invocation_reserve_result_budget(inv) != 0);
+    assert(counters.reserves == 1);
+    dispatch(inv);
+    const std::uint8_t payload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    assert(naos_ipc_invocation_complete_reply(inv, payload, sizeof(payload), nullptr, 0, 0) != 0);
+    naos_ipc_invocation_result_info_t info{};
+    assert(naos_ipc_invocation_claim_result(inv, sizeof(payload), 0, &info) == NAOS_IPC_STATUS_OK);
+    const std::uint8_t *peeked = nullptr;
+    std::uint64_t peeked_len = 0;
+    assert(naos_ipc_invocation_peek_result_bytes(inv, &peeked, &peeked_len) == NAOS_IPC_STATUS_OK);
+    assert(peeked_len == sizeof(payload) && peeked[0] == 1 && peeked[7] == 8);
+    assert(naos_ipc_invocation_commit_result(inv) == NAOS_IPC_STATUS_OK);
+    naos_ipc_invocation_deinit_in_place(inv);
+    assert(counters.releases == 1);
+}
 } // namespace
 
 int main()
@@ -262,4 +375,6 @@ int main()
     test_responder_close_while_receiving_is_terminal();
     test_queued_responder_close_is_not_delivered();
     test_deadline_publishes_not_delivered();
+    test_reply_adopt_and_peek_with_restore();
+    test_in_place_and_budget_hooks();
 }

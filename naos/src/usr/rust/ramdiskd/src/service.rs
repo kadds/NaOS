@@ -30,9 +30,21 @@ const DEFAULT_BYTES: usize = 69_632 * 512;
 const HOST_TEST_ROOT_PARTITION_FLAG: &str = "--host-test-root-partition";
 #[cfg(target_os = "linux")]
 const HOST_TEST_PARTITION_START_LBA: u32 = 2048;
+const ERR_ENOENT: i64 = -2;
+const ERR_ENOMEM: i64 = -12;
 const ERR_EINVAL: i64 = -22;
 const ERR_EIO: i64 = -5;
 const ERR_EACCES: i64 = -13;
+
+fn map_region_error(err: servicekit::session_region::RegionError) -> i64 {
+    use servicekit::session_region::RegionError;
+    match err {
+        RegionError::InvalidArgument | RegionError::Memory(_) => ERR_EINVAL,
+        RegionError::AccessDenied => ERR_EACCES,
+        RegionError::NotFound => ERR_ENOENT,
+        RegionError::QuotaExceeded => ERR_ENOMEM,
+    }
+}
 const MAX_READV_RANGES: usize = 16;
 
 #[cfg(target_os = "linux")]
@@ -202,9 +214,24 @@ impl Ordering {
 /// read takes the lock shared and runs its body on its own task, while a writer
 /// takes it exclusively.  Lease bookkeeping rides the same lock so a lease
 /// cannot be released while an operation holds it.
+struct SendRegionTable(servicekit::session_region::RegisteredRegionTable);
+
+// SAFETY: `ramdiskd` runs on a single-threaded Tokio runtime and accesses
+// `Shared` under `tokio::sync::RwLock`, so `RegisteredRegionTable` is never
+// mutated concurrently across OS threads.
+unsafe impl Send for SendRegionTable {}
+unsafe impl Sync for SendRegionTable {}
+
+impl Default for SendRegionTable {
+    fn default() -> Self {
+        Self(servicekit::session_region::RegisteredRegionTable::default())
+    }
+}
+
 struct Shared {
     disk: RamDisk,
     devices: Vec<DeviceLeaseBinding>,
+    regions: std::collections::HashMap<u64, SendRegionTable>,
     metrics: std::sync::Arc<BlockMetrics>,
 }
 
@@ -280,6 +307,7 @@ impl Manager {
             shared: std::sync::Arc::new(tokio::sync::RwLock::new(Shared {
                 disk,
                 devices: Vec::new(),
+                regions: std::collections::HashMap::new(),
                 metrics: std::sync::Arc::clone(&metrics),
             })),
             ordering: std::sync::Arc::new(Ordering::new()),
@@ -313,6 +341,7 @@ impl Manager {
                 shared
                     .devices
                     .retain(|device| device.target_id != resource.resource_id);
+                shared.regions.remove(&resource.resource_id);
                 log::debug!(
                     "released block lease resource={} after peer close",
                     resource.resource_id
@@ -669,6 +698,46 @@ impl device_idl::BlockDeviceServiceKitAdmission<&Request> for RamdiskAdmission<'
             self.manager.lock_exclusive().await,
         )))
     }
+
+    async fn register_region(
+        &mut self,
+        _context: &mut &Request,
+        _request: &device_idl::register_region_request,
+    ) -> Result<Option<Self::Admission>, RpcOutcome> {
+        Ok(Some(AdmissionPlan::Exclusive(
+            self.manager.lock_exclusive().await,
+        )))
+    }
+
+    async fn unregister_region(
+        &mut self,
+        _context: &mut &Request,
+        _request: &device_idl::unregister_region_request,
+    ) -> Result<Option<Self::Admission>, RpcOutcome> {
+        Ok(Some(AdmissionPlan::Exclusive(
+            self.manager.lock_exclusive().await,
+        )))
+    }
+
+    async fn read_registered(
+        &mut self,
+        _context: &mut &Request,
+        _request: &device_idl::read_registered_request,
+    ) -> Result<Option<Self::Admission>, RpcOutcome> {
+        Ok(Some(AdmissionPlan::Shared(
+            self.manager.lock_shared().await,
+        )))
+    }
+
+    async fn write_registered(
+        &mut self,
+        _context: &mut &Request,
+        _request: &device_idl::write_registered_request,
+    ) -> Result<Option<Self::Admission>, RpcOutcome> {
+        Ok(Some(AdmissionPlan::Exclusive(
+            self.manager.lock_exclusive().await,
+        )))
+    }
 }
 
 async fn admit_request(
@@ -854,6 +923,82 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for SharedProtocol<'_> {
         _request: &mut &Request,
         _value: device_idl::discard_request,
     ) -> Result<RpcMethodReply<device_idl::discard_response, Self::Resource>, RpcOutcome> {
+        Err(service_outcome(ERR_EACCES))
+    }
+
+    async fn register_region<'s>(
+        &'s mut self,
+        _request: &mut &Request,
+        _value: device_idl::register_region_request,
+    ) -> Result<RpcMethodReply<device_idl::register_region_response, Self::Resource>, RpcOutcome> {
+        Err(service_outcome(ERR_EACCES))
+    }
+
+    async fn unregister_region<'s>(
+        &'s mut self,
+        _request: &mut &Request,
+        _value: device_idl::unregister_region_request,
+    ) -> Result<RpcMethodReply<device_idl::unregister_region_response, Self::Resource>, RpcOutcome>
+    {
+        Err(service_outcome(ERR_EACCES))
+    }
+
+    async fn read_registered<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        value: device_idl::read_registered_request,
+    ) -> Result<RpcMethodReply<device_idl::read_registered_response, Self::Resource>, RpcOutcome> {
+        let bytes = value.block_count.saturating_mul(BLOCK_SIZE);
+        self.shared.metrics.begin(BlockMetrics::READ);
+        let started = Instant::now();
+        let result = (|| -> Result<(), i64> {
+            if value.flags != 0 {
+                return Err(ERR_EINVAL);
+            }
+            let target = request.target.ok_or(ERR_EACCES)?;
+            let lease = target_lease(self.shared, request, RIGHT_BLOCK_READ)?;
+            if value.block_count == 0 || value.block_count > MAX_TRANSFER_BLOCKS {
+                return Err(ERR_EINVAL);
+            }
+            let length = usize::try_from(
+                value
+                    .block_count
+                    .checked_mul(BLOCK_SIZE)
+                    .ok_or(ERR_EINVAL)?,
+            )
+            .map_err(|_| ERR_EINVAL)?;
+            let region = self
+                .shared
+                .regions
+                .get(&target.resource_id)
+                .ok_or(ERR_ENOENT)?
+                .0
+                .get(value.region_id)
+                .map_err(map_region_error)?;
+            region
+                .with_write_slice(value.region_offset, length, |data| {
+                    self.shared
+                        .disk
+                        .read_blocks(lease, value.lba, value.block_count, 0, data)
+                })
+                .map_err(map_region_error)??;
+            Ok(())
+        })();
+        self.shared.metrics.finish(
+            BlockMetrics::READ,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
+        Ok(RpcMethodReply::new(device_idl::read_registered_response {}))
+    }
+
+    async fn write_registered<'s>(
+        &'s mut self,
+        _request: &mut &Request,
+        _value: device_idl::write_registered_request,
+    ) -> Result<RpcMethodReply<device_idl::write_registered_response, Self::Resource>, RpcOutcome> {
         Err(service_outcome(ERR_EACCES))
     }
 }
@@ -1094,6 +1239,123 @@ impl device_idl::BlockDeviceServiceKitHandler<ExclusiveContext<'_>> for Exclusiv
         );
         result.map_err(service_outcome)?;
         Ok(RpcMethodReply::new(device_idl::discard_response {}))
+    }
+
+    async fn register_region<'s>(
+        &'s mut self,
+        context: &mut ExclusiveContext<'_>,
+        value: device_idl::register_region_request,
+    ) -> Result<RpcMethodReply<device_idl::register_region_response, Self::Resource>, RpcOutcome> {
+        let target = context
+            .request
+            .target
+            .ok_or_else(|| service_outcome(ERR_EACCES))?;
+        let _ = target_lease(self.shared, context.request, RIGHT_BLOCK_INSPECT)
+            .map_err(service_outcome)?;
+        let size = usize::try_from(value.size).map_err(|_| service_outcome(ERR_EINVAL))?;
+        let (memory, actual_rights) = context
+            .request
+            .clone_memory(value.buffer)
+            .map_err(|_| service_outcome(ERR_EACCES))?;
+        let effective_rights = value.rights & actual_rights;
+        let region_id = self
+            .shared
+            .regions
+            .entry(target.resource_id)
+            .or_default()
+            .0
+            .register(memory, size, effective_rights)
+            .map_err(|err| service_outcome(map_region_error(err)))?;
+        Ok(RpcMethodReply::new(device_idl::register_region_response {
+            region_id,
+        }))
+    }
+
+    async fn unregister_region<'s>(
+        &'s mut self,
+        context: &mut ExclusiveContext<'_>,
+        value: device_idl::unregister_region_request,
+    ) -> Result<RpcMethodReply<device_idl::unregister_region_response, Self::Resource>, RpcOutcome>
+    {
+        let target = context
+            .request
+            .target
+            .ok_or_else(|| service_outcome(ERR_EACCES))?;
+        let _ = target_lease(self.shared, context.request, RIGHT_BLOCK_INSPECT)
+            .map_err(service_outcome)?;
+        let table = self
+            .shared
+            .regions
+            .get_mut(&target.resource_id)
+            .ok_or_else(|| service_outcome(ERR_ENOENT))?;
+        table
+            .0
+            .unregister(value.region_id)
+            .map_err(|err| service_outcome(map_region_error(err)))?;
+        Ok(RpcMethodReply::new(device_idl::unregister_region_response {}))
+    }
+
+    async fn read_registered<'s>(
+        &'s mut self,
+        context: &mut ExclusiveContext<'_>,
+        value: device_idl::read_registered_request,
+    ) -> Result<RpcMethodReply<device_idl::read_registered_response, Self::Resource>, RpcOutcome> {
+        let mut shared_proto = SharedProtocol {
+            shared: self.shared,
+        };
+        let mut req = context.request;
+        shared_proto.read_registered(&mut req, value).await
+    }
+
+    async fn write_registered<'s>(
+        &'s mut self,
+        context: &mut ExclusiveContext<'_>,
+        value: device_idl::write_registered_request,
+    ) -> Result<RpcMethodReply<device_idl::write_registered_response, Self::Resource>, RpcOutcome> {
+        let bytes = value.block_count.saturating_mul(BLOCK_SIZE);
+        self.shared.metrics.begin(BlockMetrics::WRITE);
+        let started = Instant::now();
+        let result = (|| -> Result<(), i64> {
+            if value.flags & !1u64 != 0 {
+                return Err(ERR_EINVAL);
+            }
+            let target = context.request.target.ok_or(ERR_EACCES)?;
+            let lease = target_lease(self.shared, context.request, RIGHT_BLOCK_WRITE)?;
+            if value.block_count == 0 || value.block_count > MAX_TRANSFER_BLOCKS {
+                return Err(ERR_EINVAL);
+            }
+            let length = usize::try_from(
+                value
+                    .block_count
+                    .checked_mul(BLOCK_SIZE)
+                    .ok_or(ERR_EINVAL)?,
+            )
+            .map_err(|_| ERR_EINVAL)?;
+            let region = self
+                .shared
+                .regions
+                .get(&target.resource_id)
+                .ok_or(ERR_ENOENT)?
+                .0
+                .get(value.region_id)
+                .map_err(map_region_error)?;
+            region
+                .with_read_slice(value.region_offset, length, |data| {
+                    self.shared
+                        .disk
+                        .write_blocks(lease, value.lba, value.block_count, 0, data)
+                })
+                .map_err(map_region_error)??;
+            Ok(())
+        })();
+        self.shared.metrics.finish(
+            BlockMetrics::WRITE,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
+        Ok(RpcMethodReply::new(device_idl::write_registered_response {}))
     }
 }
 

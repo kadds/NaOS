@@ -1,6 +1,6 @@
-# NaOS 进程间通信（IPC）端到端性能优化 PRD
+# ADR: NaOS 进程间通信（IPC）端到端性能优化架构决策
 
-- **状态**：Proposed（待评审与分期实施）
+- **状态**：Accepted（已实施）
 - **日期**：2026-12-30
 - **适用范围**：NaOS x86-64 内核（syscall 入口、FPU、分页/PCID、VM、调度器、`kobject`、`epoll`、IPC 适配层）、`naos/libipc`、用户态 `naos-sys` / `naos-idl` / `naos-memory` / `naos-runtime` / `servicekit`、NaOS Mio 后端及高频系统服务（`vfsd` / `exfatd` / `ext4d` / `pcied` / `netd`）
 - **相关文档**：
@@ -9,6 +9,7 @@
   - [内核基础组件性能设计 ADR](KERNEL_FOUNDATION_PERFORMANCE_ADR.md)
   - [MemoryObject 共享页 ADR](MEMORY_OBJECT_SHARING_ADR.md)
   - [数据面测量记录（W7）](DATAPLANE_MEASUREMENTS.md)
+  - [IPC 性能优化实测记录](IPC_PERFORMANCE_MEASUREMENTS.md)
   - [虚拟设备与 POSIX IPC ADR](SPECIAL_DEVICES_AND_IPC_ADR.md)
 
 ---
@@ -316,14 +317,14 @@ freelibcxx::vector<readiness_watcher> readiness_watchers_; // 仅当 watcher > 2
 
 ---
 
-### 5.2 组合同步 RPC 系统调用：`NA_SYSCALL_INVOKE_CALL`（Syscall #65）
+### 5.2 组合同步 RPC 系统调用：`NA_SYSCALL_INVOKE_CALL`（Syscall #66）
 
 #### 设计目标
 将同步客户端 RPC 的 **6–8 次 syscall**（`invoke_submit` → `epoll_ctl(ADD)` → `epoll_wait` → `epoll_ctl(DEL)` → `invocation_take_result` → `handle_close`）合并为 **1 次系统调用**，且完全免去用户态可见 `invocation_object` 创建与 capability 表插删。
 
 #### ABI 契约（[naos/include/naos/abi.h](../naos/include/naos/abi.h)）
 ```c
-#define NA_SYSCALL_INVOKE_CALL 65
+#define NA_SYSCALL_INVOKE_CALL 66
 
 enum
 {
@@ -391,7 +392,7 @@ na_status_t _na_invoke_call(na_handle_t target, na_invoke_call_frame_t *frame);
    - `na_submit_frame_t` 新增标志 `NA_CALL_FLAG_COMPLETE_ON_CLIENT = (1u << 2)`，并利用 `reserved0` 作为调用方传入的 `uint64_t correlation_token`（如 Tokio 任务槽位 ID）：
      - 传入该标志调用 `NA_SYSCALL_INVOKE_SUBMIT` 时，**`invocation` 输出指针可为空（不分配用户可见 `Invocation` 句柄！）**，内核将 `invocation_state` 绑定到该 `ClientEnd` 的有界完成链表 `completed_queue_`（受端点 `max_messages` 约束）；
      - 当服务端 `responder_reply` / `responder_fail` 或超时完成时，内核将该 `invocation_state` 挂入 `ClientEnd->completed_queue_`，置位 `ClientEnd` 的 `NA_SIGNAL_READABLE` 并触发 `ClientEnd->notify_readiness()`（唤醒已常驻在 Tokio `epoll` 中的唯一 `ClientEnd` 注册！）。
-   - 新增 `NA_SYSCALL_CLIENT_TAKE_COMPLETED(na_handle_t client_end, na_result_frame_t *frame)`（Syscall #66）：
+   - 新增 `NA_SYSCALL_CLIENT_TAKE_COMPLETED(na_handle_t client_end, na_result_frame_t *frame, uint64_t *correlation_token)`（Syscall #67）：
      - 从 `ClientEnd->completed_queue_` 弹出一个已完成的 `invocation_state`，在 `frame`（新增/复用字段回填 `correlation_token`）中返回结果字节与资源句柄，并销毁 `invocation_state`；若队列为空返回 `NA_STATUS_WOULD_BLOCK`。
      - 取消在途请求时支持 `NA_SYSCALL_CLIENT_CANCEL_TOKEN(client_end, correlation_token)`（低频异常路径）。
 
@@ -576,3 +577,13 @@ cargo test --locked --workspace
 
 - 每完成一个 Phase，使用 `ipc-bench`（B1–B6）在 Release KVM 1/2/4 vCPU 下执行交错 A/B 采样，并将原始数字与构建提交号追加记录至独立测量文档（如 `doc/IPC_PERFORMANCE_MEASUREMENTS.md`）。
 - **转 ADR 条件**：当 Phase 0–3 全部合入并通过全部功能/压力/A/B 门槛（G1–G5 达标，且任何常规小负载无 > 5% 回退）后，按仓库规范将本 PRD 转为 `doc/IPC_PERFORMANCE_ADR.md`（状态更新为 `Accepted（已实施）`）并同步 Phase 4 的门禁决策结论。
+
+---
+
+## 10. 实施闭环核对（2026-12-31）
+
+- **Phase 0**：完成 `cpu_metrics_t` 指标扩展与 `/bin/ipc-bench`（B1–B6、B3-SESSION、stress）。
+- **Phase 1**：完成 Switch-Only Eager FPU（`arch::cpu_info` 检测 `xsaveopt`/`invpcid`）、`kobject` 内联 readiness 观察者与 64 桶分片锁及 Per-CPU ID 批分配、`libipc` 零冗余拷贝回复与 256B 回复 SBO、`servicekit` 缓存与 $O(Q \times E)$ 修复及轮询公平游标、Mio O(1) Slab 与 `eventfd` 唤醒、Per-CPU 协议全局信用分片、`NA_MEMORY_MAP_POPULATE` 预填充以及 `epoll` 批量快照出队。
+- **Phase 2**：完成 x86-64 PCID + `INVPCID` + `tlb_generation`（含 SMP `invpcid_all_nonglobal`）、`NA_SYSCALL_INVOKE_CALL`（#66，接入 `servicekit` 与 `mlibc`）、异步 `ClientEnd` 完成队列（#67/#68）、`libipc` 原位构造（`naos_ipc_invocation_init_in_place`）与 per-CPU 域预算钩子（`naos_ipc_domain_set_budget_hooks`）、内核 `invocation_state` 合并布局及 `invocation_request` 256B SBO + Per-CPU Freelist。
+- **Phase 3**：完成 `SessionRegionPool` / `RegisteredRegionTable` 及 `BlockDevice`（`register_region`/`unregister_region`/`read_registered`/`write_registered`）与 `File`（`register_region`/`unregister_region`/`pread_registered`/`pwrite_registered`）IDL 扩展，接入 `pcied`、`ramdiskd`、`ext4d`、`exfatd`、`tmpfsd`、`vfsd` 与 `mlibc`；完成 `KernelView` `inline_nonblocking` 同步直执与 `inline_dispatch_depth` 禁睡断言。
+- **Phase 4**：完成 `idle_spin_us=<0..20>` 启动参数与 `ipc_handoff=on|off` 同核 Direct Handoff 调度（受 CFS `wakeup_credit` 公平界约束、不抢占 RT）；完成 SPSC Ring 门禁评估（保留原语不替换通用协议栈）。实测数据见 [IPC_PERFORMANCE_MEASUREMENTS.md](IPC_PERFORMANCE_MEASUREMENTS.md)。

@@ -272,6 +272,7 @@ struct RemoteBlockIo {
     device: Client,
     info: BlockInfo,
     region: Arc<MemoryObject>,
+    region_id: Option<u32>,
 }
 
 // SAFETY: On NaOS, `servicekit::client::Client` is `!Send`/`!Sync` because its
@@ -295,10 +296,32 @@ impl RemoteBlockIo {
             log::error!("ext4d block MemoryObject mapping failed: {error:?}");
             BlockError::Io
         })?;
+        let reg_rights = sys::MEMORY_RIGHT_READ | sys::MEMORY_RIGHT_WRITE | sys::MEMORY_RIGHT_MAP;
+        let reg_req = block_idl::register_region_request {
+            size: window as u64,
+            rights: reg_rights,
+            buffer: ResourceSlot::new(0).ok_or(BlockError::Io)?,
+        };
+        let reg_payload = encoded(|w| block_idl::encode_register_region_request(&reg_req, w));
+        let region_id = device
+            .invoke_memory_blocking(
+                block_idl::METHOD_REGISTER_REGION,
+                &reg_payload,
+                &region,
+                0,
+                window as u64,
+                MemoryDirection::Out,
+                reg_rights | sys::RIGHT_TRANSFER,
+            )
+            .ok()
+            .filter(|resp| resp.execution == 0 && resp.protocol_error == 0)
+            .and_then(|resp| block_idl::decode_register_region_response(&resp.payload).ok())
+            .map(|resp| resp.region_id);
         Ok(Self {
             device,
             info,
             region: Arc::new(region),
+            region_id,
         })
     }
 
@@ -559,6 +582,22 @@ impl BlockClient for RemoteBlockIo {
         }
         let lba = offset / sector;
         let block_count = (buf.len() as u64) / sector;
+        if let Some(region_id) = self.region_id {
+            let req = block_idl::read_registered_request {
+                lba,
+                block_count,
+                region_id,
+                region_offset: 0,
+                flags: 0,
+            };
+            let payload = encoded(|w| block_idl::encode_read_registered_request(&req, w));
+            let resp = self
+                .device
+                .invoke_blocking(block_idl::METHOD_READ_REGISTERED, &payload, &[], &[])
+                .map_err(map_client_error)?;
+            check_client_response(&resp)?;
+            return self.region.read_region(0, buf).map_err(|_| BlockError::Io);
+        }
         let req = block_idl::read_request {
             lba,
             block_count,
@@ -597,6 +636,21 @@ impl BlockClient for RemoteBlockIo {
             .map_err(|_| BlockError::Io)?;
         let lba = offset / sector;
         let block_count = (buf.len() as u64) / sector;
+        if let Some(region_id) = self.region_id {
+            let req = block_idl::write_registered_request {
+                lba,
+                block_count,
+                region_id,
+                region_offset: 0,
+                flags: 0,
+            };
+            let payload = encoded(|w| block_idl::encode_write_registered_request(&req, w));
+            let resp = self
+                .device
+                .invoke_blocking(block_idl::METHOD_WRITE_REGISTERED, &payload, &[], &[])
+                .map_err(map_client_error)?;
+            return check_client_response(&resp);
+        }
         let req = block_idl::write_request {
             lba,
             block_count,

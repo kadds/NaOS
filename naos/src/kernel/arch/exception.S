@@ -36,13 +36,6 @@ call_code:
     movq %rax, %es
 
     cld
-	testb $3, 0xa8(%rsp)
-	je no_sse_exc
-	pushf
-	cli
-	callq save_sse_context
-	popf
- no_sse_exc:
 .globl naos_account_exception_enter_site
 naos_account_exception_enter_site:
     callq naos_account_exception_enter

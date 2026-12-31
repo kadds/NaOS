@@ -49,6 +49,13 @@ void finish_init(const kernel_start_args *args)
     cpu::init_data_runtime(cpuid);
     idt::init_after_paging();
     APIC::local_init();
+    if (cmdline::get_bool("pcid", true))
+    {
+        const bool enabled = paging::enable_pcid();
+        if (args != nullptr)
+            KLOG_INFO("PCID: {} (INVPCID: {})", enabled ? "enabled" : "unsupported",
+                      paging::invpcid_enabled() ? "yes" : "no");
+    }
 }
 } // namespace
 

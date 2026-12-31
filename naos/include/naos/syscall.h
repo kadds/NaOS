@@ -113,6 +113,9 @@ na_status_t _na_timerfd_gettime(na_handle_t handle, na_itimerspec_t *current);
 na_status_t _na_timerfd_read(na_handle_t handle, uint64_t *expirations);
 na_status_t _na_signalfd_create(na_handle_t handle, const uint64_t *mask, uint32_t flags, na_handle_t *result);
 na_status_t _na_signalfd_read(na_handle_t handle, na_siginfo_t *info);
+na_status_t _na_invoke_call(na_handle_t target, na_invoke_call_frame_t *frame);
+na_status_t _na_client_take_completed(na_handle_t client, na_result_frame_t *frame, uint64_t *correlation_token);
+na_status_t _na_client_cancel_token(na_handle_t client, uint64_t correlation_token);
 #ifdef __cplusplus
 }
 #endif

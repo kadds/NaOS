@@ -97,8 +97,18 @@ void domain::destroy() noexcept
     memory.deallocate(this, sizeof(domain), alignof(domain));
 }
 
+void domain::set_budget_hooks(void *context, budget_reserve_fn reserve, budget_release_fn release) noexcept
+{
+    lock_guard guard(lock_);
+    budget_context_ = context;
+    budget_reserve_ = reserve;
+    budget_release_ = release;
+}
+
 bool domain::reserve(std::uint64_t bytes, std::uint64_t resources) noexcept
 {
+    if (budget_reserve_ != nullptr)
+        return budget_reserve_(budget_context_, 1, bytes, resources);
     lock_guard guard(lock_);
     if (messages_ >= max_messages_ || bytes > max_bytes_ - bytes_ || resources > max_resources_ - resources_)
         return false;
@@ -110,6 +120,11 @@ bool domain::reserve(std::uint64_t bytes, std::uint64_t resources) noexcept
 
 void domain::release(std::uint64_t bytes, std::uint64_t resources) noexcept
 {
+    if (budget_release_ != nullptr)
+    {
+        budget_release_(budget_context_, 1, bytes, resources);
+        return;
+    }
     lock_guard guard(lock_);
     messages_--;
     bytes_ -= bytes;
@@ -738,7 +753,7 @@ na_status_t ring::format(void *storage, std::uint64_t storage_bytes, std::uint64
     const auto geometry = ring_geometry(slot_bytes, slot_capacity, resource_capacity);
     if (control->magic.load(std::memory_order_acquire) == ring_magic)
         return control->geometry.load(std::memory_order_acquire) == geometry ? NA_STATUS_OK
-                                                                            : NA_STATUS_INVALID_ARGUMENT;
+                                                                             : NA_STATUS_INVALID_ARGUMENT;
 
     ::new (storage) ring_control();
     control->magic.store(0, std::memory_order_relaxed);

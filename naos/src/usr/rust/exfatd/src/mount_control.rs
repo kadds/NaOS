@@ -345,6 +345,7 @@ pub struct DirectoryBinding {
 struct FileBinding {
     endpoint: ProtocolServerEndpoint,
     description: u64,
+    regions: servicekit::session_region::RegisteredRegionTable,
 }
 
 struct PendingFlock {
@@ -1380,6 +1381,7 @@ impl<D: BlockClient + Clone> DirectoryContext<'_, D> {
         self.pending_files.push(FileBinding {
             endpoint: s,
             description,
+            regions: servicekit::session_region::RegisteredRegionTable::default(),
         });
         Ok((slot, t))
     }
@@ -1854,6 +1856,113 @@ impl<D: BlockClient + Clone> FileHandler for FileContext<'_, D> {
                 Err(fail(FsError::new(Errno::EWouldBlock)))
             }
         }
+    }
+
+    fn register_region<'s>(
+        &'s mut self,
+        r: file::register_region_request,
+        _request_resources: &mut ReceivedResources,
+    ) -> Result<MethodReply<'s, file::register_region_response>, FailInvocation> {
+        let size = usize::try_from(r.size).map_err(|_| fail(FsError::new(Errno::EInval)))?;
+        let handle = region_handle(self.region)?;
+        let region_id = self
+            .state
+            .regions
+            .register_from_raw_handle(handle, size, r.rights)
+            .map_err(|err| {
+                use servicekit::session_region::RegionError;
+                match err {
+                    RegionError::InvalidArgument | RegionError::Memory(_) => {
+                        fail(FsError::new(Errno::EInval))
+                    }
+                    RegionError::AccessDenied => fail(FsError::new(Errno::EAccess)),
+                    RegionError::NotFound => fail(FsError::new(Errno::ENoent)),
+                    RegionError::QuotaExceeded => FailInvocation::domain(-12),
+                }
+            })?;
+        Ok(MethodReply::new(file::register_region_response { region_id }))
+    }
+
+    fn unregister_region<'s>(
+        &'s mut self,
+        r: file::unregister_region_request,
+    ) -> Result<MethodReply<'s, file::unregister_region_response>, FailInvocation> {
+        self.state
+            .regions
+            .unregister(r.region_id)
+            .map_err(|_| fail(FsError::new(Errno::ENoent)))?;
+        Ok(MethodReply::new(file::unregister_region_response {}))
+    }
+
+    fn pread_registered<'s>(
+        &'s mut self,
+        r: file::pread_registered_request,
+    ) -> Result<MethodReply<'s, file::pread_registered_response>, FailInvocation> {
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Read)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
+        self.readable()?;
+        let bytes = transfer_bytes(r.size)?;
+        if bytes == 0 {
+            operation.complete(0);
+            return Ok(MethodReply::new(file::pread_registered_response { count: 0 }));
+        }
+        let region = self
+            .state
+            .regions
+            .get(r.region_id)
+            .map_err(|_| fail(FsError::new(Errno::ENoent)))?;
+        let count = region
+            .with_write_slice(r.region_offset, bytes, |out| self.read_at(r.offset, out))
+            .map_err(|err| {
+                use servicekit::session_region::RegionError;
+                match err {
+                    RegionError::AccessDenied => fail(FsError::new(Errno::EAccess)),
+                    _ => fail(FsError::new(Errno::EInval)),
+                }
+            })?? as u64;
+        operation.complete(count);
+        Ok(MethodReply::new(file::pread_registered_response { count }))
+    }
+
+    fn pwrite_registered<'s>(
+        &'s mut self,
+        r: file::pwrite_registered_request,
+    ) -> Result<MethodReply<'s, file::pwrite_registered_response>, FailInvocation> {
+        if r.offset < 0 {
+            return Err(fail(FsError::new(Errno::EInval)));
+        }
+        let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Write)
+            .with_process_io(Rc::clone(&self.process_io), self.caller_pid);
+        self.writable()?;
+        let bytes = transfer_bytes(r.size)?;
+        if bytes == 0 {
+            operation.complete(0);
+            return Ok(MethodReply::new(file::pwrite_registered_response { count: 0 }));
+        }
+        let description = self.description()?;
+        let generation = self.content_versions.prepare_update(&description.path)?;
+        let region = self
+            .state
+            .regions
+            .get(r.region_id)
+            .map_err(|_| fail(FsError::new(Errno::ENoent)))?;
+        let count = region
+            .with_read_slice(r.region_offset, bytes, |input| {
+                self.service
+                    .write_at(&description.path, r.offset as u64, input)
+            })
+            .map_err(|err| {
+                use servicekit::session_region::RegionError;
+                match err {
+                    RegionError::AccessDenied => fail(FsError::new(Errno::EAccess)),
+                    _ => fail(FsError::new(Errno::EInval)),
+                }
+            })?
+            .map_err(fail)? as u64;
+        self.content_versions
+            .commit_update(&description.path, generation);
+        operation.complete(count);
+        Ok(MethodReply::new(file::pwrite_registered_response { count }))
     }
 
     fn pread<'s>(

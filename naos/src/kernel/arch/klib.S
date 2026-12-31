@@ -160,7 +160,6 @@ _sys_call:
 
     movq $256, 0x90(%rsp) # mark the synthetic syscall register frame
 
-    callq save_sse_context
     callq naos_record_syscall
 .globl naos_account_syscall_enter_site
 naos_account_syscall_enter_site:

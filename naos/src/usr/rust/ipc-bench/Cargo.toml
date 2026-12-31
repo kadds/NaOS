@@ -1,0 +1,27 @@
+[package]
+name = "ipc-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ipc-bench"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+naos-idl = { path = "../naos-idl" }
+naos-memory = { path = "../naos-memory" }
+naos-sys = { path = "../naos-sys" }
+servicekit = { path = "../servicekit", features = ["cli-runtime"] }
+tokio = { version = "1.47", default-features = false, features = [
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+
+[target.'cfg(target_os = "naos")'.dependencies]
+naos-runtime = { path = "../naos-runtime", features = ["cli"] }

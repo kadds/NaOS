@@ -198,6 +198,7 @@ struct DirBinding {
 struct FileBinding {
     endpoint: ProtocolServerEndpoint,
     session: FileSessionId,
+    regions: servicekit::session_region::RegisteredRegionTable,
 }
 
 struct PendingFlock {
@@ -354,6 +355,7 @@ impl MountServer {
         self.pending_files.push(FileBinding {
             endpoint: server,
             session,
+            regions: servicekit::session_region::RegisteredRegionTable::default(),
         });
         Ok((slot, resources))
     }
@@ -648,6 +650,7 @@ impl DirectoryContext<'_> {
         self.pending_files.push(FileBinding {
             endpoint: server,
             session,
+            regions: servicekit::session_region::RegisteredRegionTable::default(),
         });
         Ok((slot, resources))
     }
@@ -1338,6 +1341,100 @@ impl file::FileHandler for FileContext<'_> {
                 Err(fail(-11))
             }
         }
+    }
+
+    fn register_region<'s>(
+        &'s mut self,
+        request: file::register_region_request,
+        _request_resources: &mut ReceivedResources,
+    ) -> Result<MethodReply<'s, file::register_region_response>, FailInvocation> {
+        let size = usize::try_from(request.size).map_err(|_| fail(EINVAL))?;
+        let handle = region_handle(self.region)?;
+        let region_id = self
+            .binding
+            .regions
+            .register_from_raw_handle(handle, size, request.rights)
+            .map_err(|err| {
+                use servicekit::session_region::RegionError;
+                match err {
+                    RegionError::InvalidArgument | RegionError::Memory(_) => fail(EINVAL),
+                    RegionError::AccessDenied => fail(-13),
+                    RegionError::NotFound => fail(-2),
+                    RegionError::QuotaExceeded => fail(-12),
+                }
+            })?;
+        Ok(MethodReply::new(file::register_region_response { region_id }))
+    }
+
+    fn unregister_region<'s>(
+        &'s mut self,
+        request: file::unregister_region_request,
+    ) -> Result<MethodReply<'s, file::unregister_region_response>, FailInvocation> {
+        self.binding
+            .regions
+            .unregister(request.region_id)
+            .map_err(|_| fail(-2))?;
+        Ok(MethodReply::new(file::unregister_region_response {}))
+    }
+
+    fn pread_registered<'s>(
+        &'s mut self,
+        request: file::pread_registered_request,
+    ) -> Result<MethodReply<'s, file::pread_registered_response>, FailInvocation> {
+        let size = Self::transfer_size(request.size)?;
+        if size == 0 {
+            return Ok(MethodReply::new(file::pread_registered_response { count: 0 }));
+        }
+        let region = self
+            .binding
+            .regions
+            .get(request.region_id)
+            .map_err(|_| fail(-2))?;
+        let count = region
+            .with_write_slice(request.region_offset, size, |out| {
+                self.fs.read_at(self.binding.session, request.offset, out)
+            })
+            .map_err(|err| {
+                use servicekit::session_region::RegionError;
+                match err {
+                    RegionError::AccessDenied => fail(-13),
+                    _ => fail(EINVAL),
+                }
+            })?
+            .map_err(fail)?;
+        Ok(MethodReply::new(file::pread_registered_response {
+            count: count as u64,
+        }))
+    }
+
+    fn pwrite_registered<'s>(
+        &'s mut self,
+        request: file::pwrite_registered_request,
+    ) -> Result<MethodReply<'s, file::pwrite_registered_response>, FailInvocation> {
+        let size = Self::transfer_size(request.size)?;
+        if size == 0 {
+            return Ok(MethodReply::new(file::pwrite_registered_response { count: 0 }));
+        }
+        let region = self
+            .binding
+            .regions
+            .get(request.region_id)
+            .map_err(|_| fail(-2))?;
+        let count = region
+            .with_read_slice(request.region_offset, size, |data| {
+                self.fs.write_at(self.binding.session, request.offset, data)
+            })
+            .map_err(|err| {
+                use servicekit::session_region::RegionError;
+                match err {
+                    RegionError::AccessDenied => fail(-13),
+                    _ => fail(EINVAL),
+                }
+            })?
+            .map_err(fail)?;
+        Ok(MethodReply::new(file::pwrite_registered_response {
+            count: count as u64,
+        }))
     }
 }
 

@@ -69,6 +69,7 @@ set(NAOS_SCP_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/scp)
 set(NAOS_CURL_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/curl)
 set(NAOS_TIMESYNCD_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/timesyncd)
 set(NAOS_TOP_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/naos-top)
+set(NAOS_IPC_BENCH_BINARY ${NAOS_RUST_TARGET_DIR}/x86_64-unknown-naos/release/ipc-bench)
 set(NAOS_LD_NAOS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/loader-cargo-target)
 set(NAOS_SHARED_TARGET_JSON ${NAOS_RUST_ROOT}/targets/x86_64-unknown-naos-shared.json)
 set(NAOS_LD_NAOS_LINK_SCRIPT ${NAOS_RUST_ROOT}/ld-naos/link.ld)
@@ -106,6 +107,7 @@ set(NAOS_SCP_INSTALL ${ROOT_FS_DIR}/bin/scp)
 set(NAOS_CURL_INSTALL ${ROOT_FS_DIR}/bin/curl)
 set(NAOS_TIMESYNCD_INSTALL ${ROOT_FS_DIR}/bin/sys/timesyncd)
 set(NAOS_TOP_INSTALL ${ROOT_FS_DIR}/bin/naos-top)
+set(NAOS_IPC_BENCH_INSTALL ${ROOT_FS_DIR}/bin/ipc-bench)
 set(NAOS_SERVICES_MANIFEST "${NAOS_RUST_ROOT}/initd-config/services.toml" CACHE FILEPATH
     "Service manifest to package as the boot configset")
 set(NAOS_CONFIGSET_INSTALL ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/system/services.toml)
@@ -313,6 +315,7 @@ set(NAOS_RUST_BYPRODUCTS
     ${NAOS_UDSD_BINARY} ${NAOS_NETD_BINARY} ${NAOS_INPUTD_BINARY} ${NAOS_EVTEST_BINARY} ${NAOS_DISPLAYD_BINARY} ${NAOS_DISPLAY_SMOKE_BINARY} ${NAOS_PING_BINARY} ${NAOS_NETCTL_BINARY} ${NAOS_TMPFSD_BINARY} ${NAOS_GETTYD_BINARY} ${NAOS_SSHD_BINARY}
     ${NAOS_SFTP_BINARY} ${NAOS_SCP_BINARY} ${NAOS_CURL_BINARY} ${NAOS_TIMESYNCD_BINARY}
     ${NAOS_TOP_BINARY}
+    ${NAOS_IPC_BENCH_BINARY}
     ${NAOS_PLATFORMD_BINARY} ${NAOS_PCIED_BINARY} ${NAOS_VIRTIOBLKD_BINARY} ${NAOS_VIRTIOIOD_BINARY}
     ${NAOS_RUST_MAP})
 if(NAOS_PACKAGE_SMOKE_ENABLED)
@@ -377,6 +380,7 @@ add_custom_command(
             --package naos-curl
             --package timesyncd
             --package naos-top
+            --package ipc-bench
             --package platformd
             --package pcied
             ${NAOS_PLATFORMD_CARGO_FEATURE_ARGS}
@@ -844,7 +848,8 @@ foreach(_auth_tool IN ITEMS
     "whoami;${NAOS_WHOAMI_BINARY};${NAOS_WHOAMI_INSTALL}"
     "sftp;${NAOS_SFTP_BINARY};${NAOS_SFTP_INSTALL}"
     "scp;${NAOS_SCP_BINARY};${NAOS_SCP_INSTALL}"
-    "curl;${NAOS_CURL_BINARY};${NAOS_CURL_INSTALL}")
+    "curl;${NAOS_CURL_BINARY};${NAOS_CURL_INSTALL}"
+    "ipc-bench;${NAOS_IPC_BENCH_BINARY};${NAOS_IPC_BENCH_INSTALL}")
     list(GET _auth_tool 0 _tool_name)
     list(GET _auth_tool 1 _tool_bin)
     list(GET _auth_tool 2 _tool_dst)

@@ -1,5 +1,6 @@
 #include "kernel/arch/task.hpp"
 #include "kernel/arch/cpu.hpp"
+#include "kernel/arch/cpu_info.hpp"
 #include "kernel/arch/gdt.hpp"
 #include "kernel/arch/klib.hpp"
 #include "kernel/arch/mm.hpp"
@@ -273,11 +274,16 @@ register_info_t *new_register(bool init_sse)
         memset(info->sse_context, 0, 4096);
         auto ptr = reinterpret_cast<char *>(info->sse_context);
         auto header = reinterpret_cast<xsave_header_t *>(ptr + 512);
-        // state_bv must same as XSETBV (sdm 13.8.1)
-        // else GP(0) is raised
-        // only sse registers is supported
+        // Initialize the legacy x87/SSE header fields (FCW=0x037F at offset 0,
+        // MXCSR=0x1F80 at offset 24 — XRSTOR always loads MXCSR from offset 24
+        // whenever RFBM[1]==1, even if state_bv[1]==0) and mark sse_saved=true
+        // so the first return to userland cleanly zeroes XMM0-XMM15 without
+        // leaking the previously scheduled thread's SIMD state.
+        *reinterpret_cast<u16 *>(ptr + 0) = 0x037Fu;
+        *reinterpret_cast<u32 *>(ptr + 24) = 0x1F80u;
         header->state_bv = 0x3;
         header->comp_bv = 0;
+        info->sse_saved = true;
     }
     return info;
 }
@@ -292,37 +298,66 @@ void delete_register(register_info_t *info)
 }
 } // namespace arch::task
 
+namespace
+{
+bool cpu_has_xsaveopt()
+{
+    static int cached = -1;
+    if (likely(cached >= 0))
+        return cached != 0;
+    cached = arch::cpu_info::has_feature(arch::cpu_info::feature::xsaveopt) ? 1 : 0;
+    return cached != 0;
+}
+} // namespace
+
 ExportC void save_sse_context()
 {
-
     auto current = task::current();
+    if (unlikely(current == nullptr || current->register_info == nullptr))
+        return;
     auto reg = current->register_info;
     if (reg->sse_context && !reg->sse_saved)
     {
         void *save_to = reg->sse_context;
-        __asm__ __volatile__("movl $0xFFFFFFFF, %%eax\n\t"
-                             "movl $0xFFFFFFFF, %%edx\n\t"
-                             "XSAVE (%0)\n\t"
-                             :
-                             : "c"(save_to)
-                             : "rax", "rdx");
+        if (cpu_has_xsaveopt())
+        {
+            __asm__ __volatile__("movl $0x3, %%eax\n\t"
+                                 "xorl %%edx, %%edx\n\t"
+                                 "xsaveopt (%0)\n\t"
+                                 :
+                                 : "c"(save_to)
+                                 : "rax", "rdx", "memory");
+        }
+        else
+        {
+            __asm__ __volatile__("movl $0x3, %%eax\n\t"
+                                 "xorl %%edx, %%edx\n\t"
+                                 "xsave (%0)\n\t"
+                                 :
+                                 : "c"(save_to)
+                                 : "rax", "rdx", "memory");
+        }
         reg->sse_saved = true;
+        if (cpu::current_is_initialized())
+            cpu::current().edit_metrics().fpu_xsave_count.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
 ExportC void load_sse_context()
 {
     auto current = task::current();
+    if (unlikely(current == nullptr || current->register_info == nullptr))
+        return;
     auto reg = current->register_info;
-    if (reg->sse_context && reg->sse_saved)
+    if (unlikely(reg->sse_context && reg->sse_saved))
     {
         void *restore_from = reg->sse_context;
-        __asm__ __volatile__("movl $0xFFFFFFFF, %%eax\n\t"
-                             "movl $0xFFFFFFFF, %%edx\n\t"
-                             "XRSTOR (%0)\n\t"
+        __asm__ __volatile__("movl $0x3, %%eax\n\t"
+                             "xorl %%edx, %%edx\n\t"
+                             "xrstor (%0)\n\t"
                              :
                              : "c"(restore_from)
-                             : "rax", "rdx");
+                             : "rax", "rdx", "memory");
         reg->sse_saved = false;
     }
 }

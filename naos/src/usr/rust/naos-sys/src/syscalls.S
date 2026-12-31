@@ -76,3 +76,6 @@ naos_syscall _na_signalfd_read, 62
 naos_syscall _na_memory_resize, 63
 naos_syscall _s_set_thread_name, 64
 naos_syscall _s_clock_set, 65
+naos_syscall _na_invoke_call, 66
+naos_syscall _na_client_take_completed, 67
+naos_syscall _na_client_cancel_token, 68

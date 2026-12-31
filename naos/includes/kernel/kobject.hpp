@@ -147,14 +147,14 @@ class kobject
     u64 object_id_;
     std::atomic_uint64_t readiness_epoch_{0};
     mutable lock::spinlock_t readiness_lock_;
-    // Vector growth is a sleepable operation.  Serialize the prepare phase
-    // separately so add_readiness_watcher never allocates while holding the
-    // non-sleepable readiness lock.
-    mutable kobject_detail::readiness_allocation_lock readiness_allocation_lock_;
     struct readiness_watcher
     {
-        readiness_sink *sink;
-        u64 token;
+        readiness_sink *sink = nullptr;
+        u64 token = 0;
     };
+    static constexpr u8 inline_readiness_watcher_capacity = 2;
+    readiness_watcher inline_watchers_[inline_readiness_watcher_capacity]{};
+    u8 inline_watcher_count_ = 0;
+    bool overflow_watchers_active_ = false;
     freelibcxx::vector<readiness_watcher> readiness_watchers_;
 };

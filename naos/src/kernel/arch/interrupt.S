@@ -32,10 +32,6 @@ call_code_interrupt:
     movq %rax, %es
 
     cld
-	testb $3, 0xa8(%rsp)
-	je no_sse
-	callq save_sse_context
-no_sse:
 .globl naos_account_irq_enter_site
 naos_account_irq_enter_site:
     callq naos_account_irq_enter

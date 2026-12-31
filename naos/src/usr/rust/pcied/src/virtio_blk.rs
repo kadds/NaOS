@@ -12,7 +12,9 @@ use naos_idl::transport::{RpcMethodReply, RpcOutcome};
 use naos_idl::{ProtocolClientEndpoint, ResourceSlot};
 use servicekit::memory::MEMORY_PAGE_SIZE;
 use servicekit::server::{EndpointResource, Request, ServeHandler, Server, ServerError};
+use servicekit::session_region::{RegionError, RegisteredRegionTable};
 use servicekit::{Context, sys};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::Instant;
@@ -30,7 +32,9 @@ const READ_DATA_BYTES: usize = MAX_TRANSFER_BYTES * 8;
 const MAX_IN_FLIGHT: u64 = 1;
 const MAX_BLOCK_LEASES: usize = 256;
 
+const ERR_ENOENT: i64 = -2;
 const ERR_EIO: i64 = -5;
+const ERR_ENOMEM: i64 = -12;
 const ERR_EACCES: i64 = -13;
 const ERR_ENODEV: i64 = -19;
 const ERR_EINVAL: i64 = -22;
@@ -68,7 +72,17 @@ const COMPLETION_TIMEOUT: Duration = Duration::from_secs(10);
 struct DriverState {
     block: VirtioBlock,
     leases: Vec<BlockLease>,
+    regions: HashMap<u64, RegisteredRegionTable>,
     next_device_id: u64,
+}
+
+fn map_registered_error(err: RegionError) -> i64 {
+    match err {
+        RegionError::InvalidArgument | RegionError::Memory(_) => ERR_EINVAL,
+        RegionError::AccessDenied => ERR_EACCES,
+        RegionError::NotFound => ERR_ENOENT,
+        RegionError::QuotaExceeded => ERR_ENOMEM,
+    }
 }
 
 #[derive(Default)]
@@ -631,6 +645,7 @@ pub async fn run(context: Context) -> i64 {
     let mut handler = DriverState {
         block,
         leases: Vec::new(),
+        regions: HashMap::new(),
         next_device_id: 1,
     };
     log::info!("Virtio BlockDeviceFactory published at {FACTORY_URI}");
@@ -927,6 +942,90 @@ impl device_idl::BlockDeviceServiceKitHandler<&Request> for DriverState {
         let _ = request;
         Err(service_outcome(ERR_EOPNOTSUPP))
     }
+
+    async fn register_region<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        value: device_idl::register_region_request,
+    ) -> Result<RpcMethodReply<device_idl::register_region_response, Self::Resource>, RpcOutcome> {
+        if self.block.offline {
+            return Err(service_outcome(ERR_ENODEV));
+        }
+        let Some(lease) = self.target_lease(request, BLOCK_RIGHT_INSPECT) else {
+            return Err(service_outcome(ERR_EACCES));
+        };
+        let size = usize::try_from(value.size).map_err(|_| service_outcome(ERR_EINVAL))?;
+        let (memory, actual_rights) = request
+            .clone_memory(value.buffer)
+            .map_err(|_| service_outcome(ERR_EACCES))?;
+        let effective_rights = value.rights & actual_rights;
+        let table = self.regions.entry(lease.resource_id).or_default();
+        let region_id = table
+            .register(memory, size, effective_rights)
+            .map_err(|err| service_outcome(map_registered_error(err)))?;
+        Ok(RpcMethodReply::new(device_idl::register_region_response {
+            region_id,
+        }))
+    }
+
+    async fn unregister_region<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        value: device_idl::unregister_region_request,
+    ) -> Result<RpcMethodReply<device_idl::unregister_region_response, Self::Resource>, RpcOutcome>
+    {
+        if self.block.offline {
+            return Err(service_outcome(ERR_ENODEV));
+        }
+        let Some(lease) = self.target_lease(request, BLOCK_RIGHT_INSPECT) else {
+            return Err(service_outcome(ERR_EACCES));
+        };
+        let Some(table) = self.regions.get_mut(&lease.resource_id) else {
+            return Err(service_outcome(ERR_ENOENT));
+        };
+        table
+            .unregister(value.region_id)
+            .map_err(|err| service_outcome(map_registered_error(err)))?;
+        Ok(RpcMethodReply::new(device_idl::unregister_region_response {}))
+    }
+
+    async fn read_registered<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        value: device_idl::read_registered_request,
+    ) -> Result<RpcMethodReply<device_idl::read_registered_response, Self::Resource>, RpcOutcome> {
+        let bytes = value.block_count.saturating_mul(BLOCK_BYTES);
+        self.block.metrics.begin(BlockOperation::Read);
+        let started = Instant::now();
+        let result = self.read_registered_request(request, value).await;
+        self.block.metrics.finish(
+            BlockOperation::Read,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
+        Ok(RpcMethodReply::new(device_idl::read_registered_response {}))
+    }
+
+    async fn write_registered<'s>(
+        &'s mut self,
+        request: &mut &Request,
+        value: device_idl::write_registered_request,
+    ) -> Result<RpcMethodReply<device_idl::write_registered_response, Self::Resource>, RpcOutcome> {
+        let bytes = value.block_count.saturating_mul(BLOCK_BYTES);
+        self.block.metrics.begin(BlockOperation::Write);
+        let started = Instant::now();
+        let result = self.write_registered_request(request, value).await;
+        self.block.metrics.finish(
+            BlockOperation::Write,
+            bytes,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            result.is_ok(),
+        );
+        result.map_err(service_outcome)?;
+        Ok(RpcMethodReply::new(device_idl::write_registered_response {}))
+    }
 }
 
 impl DriverState {
@@ -934,6 +1033,7 @@ impl DriverState {
         for closed in server.take_closed_resources() {
             self.leases
                 .retain(|lease| lease.resource_id != closed.resource_id);
+            self.regions.remove(&closed.resource_id);
         }
     }
 
@@ -1070,6 +1170,79 @@ impl DriverState {
                 destination.copy_from_slice(source);
             })
             .map_err(map_region_error)?;
+        self.block.transfer(Operation::Write, sector, bytes).await?;
+        if value.flags & WRITE_FLAG_FUA != 0 {
+            self.block.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn read_registered_request(
+        &mut self,
+        request: &Request,
+        value: device_idl::read_registered_request,
+    ) -> Result<(), i64> {
+        if self.block.offline {
+            return Err(ERR_ENODEV);
+        }
+        let lease = self
+            .target_lease(request, BLOCK_RIGHT_READ)
+            .ok_or(ERR_EACCES)?;
+        let (bytes, sector) = self.validate_range(lease, value.lba, value.block_count)?;
+        if value.flags != 0 {
+            return Err(ERR_EINVAL);
+        }
+        let region = self
+            .regions
+            .get(&lease.resource_id)
+            .ok_or(ERR_ENOENT)?
+            .get(value.region_id)
+            .map_err(map_registered_error)?;
+        self.block.transfer_read_parallel(sector, bytes).await?;
+        let source = &self.block.read_data;
+        region
+            .with_write_slice(value.region_offset, bytes, |destination| {
+                source
+                    .read_volatile_into(0, destination)
+                    .map_err(|_| ERR_EIO)
+            })
+            .map_err(map_registered_error)??;
+        Ok(())
+    }
+
+    async fn write_registered_request(
+        &mut self,
+        request: &Request,
+        value: device_idl::write_registered_request,
+    ) -> Result<(), i64> {
+        if self.block.offline {
+            return Err(ERR_ENODEV);
+        }
+        let lease = self
+            .target_lease(request, BLOCK_RIGHT_WRITE)
+            .ok_or(ERR_EACCES)?;
+        if lease.read_only {
+            return Err(ERR_EACCES);
+        }
+        let (bytes, sector) = self.validate_range(lease, value.lba, value.block_count)?;
+        if value.flags & !WRITE_FLAG_FUA != 0 {
+            return Err(ERR_EINVAL);
+        }
+        if value.flags & WRITE_FLAG_FUA != 0 && !self.block.flush_supported {
+            return Err(ERR_EOPNOTSUPP);
+        }
+        let region = self
+            .regions
+            .get(&lease.resource_id)
+            .ok_or(ERR_ENOENT)?
+            .get(value.region_id)
+            .map_err(map_registered_error)?;
+        let destination = &mut self.block.write_data.as_mut_slice()[..bytes];
+        region
+            .with_read_slice(value.region_offset, bytes, |source| {
+                destination.copy_from_slice(source);
+            })
+            .map_err(map_registered_error)?;
         self.block.transfer(Operation::Write, sector, bytes).await?;
         if value.flags & WRITE_FLAG_FUA != 0 {
             self.block.flush().await?;

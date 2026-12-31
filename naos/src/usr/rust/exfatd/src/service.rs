@@ -103,6 +103,7 @@ struct RemoteBlockIo {
     /// Shared, not cloned: a clone would duplicate the capability and its
     /// mapping instead of reusing one transfer window.
     region: Arc<MemoryObject>,
+    region_id: Option<u32>,
 }
 
 impl RemoteBlockIo {
@@ -280,10 +281,32 @@ impl RemoteBlockIo {
             log::error!("block MemoryObject mapping failed: {error:?}");
             BlockError::Io
         })?;
+        let reg_rights = sys::MEMORY_RIGHT_READ | sys::MEMORY_RIGHT_WRITE | sys::MEMORY_RIGHT_MAP;
+        let reg_req = block_idl::register_region_request {
+            size: window as u64,
+            rights: reg_rights,
+            buffer: ResourceSlot::new(0).ok_or(BlockError::Io)?,
+        };
+        let reg_payload = encoded(|wire| block_idl::encode_register_region_request(&reg_req, wire));
+        let region_id = device
+            .invoke_memory_blocking(
+                block_idl::METHOD_REGISTER_REGION,
+                &reg_payload,
+                &region,
+                0,
+                window as u64,
+                servicekit::memory::MemoryDirection::Out,
+                reg_rights | sys::RIGHT_TRANSFER,
+            )
+            .ok()
+            .filter(|resp| resp.execution == 0 && resp.protocol_error == 0)
+            .and_then(|resp| block_idl::decode_register_region_response(&resp.payload).ok())
+            .map(|resp| resp.region_id);
         Ok(Self {
             device,
             info,
             region: Arc::new(region),
+            region_id,
         })
     }
 
@@ -336,6 +359,25 @@ impl BlockClient for RemoteBlockIo {
 
     fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
         self.validate_range(offset, buffer.len())?;
+        if let Some(region_id) = self.region_id {
+            let request = block_idl::read_registered_request {
+                lba: offset / u64::from(self.info.sector_size),
+                block_count: buffer.len() as u64 / u64::from(self.info.sector_size),
+                region_id,
+                region_offset: 0,
+                flags: 0,
+            };
+            let payload = encoded(|wire| block_idl::encode_read_registered_request(&request, wire));
+            let response = self
+                .device
+                .invoke_blocking(block_idl::METHOD_READ_REGISTERED, &payload, &[], &[])
+                .map_err(map_client_error)?;
+            check_client_response(&response)?;
+            return self
+                .region
+                .read_region(0, buffer)
+                .map_err(|_| BlockError::Io);
+        }
         let request = block_idl::read_request {
             lba: offset / u64::from(self.info.sector_size),
             block_count: buffer.len() as u64 / u64::from(self.info.sector_size),
@@ -471,6 +513,22 @@ impl BlockClient for RemoteBlockIo {
         self.region
             .write_region(0, buffer)
             .map_err(|_| BlockError::Io)?;
+        if let Some(region_id) = self.region_id {
+            let request = block_idl::write_registered_request {
+                lba: offset / u64::from(self.info.sector_size),
+                block_count: buffer.len() as u64 / u64::from(self.info.sector_size),
+                region_id,
+                region_offset: 0,
+                flags: 0,
+            };
+            let payload =
+                encoded(|wire| block_idl::encode_write_registered_request(&request, wire));
+            let response = self
+                .device
+                .invoke_blocking(block_idl::METHOD_WRITE_REGISTERED, &payload, &[], &[])
+                .map_err(map_client_error)?;
+            return check_client_response(&response);
+        }
         let request = block_idl::write_request {
             lba: offset / u64::from(self.info.sector_size),
             block_count: buffer.len() as u64 / u64::from(self.info.sector_size),
@@ -1037,6 +1095,30 @@ impl<'context, 'state> file::FileServiceKitHandler<FatServiceContext<'context>>
     }
 
     unsupported_file_method!(seek, file::seek_request, file::seek_response, false);
+    unsupported_file_method!(
+        register_region,
+        file::register_region_request,
+        file::register_region_response,
+        false
+    );
+    unsupported_file_method!(
+        unregister_region,
+        file::unregister_region_request,
+        file::unregister_region_response,
+        false
+    );
+    unsupported_file_method!(
+        pread_registered,
+        file::pread_registered_request,
+        file::pread_registered_response,
+        false
+    );
+    unsupported_file_method!(
+        pwrite_registered,
+        file::pwrite_registered_request,
+        file::pwrite_registered_response,
+        false
+    );
 
     async fn stat<'s>(
         &'s mut self,

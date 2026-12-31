@@ -279,14 +279,22 @@ impl MemoryObject {
             self.handle.get(),
             offset,
             data.len(),
-            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_WRITE | sys::MEMORY_MAP_SHARED,
+            sys::MEMORY_MAP_READ
+                | sys::MEMORY_MAP_WRITE
+                | sys::MEMORY_MAP_SHARED
+                | sys::MEMORY_MAP_POPULATE,
         )?;
         mapping.as_mut_slice().copy_from_slice(data);
         Ok(())
     }
 
     pub fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<(), MemoryError> {
-        let mapping = map(self.handle.get(), offset, data.len(), sys::MEMORY_MAP_READ)?;
+        let mapping = map(
+            self.handle.get(),
+            offset,
+            data.len(),
+            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_SHARED | sys::MEMORY_MAP_POPULATE,
+        )?;
         data.copy_from_slice(mapping.as_slice());
         Ok(())
     }
@@ -300,9 +308,12 @@ impl MemoryObject {
             return Err(MemoryError::InvalidArgument);
         }
         let flags = if writable {
-            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_WRITE | sys::MEMORY_MAP_SHARED
+            sys::MEMORY_MAP_READ
+                | sys::MEMORY_MAP_WRITE
+                | sys::MEMORY_MAP_SHARED
+                | sys::MEMORY_MAP_POPULATE
         } else {
-            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_SHARED
+            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_SHARED | sys::MEMORY_MAP_POPULATE
         };
         let mapping = map(self.handle.get(), 0, length, flags)?;
         *self.region.borrow_mut() = Some(mapping);
@@ -344,6 +355,52 @@ impl MemoryObject {
             .ok_or(MemoryError::InvalidArgument)?;
         data.copy_from_slice(source);
         Ok(())
+    }
+
+    /// Borrow a read-only slice directly from the persistent mapping with zero
+    /// syscalls and zero intermediate copies.
+    pub fn with_persistent_read<T>(
+        &self,
+        offset: u64,
+        length: usize,
+        f: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, MemoryError> {
+        let region = self.region.borrow();
+        let Some(mapping) = region.as_ref() else {
+            return Err(MemoryError::Unsupported);
+        };
+        let start = usize::try_from(offset).map_err(|_| MemoryError::InvalidArgument)?;
+        let end = start
+            .checked_add(length)
+            .ok_or(MemoryError::InvalidArgument)?;
+        let slice = mapping
+            .as_slice()
+            .get(start..end)
+            .ok_or(MemoryError::InvalidArgument)?;
+        Ok(f(slice))
+    }
+
+    /// Borrow a mutable slice directly from the persistent mapping with zero
+    /// syscalls and zero intermediate copies.
+    pub fn with_persistent_write<T>(
+        &self,
+        offset: u64,
+        length: usize,
+        f: impl FnOnce(&mut [u8]) -> T,
+    ) -> Result<T, MemoryError> {
+        let mut region = self.region.borrow_mut();
+        let Some(mapping) = region.as_mut() else {
+            return Err(MemoryError::Unsupported);
+        };
+        let start = usize::try_from(offset).map_err(|_| MemoryError::InvalidArgument)?;
+        let end = start
+            .checked_add(length)
+            .ok_or(MemoryError::InvalidArgument)?;
+        let slice = mapping
+            .as_mut_slice()
+            .get_mut(start..end)
+            .ok_or(MemoryError::InvalidArgument)?;
+        Ok(f(slice))
     }
 }
 
@@ -403,7 +460,10 @@ impl MemoryView {
             self.handle.get(),
             offset,
             data.len(),
-            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_WRITE | sys::MEMORY_MAP_SHARED,
+            sys::MEMORY_MAP_READ
+                | sys::MEMORY_MAP_WRITE
+                | sys::MEMORY_MAP_SHARED
+                | sys::MEMORY_MAP_POPULATE,
         )?;
         mapping.as_mut_slice().copy_from_slice(data);
         Ok(())
@@ -411,7 +471,12 @@ impl MemoryView {
 
     pub fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<(), MemoryError> {
         check_view_range(offset, data.len() as u64, self.size)?;
-        let mapping = map(self.handle.get(), offset, data.len(), sys::MEMORY_MAP_READ)?;
+        let mapping = map(
+            self.handle.get(),
+            offset,
+            data.len(),
+            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_SHARED | sys::MEMORY_MAP_POPULATE,
+        )?;
         data.copy_from_slice(mapping.as_slice());
         Ok(())
     }
@@ -419,9 +484,12 @@ impl MemoryView {
     pub fn map_persistent(&self, length: usize, writable: bool) -> Result<(), MemoryError> {
         check_view_range(0, length as u64, self.size)?;
         let flags = if writable {
-            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_WRITE | sys::MEMORY_MAP_SHARED
+            sys::MEMORY_MAP_READ
+                | sys::MEMORY_MAP_WRITE
+                | sys::MEMORY_MAP_SHARED
+                | sys::MEMORY_MAP_POPULATE
         } else {
-            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_SHARED
+            sys::MEMORY_MAP_READ | sys::MEMORY_MAP_SHARED | sys::MEMORY_MAP_POPULATE
         };
         *self.region.borrow_mut() = Some(map(self.handle.get(), 0, length, flags)?);
         Ok(())

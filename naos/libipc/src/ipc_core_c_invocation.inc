@@ -1,4 +1,32 @@
 extern "C" {
+size_t naos_ipc_invocation_storage_size(void) { return sizeof(naos_ipc_invocation_t); }
+
+size_t naos_ipc_invocation_storage_alignment(void) { return alignof(naos_ipc_invocation_t); }
+
+naos_ipc_invocation_t *naos_ipc_invocation_init_in_place(void *storage, size_t storage_size,
+                                                         const naos_ipc_invocation_config_t *config)
+{
+    if (storage == nullptr || storage_size < sizeof(naos_ipc_invocation_t) || !valid_invocation_config(config))
+        return nullptr;
+    auto *result = ::new (storage) naos_ipc_invocation_t(*config);
+    if (result->invocation == nullptr)
+    {
+        result->~naos_ipc_invocation_t();
+        return nullptr;
+    }
+    return result;
+}
+
+void naos_ipc_invocation_deinit_in_place(naos_ipc_invocation_t *invocation)
+{
+    if (invocation == nullptr)
+        return;
+    if (invocation->invocation != nullptr)
+        invocation->invocation->deinit_in_place();
+    invocation->invocation = nullptr;
+    invocation->~naos_ipc_invocation_t();
+}
+
 naos_ipc_invocation_t *naos_ipc_invocation_create(const naos_ipc_invocation_config_t *config)
 {
     if (!valid_invocation_config(config))
@@ -24,7 +52,7 @@ void naos_ipc_invocation_destroy(naos_ipc_invocation_t *invocation)
         return;
     auto &memory = invocation->control_memory;
     if (invocation->invocation != nullptr)
-        invocation->invocation->destroy();
+        invocation->invocation->deinit_in_place();
     invocation->invocation = nullptr;
     invocation->~naos_ipc_invocation_t();
     memory.deallocate(invocation, sizeof(naos_ipc_invocation_t), alignof(naos_ipc_invocation_t));
@@ -135,6 +163,29 @@ int naos_ipc_invocation_complete_reply(naos_ipc_invocation_t *invocation, const 
     return completed;
 }
 
+int naos_ipc_invocation_complete_reply_adopt(naos_ipc_invocation_t *invocation, uint8_t *owned_bytes,
+                                             uint64_t byte_count, naos_ipc_resource_t *resources, size_t resource_count,
+                                             int64_t protocol_error)
+{
+    if (!naos_ipc_invocation_valid(invocation) || (resource_count != 0 && resources == nullptr))
+        return 0;
+    core_resource *converted = nullptr;
+    if (!c_resources_to_core(invocation->control_memory, resources, resource_count, converted, false))
+        return 0;
+    const bool completed = invocation->invocation->complete_reply_adopt(owned_bytes, byte_count, converted,
+                                                                        resource_count, protocol_error);
+    if (!completed)
+        restore_core_resources(invocation->control_memory, converted, resources, resource_count);
+    else if (converted != nullptr)
+    {
+        for (size_t index = 0; index < resource_count; index++)
+            converted[index].~resource();
+        invocation->control_memory.deallocate(converted, sizeof(core_resource) * resource_count,
+                                              alignof(core_resource));
+    }
+    return completed ? 1 : 0;
+}
+
 int naos_ipc_invocation_failure_valid(uint32_t execution_outcome, uint32_t outcome_reason, int64_t protocol_error)
 {
     return core_invocation::valid_failure(static_cast<na_execution_outcome_t>(execution_outcome),
@@ -181,6 +232,19 @@ naos_ipc_status_t naos_ipc_invocation_take_result_bytes(naos_ipc_invocation_t *i
     std::uint8_t *value = nullptr;
     std::uint64_t count = 0;
     const auto status = invocation->invocation->take_result_bytes(value, count);
+    *bytes = value;
+    *byte_count = count;
+    return static_cast<naos_ipc_status_t>(status);
+}
+
+naos_ipc_status_t naos_ipc_invocation_peek_result_bytes(const naos_ipc_invocation_t *invocation, const uint8_t **bytes,
+                                                        uint64_t *byte_count)
+{
+    if (!naos_ipc_invocation_valid(invocation) || bytes == nullptr || byte_count == nullptr)
+        return NAOS_IPC_STATUS_INVALID_ARGUMENT;
+    const std::uint8_t *value = nullptr;
+    std::uint64_t count = 0;
+    const auto status = invocation->invocation->peek_result_bytes(value, count);
     *bytes = value;
     *byte_count = count;
     return static_cast<naos_ipc_status_t>(status);
@@ -248,4 +312,3 @@ uint64_t naos_ipc_clock_now(const naos_ipc_clock_t *clock)
     return clock == nullptr || clock->now == nullptr ? 0 : clock->now(clock->context);
 }
 }
-

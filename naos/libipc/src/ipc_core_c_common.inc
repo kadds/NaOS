@@ -189,17 +189,33 @@ struct domain_storage
 {
     allocator_adapter memory;
     lock_adapter synchronization;
+    naos_ipc_budget_hooks_t budget_hooks;
     core_domain *domain;
 
     explicit domain_storage(const naos_ipc_domain_config_t &config)
         : memory(*config.memory)
         , synchronization(*config.synchronization)
+        , budget_hooks{}
         , domain(nullptr)
     {
         alignas(16) naos::ipc_core::domain_config native_config{
             &memory, &synchronization, config.max_messages, config.max_bytes, config.max_resources,
         };
         domain = core_domain::create(native_config);
+    }
+
+    static bool c_budget_reserve(void *context, std::uint64_t messages, std::uint64_t bytes,
+                                 std::uint64_t resources) noexcept
+    {
+        auto *self = static_cast<domain_storage *>(context);
+        return self->budget_hooks.reserve(self->budget_hooks.context, messages, bytes, resources) != 0;
+    }
+
+    static void c_budget_release(void *context, std::uint64_t messages, std::uint64_t bytes,
+                                 std::uint64_t resources) noexcept
+    {
+        auto *self = static_cast<domain_storage *>(context);
+        self->budget_hooks.release(self->budget_hooks.context, messages, bytes, resources);
     }
 };
 
@@ -278,6 +294,7 @@ struct invocation_storage
     notifier_adapter notifier;
     clock_adapter clock;
     naos_ipc_invocation_callbacks_t callbacks;
+    alignas(core_invocation) unsigned char core_storage[sizeof(core_invocation)];
     core_invocation *invocation;
 
     invocation_storage(const naos_ipc_invocation_config_t &config, core_domain *owner_domain)
@@ -308,7 +325,7 @@ struct invocation_storage
         native_config.operation_deadline = config.operation_deadline;
         native_config.max_response_bytes = config.max_response_bytes;
         native_config.max_response_resources = config.max_response_resources;
-        invocation = core_invocation::create(native_config);
+        invocation = core_invocation::init_in_place(core_storage, native_config);
     }
 };
 

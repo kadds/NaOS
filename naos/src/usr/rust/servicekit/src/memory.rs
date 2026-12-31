@@ -326,6 +326,29 @@ mod platform {
             self.read_at(offset, data)
         }
 
+        pub fn with_persistent_read<T>(
+            &self,
+            offset: u64,
+            length: usize,
+            f: impl FnOnce(&[u8]) -> T,
+        ) -> Result<T, MemoryError> {
+            let mut buf = vec![0u8; length];
+            self.read_at(offset, &mut buf)?;
+            Ok(f(&buf))
+        }
+
+        pub fn with_persistent_write<T>(
+            &self,
+            offset: u64,
+            length: usize,
+            f: impl FnOnce(&mut [u8]) -> T,
+        ) -> Result<T, MemoryError> {
+            let mut buf = vec![0u8; length];
+            let result = f(&mut buf);
+            self.write_at(offset, &buf)?;
+            Ok(result)
+        }
+
         /// Linux resources are transferred through the private memfd/UDS
         /// adapter rather than a NaOS capability handle.
         pub fn native_handle(&self) -> Option<&OwnedHandle> {

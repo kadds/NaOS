@@ -421,6 +421,7 @@ pub struct VfsServer {
     locks: LockTable,
     pending_lock_grants: Vec<Grant>,
     pending_flocks: BTreeMap<u64, PendingLock>,
+    file_regions: BTreeMap<sys::Handle, servicekit::session_region::RegisteredRegionTable>,
     entries: BTreeMap<sys::Handle, Entry>,
     /// Directory client ends this server minted, keyed by stable capability
     /// identity and mapped to their `(root, current)` scope. The identity is
@@ -473,6 +474,7 @@ impl VfsServer {
             locks: LockTable::new(),
             pending_lock_grants: Vec::new(),
             pending_flocks: BTreeMap::new(),
+            file_regions: BTreeMap::new(),
             entries: BTreeMap::new(),
             clients: BTreeMap::new(),
             client_by_server: BTreeMap::new(),
@@ -616,6 +618,7 @@ impl VfsServer {
                 locks,
                 pending_lock_grants,
                 pending_flocks,
+                file_regions,
                 entries,
                 clients,
                 client_by_server,
@@ -755,6 +758,7 @@ impl VfsServer {
                         );
                         Ok(DispatchOutcome::Completed)
                     } else {
+                        let regions = file_regions.entry(handle).or_default();
                         let mut handler = FileContext {
                             fs: backend,
                             mount,
@@ -762,6 +766,7 @@ impl VfsServer {
                             mode,
                             locks,
                             pending_lock_grants,
+                            regions,
                             region,
                             caller_pid: incoming.caller_pid,
                             caller_cred: naos_dac::Credentials::from_ids(
@@ -3557,6 +3562,7 @@ struct FileContext<'a> {
     mode: u64,
     locks: &'a mut LockTable,
     pending_lock_grants: &'a mut Vec<Grant>,
+    regions: &'a mut servicekit::session_region::RegisteredRegionTable,
     region: Option<sys::Handle>,
     caller_pid: u64,
     caller_cred: naos_dac::Credentials,
@@ -3766,6 +3772,106 @@ impl FileHandler for FileContext<'_> {
         .map_err(fail)?;
         self.record_write(count);
         Ok(MethodReply::new(file::pwrite_response {
+            count: count as u64,
+        }))
+    }
+
+    fn register_region<'s>(
+        &'s mut self,
+        request: file::register_region_request,
+        _request_resources: &mut ReceivedResources,
+    ) -> Result<MethodReply<'s, file::register_region_response>, FailInvocation> {
+        let size = usize::try_from(request.size).map_err(|_| fail(Errno::EInval))?;
+        let handle = region_handle(self.region)?;
+        let region_id = self
+            .regions
+            .register_from_raw_handle(handle, size, request.rights)
+            .map_err(|err| {
+                use servicekit::session_region::RegionError;
+                match err {
+                    RegionError::InvalidArgument | RegionError::Memory(_) => fail(Errno::EInval),
+                    RegionError::AccessDenied => fail(Errno::EAccess),
+                    RegionError::NotFound => fail(Errno::ENoent),
+                    RegionError::QuotaExceeded => fail(Errno::ENomem),
+                }
+            })?;
+        Ok(MethodReply::new(file::register_region_response { region_id }))
+    }
+
+    fn unregister_region<'s>(
+        &'s mut self,
+        request: file::unregister_region_request,
+    ) -> Result<MethodReply<'s, file::unregister_region_response>, FailInvocation> {
+        self.regions
+            .unregister(request.region_id)
+            .map_err(|_| fail(Errno::ENoent))?;
+        Ok(MethodReply::new(file::unregister_region_response {}))
+    }
+
+    fn pread_registered<'s>(
+        &'s mut self,
+        request: file::pread_registered_request,
+    ) -> Result<MethodReply<'s, file::pread_registered_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_read_request();
+        }
+        self.require_readable()?;
+        let bytes = bulk_transfer_bytes(request.size)?;
+        if bytes == 0 {
+            return Ok(MethodReply::new(file::pread_registered_response { count: 0 }));
+        }
+        let region = self
+            .regions
+            .get(request.region_id)
+            .map_err(|_| fail(Errno::ENoent))?;
+        let count = region
+            .with_write_slice(request.region_offset, bytes, |out| {
+                self.fs.pread(self.fd, request.offset.max(0) as u64, out)
+            })
+            .map_err(|err| {
+                use servicekit::session_region::RegionError;
+                match err {
+                    RegionError::AccessDenied => fail(Errno::EAccess),
+                    _ => fail(Errno::EInval),
+                }
+            })?
+            .map_err(fail)?;
+        self.record_read(count);
+        Ok(MethodReply::new(file::pread_registered_response {
+            count: count as u64,
+        }))
+    }
+
+    fn pwrite_registered<'s>(
+        &'s mut self,
+        request: file::pwrite_registered_request,
+    ) -> Result<MethodReply<'s, file::pwrite_registered_response>, FailInvocation> {
+        if let Some(metrics) = self.root_metrics {
+            metrics.record_write_request();
+        }
+        self.require_writable()?;
+        let bytes = bulk_transfer_bytes(request.size)?;
+        if bytes == 0 {
+            return Ok(MethodReply::new(file::pwrite_registered_response { count: 0 }));
+        }
+        let region = self
+            .regions
+            .get(request.region_id)
+            .map_err(|_| fail(Errno::ENoent))?;
+        let count = region
+            .with_read_slice(request.region_offset, bytes, |data| {
+                self.fs.pwrite(self.fd, request.offset.max(0) as u64, data)
+            })
+            .map_err(|err| {
+                use servicekit::session_region::RegionError;
+                match err {
+                    RegionError::AccessDenied => fail(Errno::EAccess),
+                    _ => fail(Errno::EInval),
+                }
+            })?
+            .map_err(fail)?;
+        self.record_write(count);
+        Ok(MethodReply::new(file::pwrite_registered_response {
             count: count as u64,
         }))
     }

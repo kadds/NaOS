@@ -341,6 +341,8 @@ void completely_fair_scheduler::add(thread_t *thread, cpu::cpu_data_t &owner)
 
 void completely_fair_scheduler::remove(thread_t *thread, cpu::cpu_data_t &owner)
 {
+    if (owner.ipc_handoff_hint == thread)
+        owner.ipc_handoff_hint = nullptr;
     cfs_queues queues{get_cpu_task_list(owner)};
     queues.remove_ready(thread);
     queues.remove_blocked(thread);
@@ -384,6 +386,21 @@ thread_t *completely_fair_scheduler::pick_next(cpu::cpu_data_t &owner)
     return best;
 }
 
+thread_t *completely_fair_scheduler::pick_handoff(cpu::cpu_data_t &owner, thread_t *hint)
+{
+    if (hint == nullptr || hint->scheduler != this || hint->state != thread_state::ready ||
+        !hint->cfs_scheduler_data.queued || hint->cpuid.load(std::memory_order_acquire) != owner.id() ||
+        (hint->cpumask.mask & (1ul << owner.id())) == 0)
+        return nullptr;
+    auto &rq = get_cpu_task_list(owner);
+    update_min_vruntime(owner);
+    // Bound direct handoff by one nice-0 quantum (wakeup_credit) so a busy IPC
+    // pair cannot starve other runnable CFS threads on the same CPU.
+    if (hint->cfs_scheduler_data.vtime > rq.min_vruntime + wakeup_credit)
+        return nullptr;
+    return hint;
+}
+
 void completely_fair_scheduler::take_ready(thread_t *thread, cpu::cpu_data_t &owner)
 {
     if (!get_cpu_task_list(owner).runable_list.remove(thread))
@@ -422,6 +439,8 @@ thread_t *completely_fair_scheduler::get_migratable_task(cpu::cpu_data_t &source
 
 void completely_fair_scheduler::migrate(thread_t *thread, cpu::cpu_data_t &source, cpu::cpu_data_t &destination)
 {
+    if (source.ipc_handoff_hint == thread)
+        source.ipc_handoff_hint = nullptr;
     auto &src = get_cpu_task_list(source);
     auto &dst = get_cpu_task_list(destination);
     update_min_vruntime(source);

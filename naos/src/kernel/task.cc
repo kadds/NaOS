@@ -4440,6 +4440,12 @@ void switch_thread(thread_t *old, thread_t *new_task)
 
     if (old != nullptr && old != new_task)
     {
+        // Switch-only eager FPU: persist outgoing user thread's live XMM/x87
+        // state before switching away so it can safely migrate to any CPU.
+        if (old->register_info != nullptr && old->register_info->sse_context != nullptr &&
+            !old->register_info->sse_saved)
+            save_sse_context();
+
         auto &metrics = cpu::current().edit_metrics();
         metrics.context_switches.fetch_add(1, std::memory_order_relaxed);
         old->context_switches.fetch_add(1, std::memory_order_relaxed);
@@ -4749,6 +4755,10 @@ bool prepare_signal_return(task::thread_t *thread, regs_t *regs)
         saved.syscall_origin = syscall_origin;
         if (thread->register_info != nullptr && thread->register_info->sse_context != nullptr)
         {
+            {
+                uctx::UninterruptibleContext fpu_guard;
+                save_sse_context();
+            }
             frame.context.machine.fpregs = frame_address + offsetof(task::signal_frame::frame_t, fpstate);
             memcpy(saved.sse_state, thread->register_info->sse_context, sizeof(saved.sse_state));
             memcpy(frame.fpstate, thread->register_info->sse_context, sizeof(frame.fpstate));

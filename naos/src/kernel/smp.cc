@@ -47,7 +47,12 @@ constexpr u64 max_invlpg_pages = 32;
 void invalidate_tlb(u64 address, u64 pages)
 {
     if (pages == 0 || pages > max_invlpg_pages)
-        arch::paging::page_table_t::reload();
+    {
+        if (arch::paging::invpcid_enabled())
+            arch::paging::invpcid_all_nonglobal();
+        else
+            arch::paging::page_table_t::reload();
+    }
     else
         for (u64 i = 0; i < pages; ++i)
             __asm__ __volatile__("invlpg (%0)" : : "r"(address + i * memory::page_size) : "memory");

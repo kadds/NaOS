@@ -35,6 +35,7 @@ pub mod memory;
 mod naos;
 pub mod park;
 pub mod server;
+pub mod session_region;
 pub mod tidy_log;
 pub mod uri;
 

@@ -440,6 +440,10 @@ bool has_feature(feature f)
             ret_cpu_feature(0x80000001, edx, 11);
         case feature::pcid:
             ret_cpu_feature(0x1, ecx, 17);
+        case feature::invpcid:
+            if (max_basic_number < 0x7)
+                return false;
+            ret_cpu_feature(0x7, ebx, 10);
         case feature::fpu:
             ret_cpu_feature(0x1, edx, 0);
         case feature::huge_page_1gb:
@@ -507,6 +511,11 @@ bool has_feature(feature f)
             ret_cpu_feature(0x1, ecx, 26);
         case feature::osxsave:
             ret_cpu_feature(0x1, ecx, 27);
+        case feature::xsaveopt:
+            if (max_basic_number < 0xD)
+                return false;
+            cpu_id(0xD, 1, eax, ebx, ecx, edx);
+            return (eax & 1u) != 0;
         case feature::avx:
             ret_cpu_feature(0x1, ecx, 28);
         case feature::erms:

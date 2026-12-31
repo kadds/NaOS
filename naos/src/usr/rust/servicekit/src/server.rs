@@ -207,6 +207,13 @@ mod platform {
             Ok(result)
         }
 
+        pub fn clone_memory(
+            &self,
+            _slot: ResourceSlot,
+        ) -> Result<(crate::memory::MemoryObject, u64), ServerError> {
+            Err(ServerError::Status(sys::STATUS_NOT_SUPPORTED))
+        }
+
         pub fn validate_memory(&self, slot: ResourceSlot, write: bool) -> bool {
             let Some(descriptor) = self.bulk.first() else {
                 return false;
@@ -1276,6 +1283,7 @@ mod platform {
     struct RequestState {
         responder: Option<ResponderHandle>,
         resources: ReceivedResources,
+        resource_infos: Vec<Option<sys::HandleInfo>>,
         /// Held for the request's lifetime: answering a request and abandoning
         /// one release the admission slot through the same `Drop`, so a peer
         /// that disappears cannot leak capacity.
@@ -1386,6 +1394,32 @@ mod platform {
                 .map_err(|_| ServerError::Status(sys::STATUS_IO_ERROR))
         }
 
+        /// Clone a received `MemoryObject` capability together with its
+        /// kernel-verified protocol rights so a server can install it in a
+        /// `RegisteredRegionTable`.
+        pub fn clone_memory(
+            &self,
+            slot: ResourceSlot,
+        ) -> Result<(crate::memory::MemoryObject, u64), ServerError> {
+            let state = self.state.as_ref().ok_or(ServerError::PeerClosed)?;
+            let handle = state.resources.get(slot).ok_or(ServerError::Protocol)?;
+            let info = match state
+                .resource_infos
+                .get(slot.index() as usize)
+                .and_then(|v| *v)
+            {
+                Some(info) => info,
+                None => naos_idl::handle_info(handle.get())
+                    .map_err(|_| ServerError::Status(sys::STATUS_INVALID_HANDLE))?,
+            };
+            if info.binding != sys::BINDING_MEMORY_OBJECT || info.scope != sys::SCOPE_MEMORY_OBJECT {
+                return Err(ServerError::Status(sys::STATUS_WRONG_BINDING));
+            }
+            let memory = crate::memory::MemoryObject::duplicate_from(handle)
+                .map_err(|_| ServerError::Status(sys::STATUS_IO_ERROR))?;
+            Ok((memory, info.protocol_rights))
+        }
+
         /// Run a service-side read directly against the caller's MemoryObject
         /// data plane. The mapping is borrowed only for this request and is
         /// never retained as a cache or buffer pool.
@@ -1433,15 +1467,17 @@ mod platform {
             let Some(handle) = state.resources.get(slot) else {
                 return false;
             };
-            let Ok(info) = naos_idl::handle_info(handle.get()) else {
-                return false;
+            let info = match state
+                .resource_infos
+                .get(slot.index() as usize)
+                .and_then(|v| *v)
+            {
+                Some(info) => info,
+                None => match naos_idl::handle_info(handle.get()) {
+                    Ok(info) => info,
+                    Err(_) => return false,
+                },
             };
-            // The kernel capability table is the authority for binding, scope
-            // and rights; a request descriptor never widens it.  A NaOS
-            // capability carries no direction field, so the granted rights are
-            // the direction: `admit_service_region` still requires the right
-            // this operation needs and reports the statuses the Linux
-            // descriptor path reports.
             crate::memory::admit_service_region(
                 write,
                 info.binding,
@@ -1476,14 +1512,20 @@ mod platform {
                 return false;
             };
             for index in 0..state.resources.len() {
-                let Some(slot) = ResourceSlot::new(index as u32) else {
-                    continue;
-                };
-                let Some(handle) = state.resources.get(slot) else {
-                    continue;
-                };
-                let Ok(info) = naos_idl::handle_info(handle.get()) else {
-                    continue;
+                let info = match state.resource_infos.get(index).and_then(|v| *v) {
+                    Some(info) => info,
+                    None => {
+                        let Some(slot) = ResourceSlot::new(index as u32) else {
+                            continue;
+                        };
+                        let Some(handle) = state.resources.get(slot) else {
+                            continue;
+                        };
+                        let Ok(info) = naos_idl::handle_info(handle.get()) else {
+                            continue;
+                        };
+                        info
+                    }
                 };
                 if info.object_id == resource.resource_id
                     && info.binding == resource.binding
@@ -1577,6 +1619,7 @@ mod platform {
         listener_readiness: Option<naos::Readiness>,
         readiness_dirty: bool,
         preflight_pending: bool,
+        poll_cursor: usize,
         factory_uuid: [u8; 16],
         factory_revision: u64,
         admission: Admission,
@@ -1591,7 +1634,14 @@ mod platform {
         ) -> Result<Self, ServerError> {
             let listener = naos::publish_listener(directory.raw(), uri, descriptor)
                 .map_err(ServerError::Status)?;
-            Ok(Self {
+            Ok(Self::from_listener(listener, descriptor))
+        }
+
+        pub fn from_listener(
+            listener: OwnedHandle,
+            descriptor: &sys::ProtocolDescriptor,
+        ) -> Self {
+            Self {
                 listener,
                 endpoints: Vec::new(),
                 closed_endpoints: Vec::new(),
@@ -1603,10 +1653,11 @@ mod platform {
                 // first selector wait. Drain it once synchronously before
                 // relying on edge notifications.
                 preflight_pending: true,
+                poll_cursor: 0,
                 factory_uuid: descriptor.uuid.bytes,
                 factory_revision: descriptor.revision,
                 admission: Admission::new(DEFAULT_MAX_IN_FLIGHT),
-            })
+            }
         }
 
         /// Publish the concurrency this service can actually dispatch.
@@ -1736,6 +1787,18 @@ mod platform {
         /// Return dynamic endpoint resources whose peer has closed. The
         /// resource identity is stable even if `endpoints` compacts itself.
         pub fn take_closed_resources(&mut self) -> Vec<ResourceDescriptor> {
+            let mut index = 0;
+            while index < self.endpoints.len() {
+                let peer_closed = naos_idl::handle_info(self.endpoints[index].endpoint.get())
+                    .map(|info| (info.signals & sys::SIGNAL_PEER_CLOSED) != 0)
+                    .unwrap_or(true);
+                if peer_closed && self.drain_endpoint(index).unwrap_or(true) {
+                    self.endpoints.swap_remove(index);
+                    self.readiness_dirty = true;
+                    continue;
+                }
+                index += 1;
+            }
             core::mem::take(&mut self.closed_endpoints)
         }
 
@@ -1751,12 +1814,7 @@ mod platform {
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(());
                 }
-                // A queued request can arrive on the factory endpoint at the
-                // same time that a caller closes a dynamic lease endpoint.
-                // Reap closed endpoints before dispatching buffered work so
-                // resource owners do not observe a stale lease (for example,
-                // an overlapping acquire incorrectly returning EBUSY).
-                if self.preflight_pending || !self.pending_requests.is_empty() {
+                if self.preflight_pending {
                     self.preflight_pending = false;
                     self.drain_listener()?;
                     let mut index = 0;
@@ -1778,15 +1836,27 @@ mod platform {
                 if let Some(request) = self.pending_requests.pop_front() {
                     return Ok(request);
                 }
+                let endpoint_count = self.endpoints.len();
+                let start = if endpoint_count == 0 {
+                    0
+                } else {
+                    self.poll_cursor % endpoint_count
+                };
                 let (event_index, event) = {
-                    let mut sources = Vec::with_capacity(self.endpoints.len() + 1);
+                    let mut sources = Vec::with_capacity(endpoint_count + 1);
                     sources.push(
                         self.listener_readiness
                             .as_ref()
                             .ok_or(ServerError::Protocol)?,
                     );
-                    for endpoint in &self.endpoints {
-                        sources.push(endpoint.readiness.as_ref().ok_or(ServerError::Protocol)?);
+                    for offset in 0..endpoint_count {
+                        let idx = (start + offset) % endpoint_count;
+                        sources.push(
+                            self.endpoints[idx]
+                                .readiness
+                                .as_ref()
+                                .ok_or(ServerError::Protocol)?,
+                        );
                     }
                     naos::next_readiness_refs(&sources).await.map_err(|error| {
                         log::error!("service server readiness poll failed error={error:?}");
@@ -1801,10 +1871,12 @@ mod platform {
                         .clear_readiness(event);
                     continue;
                 }
-                let index = event_index - 1;
-                if index >= self.endpoints.len() {
+                let offset = event_index - 1;
+                if offset >= endpoint_count {
                     return Err(ServerError::Protocol);
                 }
+                let index = (start + offset) % endpoint_count;
+                self.poll_cursor = index.wrapping_add(1);
                 let closed = self.drain_endpoint(index)?;
                 self.endpoints[index]
                     .readiness
@@ -2035,21 +2107,25 @@ mod platform {
         protocol_uuid: [u8; 16],
         revision: u64,
     ) -> Request {
-        let resources = (0..incoming.resources.len())
-            .filter_map(|index| {
-                let slot = ResourceSlot::new(index as u32)?;
-                let handle = incoming.resources.get(slot)?;
-                let info = naos_idl::handle_info(handle.get()).ok()?;
-                Some(ResourceDescriptor {
+        let res_len = incoming.resources.len();
+        let mut resources = Vec::with_capacity(res_len);
+        let mut resource_infos = Vec::with_capacity(res_len);
+        for index in 0..res_len {
+            let info = ResourceSlot::new(index as u32)
+                .and_then(|slot| incoming.resources.get(slot))
+                .and_then(|handle| naos_idl::handle_info(handle.get()).ok());
+            resource_infos.push(info);
+            if let Some(info) = info {
+                resources.push(ResourceDescriptor {
                     resource_id: info.object_id,
                     binding: info.binding,
                     scope: info.scope,
                     rights: info.meta_rights | info.protocol_rights,
                     view_offset: info.view_offset,
                     view_length: info.view_length,
-                })
-            })
-            .collect();
+                });
+            }
+        }
         Request {
             protocol_uuid,
             revision,
@@ -2068,6 +2144,7 @@ mod platform {
             state: Some(RequestState {
                 responder: incoming.responder,
                 resources: incoming.resources,
+                resource_infos,
                 _admission: None,
             }),
         }

@@ -33,11 +33,13 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         return status;
     constexpr u32 normal_flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC | NA_MEMORY_MAP_SHARED;
     constexpr u32 supported_flags = normal_flags | NA_MEMORY_MAP_COMMIT | NA_MEMORY_MAP_RESERVED |
-                                    NA_MEMORY_MAP_IMMUTABLE | NA_MEMORY_MAP_JIT | NA_MEMORY_MAP_WRITE_COMBINING;
+                                    NA_MEMORY_MAP_IMMUTABLE | NA_MEMORY_MAP_JIT | NA_MEMORY_MAP_WRITE_COMBINING |
+                                    NA_MEMORY_MAP_POPULATE;
     const bool reserved_map = (values.flags & NA_MEMORY_MAP_RESERVED) != 0;
     const bool immutable_map = (values.flags & NA_MEMORY_MAP_IMMUTABLE) != 0;
     const bool jit_map = (values.flags & NA_MEMORY_MAP_JIT) != 0;
     const bool wc_map = (values.flags & NA_MEMORY_MAP_WRITE_COMBINING) != 0;
+    const bool populate_map = (values.flags & NA_MEMORY_MAP_POPULATE) != 0;
     if (values.struct_size != sizeof(values) || values.flags & ~supported_flags ||
         (values.flags & (NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC)) == (NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_EXEC) ||
         (values.object == NA_HANDLE_INVALID && values.offset != 0) || values.length == 0 || values.address != 0 ||
@@ -224,6 +226,11 @@ na_status_t memory_map(na_memory_map_frame_t *frame)
         if (vm == nullptr)
             return map_failure;
         values.address = vm->start;
+    }
+    if (populate_map && memory_object != nullptr && (values.flags & NA_MEMORY_MAP_SHARED) != 0)
+    {
+        const u64 aligned_len = (map_length + memory::page_size - 1) & ~(memory::page_size - 1);
+        vm_info->prefault_shared_memory_object(values.address, aligned_len);
     }
     values.data_offset = data_offset;
     status = usercopy::copy_to(reinterpret_cast<u64>(frame), &values, sizeof(values));

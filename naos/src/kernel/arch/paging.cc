@@ -488,18 +488,79 @@ page_table_t::~page_table_t()
     }
 }
 
+namespace
+{
+std::atomic_bool pcid_active_flag{false};
+std::atomic_bool invpcid_active_flag{false};
+} // namespace
+
+bool enable_pcid()
+{
+    if (!arch::cpu_info::has_feature(arch::cpu_info::feature::pcid))
+        return false;
+    const bool has_invpcid = arch::cpu_info::has_feature(arch::cpu_info::feature::invpcid);
+
+    u64 cr4 = 0;
+    __asm__ __volatile__("movq %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 17); // CR4.PCIDE
+    __asm__ __volatile__("movq %0, %%cr4" : : "r"(cr4) : "memory");
+
+    pcid_active_flag.store(true, std::memory_order_release);
+    if (has_invpcid)
+        invpcid_active_flag.store(true, std::memory_order_release);
+    return true;
+}
+
+bool pcid_enabled() { return pcid_active_flag.load(std::memory_order_acquire); }
+
+bool invpcid_enabled() { return invpcid_active_flag.load(std::memory_order_acquire); }
+
+void invpcid_single_context(u16 pcid)
+{
+    if (!invpcid_enabled())
+        return;
+    struct
+    {
+        u64 pcid;
+        u64 addr;
+    } desc{static_cast<u64>(pcid & 0xFFFU), 0};
+    constexpr u64 type_single_context = 1;
+    __asm__ __volatile__("invpcid %1, %0" : : "r"(type_single_context), "m"(desc) : "memory");
+}
+
+void invpcid_all_nonglobal()
+{
+    if (!invpcid_enabled())
+        return;
+    struct
+    {
+        u64 pcid;
+        u64 addr;
+    } desc{0, 0};
+    constexpr u64 type_all_nonglobal = 3;
+    __asm__ __volatile__("invpcid %1, %0" : : "r"(type_all_nonglobal), "m"(desc) : "memory");
+}
+
 void page_table_t::load()
 {
     const u64 physical_base = reinterpret_cast<u64>(base_) - memory::linear_addr_offset;
     __asm__ __volatile__("movq %0, %%cr3\t\n\t" : : "r"(physical_base) : "memory");
 }
 
+void page_table_t::load_pcid(u16 pcid, bool noflush)
+{
+    const u64 physical_base = reinterpret_cast<u64>(base_) - memory::linear_addr_offset;
+    const u64 cr3_value = physical_base | static_cast<u64>(pcid & 0xFFFU) | (noflush ? (1ULL << 63) : 0ULL);
+    __asm__ __volatile__("movq %0, %%cr3\t\n\t" : : "r"(cr3_value) : "memory");
+}
+
 void page_table_t::reload()
 {
     u64 c = 0;
     __asm__ __volatile__("movq %%cr3, %0	\n\t"
+                         "btrq $63, %0	\n\t"
                          "movq %0, %%cr3	\n\t"
-                         : "+g"(c)
+                         : "+r"(c)
                          :
                          : "memory");
 }

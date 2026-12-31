@@ -143,6 +143,34 @@ pub const PCI_BLOCK_CATALOG_RIGHT_OPEN: u64 = 1 << 39;
 pub const MEMORY_MAP_IMMUTABLE: u32 = 1 << 6;
 pub const MEMORY_MAP_JIT: u32 = 1 << 7;
 pub const MEMORY_MAP_WRITE_COMBINING: u32 = 1 << 8;
+pub const MEMORY_MAP_POPULATE: u32 = 1 << 9;
+pub const CALL_FLAG_COMPLETE_ON_CLIENT: u32 = 1 << 2;
+pub const INVOKE_CALL_FLAG_MATERIALIZE_ON_SMALL: u32 = 1 << 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct InvokeCallFrame {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub method_id: u64,
+    pub request_bytes_ptr: u64,
+    pub request_bytes_len: u64,
+    pub request_resources_ptr: u64,
+    pub request_resource_count: u64,
+    pub operation_budget_us: u64,
+    pub response_bytes_ptr: u64,
+    pub response_byte_capacity: u64,
+    pub response_resources_ptr: u64,
+    pub response_resource_capacity: u64,
+    pub actual_bytes: u64,
+    pub actual_resources: u64,
+    pub required_bytes: u64,
+    pub required_resources: u64,
+    pub execution_outcome: u32,
+    pub outcome_reason: u32,
+    pub protocol_error: i64,
+    pub materialized_invocation: Handle,
+}
 /// `na_handle_restriction_t.flags`: attenuate protocol rights and MemoryObject
 /// view ranges.
 pub const RESTRICTION_META_RIGHTS: u32 = 1 << 3;
@@ -696,6 +724,13 @@ unsafe extern "C" {
         frame: *const SubmitFrame,
         invocation: *mut Handle,
     ) -> Status;
+    pub fn _na_invoke_call(target: Handle, frame: *mut InvokeCallFrame) -> Status;
+    pub fn _na_client_take_completed(
+        client: Handle,
+        frame: *mut ResultFrame,
+        correlation_token: *mut u64,
+    ) -> Status;
+    pub fn _na_client_cancel_token(client: Handle, correlation_token: u64) -> Status;
     pub fn _na_invoke_oneway(target: Handle, frame: *const SubmitFrame) -> Status;
     pub fn _na_invocation_cancel(invocation: Handle) -> Status;
     pub fn _na_invocation_take_result(invocation: Handle, frame: *mut ResultFrame) -> Status;

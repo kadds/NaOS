@@ -749,6 +749,26 @@ impl<'ctx> file::FileServiceKitHandler<HostRequestContext<'ctx>> for Handler {
     }
 
     unsupported_file_method!(seek, file::seek_request, file::seek_response);
+    unsupported_file_method!(
+        register_region,
+        file::register_region_request,
+        file::register_region_response
+    );
+    unsupported_file_method!(
+        unregister_region,
+        file::unregister_region_request,
+        file::unregister_region_response
+    );
+    unsupported_file_method!(
+        pread_registered,
+        file::pread_registered_request,
+        file::pread_registered_response
+    );
+    unsupported_file_method!(
+        pwrite_registered,
+        file::pwrite_registered_request,
+        file::pwrite_registered_response
+    );
 
     async fn stat<'s>(
         &'s mut self,

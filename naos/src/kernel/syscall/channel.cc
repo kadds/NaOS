@@ -954,6 +954,21 @@ na_status_t bootstrap(na_bootstrap_frame_t *frame)
     return process->bootstrap_consumed.load() ? NA_STATUS_ALREADY_CONSUMED : NA_STATUS_NOT_SUPPORTED;
 }
 
+na_status_t invoke_call(na_handle_t target, na_invoke_call_frame_t *frame)
+{
+    return naos::ipc::invoke_call(task::current_process()->resource, target, frame);
+}
+
+na_status_t client_take_completed(na_handle_t client, na_result_frame_t *frame, u64 *correlation_token)
+{
+    return naos::ipc::client_take_completed(task::current_process()->resource, client, frame, correlation_token);
+}
+
+na_status_t client_cancel_token(na_handle_t client, u64 correlation_token)
+{
+    return naos::ipc::client_cancel_token(task::current_process()->resource, client, correlation_token);
+}
+
 BEGIN_SYSCALL
 SYSCALL(NA_SYSCALL_HANDLE_CLOSE, handle_close)
 SYSCALL(NA_SYSCALL_CHANNEL_CREATE, channel_create)
@@ -977,5 +992,8 @@ SYSCALL(NA_SYSCALL_INVOCATION_TAKE_RESULT, invocation_take_result)
 SYSCALL(NA_SYSCALL_RESPONDER_REPLY, responder_reply)
 SYSCALL(NA_SYSCALL_RESPONDER_FAIL, responder_fail)
 SYSCALL(NA_SYSCALL_BOOTSTRAP, bootstrap)
+SYSCALL(NA_SYSCALL_INVOKE_CALL, invoke_call)
+SYSCALL(NA_SYSCALL_CLIENT_TAKE_COMPLETED, client_take_completed)
+SYSCALL(NA_SYSCALL_CLIENT_CANCEL_TOKEN, client_cancel_token)
 END_SYSCALL
 } // namespace naos::syscall

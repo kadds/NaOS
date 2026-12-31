@@ -224,7 +224,18 @@ typedef struct naos_ipc_channel_config
     uint64_t max_resources;
 } naos_ipc_channel_config_t;
 
+typedef int (*naos_ipc_budget_reserve_fn)(void *context, uint64_t messages, uint64_t bytes, uint64_t resources);
+typedef void (*naos_ipc_budget_release_fn)(void *context, uint64_t messages, uint64_t bytes, uint64_t resources);
+
+typedef struct naos_ipc_budget_hooks
+{
+    void *context;
+    naos_ipc_budget_reserve_fn reserve;
+    naos_ipc_budget_release_fn release;
+} naos_ipc_budget_hooks_t;
+
 naos_ipc_domain_t *naos_ipc_domain_create(const naos_ipc_domain_config_t *config);
+void naos_ipc_domain_set_budget_hooks(naos_ipc_domain_t *domain, const naos_ipc_budget_hooks_t *hooks);
 void naos_ipc_domain_destroy(naos_ipc_domain_t *domain);
 
 naos_ipc_channel_t *naos_ipc_channel_create(const naos_ipc_channel_config_t *config);
@@ -353,6 +364,13 @@ void naos_ipc_ring_close(naos_ipc_ring_t *ring, uint8_t side);
 
 naos_ipc_invocation_t *naos_ipc_invocation_create(const naos_ipc_invocation_config_t *config);
 void naos_ipc_invocation_destroy(naos_ipc_invocation_t *invocation);
+/* Placement storage helpers so callers (e.g. kernel invocation_state) can embed
+ * the C wrapper and core state machine in a single contiguous allocation. */
+size_t naos_ipc_invocation_storage_size(void);
+size_t naos_ipc_invocation_storage_alignment(void);
+naos_ipc_invocation_t *naos_ipc_invocation_init_in_place(void *storage, size_t storage_size,
+                                                         const naos_ipc_invocation_config_t *config);
+void naos_ipc_invocation_deinit_in_place(naos_ipc_invocation_t *invocation);
 int naos_ipc_invocation_valid(const naos_ipc_invocation_t *invocation);
 uint64_t naos_ipc_invocation_method_id(const naos_ipc_invocation_t *invocation);
 uint64_t naos_ipc_invocation_operation_deadline(const naos_ipc_invocation_t *invocation);
@@ -373,6 +391,13 @@ int naos_ipc_invocation_response_within_limits(const naos_ipc_invocation_t *invo
                                                uint64_t resources);
 int naos_ipc_invocation_complete_reply(naos_ipc_invocation_t *invocation, const uint8_t *bytes, uint64_t byte_count,
                                        naos_ipc_resource_t *resources, size_t resource_count, int64_t protocol_error);
+/* Zero-copy reply ownership transfer: owned_bytes must be allocated by the
+ * invocation's payload_memory allocator (or NULL when byte_count == 0). On
+ * success the invocation owns and will deallocate owned_bytes; on failure the
+ * caller retains ownership. */
+int naos_ipc_invocation_complete_reply_adopt(naos_ipc_invocation_t *invocation, uint8_t *owned_bytes,
+                                             uint64_t byte_count, naos_ipc_resource_t *resources, size_t resource_count,
+                                             int64_t protocol_error);
 int naos_ipc_invocation_failure_valid(uint32_t execution_outcome, uint32_t outcome_reason, int64_t protocol_error);
 int naos_ipc_invocation_complete_failure(naos_ipc_invocation_t *invocation, uint32_t execution_outcome,
                                          uint32_t outcome_reason, int64_t protocol_error);
@@ -380,6 +405,10 @@ int naos_ipc_invocation_complete_not_delivered(naos_ipc_invocation_t *invocation
 naos_ipc_status_t naos_ipc_invocation_claim_result(naos_ipc_invocation_t *invocation, uint64_t byte_capacity,
                                                    uint64_t resource_capacity, naos_ipc_invocation_result_info_t *info);
 naos_ipc_status_t naos_ipc_invocation_take_result_bytes(naos_ipc_invocation_t *invocation, uint8_t **bytes,
+                                                        uint64_t *byte_count);
+/* Borrow a read-only pointer to claimed result bytes without detaching or
+ * allocating. Remains valid until commit_result or restore_result. */
+naos_ipc_status_t naos_ipc_invocation_peek_result_bytes(const naos_ipc_invocation_t *invocation, const uint8_t **bytes,
                                                         uint64_t *byte_count);
 naos_ipc_status_t naos_ipc_invocation_take_result_resource(naos_ipc_invocation_t *invocation, uint64_t index,
                                                            naos_ipc_resource_t *resource);

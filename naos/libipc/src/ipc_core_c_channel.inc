@@ -16,6 +16,20 @@
     return result;
 }
 
+void naos_ipc_domain_set_budget_hooks(naos_ipc_domain_t *domain, const naos_ipc_budget_hooks_t *hooks)
+{
+    if (domain == nullptr || domain->domain == nullptr)
+        return;
+    if (hooks == nullptr || hooks->reserve == nullptr || hooks->release == nullptr)
+    {
+        domain->budget_hooks = naos_ipc_budget_hooks_t{};
+        domain->domain->set_budget_hooks(nullptr, nullptr, nullptr);
+        return;
+    }
+    domain->budget_hooks = *hooks;
+    domain->domain->set_budget_hooks(domain, domain_storage::c_budget_reserve, domain_storage::c_budget_release);
+}
+
 void naos_ipc_domain_destroy(naos_ipc_domain_t *domain)
 {
     if (domain == nullptr)

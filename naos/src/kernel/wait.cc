@@ -1,4 +1,5 @@
 #include "kernel/wait.hpp"
+#include "kernel/cpu.hpp"
 #include "kernel/scheduler.hpp"
 #include "kernel/task.hpp"
 #include "kernel/ucontext.hpp"
@@ -19,6 +20,8 @@ wait_result wait_queue_t::do_wait_result(freelibcxx::function_ref<bool()> condit
                                          block_reason reason)
 {
     auto *thd = current();
+    kassert(!cpu::current_is_initialized() || cpu::current().inline_dispatch_depth == 0,
+            "wait_queue_t::do_wait_result called inside inline_nonblocking kernel dispatch");
     if (process_exit_requested(thd))
         return wait_result::process_exit;
     const u64 signal_sequence = thd == nullptr ? 0 : thd->signal_wakeup_sequence.load(std::memory_order_acquire);

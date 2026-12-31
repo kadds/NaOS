@@ -19,6 +19,7 @@ class completely_fair_scheduler : public scheduler
     void update_state(thread_t *thread, thread_state state, cpu::cpu_data_t &owner = cpu::current()) override;
     void prepare_switch_out(thread_t *thread, cpu::cpu_data_t &owner = cpu::current()) override;
     thread_t *pick_next(cpu::cpu_data_t &owner) override;
+    thread_t *pick_handoff(cpu::cpu_data_t &owner, thread_t *hint);
     void take_ready(thread_t *thread, cpu::cpu_data_t &owner) override;
     void schedule_tick(u64 now_ns) override;
     u64 scheduleable_task_count(cpu::cpu_data_t &owner = cpu::current()) override;

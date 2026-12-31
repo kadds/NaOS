@@ -814,103 +814,143 @@ bool epoll::process_ready(freelibcxx::vector<na_epoll_event_t> *events)
         uctx::RawSpinLockUninterruptibleContext guard(lock_);
         drain_count = ready_count_;
     }
-    // Only slots queued at entry are examined.  Slots re-queued while visible
-    // (level-triggered) are appended behind the drain barrier, so the same slot
-    // cannot be reported twice within one collection.
-    for (u64 processed = 0; processed < drain_count; processed++)
+    if (drain_count == 0)
+        return false;
+
+    constexpr u64 batch_cap = 16;
+    struct batch_entry
+    {
+        u64 token = invalid_slot;
+        registration snapshot{};
+        u64 report = 0;
+        u64 next_last_ready = 0;
+        u64 next_last_epoch = 0;
+        bool requeue = false;
+    };
+    batch_entry batch[batch_cap];
+
+    u64 processed = 0;
+    while (processed < drain_count)
     {
         if (events != nullptr && events->size() == events->capacity())
             break;
 
-        u64 token = 0;
-        registration snapshot{};
-        bool have = false;
+        u64 remaining = drain_count - processed;
+        if (events != nullptr)
+        {
+            const u64 free_slots = events->capacity() - events->size();
+            if (remaining > free_slots)
+                remaining = free_slots;
+        }
+        const u64 want = remaining < batch_cap ? remaining : batch_cap;
+
+        u64 count = 0;
         {
             uctx::RawSpinLockUninterruptibleContext guard(lock_);
-            have = take_ready_locked(token, snapshot);
+            while (count < want)
+            {
+                u64 token = invalid_slot;
+                registration snapshot{};
+                if (!take_ready_locked(token, snapshot))
+                    break;
+                processed++;
+                if (token == invalid_slot)
+                    continue;
+                batch[count].token = token;
+                batch[count].snapshot = std::move(snapshot);
+                count++;
+            }
         }
-        if (!have)
+        if (count == 0)
             break;
-        if (token == invalid_slot)
-            continue;
 
         // No epoll lock is held here: capability_signals() and
         // readiness_epoch() take target locks, and a notifier may call
         // on_readiness_change() concurrently.
-        u64 observed = 0;
-        (void)target_events(snapshot, observed);
-        const u64 visible = visible_events(snapshot, observed);
-        const bool edge_triggered = (snapshot.event.events & NA_EPOLL_EVENT_EDGE_TRIGGERED) != 0;
-
-        u64 report = 0;
-        u64 next_last_ready = snapshot.last_ready;
-        u64 next_last_epoch = snapshot.last_readiness_epoch;
-        bool requeue = false;
-
-        if (edge_triggered)
+        bool predicate_hit = false;
+        for (u64 i = 0; i < count; ++i)
         {
-            const u64 readiness_epoch = snapshot.target ? snapshot.target->readiness_epoch() : 0;
-            const u64 rising = visible & ~snapshot.last_ready;
-            if (visible == 0)
-            {
-                next_last_ready = 0;
-                next_last_epoch = readiness_epoch;
-            }
-            else if (rising == 0 && readiness_epoch == snapshot.last_readiness_epoch)
-            {
-                // Nothing new since the last report.
-            }
-            else
-            {
-                report = rising == 0 ? visible : rising;
-                next_last_ready = visible;
-                next_last_epoch = readiness_epoch;
-            }
-        }
-        else if (visible != 0)
-        {
-            report = visible;
-            // Level-triggered registrations stay queued while visible so a
-            // later wait reports them again without a new notification.
-            requeue = true;
-        }
+            auto &item = batch[i];
+            u64 observed = 0;
+            (void)target_events(item.snapshot, observed);
+            const u64 visible = visible_events(item.snapshot, observed);
+            const bool edge_triggered = (item.snapshot.event.events & NA_EPOLL_EVENT_EDGE_TRIGGERED) != 0;
 
-        if (predicate && report != 0)
-        {
-            // The wait predicate must leave the evidence in place: the
-            // collection that follows a successful wait has to observe the same
-            // rising edge, so its bookkeeping must not advance here.
-            requeue = true;
-            next_last_ready = snapshot.last_ready;
-            next_last_epoch = snapshot.last_readiness_epoch;
+            item.report = 0;
+            item.next_last_ready = item.snapshot.last_ready;
+            item.next_last_epoch = item.snapshot.last_readiness_epoch;
+            item.requeue = false;
+
+            if (edge_triggered)
+            {
+                const u64 readiness_epoch = item.snapshot.target ? item.snapshot.target->readiness_epoch() : 0;
+                const u64 rising = visible & ~item.snapshot.last_ready;
+                if (visible == 0)
+                {
+                    item.next_last_ready = 0;
+                    item.next_last_epoch = readiness_epoch;
+                }
+                else if (rising == 0 && readiness_epoch == item.snapshot.last_readiness_epoch)
+                {
+                    // Nothing new since the last report.
+                }
+                else
+                {
+                    item.report = rising == 0 ? visible : rising;
+                    item.next_last_ready = visible;
+                    item.next_last_epoch = readiness_epoch;
+                }
+            }
+            else if (visible != 0)
+            {
+                item.report = visible;
+                item.requeue = true;
+            }
+
+            if (predicate && item.report != 0)
+            {
+                item.requeue = true;
+                item.next_last_ready = item.snapshot.last_ready;
+                item.next_last_epoch = item.snapshot.last_readiness_epoch;
+                predicate_hit = true;
+            }
         }
 
         {
             uctx::RawSpinLockUninterruptibleContext guard(lock_);
-            if (token < registration_count_)
+            for (u64 i = 0; i < count; ++i)
             {
-                registration &slot = registration_at_locked(token);
-                if (slot.in_use && slot.watcher_token == snapshot.watcher_token && slot.handle == snapshot.handle &&
-                    slot.generation == snapshot.generation)
+                const auto &item = batch[i];
+                if (item.token < registration_count_)
                 {
-                    slot.last_ready = next_last_ready;
-                    slot.last_readiness_epoch = next_last_epoch;
-                    if (requeue && !slot.queued)
+                    registration &slot = registration_at_locked(item.token);
+                    if (slot.in_use && slot.watcher_token == item.snapshot.watcher_token &&
+                        slot.handle == item.snapshot.handle && slot.generation == item.snapshot.generation)
                     {
-                        slot.queued = true;
-                        queue_ready_locked(token);
+                        slot.last_ready = item.next_last_ready;
+                        slot.last_readiness_epoch = item.next_last_epoch;
+                        if (item.requeue && !slot.queued)
+                        {
+                            slot.queued = true;
+                            queue_ready_locked(item.token);
+                        }
                     }
                 }
             }
         }
 
-        if (report == 0)
-            continue;
-
-        produced_any = true;
-        if (predicate)
+        for (u64 i = 0; i < count; ++i)
+        {
+            if (batch[i].report != 0)
+            {
+                produced_any = true;
+                if (!predicate)
+                    events->push_back(na_epoll_event_t{batch[i].report, batch[i].snapshot.event.data});
+            }
+            batch[i].snapshot = registration{};
+        }
+        if (predicate && predicate_hit)
             return true;
-        events->push_back(na_epoll_event_t{report, snapshot.event.data});
     }
     return produced_any;
 }
@@ -929,14 +969,18 @@ na_status_t epoll::wait(freelibcxx::vector<na_epoll_event_t> &events, timeclock:
         if (!events.empty())
             return NA_STATUS_OK;
 
-        const auto status = wait_for_condition(wait_queue_, [&] { return has_ready(); }, deadline, exit_cleanup);
+        // Avoid double capability_signals() scanning: wake as soon as any slot
+        // is queued in ready_count_, then collect_ready() validates and drains
+        // once at the top of the loop (spurious wakeups naturally re-sleep).
+        const auto status = wait_for_condition(
+            wait_queue_,
+            [&] {
+                uctx::RawSpinLockUninterruptibleContext guard(lock_);
+                return ready_count_ != 0;
+            },
+            deadline, exit_cleanup);
         if (status != NA_STATUS_OK)
             return status;
-
-        // The wait predicate only establishes that a transition occurred.  A
-        // second collection is required after waking; otherwise the syscall
-        // can return OK with an empty event array and leave the reactor asleep
-        // until an unrelated transition happens.
     }
 }
 

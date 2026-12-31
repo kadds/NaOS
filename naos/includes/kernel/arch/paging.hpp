@@ -224,6 +224,12 @@ void init_ap();
 bool enable_nx();
 /// Program IA32_PAT so PA4 (PAT=1, PCD=0, PWT=0) maps to Write-Combining (WC).
 bool enable_pat();
+/// Enable CR4.PCIDE on the current CPU when supported and allowed by cmdline.
+bool enable_pcid();
+bool pcid_enabled();
+bool invpcid_enabled();
+void invpcid_single_context(u16 pcid);
+void invpcid_all_nonglobal();
 void initialize_non_available_aliases();
 void enable_new_paging();
 void flush_caches_for_kernel_mapping_transition();
@@ -321,6 +327,7 @@ class page_table_t
     pml4t *get_page_addr() const noexcept { return base_; }
 
     void load();
+    void load_pcid(u16 pcid, bool noflush);
     /// Load the kernel page tables before the KASAN shadow is available.
     void load_bootstrap();
     static void reload();

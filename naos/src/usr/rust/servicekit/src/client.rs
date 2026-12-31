@@ -387,6 +387,29 @@ mod platform {
         }
     }
 
+    struct AsyncCompletionState {
+        readiness: Option<alloc::rc::Rc<naos::Readiness>>,
+        next_token: u64,
+        waiters: std::collections::HashMap<
+            u64,
+            tokio::sync::oneshot::Sender<Result<Response, ClientError>>,
+        >,
+        completed: std::collections::HashMap<u64, Result<Response, ClientError>>,
+        draining: bool,
+    }
+
+    impl AsyncCompletionState {
+        fn new() -> Self {
+            Self {
+                readiness: None,
+                next_token: 1,
+                waiters: std::collections::HashMap::new(),
+                completed: std::collections::HashMap::new(),
+                draining: false,
+            }
+        }
+    }
+
     #[derive(Clone)]
     pub struct Client {
         endpoint: alloc::rc::Rc<ProtocolClientEndpoint>,
@@ -405,6 +428,8 @@ mod platform {
         /// watcher after each wait. Clones share the waiter with the result
         /// wire, matching the client's existing single-threaded ownership.
         blocking_waiter: alloc::rc::Rc<RefCell<Option<crate::naos_runtime::BlockingWaiter>>>,
+        /// Persistent ClientEnd completion router for zero-epoll_ctl async RPCs.
+        async_completions: alloc::rc::Rc<RefCell<AsyncCompletionState>>,
     }
 
     impl Client {
@@ -444,6 +469,7 @@ mod platform {
                 response_bytes: response_bytes(descriptor),
                 wire: alloc::rc::Rc::new(RefCell::new(Vec::new())),
                 blocking_waiter: alloc::rc::Rc::new(RefCell::new(None)),
+                async_completions: alloc::rc::Rc::new(RefCell::new(AsyncCompletionState::new())),
             })
         }
 
@@ -456,6 +482,23 @@ mod platform {
                 Ok(())
             } else {
                 Err(ClientError::Protocol)
+            }
+        }
+
+        pub fn from_owned_endpoint(
+            handle: OwnedHandle,
+            descriptor: &sys::ProtocolDescriptor,
+        ) -> Self {
+            Self {
+                endpoint: alloc::rc::Rc::new(unsafe {
+                    ProtocolClientEndpoint::from_raw(handle.into_raw())
+                }),
+                protocol_uuid: descriptor.uuid.bytes,
+                revision: descriptor.revision,
+                response_bytes: response_bytes(descriptor),
+                wire: alloc::rc::Rc::new(RefCell::new(Vec::new())),
+                blocking_waiter: alloc::rc::Rc::new(RefCell::new(None)),
+                async_completions: alloc::rc::Rc::new(RefCell::new(AsyncCompletionState::new())),
             }
         }
 
@@ -476,6 +519,7 @@ mod platform {
                 response_bytes: response_bytes(descriptor),
                 wire: alloc::rc::Rc::new(RefCell::new(Vec::new())),
                 blocking_waiter: alloc::rc::Rc::new(RefCell::new(None)),
+                async_completions: alloc::rc::Rc::new(RefCell::new(AsyncCompletionState::new())),
             })
         }
 
@@ -501,12 +545,11 @@ mod platform {
                 .subspan(offset, length)
                 .map_err(|_| ClientError::Status(sys::STATUS_ACCESS_DENIED))?;
             let handle = view.into_handle();
-            let resource_id = naos_idl::object_id(handle.get()).map_err(map_call_error)?;
             let info = naos_idl::handle_info(handle.get()).map_err(map_call_error)?;
             Ok(MemoryTransfer {
                 resource: ClientResource {
                     descriptor: ResourceDescriptor {
-                        resource_id,
+                        resource_id: info.object_id,
                         binding: sys::BINDING_MEMORY_OBJECT,
                         scope: naos_idl::memory_object::PROTOCOL_SCOPE,
                         rights,
@@ -600,6 +643,67 @@ mod platform {
             Ok(())
         }
 
+        fn drain_completed(&self) {
+            let mut wire = self.wire.borrow_mut();
+            if wire.len() < self.response_bytes.max(256) {
+                wire.resize(self.response_bytes.max(256), 0);
+            }
+            let mut res_handles = [sys::HANDLE_INVALID; 64];
+            loop {
+                let mut frame = sys::ResultFrame {
+                    struct_size: core::mem::size_of::<sys::ResultFrame>() as u32,
+                    bytes: wire.as_mut_ptr() as u64,
+                    byte_capacity: wire.len() as u64,
+                    resources: res_handles.as_mut_ptr() as u64,
+                    resource_capacity: res_handles.len() as u64,
+                    ..sys::ResultFrame::default()
+                };
+                let mut token = 0u64;
+                let status = unsafe {
+                    sys::_na_client_take_completed(self.endpoint.get(), &mut frame, &mut token)
+                };
+                if status == sys::STATUS_WOULD_BLOCK {
+                    break;
+                }
+                if status == sys::STATUS_BUFFER_TOO_SMALL && frame.required_bytes as usize > wire.len()
+                {
+                    wire.resize(frame.required_bytes as usize, 0);
+                    continue;
+                }
+                let item = if status == sys::STATUS_OK {
+                    let payload = wire[..frame.actual_bytes as usize].to_vec();
+                    let mut response_resources = Vec::with_capacity(frame.actual_resources as usize);
+                    for &raw in &res_handles[..frame.actual_resources as usize] {
+                        let handle = unsafe { OwnedHandle::from_raw(raw) };
+                        let descriptor = descriptor_for(&handle);
+                        response_resources.push(Some(ClientResource {
+                            descriptor,
+                            handle: Some(handle),
+                        }));
+                    }
+                    Ok(Response {
+                        protocol_uuid: self.protocol_uuid,
+                        revision: self.revision,
+                        method_id: frame.method_id,
+                        request_id: 0,
+                        protocol_error: frame.protocol_error,
+                        execution: frame.execution_outcome,
+                        reason: frame.outcome_reason,
+                        payload,
+                        resources: response_resources,
+                    })
+                } else {
+                    Err(ClientError::Status(status))
+                };
+                let mut state = self.async_completions.borrow_mut();
+                if let Some(tx) = state.waiters.remove(&token) {
+                    let _ = tx.send(item);
+                } else {
+                    state.completed.insert(token, item);
+                }
+            }
+        }
+
         pub async fn invoke(
             &self,
             method_id: u64,
@@ -608,32 +712,121 @@ mod platform {
             bulk: &[BulkBuffer],
         ) -> Result<Response, ClientError> {
             self.admit_bulk(resources, bulk)?;
-            let mut table = ResourceTransferBuilder::new();
+            let mut dispositions = Vec::with_capacity(resources.len());
             for resource in resources {
                 if resource.descriptor.rights & sys::RIGHT_TRANSFER == 0 {
                     return Err(ClientError::Status(sys::STATUS_ACCESS_DENIED));
                 }
                 let handle = resource.handle().ok_or(ClientError::Protocol)?;
-                table
-                    .push_duplicate(handle)
-                    .map_err(|_| ClientError::Status(sys::STATUS_RESOURCE_EXHAUSTED))?;
+                dispositions.push(sys::ResourceDisposition {
+                    handle: handle.get(),
+                    operation: sys::RESOURCE_DUPLICATE,
+                    rights: 0,
+                    ..sys::ResourceDisposition::default()
+                });
             }
-            let mut invocation =
-                naos_idl::submit_invocation(&self.endpoint, method_id, payload, table, 0)
-                    .map_err(map_call_error)?;
-            // An async client must not park the Tokio worker on the
-            // synchronous epoll compatibility path. This is especially
-            // important during mount commit: vfsd may synchronously call the
-            // worker's MountControl while the worker is awaiting the ticket
-            // result. The shared NaOS readiness adapter makes this wait
-            // cancellable and keeps the selector available to other tasks.
-            let ready = naos::wait_ready_async(&[invocation.get()], None)
-                .await
-                .map_err(ClientError::Status)?;
-            if !ready.readable {
-                return Err(ClientError::Io);
+
+            let (token, readiness) = {
+                let mut state = self.async_completions.borrow_mut();
+                if state.readiness.is_none() {
+                    let r = naos::Readiness::new(self.endpoint.get())
+                        .map_err(|_| ClientError::Io)?;
+                    state.readiness = Some(alloc::rc::Rc::new(r));
+                }
+                let token = state.next_token;
+                state.next_token = state.next_token.wrapping_add(1).max(1);
+                (token, alloc::rc::Rc::clone(state.readiness.as_ref().unwrap()))
+            };
+
+            let submit = sys::SubmitFrame {
+                struct_size: core::mem::size_of::<sys::SubmitFrame>() as u32,
+                flags: sys::CALL_FLAG_COMPLETE_ON_CLIENT,
+                method_id,
+                request: if payload.is_empty() {
+                    0
+                } else {
+                    payload.as_ptr() as u64
+                },
+                request_bytes: payload.len() as u64,
+                resources: if dispositions.is_empty() {
+                    0
+                } else {
+                    dispositions.as_ptr() as u64
+                },
+                resource_count: dispositions.len() as u64,
+                operation_budget: 0,
+                reserved0: token,
+                reserved1: 0,
+            };
+            let status = unsafe {
+                sys::_na_invoke_submit(self.endpoint.get(), &submit, core::ptr::null_mut())
+            };
+            if status != sys::STATUS_OK {
+                return Err(ClientError::Status(status));
             }
-            self.take_response(&mut invocation)
+
+            self.drain_completed();
+            if let Some(res) = self.async_completions.borrow_mut().completed.remove(&token) {
+                return res;
+            }
+
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            self.async_completions
+                .borrow_mut()
+                .waiters
+                .insert(token, tx);
+
+            struct DrainingGuard {
+                state: alloc::rc::Rc<RefCell<AsyncCompletionState>>,
+            }
+            impl Drop for DrainingGuard {
+                fn drop(&mut self) {
+                    self.state.borrow_mut().draining = false;
+                }
+            }
+
+            loop {
+                match rx.try_recv() {
+                    Ok(res) => return res,
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        return Err(ClientError::Io);
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                }
+
+                let become_drainer = {
+                    let mut state = self.async_completions.borrow_mut();
+                    if !state.draining {
+                        state.draining = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if become_drainer {
+                    let _guard = DrainingGuard {
+                        state: alloc::rc::Rc::clone(&self.async_completions),
+                    };
+                    self.drain_completed();
+                    if let Ok(res) = rx.try_recv() {
+                        return res;
+                    }
+                    let event = core::future::poll_fn(|cx| readiness.poll_readable(cx))
+                        .await
+                        .map_err(|_| ClientError::Io)?;
+                    self.drain_completed();
+                    readiness.clear_readiness(event);
+                    if event.ready.is_read_closed() || event.ready.is_write_closed() {
+                        let mut state = self.async_completions.borrow_mut();
+                        if state.waiters.remove(&token).is_some() {
+                            return Err(ClientError::Status(sys::STATUS_PEER_CLOSED));
+                        }
+                    }
+                } else {
+                    return rx.await.map_err(|_| ClientError::Io)?;
+                }
+            }
         }
 
         pub fn invoke_blocking(
@@ -644,35 +837,85 @@ mod platform {
             bulk: &[BulkBuffer],
         ) -> Result<Response, ClientError> {
             self.admit_bulk(resources, bulk)?;
-            let mut table = ResourceTransferBuilder::new();
+            let mut dispositions = Vec::with_capacity(resources.len());
             for resource in resources {
                 if resource.descriptor.rights & sys::RIGHT_TRANSFER == 0 {
                     return Err(ClientError::Status(sys::STATUS_ACCESS_DENIED));
                 }
                 let handle = resource.handle().ok_or(ClientError::Protocol)?;
-                table
-                    .push_duplicate(handle)
-                    .map_err(|_| ClientError::Status(sys::STATUS_RESOURCE_EXHAUSTED))?;
+                dispositions.push(sys::ResourceDisposition {
+                    handle: handle.get(),
+                    operation: sys::RESOURCE_DUPLICATE,
+                    rights: 0,
+                    ..sys::ResourceDisposition::default()
+                });
             }
-            let mut invocation =
-                naos_idl::submit_invocation(&self.endpoint, method_id, payload, table, 0)
-                    .map_err(map_call_error)?;
-            let completed = {
-                let mut cached = self.blocking_waiter.borrow_mut();
-                if cached.is_none() {
-                    *cached = Some(
-                        crate::naos_runtime::BlockingWaiter::new().map_err(|_| ClientError::Io)?,
-                    );
-                }
-                let Some(waiter) = cached.as_mut() else {
-                    return Err(ClientError::Io);
-                };
-                waiter.wait_for_completion(invocation.get(), u64::MAX)
+
+            let mut wire = self.wire.borrow_mut();
+            if wire.len() < self.response_bytes.max(256) {
+                wire.resize(self.response_bytes.max(256), 0);
+            }
+            let mut res_handles = [sys::HANDLE_INVALID; 64];
+            let mut frame = sys::InvokeCallFrame {
+                struct_size: core::mem::size_of::<sys::InvokeCallFrame>() as u32,
+                flags: sys::INVOKE_CALL_FLAG_MATERIALIZE_ON_SMALL,
+                method_id,
+                request_bytes_ptr: if payload.is_empty() {
+                    0
+                } else {
+                    payload.as_ptr() as u64
+                },
+                request_bytes_len: payload.len() as u64,
+                request_resources_ptr: if dispositions.is_empty() {
+                    0
+                } else {
+                    dispositions.as_ptr() as u64
+                },
+                request_resource_count: dispositions.len() as u64,
+                operation_budget_us: 0,
+                response_bytes_ptr: wire.as_mut_ptr() as u64,
+                response_byte_capacity: wire.len() as u64,
+                response_resources_ptr: res_handles.as_mut_ptr() as u64,
+                response_resource_capacity: res_handles.len() as u64,
+                ..sys::InvokeCallFrame::default()
             };
-            if !completed {
-                return Err(ClientError::Io);
+            let status = unsafe { sys::_na_invoke_call(self.endpoint.get(), &mut frame) };
+            if status == sys::STATUS_BUFFER_TOO_SMALL
+                && frame.materialized_invocation != sys::HANDLE_INVALID
+            {
+                let needed = frame.required_bytes as usize;
+                if needed > wire.len() {
+                    wire.resize(needed, 0);
+                }
+                drop(wire);
+                let mut inv =
+                    unsafe { naos_idl::Invocation::from_raw(frame.materialized_invocation) };
+                return self.take_response(&mut inv);
             }
-            self.take_response(&mut invocation)
+            if status != sys::STATUS_OK {
+                return Err(ClientError::Status(status));
+            }
+            let resp_payload = wire[..frame.actual_bytes as usize].to_vec();
+            let mut response_resources = Vec::with_capacity(frame.actual_resources as usize);
+            for &raw in &res_handles[..frame.actual_resources as usize] {
+                let handle = unsafe { OwnedHandle::from_raw(raw) };
+                let descriptor = descriptor_for(&handle);
+                response_resources.push(Some(ClientResource {
+                    descriptor,
+                    handle: Some(handle),
+                }));
+            }
+            Ok(Response {
+                protocol_uuid: self.protocol_uuid,
+                revision: self.revision,
+                method_id,
+                request_id: 0,
+                protocol_error: frame.protocol_error,
+                execution: frame.execution_outcome,
+                reason: frame.outcome_reason,
+                payload: resp_payload,
+                resources: response_resources,
+            })
         }
 
         /// Take one invocation result and copy its envelope out of the

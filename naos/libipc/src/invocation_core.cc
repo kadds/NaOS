@@ -58,6 +58,18 @@ invocation::invocation(const invocation_config &config) noexcept
 {
 }
 
+invocation *invocation::init_in_place(void *storage, const invocation_config &config) noexcept
+{
+    if (storage == nullptr || config.owner_domain == nullptr || !config.owner_domain->valid() ||
+        !valid_allocator(config.control_memory) || !valid_allocator(config.payload_memory) ||
+        !valid_lock(config.synchronization) || config.max_response_bytes > NA_CHANNEL_MAX_MESSAGE_BYTES ||
+        config.max_response_resources > NA_CHANNEL_MAX_RESOURCES)
+        return nullptr;
+    auto *result = ::new (storage) invocation(config);
+    result->valid_ = true;
+    return result;
+}
+
 invocation *invocation::create(const invocation_config &config) noexcept
 {
     if (config.owner_domain == nullptr || !config.owner_domain->valid() || !valid_allocator(config.control_memory) ||
@@ -73,6 +85,8 @@ invocation *invocation::create(const invocation_config &config) noexcept
     return result;
 }
 
+void invocation::deinit_in_place() noexcept { this->~invocation(); }
+
 void invocation::destroy() noexcept
 {
     allocator &memory = control_allocator_;
@@ -83,7 +97,7 @@ void invocation::destroy() noexcept
 invocation::~invocation()
 {
     clear_response_locked();
-    if (claimed_bytes_ != nullptr)
+    if (claimed_bytes_ != nullptr && claimed_bytes_ != inline_response_)
         payload_allocator_.deallocate(claimed_bytes_, claimed_byte_count_, alignof(std::uint8_t));
     claimed_bytes_ = nullptr;
     claimed_byte_count_ = 0;
@@ -117,7 +131,7 @@ void invocation::clear_response_locked() noexcept
     response_resources_ = nullptr;
     response_resource_count_ = 0;
     response_resource_capacity_ = 0;
-    if (response_bytes_ != nullptr)
+    if (response_bytes_ != nullptr && response_bytes_ != inline_response_)
         payload_allocator_.deallocate(response_bytes_, response_byte_count_, alignof(std::uint8_t));
     response_bytes_ = nullptr;
     response_byte_count_ = 0;
@@ -395,12 +409,16 @@ bool invocation::complete_reply(const std::uint8_t *bytes, std::uint64_t byte_co
     if (byte_count > max_response_bytes_ || resource_count > max_response_resources_ ||
         (byte_count != 0 && bytes == nullptr) || (resource_count != 0 && resources == nullptr))
         return false;
-    auto *copy = static_cast<std::uint8_t *>(
-        byte_count == 0 ? nullptr : payload_allocator_.allocate(byte_count, alignof(std::uint8_t)));
-    if (byte_count != 0 && copy == nullptr)
-        return false;
-    if (byte_count != 0)
+
+    const bool use_inline = byte_count != 0 && byte_count <= inline_response_capacity;
+    std::uint8_t *copy = nullptr;
+    if (byte_count != 0 && !use_inline)
+    {
+        copy = static_cast<std::uint8_t *>(payload_allocator_.allocate(byte_count, alignof(std::uint8_t)));
+        if (copy == nullptr)
+            return false;
         std::memcpy(copy, bytes, byte_count);
+    }
 
     resource *owned_resources = nullptr;
     if (resource_count != 0)
@@ -420,7 +438,16 @@ bool invocation::complete_reply(const std::uint8_t *bytes, std::uint64_t byte_co
     bool published = false;
     {
         lock_guard guard(lock_);
-        published = publish_locked(NA_EXECUTION_NONE, NA_OUTCOME_REASON_NONE, copy, byte_count, owned_resources,
+        std::uint8_t *target_bytes = copy;
+        if (use_inline)
+        {
+            if (phase_ != invocation_phase::ready && phase_ != invocation_phase::consumed && !client_closed_)
+            {
+                std::memcpy(inline_response_, bytes, byte_count);
+                target_bytes = inline_response_;
+            }
+        }
+        published = publish_locked(NA_EXECUTION_NONE, NA_OUTCOME_REASON_NONE, target_bytes, byte_count, owned_resources,
                                    resource_count, protocol_error);
     }
     if (!published)
@@ -433,6 +460,45 @@ bool invocation::complete_reply(const std::uint8_t *bytes, std::uint64_t byte_co
             control_allocator_.deallocate(owned_resources, sizeof(resource) * resource_count, alignof(resource));
         if (copy != nullptr)
             payload_allocator_.deallocate(copy, byte_count, alignof(std::uint8_t));
+        return false;
+    }
+    notify_state();
+    return true;
+}
+
+bool invocation::complete_reply_adopt(std::uint8_t *owned_bytes, std::uint64_t byte_count, resource *resources,
+                                      std::size_t resource_count, std::int64_t protocol_error) noexcept
+{
+    if (byte_count > max_response_bytes_ || resource_count > max_response_resources_ ||
+        (byte_count != 0 && owned_bytes == nullptr) || (byte_count == 0 && owned_bytes != nullptr) ||
+        (resource_count != 0 && resources == nullptr))
+        return false;
+
+    resource *owned_resources = nullptr;
+    if (resource_count != 0)
+    {
+        owned_resources =
+            static_cast<resource *>(control_allocator_.allocate(sizeof(resource) * resource_count, alignof(resource)));
+        if (owned_resources == nullptr)
+            return false;
+        for (std::size_t index = 0; index < resource_count; index++)
+            new (owned_resources + index) resource(std::move(resources[index]));
+    }
+
+    bool published = false;
+    {
+        lock_guard guard(lock_);
+        published = publish_locked(NA_EXECUTION_NONE, NA_OUTCOME_REASON_NONE, owned_bytes, byte_count, owned_resources,
+                                   resource_count, protocol_error);
+    }
+    if (!published)
+    {
+        for (std::size_t index = 0; index < resource_count; index++)
+            resources[index] = std::move(owned_resources[index]);
+        for (std::size_t index = 0; index < resource_count; index++)
+            owned_resources[index].~resource();
+        if (owned_resources != nullptr)
+            control_allocator_.deallocate(owned_resources, sizeof(resource) * resource_count, alignof(resource));
         return false;
     }
     notify_state();
@@ -508,6 +574,24 @@ na_status_t invocation::take_result_bytes(std::uint8_t *&bytes, std::uint64_t &b
     return NA_STATUS_OK;
 }
 
+na_status_t invocation::peek_result_bytes(const std::uint8_t *&bytes, std::uint64_t &byte_count) const noexcept
+{
+    bytes = nullptr;
+    byte_count = 0;
+    lock_guard guard(const_cast<lock &>(lock_));
+    if (!result_claimed_ || phase_ != invocation_phase::ready)
+        return NA_STATUS_WOULD_BLOCK;
+    if (claimed_bytes_ != nullptr)
+    {
+        bytes = claimed_bytes_;
+        byte_count = claimed_byte_count_;
+        return NA_STATUS_OK;
+    }
+    bytes = response_bytes_;
+    byte_count = response_byte_count_;
+    return NA_STATUS_OK;
+}
+
 na_status_t invocation::take_result_resource(std::uint64_t index, resource &result) noexcept
 {
     lock_guard guard(lock_);
@@ -561,7 +645,7 @@ na_status_t invocation::commit_result() noexcept
         phase_ = invocation_phase::consumed;
         result_claimed_ = false;
         clear_response_locked();
-        if (claimed_bytes_ != nullptr)
+        if (claimed_bytes_ != nullptr && claimed_bytes_ != inline_response_)
             payload_allocator_.deallocate(claimed_bytes_, claimed_byte_count_, alignof(std::uint8_t));
         claimed_bytes_ = nullptr;
         claimed_byte_count_ = 0;

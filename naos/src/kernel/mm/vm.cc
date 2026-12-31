@@ -1009,11 +1009,43 @@ void info_t::load()
     uctx::UninterruptibleContext interrupts;
     auto &owner = cpu::current();
     auto *previous = owner.active_mm;
-    const u64 bit = 1ul << owner.id();
+    const u32 cpu_id = owner.id();
+    const u64 bit = 1ul << cpu_id;
     // Publish entry before loading CR3; remove the old bit only after CR3
-    // has discarded the previous space's non-global translations.
+    // has switched away from the previous address space.
     active_cpu_mask.fetch_or(bit, std::memory_order_seq_cst);
-    paging_.load();
+    if (likely(arch::paging::pcid_enabled() && this != memory::kernel_vm_info && cpu_id < max_pcid_cpus))
+    {
+        const u64 mm_tlb_gen = tlb_generation_.load(std::memory_order_acquire);
+        auto &slot = pcid_slots_[cpu_id];
+        if (likely(slot.generation == owner.pcid_generation && slot.pcid != 0))
+        {
+            const bool noflush = (slot.tlb_gen == mm_tlb_gen);
+            paging_.load_pcid(slot.pcid, noflush);
+            if (!noflush)
+                slot.tlb_gen = mm_tlb_gen;
+        }
+        else
+        {
+            u16 assigned = owner.next_pcid++;
+            if (unlikely(assigned == 0 || assigned >= 4096))
+            {
+                owner.pcid_generation++;
+                owner.next_pcid = 2;
+                assigned = 1;
+                if (arch::paging::invpcid_enabled())
+                    arch::paging::invpcid_all_nonglobal();
+            }
+            slot.generation = owner.pcid_generation;
+            slot.pcid = assigned;
+            slot.tlb_gen = mm_tlb_gen;
+            paging_.load_pcid(assigned, false);
+        }
+    }
+    else
+    {
+        paging_.load();
+    }
     owner.active_mm = this;
     if (previous && previous != this)
         previous->active_cpu_mask.fetch_and(~bit, std::memory_order_seq_cst);
@@ -1021,6 +1053,9 @@ void info_t::load()
 
 void info_t::flush_tlb(u64 address, u64 pages)
 {
+    // Advance tlb_generation_ before sampling active_cpu_mask so any remote CPU
+    // that switches into this address space later flushes its cached PCID.
+    tlb_generation_.fetch_add(1, std::memory_order_seq_cst);
     // A copied page-table ancestor can affect more than the modified leaf.
     if (paging_.take_pending_tlb())
         pages = 0;
@@ -1351,6 +1386,8 @@ bool info_t::expand_memory_object(u64 alignment_page, u64 access_address, vm_t *
     // than quietly handing out a private page that would not alias.
     if (mapping->pages_shared)
     {
+        if (cpu::current_is_initialized())
+            cpu::current().edit_metrics().memory_object_shared_faults.fetch_add(1, std::memory_order_relaxed);
         if (relative >= mapping->file_length)
             return false;
         const auto object_offset = mapping->file_offset + relative;
@@ -1550,6 +1587,46 @@ bool install_memory_object_mapping(info_t &info, u64 start, khandle backing, nao
     return true;
 }
 } // namespace
+
+void info_t::prefault_shared_memory_object(u64 start, u64 length)
+{
+    constexpr u64 max_prefault_bytes = 1024ULL * 1024;
+    if (length == 0 || length > max_prefault_bytes || (start & (memory::page_size - 1)) != 0)
+        return;
+
+    uctx::RawReadLockUninterruptibleContext vma_context(vma_.get_lock());
+    auto &vma_list = vma_.get_list();
+    vm_t lookup(start, start, 0);
+    auto vm_it = vma_list.upper_find(lookup);
+    if (vm_it == vma_list.end() || vm_it->start > start || vm_it->end <= start)
+        return;
+    if ((vm_it->flags & flags::memory_object) == 0 || vm_it->method != page_fault_method::memory_object ||
+        vm_it->user_data == 0)
+        return;
+    auto *mapping = reinterpret_cast<map_t *>(vm_it->user_data);
+    if (mapping == nullptr || !mapping->pages_shared || mapping->memory_object == nullptr)
+        return;
+
+    const u64 page_flags = to_paging_flags(vm_it->flags);
+    const u64 map_end = (start + length) < vm_it->end ? (start + length) : vm_it->end;
+    constexpr u64 batch_pages = 16;
+    u64 addr = start;
+    while (addr < map_end)
+    {
+        paging_lock_guard icu(paging_spin_);
+        for (u64 n = 0; n < batch_pages && addr < map_end; ++n, addr += memory::page_size)
+        {
+            const u64 relative = addr - vm_it->start;
+            if (relative >= mapping->file_length)
+                return;
+            const u64 object_offset = mapping->file_offset + relative;
+            auto frame = mapping->memory_object->page_frame(object_offset);
+            if (frame.get() == nullptr)
+                continue;
+            paging_.map_to(reinterpret_cast<void *>(addr), 1, frame, page_flags, arch::paging::action_flags::override);
+        }
+    }
+}
 
 const vm_t *info_t::map_memory_object(u64 start, khandle backing, naos::data_plane::memory_object *object,
                                       u64 object_offset, u64 data_offset, u64 data_length, u64 map_length,

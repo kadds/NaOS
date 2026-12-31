@@ -172,6 +172,11 @@ class domain
     static domain *create(const domain_config &config) noexcept;
     void destroy() noexcept;
     bool valid() const noexcept { return valid_; }
+    using budget_reserve_fn = bool (*)(void *context, std::uint64_t messages, std::uint64_t bytes,
+                                       std::uint64_t resources) noexcept;
+    using budget_release_fn = void (*)(void *context, std::uint64_t messages, std::uint64_t bytes,
+                                       std::uint64_t resources) noexcept;
+    void set_budget_hooks(void *context, budget_reserve_fn reserve, budget_release_fn release) noexcept;
 
   private:
     explicit domain(const domain_config &config) noexcept;
@@ -185,6 +190,9 @@ class domain
     std::uint64_t messages_ = 0;
     std::uint64_t bytes_ = 0;
     std::uint64_t resources_ = 0;
+    void *budget_context_ = nullptr;
+    budget_reserve_fn budget_reserve_ = nullptr;
+    budget_release_fn budget_release_ = nullptr;
     bool valid_ = false;
 
     bool reserve(std::uint64_t bytes, std::uint64_t resources) noexcept;
@@ -262,7 +270,9 @@ class invocation
 {
   public:
     static invocation *create(const invocation_config &config) noexcept;
+    static invocation *init_in_place(void *storage, const invocation_config &config) noexcept;
     void destroy() noexcept;
+    void deinit_in_place() noexcept;
 
     bool valid() const noexcept { return valid_; }
     std::uint64_t method_id() const noexcept { return method_id_; }
@@ -285,6 +295,8 @@ class invocation
 
     bool complete_reply(const std::uint8_t *bytes, std::uint64_t byte_count, resource *resources,
                         std::size_t resource_count, std::int64_t protocol_error) noexcept;
+    bool complete_reply_adopt(std::uint8_t *owned_bytes, std::uint64_t byte_count, resource *resources,
+                              std::size_t resource_count, std::int64_t protocol_error) noexcept;
     static bool valid_failure(na_execution_outcome_t outcome, na_outcome_reason_t reason,
                               std::int64_t protocol_error) noexcept;
     bool complete_failure(na_execution_outcome_t outcome, na_outcome_reason_t reason,
@@ -296,6 +308,7 @@ class invocation
                              std::uint64_t &required_resources, na_execution_outcome_t &outcome,
                              na_outcome_reason_t &reason, std::int64_t &protocol_error) noexcept;
     na_status_t take_result_bytes(std::uint8_t *&bytes, std::uint64_t &byte_count) noexcept;
+    na_status_t peek_result_bytes(const std::uint8_t *&bytes, std::uint64_t &byte_count) const noexcept;
     na_status_t take_result_resource(std::uint64_t index, resource &result) noexcept;
     na_status_t restore_result(std::uint8_t *bytes, std::uint64_t byte_count, resource *resources,
                                std::size_t resource_count) noexcept;
@@ -338,6 +351,8 @@ class invocation
     na_execution_outcome_t execution_outcome_ = NA_EXECUTION_NONE;
     na_outcome_reason_t outcome_reason_ = NA_OUTCOME_REASON_NONE;
     std::int64_t protocol_error_ = 0;
+    static constexpr std::size_t inline_response_capacity = 256;
+    alignas(8) std::uint8_t inline_response_[inline_response_capacity]{};
     bool valid_ = false;
 };
 
@@ -497,6 +512,8 @@ class ring
     bool claimed_ = false;
     std::uint64_t claimed_position_ = 0;
     std::uint64_t claimed_resources_ = 0;
+    static constexpr std::size_t inline_response_capacity = 256;
+    alignas(8) std::uint8_t inline_response_[inline_response_capacity]{};
     bool valid_ = false;
 };
 

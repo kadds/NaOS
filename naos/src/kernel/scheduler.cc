@@ -1,6 +1,7 @@
 #include "kernel/scheduler.hpp"
 #include "freelibcxx/hash_map.hpp"
 #include "kernel/accounting.hpp"
+#include "kernel/cmdline.hpp"
 #include "kernel/cpu.hpp"
 #include "kernel/errno.hpp"
 #include "kernel/irq.hpp"
@@ -30,6 +31,7 @@ namespace
 {
 irq::registration *reschedule_registration;
 std::atomic<u32> next_initial_cpu{0};
+bool ipc_handoff_enabled = true;
 constexpr bool automatic_migration_enabled = true;
 constexpr u64 migration_cooldown_us = 10000;
 
@@ -221,6 +223,7 @@ void init()
 {
     if (cpu::current().is_bsp())
     {
+        ipc_handoff_enabled = cmdline::get_bool("ipc_handoff", true);
         real_time_schedulers = memory::New<round_robin_scheduler>(memory::KernelAllocatorV);
         normal_schedulers = memory::New<completely_fair_scheduler>(memory::KernelAllocatorV);
         reschedule_registration = memory::New<irq::registration>(memory::KernelAllocatorV);
@@ -272,10 +275,20 @@ void update_state(thread_t *thread, thread_state state)
 {
     uctx::UninterruptibleContext interrupts;
     auto &owner = lock_thread_rq(thread);
+    const auto prev_state = thread->state.load(std::memory_order_relaxed);
     if (state == thread_state::ready)
         thread->wake_source_cpu.store(cpu::current().id(), std::memory_order_relaxed);
     if (thread->scheduler != nullptr)
         thread->scheduler->update_state(thread, state, owner);
+    if (ipc_handoff_enabled && state == thread_state::ready && prev_state == thread_state::stop &&
+        thread->state == thread_state::ready && thread != owner.get_task() && thread->scheduler == normal_schedulers &&
+        owner.id() == cpu::current().id())
+    {
+        const auto reason = thread->wait_reason.load(std::memory_order_relaxed);
+        if (reason == block_reason::ipc_reply || reason == block_reason::wait_set ||
+            reason == block_reason::ipc_receive)
+            owner.ipc_handoff_hint = thread;
+    }
     if (thread->state == thread_state::ready && !(thread->cpumask.mask & (1ul << owner.id())))
         owner.affinity_pending = true;
     const bool notify = (state == thread_state::ready && thread != owner.get_task()) ||
@@ -483,7 +496,17 @@ void schedule()
         detail::account_current_execution(owner, start);
         // Retain the existing preference for normal work after a blocking
         // operation; otherwise RT always precedes CFS.
-        auto *next = pick_next(owner, *real_time_schedulers, *normal_schedulers);
+        auto *handoff_hint = owner.ipc_handoff_hint;
+        owner.ipc_handoff_hint = nullptr;
+        thread_t *next = nullptr;
+        if (ipc_handoff_enabled && handoff_hint != nullptr && handoff_hint != cur &&
+            (cur->attributes & thread_attributes::block_to_stop) != 0 &&
+            real_time_schedulers->scheduleable_task_count(owner) == 0)
+        {
+            next = static_cast<completely_fair_scheduler *>(normal_schedulers)->pick_handoff(owner, handoff_hint);
+        }
+        if (next == nullptr)
+            next = pick_next(owner, *real_time_schedulers, *normal_schedulers);
         if (cur != next)
             owner.edit_load_data().last_account_time = start / timeclock::nanoseconds_per_microsecond;
         cur->attributes &= ~thread_attributes::need_schedule;

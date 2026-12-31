@@ -12,6 +12,7 @@ enum class feature
 {
     system_call_ret,
     pcid,
+    invpcid,
     fpu,
     huge_page_1gb,
     apic,
@@ -37,6 +38,7 @@ enum class feature
     htt,
     xsave,
     osxsave,
+    xsaveopt,
     avx,
     erms,
     fsrm,

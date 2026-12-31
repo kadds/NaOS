@@ -122,6 +122,35 @@ impl block_device::BlockDeviceHandler for TestDevice {
     ) -> Result<MethodReply<'s, block_device::discard_response>, FailInvocation> {
         unreachable!("tests do not call discard");
     }
+
+    fn register_region<'s>(
+        &'s mut self,
+        _request: block_device::register_region_request,
+        _request_resources: &mut naos_idl::ReceivedResources,
+    ) -> Result<MethodReply<'s, block_device::register_region_response>, FailInvocation> {
+        unreachable!("tests do not call register_region");
+    }
+
+    fn unregister_region<'s>(
+        &'s mut self,
+        _request: block_device::unregister_region_request,
+    ) -> Result<MethodReply<'s, block_device::unregister_region_response>, FailInvocation> {
+        unreachable!("tests do not call unregister_region");
+    }
+
+    fn read_registered<'s>(
+        &'s mut self,
+        _request: block_device::read_registered_request,
+    ) -> Result<MethodReply<'s, block_device::read_registered_response>, FailInvocation> {
+        unreachable!("tests do not call read_registered");
+    }
+
+    fn write_registered<'s>(
+        &'s mut self,
+        _request: block_device::write_registered_request,
+    ) -> Result<MethodReply<'s, block_device::write_registered_response>, FailInvocation> {
+        unreachable!("tests do not call write_registered");
+    }
 }
 
 const MEMORY_OBJECT_SCOPE: u64 = 7;
