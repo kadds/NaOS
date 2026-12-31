@@ -231,6 +231,7 @@ struct signal_pack_t
 
     /// 32 - 63
     freelibcxx::linked_list<signal_info_t> events;
+    std::atomic<u32> pending_count{0};
 
     task::wait_queue_t wait_queue;
 

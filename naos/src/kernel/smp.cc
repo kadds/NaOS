@@ -12,6 +12,8 @@
 #include "kernel/mm/kasan.hpp"
 #include "kernel/mm/memory.hpp"
 #include "kernel/mm/new.hpp"
+#include "kernel/mm/vm.hpp"
+#include "kernel/patch.hpp"
 #include "kernel/task.hpp"
 #include "kernel/task/debug_session.hpp"
 #include "kernel/types.hpp"
@@ -40,22 +42,64 @@ struct alignas(cache_line_size) tlb_request_slot
     std::atomic<u64> acknowledged{0};
     u64 address = 0;
     u64 pages = 0;
+    const memory::vm::info_t *target_mm = nullptr;
 };
 tlb_request_slot tlb_requests[arch::cpu::max_cpu_support]{};
 constexpr u64 max_invlpg_pages = 32;
 
-void invalidate_tlb(u64 address, u64 pages)
+void invalidate_tlb(u64 address, u64 pages, const memory::vm::info_t *target_mm)
 {
+    auto &owner = cpu::current();
+    if (target_mm != nullptr)
+    {
+        // If this CPU already switched away from target_mm, info_t::load()
+        // will observe the incremented tlb_generation_ and flush on re-entry.
+        if (owner.active_mm != target_mm)
+            return;
+        if (pages > 0 && pages <= max_invlpg_pages)
+        {
+            for (u64 i = 0; i < pages; ++i)
+                __asm__ __volatile__("invlpg (%0)" : : "r"(address + i * memory::page_size) : "memory");
+            return;
+        }
+        if (arch::paging::pcid_enabled() && arch::paging::invpcid_enabled())
+        {
+            const u16 pcid = target_mm->pcid_for_cpu(owner.id(), owner.pcid_generation);
+            if (pcid != 0)
+            {
+                arch::paging::invpcid_single_context(pcid);
+                return;
+            }
+        }
+        arch::paging::page_table_t::reload();
+        return;
+    }
+
+    if (arch::paging::pcid_enabled())
+    {
+        // Kernel mappings are non-global and may be cached under any PCID.
+        if (arch::paging::invpcid_enabled())
+        {
+            arch::paging::invpcid_all_nonglobal();
+        }
+        else
+        {
+            owner.pcid_generation++;
+            owner.next_pcid = 1;
+            arch::paging::page_table_t::reload();
+        }
+        return;
+    }
+
     if (pages == 0 || pages > max_invlpg_pages)
     {
-        if (arch::paging::invpcid_enabled())
-            arch::paging::invpcid_all_nonglobal();
-        else
-            arch::paging::page_table_t::reload();
+        arch::paging::page_table_t::reload();
     }
     else
+    {
         for (u64 i = 0; i < pages; ++i)
             __asm__ __volatile__("invlpg (%0)" : : "r"(address + i * memory::page_size) : "memory");
+    }
 }
 
 void service_tlb_requests()
@@ -64,7 +108,7 @@ void service_tlb_requests()
     uctx::RawSpinLockUninterruptibleContext guard(slot.lock);
     if (slot.acknowledged.load(std::memory_order_relaxed) == slot.requested)
         return;
-    invalidate_tlb(slot.address, slot.pages);
+    invalidate_tlb(slot.address, slot.pages, slot.target_mm);
     slot.acknowledged.store(slot.requested, std::memory_order_release);
 }
 
@@ -72,7 +116,43 @@ std::atomic<u64> requested_debug_sync_generation{0};
 std::atomic<u64> acknowledged_debug_sync_generation[arch::cpu::max_cpu_support]{};
 std::atomic_bool panic_stop_ready{false};
 std::atomic_bool panic_stop_requested_flag{false};
+std::atomic<u64> smp_patch_barrier_arrived{0};
+std::atomic_bool smp_patch_barrier_released{false};
 static_assert(std::atomic_bool::is_always_lock_free);
+
+[[gnu::noinline]] void ap_wait_patch_barrier() noexcept
+{
+    const bool irq_enabled = arch::idt::save_and_disable();
+    smp_patch_barrier_arrived.fetch_add(1, std::memory_order_release);
+    while (!smp_patch_barrier_released.load(std::memory_order_acquire))
+    {
+        if (panic_stop_requested_flag.load(std::memory_order_acquire))
+            for (;;)
+                cpu_pause();
+        cpu_pause();
+    }
+    arch::patch::serialize_pipeline();
+    if (irq_enabled)
+        arch::idt::enable();
+}
+
+[[gnu::noinline]] void bsp_run_patch_barrier() noexcept
+{
+    const u64 expected_aps = arch::cpu::count() > 0 ? arch::cpu::count() - 1 : 0;
+    while (smp_patch_barrier_arrived.load(std::memory_order_acquire) < expected_aps)
+    {
+        if (panic_stop_requested_flag.load(std::memory_order_acquire))
+            for (;;)
+                cpu_pause();
+        cpu_pause();
+    }
+    const bool irq_enabled = arch::idt::save_and_disable();
+    ::cpu::mark_all_initialized();
+    kernel::patch::commit_smp_ready();
+    smp_patch_barrier_released.store(true, std::memory_order_release);
+    if (irq_enabled)
+        arch::idt::enable();
+}
 
 struct alignas(cache_line_size) panic_stop_snapshot
 {
@@ -177,6 +257,7 @@ void init()
     arch::SMP::init();
     if (!cpu::current().is_bsp())
     {
+        ap_wait_patch_barrier();
         while (!panic_stop_ready.load(std::memory_order_acquire))
         {
             if (panic_stop_requested_flag.load(std::memory_order_acquire))
@@ -188,6 +269,8 @@ void init()
 
     if (cpu::current().is_bsp())
     {
+        bsp_run_patch_barrier();
+        kernel::patch::log_summary();
         tlb_registration = memory::New<irq::registration>(memory::KernelAllocatorV);
         call_registration = memory::New<irq::registration>(memory::KernelAllocatorV);
         *tlb_registration = irq::register_handler(irq::hard_vector::IPI_tlb, irq::hard_handler::bind<&flush_tlb_irq>());
@@ -218,8 +301,10 @@ NAOS_KASAN_NOSAN bool panic_stop_requested() noexcept
     return panic_stop_requested_flag.load(std::memory_order_acquire);
 }
 
-void flush_tlb(u64 mask, u64 address, u64 pages)
+void flush_tlb(u64 mask, u64 address, u64 pages, const memory::vm::info_t *target_mm)
 {
+    if (mask == 0)
+        return;
     // Pin the issuing CPU throughout this operation. When faults on two CPUs
     // request shootdowns with interrupts disabled, each can acknowledge the
     // other's pending request directly, without enabling nested IRQ delivery.
@@ -228,7 +313,7 @@ void flush_tlb(u64 mask, u64 address, u64 pages)
     u64 generations[arch::cpu::max_cpu_support]{};
     u64 remote_count = 0;
     if (mask & (1ul << current_id))
-        invalidate_tlb(address, pages);
+        invalidate_tlb(address, pages, target_mm);
     for (u32 id = 0; id < cpu::count(); ++id)
     {
         if (id == current_id || !(mask & (1ul << id)))
@@ -237,11 +322,16 @@ void flush_tlb(u64 mask, u64 address, u64 pages)
         {
             uctx::RawSpinLockContext guard(slot.lock);
             if (slot.requested != slot.acknowledged.load(std::memory_order_acquire))
+            {
                 slot.pages = 0;
+                if (slot.target_mm != target_mm)
+                    slot.target_mm = nullptr;
+            }
             else
             {
                 slot.address = address;
                 slot.pages = pages;
+                slot.target_mm = target_mm;
             }
             generations[id] = ++slot.requested;
         }
@@ -261,7 +351,7 @@ void flush_tlb(u64 mask, u64 address, u64 pages)
     }
 }
 
-void flush_all_tlb() { flush_tlb(~u64{0}, 0, 0); }
+void flush_all_tlb() { flush_tlb(~u64{0}, 0, 0, nullptr); }
 
 void sync_all_debug_registers()
 {

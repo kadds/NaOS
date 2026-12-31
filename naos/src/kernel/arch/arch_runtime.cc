@@ -1,4 +1,5 @@
 #include "kernel/arch/acpi/acpi.hpp"
+#include "kernel/arch/alternative.hpp"
 #include "kernel/arch/apic.hpp"
 #include "kernel/arch/arch.hpp"
 #include "kernel/arch/cpu.hpp"
@@ -10,10 +11,12 @@
 #include "kernel/arch/local_apic.hpp"
 #include "kernel/arch/paging.hpp"
 #include "kernel/arch/pmu.hpp"
+#include "kernel/arch/task.hpp"
 #include "kernel/arch/tss.hpp"
 #include "kernel/cmdline.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/memory.hpp"
+#include "kernel/patch.hpp"
 #include "kernel/syscall.hpp"
 #include "kernel/terminal.hpp"
 
@@ -40,6 +43,20 @@ void finish_init(const kernel_start_args *args)
         APIC::local_init();
         APIC::io_init();
         pmu::init_cpu(0);
+
+        // Boot Point A: BSP single-core patching (alternatives + early static keys).
+        task::init_xsave_mask();
+        memory::primitives::enable_cpu_features(cpu_info::has_feature(cpu_info::feature::erms),
+                                                cpu_info::has_feature(cpu_info::feature::fsrm));
+        cpu::mark_initialized();
+        kernel::patch::init_early();
+
+        if (cmdline::get_bool("pcid", true))
+        {
+            const bool enabled = paging::enable_pcid();
+            KLOG_INFO("PCID: {} (INVPCID: {})", enabled ? "enabled" : "unsupported",
+                      (enabled && cpu_info::has_feature(cpu_info::feature::invpcid)) ? "yes" : "no");
+        }
         KLOG_INFO("Arch init done");
         return;
     }
@@ -52,12 +69,10 @@ void finish_init(const kernel_start_args *args)
     idt::init_after_paging();
     APIC::local_init();
     pmu::init_cpu(cpuid);
+    arch::patch::verify_ap_features(cpuid);
     if (cmdline::get_bool("pcid", true))
     {
-        const bool enabled = paging::enable_pcid();
-        if (args != nullptr)
-            KLOG_INFO("PCID: {} (INVPCID: {})", enabled ? "enabled" : "unsupported",
-                      paging::invpcid_enabled() ? "yes" : "no");
+        (void)paging::enable_pcid();
     }
 }
 } // namespace

@@ -1,10 +1,29 @@
 #include "kernel/common.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/kasan.hpp"
+#if defined(OS_KERNEL)
+#include "kernel/static_key.hpp"
+#endif
 
 #include <cstdint>
 
 KLOG_MODULE(kernel);
+
+#if defined(OS_KERNEL)
+namespace memory::primitives
+{
+DEFINE_STATIC_KEY_FALSE(erms_enabled_key);
+DEFINE_STATIC_KEY_FALSE(fsrm_enabled_key);
+
+void enable_cpu_features(bool has_erms, bool has_fsrm) noexcept
+{
+    if (has_erms)
+        kernel::patch::static_key_enable(erms_enabled_key);
+    if (has_fsrm)
+        kernel::patch::static_key_enable(fsrm_enabled_key);
+}
+} // namespace memory::primitives
+#endif
 
 #if defined(NAOS_KASAN_SHADOW)
 #define NAOS_KASAN_MEMORY_BOUNDARY NAOS_KASAN_NOSAN __attribute__((noinline))
@@ -28,6 +47,18 @@ using alias_u16 = u16 __attribute__((__may_alias__, __aligned__(1)));
 
 NAOS_KASAN_NOSAN void copy_forward(u8 *destination, const u8 *source, size_t size) noexcept
 {
+#if defined(OS_KERNEL)
+    if (size >= 256 && kernel::patch::static_branch_likely(memory::primitives::erms_enabled_key))
+    {
+        __asm__ __volatile__("rep movsb" : "+D"(destination), "+S"(source), "+c"(size) : : "memory");
+        return;
+    }
+    if (size >= 64 && kernel::patch::static_branch_unlikely(memory::primitives::fsrm_enabled_key))
+    {
+        __asm__ __volatile__("rep movsb" : "+D"(destination), "+S"(source), "+c"(size) : : "memory");
+        return;
+    }
+#endif
     while (size >= 32)
     {
         const u64 a = *reinterpret_cast<const alias_u64 *>(source + 0);
@@ -70,6 +101,15 @@ NAOS_KASAN_NOSAN void copy_forward(u8 *destination, const u8 *source, size_t siz
 
 NAOS_KASAN_NOSAN void *raw_memset(void *destination, int value, size_t size) noexcept
 {
+#if defined(OS_KERNEL)
+    if (size >= 256 && kernel::patch::static_branch_likely(memory::primitives::erms_enabled_key))
+    {
+        auto *out_rep = static_cast<u8 *>(destination);
+        size_t count = size;
+        __asm__ __volatile__("rep stosb" : "+D"(out_rep), "+c"(count) : "a"(static_cast<u8>(value)) : "memory");
+        return destination;
+    }
+#endif
     auto *out = static_cast<u8 *>(destination);
     const u8 byte = static_cast<u8>(value);
     const u64 pattern = static_cast<u64>(byte) * 0x0101'0101'0101'0101ULL;

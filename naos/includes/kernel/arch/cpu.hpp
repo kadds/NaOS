@@ -1,5 +1,6 @@
 #pragma once
 #include "kernel/common.hpp"
+#include "kernel/static_key.hpp"
 #include <atomic>
 
 namespace task
@@ -125,7 +126,16 @@ u64 count();
 
 cpuid_t id();
 
-bool has_init();
+extern kernel::patch::static_key_false arch_cpu_initialized_key;
+bool has_init_slow() noexcept;
+void mark_initialized() noexcept;
+
+[[gnu::always_inline]] inline bool has_init() noexcept
+{
+    if (kernel::patch::static_branch_likely(arch_cpu_initialized_key))
+        return true;
+    return has_init_slow();
+}
 /// Read the current CPU index through the GS base for KASAN and fatal paths.
 cpuid_t current_kasan_id();
 

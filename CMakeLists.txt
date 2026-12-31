@@ -49,6 +49,9 @@ option(NAOS_TEST_ACPI_GLOBAL_LOCK_SOFTWARE_FALLBACK
 option(NAOS_KASAN_SHADOW
     "Enable full-kernel KASAN instrumentation, shadow memory, allocator tracking, stack/global redzones, and supported lifetime checks"
     OFF)
+option(NAOS_KERNEL_CODE_PATCHING
+    "Enable boot-time kernel code patching (alternatives and static keys) in non-KASAN Release builds"
+    ON)
 option(NAOS_TEST_KASAN_MEMORY
     "Build an opt-in kernel KASAN negative smoke for memory/string primitives"
     OFF)

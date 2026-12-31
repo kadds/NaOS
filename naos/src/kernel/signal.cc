@@ -80,6 +80,7 @@ void signal_pack_t::send(process_t *to, signal_num_t num, i64 error, i64 code, i
         if (unlikely(events.size() > 1024) || masks.is_ignore(num))
             return;
         events.push_back(std::move(info));
+        pending_count.store(static_cast<u32>(events.size()), std::memory_order_release);
         queued = true;
     }
     if (queued)
@@ -191,6 +192,8 @@ void signal_pack_t::update_process_masks(int operation, bool update_valid, u64 v
 
 bool signal_pack_t::has_unblocked_pending(u64 blocked_mask)
 {
+    if (likely(pending_count.load(std::memory_order_acquire) == 0))
+        return false;
     uctx::RawSpinLockUninterruptibleContext guard(lock);
     for (const auto &event : events)
     {
@@ -203,6 +206,8 @@ bool signal_pack_t::has_unblocked_pending(u64 blocked_mask)
 
 bool signal_pack_t::has_pending_matching(u64 mask)
 {
+    if (likely(pending_count.load(std::memory_order_acquire) == 0))
+        return false;
     uctx::RawSpinLockUninterruptibleContext guard(lock);
     for (const auto &event : events)
     {
@@ -215,12 +220,15 @@ bool signal_pack_t::has_pending_matching(u64 mask)
 
 bool signal_pack_t::take_pending_matching(u64 mask, signal_info_t &info)
 {
+    if (likely(pending_count.load(std::memory_order_acquire) == 0))
+        return false;
     uctx::RawSpinLockUninterruptibleContext guard(lock);
     for (auto event = events.begin(); event != events.end();)
     {
         if (event->number <= 0 || event->number >= static_cast<i64>(max_signal_count))
         {
             event = events.remove(event);
+            pending_count.store(static_cast<u32>(events.size()), std::memory_order_release);
             continue;
         }
         if ((mask & (1ULL << event->number)) == 0)
@@ -230,6 +238,7 @@ bool signal_pack_t::take_pending_matching(u64 mask, signal_info_t &info)
         }
         info = *event;
         events.remove(event);
+        pending_count.store(static_cast<u32>(events.size()), std::memory_order_release);
         return true;
     }
     return false;
@@ -237,9 +246,8 @@ bool signal_pack_t::take_pending_matching(u64 mask, signal_info_t &info)
 
 wait_result signal_pack_t::wait_for_matching(u64 mask)
 {
-    return wait_queue.do_wait_result(
-        [this, mask] { return has_pending_matching(mask); }, nullptr, nullptr, nullptr, false, nullptr,
-        block_reason::notification);
+    return wait_queue.do_wait_result([this, mask] { return has_pending_matching(mask); }, nullptr, nullptr, nullptr,
+                                     false, nullptr, block_reason::notification);
 }
 
 bool signal_pack_t::is_ignored_or_blocked(signal_num_t num)
@@ -291,12 +299,15 @@ void signal_pack_t::reset_for_exec()
 
 bool signal_pack_t::take_pending(u64 blocked_mask, signal_info_t &info, signal_action_t &action)
 {
+    if (likely(pending_count.load(std::memory_order_acquire) == 0))
+        return false;
     uctx::RawSpinLockUninterruptibleContext guard(lock);
     for (auto event = events.begin(); event != events.end();)
     {
         if (event->number <= 0 || event->number >= static_cast<i64>(max_signal_count))
         {
             event = events.remove(event);
+            pending_count.store(static_cast<u32>(events.size()), std::memory_order_release);
             continue;
         }
         const auto number = static_cast<signal_num_t>(event->number);
@@ -308,6 +319,7 @@ bool signal_pack_t::take_pending(u64 blocked_mask, signal_info_t &info, signal_a
         info = *event;
         action = actions[number];
         events.remove(event);
+        pending_count.store(static_cast<u32>(events.size()), std::memory_order_release);
         return true;
     }
     return false;

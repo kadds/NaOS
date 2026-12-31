@@ -83,5 +83,6 @@ void housekeeping_from_timer(u64 now_ns) noexcept;
 ExportC void finish_switch();
 
 ExportC void schedule();
+bool has_ready_tasks(cpu::cpu_data_t &owner) noexcept;
 
 } // namespace task::scheduler

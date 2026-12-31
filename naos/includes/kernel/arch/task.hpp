@@ -61,5 +61,8 @@ void set_signal_param(userland_code_context *context, int index, u64 val);
 void set_signal_context(userland_code_context *context);
 
 void return_from_signal_context(userland_code_context *context);
+void init_xsave_mask() noexcept;
 
 } // namespace arch::task
+
+ExportC void load_sse_context();

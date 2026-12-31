@@ -1,4 +1,5 @@
 #include "kernel/arch/task.hpp"
+#include "kernel/arch/alternative.hpp"
 #include "kernel/arch/cpu.hpp"
 #include "kernel/arch/cpu_info.hpp"
 #include "kernel/arch/gdt.hpp"
@@ -298,8 +299,15 @@ void delete_register(register_info_t *info)
 }
 } // namespace arch::task
 
+namespace arch::task
+{
+void init_xsave_mask() noexcept;
+} // namespace arch::task
+
 namespace
 {
+u32 active_xsave_mask = 0x3u;
+#if !NAOS_CODE_PATCHING_ACTIVE
 bool cpu_has_xsaveopt()
 {
     static int cached = -1;
@@ -308,16 +316,13 @@ bool cpu_has_xsaveopt()
     cached = arch::cpu_info::has_feature(arch::cpu_info::feature::xsaveopt) ? 1 : 0;
     return cached != 0;
 }
-
-u32 cpu_xsave_mask()
-{
-    static u32 cached = 0;
-    if (likely(cached != 0))
-        return cached;
-    cached = arch::cpu_info::xsave_mask();
-    return cached;
-}
+#endif
 } // namespace
+
+namespace arch::task
+{
+void init_xsave_mask() noexcept { active_xsave_mask = arch::cpu_info::xsave_mask(); }
+} // namespace arch::task
 
 ExportC void save_sse_context()
 {
@@ -328,7 +333,14 @@ ExportC void save_sse_context()
     if (reg->sse_context && !reg->sse_saved)
     {
         void *save_to = reg->sse_context;
-        const u32 mask = cpu_xsave_mask();
+        const u32 mask = active_xsave_mask;
+#if NAOS_CODE_PATCHING_ACTIVE
+        __asm__ __volatile__(NAOS_ALTERNATIVE_ASM("xsave (%[buf])", "xsaveopt (%[buf])", "%c[feat]")
+                             :
+                             : [buf] "r"(save_to), "a"(mask),
+                               "d"(0u), [feat] "i"(static_cast<u16>(arch::cpu_info::feature::xsaveopt))
+                             : "memory");
+#else
         if (cpu_has_xsaveopt())
         {
             __asm__ __volatile__("xsaveopt (%0)\n\t" : : "r"(save_to), "a"(mask), "d"(0u) : "memory");
@@ -337,6 +349,7 @@ ExportC void save_sse_context()
         {
             __asm__ __volatile__("xsave (%0)\n\t" : : "r"(save_to), "a"(mask), "d"(0u) : "memory");
         }
+#endif
         reg->sse_saved = true;
         if (cpu::current_is_initialized())
             cpu::current().edit_metrics().fpu_xsave_count.fetch_add(1, std::memory_order_relaxed);
@@ -352,7 +365,7 @@ ExportC void load_sse_context()
     if (unlikely(reg->sse_context && reg->sse_saved))
     {
         void *restore_from = reg->sse_context;
-        const u32 mask = cpu_xsave_mask();
+        const u32 mask = active_xsave_mask;
         __asm__ __volatile__("xrstor (%0)\n\t" : : "r"(restore_from), "a"(mask), "d"(0u) : "memory");
         reg->sse_saved = false;
     }

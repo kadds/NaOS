@@ -488,11 +488,8 @@ page_table_t::~page_table_t()
     }
 }
 
-namespace
-{
-std::atomic_bool pcid_active_flag{false};
-std::atomic_bool invpcid_active_flag{false};
-} // namespace
+DEFINE_STATIC_KEY_FALSE(pcid_enabled_key);
+DEFINE_STATIC_KEY_FALSE(invpcid_enabled_key);
 
 bool enable_pcid()
 {
@@ -505,15 +502,12 @@ bool enable_pcid()
     cr4 |= (1ULL << 17); // CR4.PCIDE
     __asm__ __volatile__("movq %0, %%cr4" : : "r"(cr4) : "memory");
 
-    pcid_active_flag.store(true, std::memory_order_release);
-    if (has_invpcid)
-        invpcid_active_flag.store(true, std::memory_order_release);
+    if (!pcid_enabled_key.enabled())
+        kernel::patch::static_key_enable(pcid_enabled_key);
+    if (has_invpcid && !invpcid_enabled_key.enabled())
+        kernel::patch::static_key_enable(invpcid_enabled_key);
     return true;
 }
-
-bool pcid_enabled() { return pcid_active_flag.load(std::memory_order_acquire); }
-
-bool invpcid_enabled() { return invpcid_active_flag.load(std::memory_order_acquire); }
 
 void invpcid_single_context(u16 pcid)
 {

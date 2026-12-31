@@ -39,8 +39,10 @@ SECTIONS
     . = ALIGN(32);
     .text : AT(ADDR(.text) - kernel_image_base)
     {
+        __kernel_text_start = .;
         *(.text*)
         *(.ltext*)
+        __kernel_text_end = .;
     }
 
     .note.gnu.build-id : AT(ADDR(.note.gnu.build-id) - kernel_image_base)
@@ -61,6 +63,30 @@ SECTIONS
         KEEP(*(.syscall_init))
         __syscall_init_end = .;
     }
+    . = ALIGN(8);
+    .altinstructions : AT(ADDR(.altinstructions) - kernel_image_base)
+    {
+        __alt_instructions_start = .;
+        KEEP(*(.altinstructions))
+        __alt_instructions_end = .;
+    }
+
+    . = ALIGN(8);
+    .altinstr_replacement : AT(ADDR(.altinstr_replacement) - kernel_image_base)
+    {
+        __alt_replacement_start = .;
+        KEEP(*(.altinstr_replacement))
+        __alt_replacement_end = .;
+    }
+
+    . = ALIGN(8);
+    .jump_table : AT(ADDR(.jump_table) - kernel_image_base)
+    {
+        __jump_table_start = .;
+        KEEP(*(.jump_table))
+        __jump_table_end = .;
+    }
+
     . = ALIGN(8);
     .init_array : AT(ADDR(.init_array) - kernel_image_base)
     {

@@ -97,6 +97,13 @@ target_include_directories(kernel PRIVATE
 )
 target_link_libraries(kernel freelibcxx_kernel)
 target_link_libraries(kernel naos_ipc_core_kernel)
+if(NAOS_KERNEL_CODE_PATCHING AND NOT (CMAKE_BUILD_TYPE STREQUAL "Debug") AND NOT NAOS_KASAN_SHADOW)
+    set(NAOS_KERNEL_CODE_PATCHING_EFFECTIVE 1)
+else()
+    set(NAOS_KERNEL_CODE_PATCHING_EFFECTIVE 0)
+endif()
+message(STATUS "NaOS kernel code patching: ${NAOS_KERNEL_CODE_PATCHING_EFFECTIVE} (option=${NAOS_KERNEL_CODE_PATCHING}, build_type=${CMAKE_BUILD_TYPE}, kasan=${NAOS_KASAN_SHADOW})")
+target_compile_definitions(kernel PRIVATE NAOS_KERNEL_CODE_PATCHING_ENABLED=${NAOS_KERNEL_CODE_PATCHING_EFFECTIVE})
 set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/mm/kasan.cc
     PROPERTIES COMPILE_DEFINITIONS "NAOS_KASAN_SHADOW_OFFSET=${NAOS_KASAN_SHADOW_OFFSET}")

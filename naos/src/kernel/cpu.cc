@@ -44,14 +44,22 @@ bool cpu_data_t::try_dequeue_call_cpu(call_cpu_operation_t &operation)
 }
 
 std::atomic_bool just_init{false};
+DEFINE_STATIC_KEY_FALSE_FALLBACK(cpu_has_init_key);
+DEFINE_STATIC_KEY_FALSE_FALLBACK(cpu_all_initialized_key);
 
-NAOS_KASAN_NOSAN bool has_init() { return just_init.load(std::memory_order_acquire); }
+NAOS_KASAN_NOSAN bool has_init_slow() noexcept { return just_init.load(std::memory_order_acquire); }
 
-NAOS_KASAN_NOSAN bool current_is_initialized()
+NAOS_KASAN_NOSAN bool current_is_initialized_slow() noexcept
 {
     if (!just_init.load(std::memory_order_acquire))
         return false;
     return arch::cpu::current_user_data() != nullptr;
+}
+
+void mark_all_initialized() noexcept
+{
+    kernel::patch::static_key_enable(cpu_has_init_key);
+    kernel::patch::static_key_enable(cpu_all_initialized_key);
 }
 
 NAOS_KASAN_NOSAN cpu_data_t &current() { return *(cpu_data_t *)arch::cpu::current_user_data(); }

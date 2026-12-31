@@ -1,9 +1,9 @@
-# NaOS 内核动态代码修补（Alternatives & Static Keys）PRD
+# ADR: NaOS 内核动态代码修补（Alternatives & Static Keys）
 
-- 状态：Draft
+- 状态：Accepted（已实施）
 - 日期：2026-12-31
 - 范围：NaOS x86-64 Kernel（`arch/alternative`、`static_key`、`kernel.ld`、`SMP::init` 及核心热路径调用点）
-- 相关文档：[`ARCHITECTURE.md`](ARCHITECTURE.md)、[`KERNEL_FOUNDATION_PERFORMANCE_ADR.md`](KERNEL_FOUNDATION_PERFORMANCE_ADR.md)、[`ADR_KASAN.md`](ADR_KASAN.md)、[`KERNEL_MEMORY_PRIMITIVES_ADR.md`](KERNEL_MEMORY_PRIMITIVES_ADR.md)
+- 相关文档：[`ARCHITECTURE.md`](ARCHITECTURE.md)、[`KERNEL_FOUNDATION_PERFORMANCE_ADR.md`](KERNEL_FOUNDATION_PERFORMANCE_ADR.md)、[`KERNEL_CODE_PATCHING_MEASUREMENTS.md`](KERNEL_CODE_PATCHING_MEASUREMENTS.md)、[`ADR_KASAN.md`](ADR_KASAN.md)、[`KERNEL_MEMORY_PRIMITIVES_ADR.md`](KERNEL_MEMORY_PRIMITIVES_ADR.md)
 
 ---
 
@@ -244,8 +244,10 @@ NaOS 的 Release 模式使用 `-flto -Os`（见 [CMakeLists.txt](file:///home/fo
    - 占位指令统一使用 `.byte 0x0f, 0x1f, 0x44, 0x00, 0x00`（5B NOP）或 `.byte 0xe9; .long %l[l_yes] - (. + 4)`（显式 5B `jmp rel32`），**禁止**写裸 `jmp %l[l_yes]`（避免 `-Os` 汇编器收缩为 2 字节 `eb xx` 导致 patch 越界破坏下条指令）。
 2. **LTO 符号可见性保护**：
    - 定义宏 `DEFINE_STATIC_KEY_FALSE(name)` / `DEFINE_STATIC_KEY_TRUE(name)` 自动附加 `alignas(8) __attribute__((used))`；跨 TU 使用的 key 均使用外部链接（`extern`），避免 LTO 重命名或死符号裁剪导致 `.jump_table` 中的 `"i"(&key)` 失效。
-3. **防止编译器合并/消除 `asm goto` 块**：
-   - `asm goto` 自身隐式带 `volatile` 语义，不会跨控制流被静默删除；同时通过 `static_branch_*` 封装为 `[[gnu::always_inline]]` 辅助函数，确保每个调用点生成独立的 `.jump_table` 条目。
+3. **防止编译器合并/消除 `asm goto` 块与 `-Os` 反内联**：
+   - `asm goto` 自身隐式带 `volatile` 语义，不会跨控制流被静默删除；同时将 `static_branch_*` 以及各子系统头文件中的薄封装谓词（如 `arch::cpu::has_init()`、`cpu::current_is_initialized()`、`arch::paging::pcid_enabled()`、`accounting::full_boundary_enabled()`、`timer::full_nohz_enabled()`）标记为 `[[gnu::always_inline]] inline`，避免 `-Os` 将其退化为 `call + test + jz`，确保每个调用点直接内联为 5 字节占位并生成独立的 `.jump_table` 条目。
+4. **`-mcmodel=large` 翻译单元保护**：
+   - 通过 `NAOS_CODE_PATCHING_ACTIVE`（要求 `NAOS_KERNEL_CODE_PATCHING_ENABLED && !defined(__code_model_large__)`）确保大代码模型引导单元永不发射 32 位 PC-relative 修补元数据。
 
 ### 4.5 两阶段安全 Patching 协议与冻结机制
 
@@ -297,7 +299,13 @@ FROZEN（多核运行态，Phase 1/2 冻结：再次调用 static_key_enable/dis
 | :--- | :--- | :--- | :--- | :--- |
 | **1** | **FPU 上下文保存** | [arch/task.cc](file:///home/fox/code/naos/naos/src/kernel/arch/task.cc#L331-L340) | `xsave (%0)` → `xsaveopt (%0)`（特性 `feature::xsaveopt`） | 作为 Phase 1 首个端到端验证场景；消除 `cpu_has_xsaveopt()` 静态局部缓存与分支。 |
 | **2** | **Usercopy SMAP 保护（预留）** | [usercopy.cc](file:///home/fox/code/naos/naos/src/kernel/usercopy.cc#L39-L53) | `nop3` → `stac` / `clac`（特性 `feature::smap`） | 后续开启 SMAP 时直接复用；注意异常恢复标签 `1:` 必须锚定在 `rep movsb` 上，避免影响 `recover_page_fault()` 对 `regs->rip` 的精确比对。 |
-| **3** | **内存原语 ERMS/FSRM 加速（预留）** | [memory_primitives.cc](file:///home/fox/code/naos/naos/src/kernel/memory_primitives.cc#L26-L109) | 大块拷贝通过 static key / alternative 分流到 `rep movsb`/`rep stosb` | 复用 [cpu_info.cc](file:///home/fox/code/naos/naos/src/kernel/arch/cpu_info.cc#L386-L387) 已探测的 `erms`/`fsrm` 特性。 |
+| **3** | **内存原语 ERMS/FSRM 加速（已实施）** | [memory_primitives.cc](file:///home/fox/code/naos/naos/src/kernel/memory_primitives.cc#L26-L135) | 大块拷贝（`>= 256B` ERMS / `>= 64B` FSRM）与清零（`>= 256B` ERMS）通过 `erms_enabled_key` / `fsrm_enabled_key` 静态分流到 `rep movsb`/`rep stosb` | 复用 [cpu_info.cc](file:///home/fox/code/naos/naos/src/kernel/arch/cpu_info.cc#L386-L387) 已探测的 `erms`/`fsrm` 特性，启动点 A 生效；`OS_KERNEL` 宏隔离以兼容宿主单元测试。 |
+
+### 5.3 伴随热路径收口（已实施）
+
+- **`accounting.cc` 手工 `patch_site()` 收口**：统一改用 `arch::patch::text_poke()` + `serialize_pipeline()`，并在 Debug / KASAN 构建下完全跳过 `.text` 写入（由 `full_boundary_enabled()` 语义兜底），确保 Debug/KASAN 零 `.text` 写操作。
+- **`arch/task.cc` 消除 `cpu_xsave_mask()` 缓存分支**：在启动点 A 一次性初始化 `active_xsave_mask`，`save_sse_context()` / `load_sse_context()` 直接读取，消除静态局部缓存分支与函数调用。
+- **`timer.cc` `nohz_off_key` 静态化**：在 `request_tick_restart()` 与 `restore_tick_locked()` 热路径使用 `nohz_off_key` / `full_nohz_key` 消除 `active_nohz_mode` 访存分支。
 
 ---
 
@@ -312,9 +320,9 @@ FROZEN（多核运行态，Phase 1/2 冻结：再次调用 static_key_enable/dis
 4. **Release `-flto -Os` 反汇编门禁**：
    - 在 Release 产物的验证脚本中抽检 `.jump_table` 条目：确认每个 `code_offset` 指向的字节确实是合法的 5 字节 NOP（`0f 1f 44 00 00`）或 5 字节 JMP（`e9 xx xx xx xx`），且 `target_offset` 位于同一 `.text` 段内。
 5. **可观测性**：
-   - 启动完成后打印一行摘要日志，例如：
-     `patch: alternatives=N applied=M, static_keys early=X smp=Y frozen=yes`
-     （Debug / KASAN 下打印 `patch: disabled (debug/kasan build)`）。
+   - 启动完成后打印一行摘要日志：
+     `patch: alternatives=N applied=M static_keys total=T early=X smp=Y fallback_patch=on|off frozen=yes`
+     （Debug / KASAN 下打印 `patch: disabled (debug/kasan build)`，手动关闭 `NAOS_KERNEL_CODE_PATCHING=OFF` 时打印 `patch: disabled (build option off)`）。
 
 ---
 
@@ -361,4 +369,4 @@ FROZEN（多核运行态，Phase 1/2 冻结：再次调用 static_key_enable/dis
 
 - **无退化底线**：所有负载（M1–M5）在 `Patch=ON` 下不得出现统计显著的延迟劣化或吞吐下降；内核静态元数据段（`.altinstructions` + `.altinstr_replacement` + `.jump_table`）总增量控制在合理范围（预期数 KiB 量级）。
 - **收益真实性**：M1（高频轻量 syscall）、M4（`xsaveopt`）与 M6（反汇编指令数/原子读消除）应呈现清晰、可复现的正向改善；若某项迁移点在微基准与端到端均无收益且增加维护复杂度，则按 `KERNEL_FOUNDATION_PERFORMANCE_ADR.md` 原则不强行合入。
-- **实测归档**：实施完成后，参照 [`IPC_PERFORMANCE_MEASUREMENTS.md`](IPC_PERFORMANCE_MEASUREMENTS.md) 格式将完整交错 A/B 数据归档至 `doc/KERNEL_CODE_PATCHING_MEASUREMENTS.md`，并将本 PRD 转为 ADR。
+- **实测归档**：完整交错 A/B 数据与 M6 静态产物对比已归档至 [`KERNEL_CODE_PATCHING_MEASUREMENTS.md`](KERNEL_CODE_PATCHING_MEASUREMENTS.md)，本决策记录状态已更新为 `Accepted（已实施）`。

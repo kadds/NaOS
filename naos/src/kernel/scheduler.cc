@@ -480,6 +480,14 @@ void finish_switch()
     migrate_affinity(owner);
 }
 
+bool has_ready_tasks(cpu::cpu_data_t &owner) noexcept
+{
+    if (unlikely(!is_init.load(std::memory_order_acquire)))
+        return false;
+    return real_time_schedulers->scheduleable_task_count(owner) != 0 ||
+           normal_schedulers->scheduleable_task_count(owner) != 0;
+}
+
 void schedule()
 {
     if (unlikely(!is_init.load(std::memory_order_acquire)))

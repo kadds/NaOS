@@ -3,6 +3,7 @@
 #include "kernel/common.hpp"
 #include "kernel/mm/kasan.hpp"
 #include "kernel/mm/page.hpp"
+#include "kernel/static_key.hpp"
 #include "lock.hpp"
 #include "wait.hpp"
 
@@ -303,9 +304,26 @@ class cpu_data_t
 
     task::wait_queue_t *get_soft_irq_wait_queue() { return soft_irq_wait_queue; }
 };
+extern kernel::patch::static_key_false cpu_has_init_key;
+extern kernel::patch::static_key_false cpu_all_initialized_key;
 NAOS_KASAN_NOSAN cpu_data_t &current();
-NAOS_KASAN_NOSAN bool has_init();
-NAOS_KASAN_NOSAN bool current_is_initialized();
+NAOS_KASAN_NOSAN bool has_init_slow() noexcept;
+NAOS_KASAN_NOSAN bool current_is_initialized_slow() noexcept;
+void mark_all_initialized() noexcept;
+
+[[gnu::always_inline]] inline NAOS_KASAN_NOSAN bool has_init() noexcept
+{
+    if (kernel::patch::static_branch_likely(cpu_has_init_key))
+        return true;
+    return has_init_slow();
+}
+
+[[gnu::always_inline]] inline NAOS_KASAN_NOSAN bool current_is_initialized() noexcept
+{
+    if (kernel::patch::static_branch_likely(cpu_all_initialized_key))
+        return true;
+    return current_is_initialized_slow();
+}
 void init();
 /// get cpu count
 u64 count();

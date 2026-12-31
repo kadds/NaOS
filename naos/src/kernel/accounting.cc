@@ -5,6 +5,7 @@
 #include "kernel/arch/tsc.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/kasan.hpp"
+#include "kernel/patch.hpp"
 #include "kernel/task.hpp"
 #include "kernel/time/event_clock.hpp"
 
@@ -12,8 +13,6 @@ KLOG_MODULE(kernel);
 
 namespace
 {
-volatile bool full_boundary_active = false;
-
 template <typename Atomic> void increment_saturated(Atomic &counter) noexcept
 {
     auto old = counter.load(std::memory_order_relaxed);
@@ -148,11 +147,10 @@ void patch_site(char *begin, char *end, bool keep_call) noexcept
         KLOG_PANIC("accounting patch site has unexpected size {}", static_cast<u64>(length));
     if (keep_call)
         return;
+#if NAOS_KERNEL_CODE_PATCHING_ENABLED
     constexpr u8 nop[5] = {0x0f, 0x1f, 0x44, 0x00, 0x00};
-    auto *target = reinterpret_cast<volatile u8 *>(begin);
-    for (u32 index = 0; index < 5; ++index)
-        target[index] = nop[index];
-    _mfence();
+    arch::patch::text_poke(begin, nop, sizeof(nop));
+#endif
 }
 } // namespace
 
@@ -172,6 +170,8 @@ extern "C" char naos_account_exception_exit_site_end[];
 namespace accounting
 {
 
+DEFINE_STATIC_KEY_FALSE(full_boundary_key);
+
 thread_switch_fn thread_switch_hook = &on_thread_switch_noop;
 
 void configure(bool full_enabled) noexcept
@@ -182,11 +182,14 @@ void configure(bool full_enabled) noexcept
     patch_site(naos_account_irq_exit_site, naos_account_irq_exit_site_end, full_enabled);
     patch_site(naos_account_exception_enter_site, naos_account_exception_enter_site_end, full_enabled);
     patch_site(naos_account_exception_exit_site, naos_account_exception_exit_site_end, full_enabled);
+#if NAOS_KERNEL_CODE_PATCHING_ENABLED
+    if (!full_enabled)
+        arch::patch::serialize_pipeline();
+#endif
     thread_switch_hook = full_enabled ? &on_thread_switch_full : &on_thread_switch_noop;
-    full_boundary_active = full_enabled;
+    if (full_enabled)
+        kernel::patch::static_key_enable(full_boundary_key);
 }
-
-bool full_boundary_enabled() noexcept { return full_boundary_active; }
 
 void init_cpu() noexcept
 {
@@ -195,7 +198,7 @@ void init_cpu() noexcept
     acct.set_state(cpu::account_state::idle);
     acct.irq_depth = 0;
     acct.exception_depth = 0;
-    if (full_boundary_active)
+    if (full_boundary_key.enabled())
     {
         acct.set_stamp(read_tsc_raw());
     }
@@ -208,7 +211,7 @@ void init_cpu() noexcept
 
 void account_tick(cpu::cpu_data_t &owner, cpu::account_state new_state, u64 now_ns) noexcept
 {
-    if (full_boundary_active)
+    if (full_boundary_enabled())
         return;
     auto &acct = owner.edit_accounting();
     auto &metrics = owner.edit_metrics();
@@ -246,7 +249,7 @@ void account_tick(cpu::cpu_data_t &owner, cpu::account_state new_state, u64 now_
 
 void on_thread_switch_full(const task::thread_t *next) noexcept
 {
-    if (!full_boundary_active || !::cpu::current_is_initialized())
+    if (!full_boundary_enabled() || !::cpu::current_is_initialized())
         return;
     auto &owner = ::cpu::current();
     cpu::account_state next_state = cpu::account_state::kernel;
@@ -267,7 +270,7 @@ u64 thread_user_time_us(const task::thread_t *thread) noexcept
 {
     if (thread == nullptr)
         return 0;
-    if (!full_boundary_active)
+    if (!full_boundary_enabled())
         return thread->statistics.user_time;
     u64 cycles = thread->user_cycles.load(std::memory_order_relaxed);
     cycles = add_saturated(cycles, pending_thread_cycles(thread, cpu::account_state::user));
@@ -278,7 +281,7 @@ u64 thread_sys_time_us(const task::thread_t *thread) noexcept
 {
     if (thread == nullptr)
         return 0;
-    if (!full_boundary_active)
+    if (!full_boundary_enabled())
         return thread->statistics.sys_time;
     u64 cycles = thread->sys_cycles.load(std::memory_order_relaxed);
     cycles = add_saturated(cycles, pending_thread_cycles(thread, cpu::account_state::kernel));
@@ -289,7 +292,7 @@ cpu_time_snapshot snapshot_cpu_time(const cpu::cpu_data_t &owner) noexcept
 {
     const auto &metrics = owner.get_metrics();
     cpu_time_snapshot result{};
-    if (!full_boundary_active)
+    if (!full_boundary_enabled())
     {
         result.user_ns = metrics.user_time_ns.load(std::memory_order_relaxed);
         result.kernel_ns = metrics.kernel_time_ns.load(std::memory_order_relaxed);
@@ -341,7 +344,7 @@ cpu_time_snapshot snapshot_cpu_time(const cpu::cpu_data_t &owner) noexcept
 
 ExportC NAOS_KASAN_NOSAN void naos_account_syscall_enter()
 {
-    if (unlikely(!full_boundary_active) || !::cpu::current_is_initialized())
+    if (!accounting::full_boundary_enabled() || !::cpu::current_is_initialized())
         return;
     auto &owner = ::cpu::current();
     full_transition(owner, cpu::account_state::kernel, read_tsc_raw());
@@ -349,7 +352,7 @@ ExportC NAOS_KASAN_NOSAN void naos_account_syscall_enter()
 
 ExportC NAOS_KASAN_NOSAN void naos_account_syscall_exit()
 {
-    if (unlikely(!full_boundary_active) || !::cpu::current_is_initialized())
+    if (!accounting::full_boundary_enabled() || !::cpu::current_is_initialized())
         return;
     auto &owner = ::cpu::current();
     full_transition(owner, cpu::account_state::user, read_tsc_raw());
@@ -357,7 +360,7 @@ ExportC NAOS_KASAN_NOSAN void naos_account_syscall_exit()
 
 ExportC NAOS_KASAN_NOSAN void naos_account_irq_enter()
 {
-    if (unlikely(!full_boundary_active) || !::cpu::current_is_initialized())
+    if (!accounting::full_boundary_enabled() || !::cpu::current_is_initialized())
         return;
     auto &owner = ::cpu::current();
     auto &acct = owner.edit_accounting();
@@ -370,7 +373,7 @@ ExportC NAOS_KASAN_NOSAN void naos_account_irq_enter()
 
 ExportC NAOS_KASAN_NOSAN void naos_account_irq_exit()
 {
-    if (unlikely(!full_boundary_active) || !::cpu::current_is_initialized())
+    if (!accounting::full_boundary_enabled() || !::cpu::current_is_initialized())
         return;
     auto &owner = ::cpu::current();
     auto &acct = owner.edit_accounting();
@@ -385,7 +388,7 @@ ExportC NAOS_KASAN_NOSAN void naos_account_irq_exit()
 
 ExportC NAOS_KASAN_NOSAN void naos_account_exception_enter()
 {
-    if (unlikely(!full_boundary_active) || !::cpu::current_is_initialized())
+    if (!accounting::full_boundary_enabled() || !::cpu::current_is_initialized())
         return;
     auto &owner = ::cpu::current();
     auto &acct = owner.edit_accounting();
@@ -398,7 +401,7 @@ ExportC NAOS_KASAN_NOSAN void naos_account_exception_enter()
 
 ExportC NAOS_KASAN_NOSAN void naos_account_exception_exit()
 {
-    if (unlikely(!full_boundary_active) || !::cpu::current_is_initialized())
+    if (!accounting::full_boundary_enabled() || !::cpu::current_is_initialized())
         return;
     auto &owner = ::cpu::current();
     auto &acct = owner.edit_accounting();

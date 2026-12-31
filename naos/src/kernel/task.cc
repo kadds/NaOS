@@ -4677,13 +4677,18 @@ ExportC void kernel_return() { yield_preempt(); }
 
 ExportC void naos_record_syscall()
 {
-    if (auto *thread = current(); thread != nullptr)
+    if (auto *thread = current(); likely(thread != nullptr))
     {
-        thread->in_syscall.store(true, std::memory_order_release);
-        thread->syscalls.fetch_add(1, std::memory_order_relaxed);
+        if (accounting::full_boundary_enabled())
+            thread->in_syscall.store(true, std::memory_order_release);
+        const u64 prev = thread->syscalls.load(std::memory_order_relaxed);
+        thread->syscalls.store(prev + 1, std::memory_order_relaxed);
     }
     if (cpu::current_is_initialized())
-        cpu::current().edit_metrics().syscalls.fetch_add(1, std::memory_order_relaxed);
+    {
+        auto &counter = cpu::current().edit_metrics().syscalls;
+        counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
 }
 
 namespace
@@ -4811,31 +4816,44 @@ ExportC void userland_return(regs_t *regs)
     arch::idt::disable();
     for (;;)
     {
-        scheduler::schedule();
-        auto *thd = current();
-        if (thd == nullptr || thd->process == nullptr)
+        auto &owner = cpu::current();
+        auto *thd = owner.get_task();
+        const bool need_sched =
+            thd == nullptr || thd->process == nullptr || thd->state != thread_state::running ||
+            (thd->attributes & (thread_attributes::need_schedule | thread_attributes::block_to_stop)) != 0 ||
+            owner.affinity_pending || owner.ipc_handoff_hint != nullptr || owner.cleanup_head != nullptr ||
+            scheduler::has_ready_tasks(owner);
+        if (unlikely(need_sched))
+        {
+            scheduler::schedule();
+            thd = current();
+        }
+        if (unlikely(thd == nullptr || thd->process == nullptr))
             continue;
         const auto attributes = thd->process->attributes.load(std::memory_order_acquire);
-        if (attributes & process_attributes::exiting)
+        if (unlikely(attributes & process_attributes::exiting))
             task::do_exit_thread(0);
         const bool userspace = (attributes & process_attributes::userspace) != 0;
-        if (thd->state != thread_state::running || (thd->attributes & thread_attributes::block_to_stop) ||
-            (userspace && thd->process->mm_info == nullptr))
+        if (unlikely(thd->state != thread_state::running || (thd->attributes & thread_attributes::block_to_stop) ||
+                     (userspace && thd->process->mm_info == nullptr)))
             continue;
 
         // A default signal action can initiate exit or stop the current
         // thread. Complete exit here and recheck stopped threads on resume.
         const bool ready = prepare_signal_return(thd, regs);
-        if (thd->process->attributes.load(std::memory_order_acquire) & process_attributes::exiting)
+        if (unlikely(thd->process->attributes.load(std::memory_order_acquire) & process_attributes::exiting))
             task::do_exit_thread(0);
-        if (!ready || thd->state != thread_state::running || (thd->attributes & thread_attributes::block_to_stop))
+        if (unlikely(!ready || thd->state != thread_state::running ||
+                     (thd->attributes & thread_attributes::block_to_stop)))
             continue;
 #if defined(NAOS_KASAN_SHADOW)
         if (userspace && !memory::kasan::reset_kernel_stack_shadow(thd->kernel_stack_top))
             KLOG_PANIC("KASAN could not reset the user kernel stack shadow");
 #endif
-        if (regs != nullptr && regs->vector == 256)
+        if (accounting::full_boundary_enabled() && regs != nullptr && regs->vector == 256)
             thd->in_syscall.store(false, std::memory_order_release);
+        if (unlikely(thd->register_info != nullptr && thd->register_info->sse_saved))
+            load_sse_context();
         return;
     }
 }

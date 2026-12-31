@@ -1,6 +1,7 @@
 #pragma once
 #include "freelibcxx/delegate.hpp"
 #include "kernel/common.hpp"
+#include "kernel/static_key.hpp"
 #include "kernel/types.hpp"
 struct regs_t;
 
@@ -74,9 +75,13 @@ diagnostics_snapshot diagnostics() noexcept;
 /// Format one periodic diagnostics summary record (called from a log worker).
 void emit_diagnostics_log();
 
+extern kernel::patch::static_key_false full_nohz_key;
 nohz_mode get_nohz_mode() noexcept;
 const char *nohz_mode_name(nohz_mode mode) noexcept;
-bool full_nohz_enabled() noexcept;
+[[gnu::always_inline]] inline bool full_nohz_enabled() noexcept
+{
+    return kernel::patch::static_branch_unlikely(full_nohz_key);
+}
 
 ///
 /// Per-CPU scheduler tick / housekeeping integration.

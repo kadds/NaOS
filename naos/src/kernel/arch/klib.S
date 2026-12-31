@@ -157,11 +157,7 @@ _sys_call:
     pushq %r10 # rsp
     subq $0x28, %rsp
     pushq %rax 
-    subq $0x8, %rsp # func
-	movq %es,	%rax
-	pushq %rax
-	movq %ds,	%rax
-	pushq %rax
+    subq $0x18, %rsp # func + es + ds (base ignored in 64-bit long mode)
 	pushq %rbp
 	pushq %rdi
 	pushq %rsi
@@ -216,9 +212,6 @@ sys_call_label2:
     movq %rsp, %rdi
     callq userland_return
 
-    cli
-	callq load_sse_context
-
 .globl _sys_ret
 _sys_ret:
 .globl naos_account_syscall_exit_site
@@ -246,11 +239,7 @@ naos_account_syscall_exit_site_end:
 	popq %rsi
     popq %rdi
 	popq %rbp
-	popq %rax
-	movq %rax, %ds	
-	popq %rax
-	movq %rax, %es
-    addq $0x8, %rsp # func
+    addq $0x18, %rsp # ds + es + func (avoid slow segment loads on sysretq)
     popq %rax
     addq $0x28, %rsp
     popq %rsp

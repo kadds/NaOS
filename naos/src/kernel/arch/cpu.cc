@@ -25,6 +25,7 @@ cpu_t per_cpu_data[max_cpu_support];
 // number of CPUs whose per-CPU state is fully initialized.
 std::atomic_int next_cpuid = 0;
 std::atomic_int last_cpuid = 0;
+DEFINE_STATIC_KEY_FALSE_FALLBACK(arch_cpu_initialized_key);
 
 void *get_rsp()
 {
@@ -103,7 +104,9 @@ cpuid_t init_runtime()
     return cpuid;
 }
 
-bool has_init() { return last_cpuid >= 1; }
+bool has_init_slow() noexcept { return last_cpuid.load(std::memory_order_acquire) >= 1; }
+
+void mark_initialized() noexcept { kernel::patch::static_key_enable(arch_cpu_initialized_key); }
 
 NAOS_KASAN_NOSAN __attribute__((noinline)) cpuid_t current_kasan_id()
 {

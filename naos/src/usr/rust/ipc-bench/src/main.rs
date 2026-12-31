@@ -649,7 +649,43 @@ mod naos_bench {
         let _ = desc;
     }
 
+    pub fn run_syscall_bench(iters: usize, warmup: usize) {
+        let total_iters = iters.max(10_000);
+        let warmup_iters = warmup.max(1_000);
+        for _ in 0..warmup_iters {
+            unsafe {
+                let _ = sys::_s_current_tid();
+            }
+        }
+        const BATCH: usize = 200;
+        let batches = (total_iters / BATCH).max(1);
+        let actual_iters = batches * BATCH;
+        let mut batch_ns = Vec::with_capacity(batches);
+        let t0 = Instant::now();
+        for _ in 0..batches {
+            let b0 = Instant::now();
+            for _ in 0..BATCH {
+                unsafe {
+                    let _ = sys::_s_current_tid();
+                }
+            }
+            batch_ns.push(b0.elapsed().as_nanos() as u64 / BATCH as u64);
+        }
+        let elapsed = t0.elapsed();
+        batch_ns.sort_unstable();
+        let p50 = batch_ns[batch_ns.len() / 2];
+        let p95 = batch_ns[(batch_ns.len() * 95) / 100];
+        let p99 = batch_ns[((batch_ns.len() * 99) / 100).min(batch_ns.len() - 1)];
+        let avg_ns = elapsed.as_nanos() as f64 / actual_iters as f64;
+        let syscalls_s = actual_iters as f64 / elapsed.as_secs_f64();
+        println!(
+            "BENCH M1 op=current_tid iters={} avg_ns={:.1} p50_ns={} p95_ns={} p99_ns={} syscalls_s={:.1}",
+            actual_iters, avg_ns, p50, p95, p99, syscalls_s
+        );
+    }
+
     pub fn run_fpu_stress() {
+        let t0 = Instant::now();
         let mut handles = Vec::new();
         for tid in 0..4u64 {
             handles.push(thread::spawn(move || {
@@ -691,7 +727,8 @@ mod naos_bench {
                 );
             }
         }
-        println!("STRESS fpu-stress PASS");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("STRESS fpu-stress PASS elapsed_ms={:.2}", elapsed_ms);
     }
 
     #[target_feature(enable = "avx2")]
@@ -749,6 +786,7 @@ mod naos_bench {
             println!("STRESS avx2-stress SKIP (no avx2)");
             return;
         }
+        let t0 = Instant::now();
         let mut handles = Vec::new();
         for tid in 0..4u64 {
             handles.push(thread::spawn(move || {
@@ -762,10 +800,12 @@ mod naos_bench {
         for h in handles {
             h.join().expect("avx2 worker");
         }
-        println!("STRESS avx2-stress PASS");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("STRESS avx2-stress PASS elapsed_ms={:.2}", elapsed_ms);
     }
 
     pub fn run_pcid_tlb_stress() {
+        let t0 = Instant::now();
         let mut handles = Vec::new();
         for tid in 0..4u64 {
             handles.push(thread::spawn(move || {
@@ -786,7 +826,8 @@ mod naos_bench {
         for h in handles {
             h.join().expect("pcid worker");
         }
-        println!("STRESS pcid-tlb-stress PASS");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("STRESS pcid-tlb-stress PASS elapsed_ms={:.2}", elapsed_ms);
     }
 
     pub fn run_ipc_call_stress() {
@@ -1101,6 +1142,14 @@ mod naos_bench {
             "b4" => run_b4(sd_raw, iters),
             "b5" => run_b5(sd_raw, iters, warmup),
             "b6" => run_b6(sd_raw, iters),
+            "syscall" => run_syscall_bench(iters, warmup),
+            "patch-bench" => {
+                run_syscall_bench(200_000, 10_000);
+                run_b5(sd_raw, 5000, 500);
+                run_b2(sd_raw, 2000, 200);
+                run_fpu_stress();
+                run_pcid_tlb_stress();
+            }
             other => {
                 eprintln!("unknown mode: {other}");
                 std::process::exit(2);

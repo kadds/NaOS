@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernel/cpu.hpp"
+#include "kernel/static_key.hpp"
 
 namespace task
 {
@@ -13,8 +14,13 @@ namespace accounting
 /// Select the CPU-time accounting path.  `full_enabled` installs the runtime
 /// boundary accounting path; otherwise the assembly boundary call sites are
 /// patched to NOPs so off/idle syscall and interrupt paths pay no overhead.
+extern kernel::patch::static_key_false full_boundary_key;
+
 void configure(bool full_enabled) noexcept;
-bool full_boundary_enabled() noexcept;
+[[gnu::always_inline]] inline NAOS_KASAN_NOSAN bool full_boundary_enabled() noexcept
+{
+    return kernel::patch::static_branch_unlikely(full_boundary_key);
+}
 
 /// Initialize the current CPU's state machine once its clock is selected.
 void init_cpu() noexcept;

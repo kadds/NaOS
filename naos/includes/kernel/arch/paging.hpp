@@ -4,6 +4,7 @@
 #include "kernel/common.hpp"
 #include "kernel/log.hpp"
 #include "kernel/mm/page.hpp"
+#include "kernel/static_key.hpp"
 #include <cstddef>
 #include <type_traits>
 
@@ -224,10 +225,18 @@ void init_ap();
 bool enable_nx();
 /// Program IA32_PAT so PA4 (PAT=1, PCD=0, PWT=0) maps to Write-Combining (WC).
 bool enable_pat();
+extern kernel::patch::static_key_false pcid_enabled_key;
+extern kernel::patch::static_key_false invpcid_enabled_key;
 /// Enable CR4.PCIDE on the current CPU when supported and allowed by cmdline.
 bool enable_pcid();
-bool pcid_enabled();
-bool invpcid_enabled();
+[[gnu::always_inline]] inline bool pcid_enabled() noexcept
+{
+    return kernel::patch::static_branch_likely(pcid_enabled_key);
+}
+[[gnu::always_inline]] inline bool invpcid_enabled() noexcept
+{
+    return kernel::patch::static_branch_likely(invpcid_enabled_key);
+}
 void invpcid_single_context(u16 pcid);
 void invpcid_all_nonglobal();
 void initialize_non_available_aliases();

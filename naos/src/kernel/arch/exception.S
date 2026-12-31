@@ -54,8 +54,6 @@ return_code:
 	je need_preempt
     movq %rsp, %rdi
     callq userland_return
-	cli
-	callq load_sse_context
 	jmp endjmp
  need_preempt:
 	# Do not preempt on the way out of an exception that interrupted an

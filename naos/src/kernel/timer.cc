@@ -26,6 +26,10 @@
 KLOG_MODULE(kernel);
 namespace timer
 {
+DEFINE_STATIC_KEY_FALSE(full_nohz_key);
+DEFINE_STATIC_KEY_FALSE(nohz_off_key);
+DEFINE_STATIC_KEY_FALSE_FALLBACK(fast_event_clocks_ready_key);
+
 namespace
 {
 constexpr u32 max_due_timer_callbacks_per_tick = 32;
@@ -317,7 +321,6 @@ std::atomic_uint64_t late_deadlines{0};
 std::atomic_uint64_t ap_registration_failures{0};
 std::atomic_uint64_t stale_interrupts{0};
 std::atomic_uint64_t source_arm_failures{0};
-std::atomic_bool fast_event_clocks_ready{false};
 nohz_mode requested_nohz_mode = nohz_mode::idle;
 nohz_mode active_nohz_mode = nohz_mode::idle;
 u64 summary_interval_ns = 0;
@@ -365,7 +368,7 @@ cpu_timer_t *current_timer_queue() noexcept
 
 timeclock::event_clock *get_event_clock() noexcept
 {
-    if (likely(fast_event_clocks_ready.load(std::memory_order_acquire)))
+    if (kernel::patch::static_branch_likely(fast_event_clocks_ready_key))
         return cpu::current().get_event_clock();
     if (!cpu::has_init())
         return nullptr;
@@ -790,6 +793,10 @@ void select_bsp_policy() noexcept
     lapic_timer_selection_reason =
         requested_timer == lapic_timer_param::oneshot || selected_tsc_deadline ? nullptr : tsc_deadline_reason;
     accounting::configure(active_nohz_mode == nohz_mode::full);
+    if (active_nohz_mode == nohz_mode::full)
+        kernel::patch::static_key_enable(full_nohz_key);
+    else if (active_nohz_mode == nohz_mode::off)
+        kernel::patch::static_key_enable(nohz_off_key);
 
     if (summary_interval_ns == 0)
         summary_interval_configured = false;
@@ -1161,7 +1168,7 @@ void init()
         if (clock == nullptr)
             KLOG_PANIC("CPU {} has no event clock", cpu::current().id());
         cpu::current().set_event_clock(clock);
-        fast_event_clocks_ready.store(true, std::memory_order_release);
+        kernel::patch::static_key_enable(fast_event_clocks_ready_key);
         select_bsp_policy();
     }
     else
@@ -1404,8 +1411,6 @@ const char *nohz_mode_name(nohz_mode mode) noexcept
     return "off";
 }
 
-bool full_nohz_enabled() noexcept { return active_nohz_mode == nohz_mode::full; }
-
 void start_scheduler_tick_cpu() noexcept
 {
     auto *queue = current_timer_queue();
@@ -1431,7 +1436,7 @@ void start_scheduler_tick_cpu() noexcept
 
 void request_tick_restart(cpu::cpu_data_t &owner, tick_restart_reason reason) noexcept
 {
-    if (active_nohz_mode == nohz_mode::off)
+    if (kernel::patch::static_branch_unlikely(nohz_off_key))
         return;
     const u32 id = owner.id();
     if (id >= arch::cpu::max_cpu_support)
@@ -1463,14 +1468,14 @@ void restore_tick_locked(cpu::cpu_data_t &owner, bool next_is_idle, bool can_bus
     if (queue == nullptr)
         return;
     tick_state desired = tick_state::periodic;
-    if (active_nohz_mode == nohz_mode::off)
+    if (kernel::patch::static_branch_unlikely(nohz_off_key))
         desired = tick_state::periodic;
     else if (next_is_idle)
         desired = tick_state::idle_stopped;
-    else if (active_nohz_mode == nohz_mode::idle)
-        desired = tick_state::periodic;
-    else
+    else if (kernel::patch::static_branch_unlikely(full_nohz_key))
         desired = can_busy_stop ? tick_state::busy_stopped : tick_state::periodic;
+    else
+        desired = tick_state::periodic;
 
     uctx::RawSpinLockUninterruptibleContext guard(queue->lock);
     if (desired == tick_state::periodic && queue->state != tick_state::periodic && queue->pending_restart_reasons == 0)
