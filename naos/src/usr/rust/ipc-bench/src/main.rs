@@ -694,6 +694,77 @@ mod naos_bench {
         println!("STRESS fpu-stress PASS");
     }
 
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_step_and_check(tid: u64, iter: u64) {
+        let base = tid.wrapping_mul(0x0101_0101_0101_0101u64).wrapping_add(iter);
+        let init: [u64; 4] = [
+            base ^ 0x1111_2222_3333_4444u64,
+            base ^ 0x5555_6666_7777_8888u64,
+            base ^ 0x9999_aaaa_bbbb_ccccu64,
+            base ^ 0xdddd_eeee_ffff_0123u64,
+        ];
+        let delta: [u64; 4] = [1, 2, 3, 4];
+        let mut out = [0u64; 4];
+        // Hold distinct values in both lower and upper 128-bit lanes of YMM6/YMM7
+        // across a direct syscall (yield on every 4th iter, current_tid otherwise)
+        // to prove XSAVEOPT/XRSTOR preserves the full 256-bit YMM register state.
+        let syscall_nr: u64 = if iter % 4 == 0 {
+            14 // NA_SYSCALL_YIELD
+        } else {
+            8 // NA_SYSCALL_CURRENT_TID
+        };
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu ymm6, [{init}]",
+                "vmovdqu ymm7, [{delta}]",
+                "vpaddq ymm6, ymm6, ymm7",
+                "mov r10, rsp",
+                "syscall",
+                "vpaddq ymm6, ymm6, ymm7",
+                "vmovdqu [{out}], ymm6",
+                "vzeroupper",
+                init = in(reg) init.as_ptr(),
+                delta = in(reg) delta.as_ptr(),
+                out = in(reg) out.as_mut_ptr(),
+                inout("rax") syscall_nr => _,
+                out("rcx") _,
+                out("r10") _,
+                out("r11") _,
+                out("ymm6") _,
+                out("ymm7") _,
+            );
+        }
+        for lane in 0..4 {
+            let expected = init[lane].wrapping_add(delta[lane].wrapping_mul(2));
+            assert_eq!(
+                out[lane], expected,
+                "AVX2 YMM lane {lane} corrupted tid={tid} iter={iter}: got={:#x} expected={:#x}",
+                out[lane], expected
+            );
+        }
+    }
+
+    pub fn run_avx2_stress() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            println!("STRESS avx2-stress SKIP (no avx2)");
+            return;
+        }
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            handles.push(thread::spawn(move || {
+                for iter in 0..2000u64 {
+                    unsafe {
+                        avx2_step_and_check(tid, iter);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("avx2 worker");
+        }
+        println!("STRESS avx2-stress PASS");
+    }
+
     pub fn run_pcid_tlb_stress() {
         let mut handles = Vec::new();
         for tid in 0..4u64 {
@@ -1017,6 +1088,7 @@ mod naos_bench {
             }
             "stress" => {
                 run_fpu_stress();
+                run_avx2_stress();
                 run_pcid_tlb_stress();
                 run_ipc_call_stress();
             }

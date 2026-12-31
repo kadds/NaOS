@@ -40,6 +40,7 @@ enum class feature
     osxsave,
     xsaveopt,
     avx,
+    avx2,
     erms,
     fsrm,
     rdseed,
@@ -84,6 +85,8 @@ struct tsc_cpuid15_info
 void init();
 /// check if has the feature
 bool has_feature(feature f);
+/// Returns the active XCR0 feature bitmask for XSAVE/XRSTOR (0x7 when AVX is enabled, else 0x3).
+u32 xsave_mask();
 
 struct cpuid_result
 {

@@ -42,7 +42,8 @@ struct frame_t
     u64 restorer;
     siginfo_t info;
     ucontext_t context;
-    u8 fpstate[576];
+    // 512B legacy x87/SSE + 64B XSAVE header + 256B AVX/AVX2 YMM_Hi128.
+    u8 fpstate[832];
 };
 
 inline constexpr u32 reg_r8 = 0;
@@ -73,7 +74,7 @@ static_assert(sizeof(siginfo_t) == 128);
 static_assert(sizeof(stack_t) == 24);
 static_assert(sizeof(mcontext_t) == 256);
 static_assert(sizeof(ucontext_t) == 304);
-static_assert(sizeof(frame_t) == 1016);
+static_assert(sizeof(frame_t) == 1272);
 
 inline void capture(ucontext_t &context, const regs_t &regs, bool syscall_origin, u64 signal_mask, u64 stack_bottom,
                     u64 stack_top)

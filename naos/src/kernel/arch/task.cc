@@ -308,6 +308,15 @@ bool cpu_has_xsaveopt()
     cached = arch::cpu_info::has_feature(arch::cpu_info::feature::xsaveopt) ? 1 : 0;
     return cached != 0;
 }
+
+u32 cpu_xsave_mask()
+{
+    static u32 cached = 0;
+    if (likely(cached != 0))
+        return cached;
+    cached = arch::cpu_info::xsave_mask();
+    return cached;
+}
 } // namespace
 
 ExportC void save_sse_context()
@@ -319,23 +328,14 @@ ExportC void save_sse_context()
     if (reg->sse_context && !reg->sse_saved)
     {
         void *save_to = reg->sse_context;
+        const u32 mask = cpu_xsave_mask();
         if (cpu_has_xsaveopt())
         {
-            __asm__ __volatile__("movl $0x3, %%eax\n\t"
-                                 "xorl %%edx, %%edx\n\t"
-                                 "xsaveopt (%0)\n\t"
-                                 :
-                                 : "c"(save_to)
-                                 : "rax", "rdx", "memory");
+            __asm__ __volatile__("xsaveopt (%0)\n\t" : : "r"(save_to), "a"(mask), "d"(0u) : "memory");
         }
         else
         {
-            __asm__ __volatile__("movl $0x3, %%eax\n\t"
-                                 "xorl %%edx, %%edx\n\t"
-                                 "xsave (%0)\n\t"
-                                 :
-                                 : "c"(save_to)
-                                 : "rax", "rdx", "memory");
+            __asm__ __volatile__("xsave (%0)\n\t" : : "r"(save_to), "a"(mask), "d"(0u) : "memory");
         }
         reg->sse_saved = true;
         if (cpu::current_is_initialized())
@@ -352,12 +352,8 @@ ExportC void load_sse_context()
     if (unlikely(reg->sse_context && reg->sse_saved))
     {
         void *restore_from = reg->sse_context;
-        __asm__ __volatile__("movl $0x3, %%eax\n\t"
-                             "xorl %%edx, %%edx\n\t"
-                             "xrstor (%0)\n\t"
-                             :
-                             : "c"(restore_from)
-                             : "rax", "rdx", "memory");
+        const u32 mask = cpu_xsave_mask();
+        __asm__ __volatile__("xrstor (%0)\n\t" : : "r"(restore_from), "a"(mask), "d"(0u) : "memory");
         reg->sse_saved = false;
     }
 }

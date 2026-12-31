@@ -465,7 +465,7 @@ struct thread_t
         u64 user_frame = 0;
         u64 signal_mask = 0;
         bool syscall_origin = false;
-        u8 sse_state[576]{};
+        u8 sse_state[832]{};
     };
 
     static constexpr u32 direct_io_lease_capacity = 16;

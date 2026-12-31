@@ -3,16 +3,35 @@
 
 .globl _check_sse
 _check_sse:
+    pushq %rbx
+    pushq %rcx
     pushq %rdx
     movq %cr4, %rax
     orq $0x40000, %rax
     movq %rax, %cr4
-    # check os
+    # Probe CPUID.01H:ECX[28] (AVX) and CPUID.0DH:EAX[2] (XCR0.AVX)
+    movl $0x3, %esi
+    movl $1, %eax
     xorl %ecx, %ecx
-    XGETBV 
-    orl $0x3, %eax
+    cpuid
+    testl $(1 << 28), %ecx
+    jz 1f
+    movl $0xD, %eax
+    xorl %ecx, %ecx
+    cpuid
+    testl $(1 << 2), %eax
+    jz 1f
+    cmpl $4096, %ecx
+    ja 1f
+    movl $0x7, %esi
+1:
+    xorl %ecx, %ecx
+    XGETBV
+    orl %esi, %eax
     XSETBV
     popq %rdx
+    popq %rcx
+    popq %rbx
     ret
 
 .globl _enable_sse

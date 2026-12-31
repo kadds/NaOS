@@ -518,6 +518,8 @@ bool has_feature(feature f)
             return (eax & 1u) != 0;
         case feature::avx:
             ret_cpu_feature(0x1, ecx, 28);
+        case feature::avx2:
+            ret_cpu_feature(0x7, ebx, 5);
         case feature::erms:
             ret_cpu_feature(0x7, ebx, 9);
         case feature::fsrm:
@@ -531,6 +533,18 @@ bool has_feature(feature f)
         default:
             KLOG_PANIC("Unknown feature");
     }
+}
+
+u32 xsave_mask()
+{
+    if (has_feature(feature::avx) && max_basic_number >= 0xD)
+    {
+        u32 eax = 0, ebx = 0, ecx = 0, edx = 0;
+        cpu_id(0xD, 0, eax, ebx, ecx, edx);
+        if ((eax & (1u << 2)) != 0 && ecx <= 4096u)
+            return 0x7u;
+    }
+    return 0x3u;
 }
 
 namespace
