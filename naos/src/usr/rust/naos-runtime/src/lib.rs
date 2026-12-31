@@ -1,5 +1,5 @@
 #![no_std]
-#![cfg_attr(target_os = "naos", feature(allocator_api))]
+#![cfg_attr(target_os = "naos", feature(allocator_api, thread_local))]
 
 #[cfg(any(test, all(target_os = "naos", feature = "cli")))]
 extern crate std;
@@ -41,7 +41,7 @@ pub use wait::{BlockingWaiter, ReadyEvent, wait_for_completion, wait_ready};
 
 #[cfg(feature = "alloc")]
 pub use thread::{
-    JoinHandle, ThreadError, ThreadLocal, TlsError, TlsTcbPrefix, TlsTemplate, adopt_main_tls,
+    JoinHandle, ThreadError, TlsError, TlsTcbPrefix, TlsTemplate, adopt_main_tls,
     discover_static_tls, discover_static_tls_with_bias, install_initial_tcb, populate_initial_tls,
     spawn, spawn_with_stack,
 };

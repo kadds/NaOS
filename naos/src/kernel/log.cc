@@ -491,15 +491,36 @@ void append_integer(freelibcxx::format_detail::writer &output, u64 value, size_t
     freelibcxx::format_detail::append_integer(output, value, 0, width);
 }
 
+u64 oldest_index_locked()
+{
+    if (runtime_count == 0)
+        return 0;
+    return (runtime_head + runtime_slots - runtime_count) % runtime_slots;
+}
+
 u64 oldest_sequence_locked()
 {
-    u64 oldest = 0;
-    for (u64 index = 0; index < runtime_slots; index++)
-    {
-        if (runtime_ring[index].header.sequence != 0 && (oldest == 0 || runtime_ring[index].header.sequence < oldest))
-            oldest = runtime_ring[index].header.sequence;
-    }
-    return oldest;
+    if (runtime_count == 0)
+        return 0;
+    return runtime_ring[oldest_index_locked()].header.sequence;
+}
+
+bool read_record_locked(u64 sequence, record &item)
+{
+    if (runtime_count == 0 || sequence == 0)
+        return false;
+    const u64 oldest_index = oldest_index_locked();
+    const u64 oldest = runtime_ring[oldest_index].header.sequence;
+    if (oldest == 0 || sequence < oldest)
+        return false;
+    const u64 offset = sequence - oldest;
+    if (offset >= runtime_count)
+        return false;
+    const u64 slot = (oldest_index + offset) % runtime_slots;
+    if (runtime_ring[slot].header.sequence != sequence)
+        return false;
+    item = runtime_ring[slot];
+    return true;
 }
 
 void commit_record_locked(record &result)
@@ -864,17 +885,9 @@ next_result next_for_worker(sink_id sink, u64 &cursor, record &item, u64 &gap_fi
             return next_result::gap;
         }
 
-        bool found = false;
-        for (u64 index = 0; index < runtime_slots; index++)
-        {
-            if (runtime_ring[index].header.sequence == cursor)
-            {
-                item = runtime_ring[index];
-                cursor++;
-                found = true;
-                break;
-            }
-        }
+        const bool found = read_record_locked(cursor, item);
+        if (found)
+            cursor++;
         core_lock.unlock();
         if (!found)
         {
@@ -1449,17 +1462,7 @@ i64 read_records(u64 &cursor, char *buffer, u64 capacity)
             }
             else
             {
-                bool found = false;
-                for (u64 index = 0; index < runtime_slots; index++)
-                {
-                    if (runtime_ring[index].header.sequence == cursor)
-                    {
-                        item = runtime_ring[index];
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found)
+                if (!read_record_locked(cursor, item))
                 {
                     gap_first = cursor;
                     gap_last = oldest > cursor ? oldest - 1 : cursor;
@@ -1544,15 +1547,7 @@ read_result read_records_stateless(u64 cursor, char *buffer, u64 capacity, bool 
             }
             if (current > committed)
                 break;
-            for (u64 index = 0; index < runtime_slots; index++)
-            {
-                if (runtime_ring[index].header.sequence == current)
-                {
-                    item = runtime_ring[index];
-                    found = true;
-                    break;
-                }
-            }
+            found = read_record_locked(current, item);
             if (!found)
             {
                 if (oldest > current)

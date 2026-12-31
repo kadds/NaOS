@@ -64,6 +64,13 @@ impl UnixAddress {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerCred {
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AcceptWaiter {
     pub request_id: u64,
@@ -74,11 +81,12 @@ pub struct AcceptWaiter {
 pub struct AcceptWake<C> {
     pub waiter: AcceptWaiter,
     pub channel: C,
+    pub peer_cred: PeerCred,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum AcceptOutcome<C> {
-    Accepted(C),
+    Accepted(C, PeerCred),
     WouldBlock,
     Wait { request_id: u64, responder: u64 },
 }
@@ -87,15 +95,17 @@ pub enum AcceptOutcome<C> {
 pub enum ConnectOutcome<C> {
     Connected {
         client: C,
+        peer_cred: PeerCred,
         accepted: Option<AcceptWake<C>>,
     },
 }
 
 struct Listener<C> {
     sock_type: u32,
+    owner_cred: PeerCred,
     listening: bool,
     backlog: usize,
-    pending: VecDeque<C>,
+    pending: VecDeque<(C, PeerCred)>,
     accept_waiters: VecDeque<AcceptWaiter>,
 }
 
@@ -129,6 +139,7 @@ impl<F: ChannelFactory> UnixSocketTable<F> {
         sock_type: u32,
         addr_kind: u32,
         raw_address: &[u8],
+        owner_cred: PeerCred,
     ) -> Result<u64, i64> {
         if !matches!(sock_type, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET) {
             return Err(EINVAL);
@@ -145,6 +156,7 @@ impl<F: ChannelFactory> UnixSocketTable<F> {
             id,
             Listener {
                 sock_type,
+                owner_cred,
                 listening: false,
                 backlog: 1,
                 pending: VecDeque::new(),
@@ -170,6 +182,7 @@ impl<F: ChannelFactory> UnixSocketTable<F> {
         sock_type: u32,
         addr_kind: u32,
         raw_address: &[u8],
+        caller_cred: PeerCred,
     ) -> Result<ConnectOutcome<F::Channel>, i64> {
         let address = UnixAddress::parse(addr_kind, raw_address)?;
         let Some(&listener_id) = self.addresses.get(&address) else {
@@ -192,19 +205,25 @@ impl<F: ChannelFactory> UnixSocketTable<F> {
         {
             return Err(EAGAIN);
         }
+        let owner_cred = listener.owner_cred;
         let (client, server) = self.factory.create()?;
         let accepted = if let Some(waiter) = listener.accept_waiters.pop_front() {
             Some(AcceptWake {
                 waiter,
                 channel: server,
+                peer_cred: caller_cred,
             })
         } else {
             if sock_type != SOCK_DGRAM {
-                listener.pending.push_back(server);
+                listener.pending.push_back((server, caller_cred));
             }
             None
         };
-        Ok(ConnectOutcome::Connected { client, accepted })
+        Ok(ConnectOutcome::Connected {
+            client,
+            peer_cred: owner_cred,
+            accepted,
+        })
     }
 
     pub fn accept(
@@ -215,8 +234,8 @@ impl<F: ChannelFactory> UnixSocketTable<F> {
         responder: u64,
     ) -> Result<AcceptOutcome<F::Channel>, i64> {
         let listener = self.listeners.get_mut(&listener_id).ok_or(EINVAL)?;
-        if let Some(channel) = listener.pending.pop_front() {
-            return Ok(AcceptOutcome::Accepted(channel));
+        if let Some((channel, peer_cred)) = listener.pending.pop_front() {
+            return Ok(AcceptOutcome::Accepted(channel, peer_cred));
         }
         if nonblock {
             return Ok(AcceptOutcome::WouldBlock);
@@ -311,24 +330,29 @@ mod tests {
     #[test]
     fn bind_listen_connect_accept_pair_one_channel() {
         let mut table = table();
-        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/sock").unwrap();
+        let server_cred = PeerCred { pid: 10, uid: 0, gid: 0 };
+        let client_cred = PeerCred { pid: 42, uid: 1000, gid: 1000 };
+        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/sock", server_cred).unwrap();
         assert_eq!(table.listen(listener, 4), Ok(()));
-        let connected = table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/sock").unwrap();
-        let ConnectOutcome::Connected { client, accepted } = connected else {
+        let connected = table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/sock", client_cred).unwrap();
+        let ConnectOutcome::Connected { client, peer_cred, accepted } = connected else {
             unreachable!();
         };
+        assert_eq!(peer_cred, server_cred);
         assert_eq!(accepted, None);
         assert_eq!(table.pending_accepts(listener), Some(1));
-        let AcceptOutcome::Accepted(server) = table.accept(listener, true, 0, 0).unwrap() else {
+        let AcceptOutcome::Accepted(server, got_client_cred) = table.accept(listener, true, 0, 0).unwrap() else {
             panic!("pending connection must be accepted");
         };
         assert_eq!(client.0 + 1, server.0);
+        assert_eq!(got_client_cred, client_cred);
     }
 
     #[test]
     fn blocking_accept_is_answered_by_later_connect() {
         let mut table = table();
-        let listener = table.bind(SOCK_SEQPACKET, ADDR_ABSTRACT, b"svc").unwrap();
+        let cred = PeerCred { pid: 7, uid: 500, gid: 500 };
+        let listener = table.bind(SOCK_SEQPACKET, ADDR_ABSTRACT, b"svc", PeerCred::default()).unwrap();
         table.listen(listener, 1).unwrap();
         let AcceptOutcome::Wait {
             request_id,
@@ -337,8 +361,8 @@ mod tests {
         else {
             panic!("accept must block");
         };
-        let ConnectOutcome::Connected { client, accepted } =
-            table.connect(SOCK_SEQPACKET, ADDR_ABSTRACT, b"svc").unwrap()
+        let ConnectOutcome::Connected { client, accepted, .. } =
+            table.connect(SOCK_SEQPACKET, ADDR_ABSTRACT, b"svc", cred).unwrap()
         else {
             unreachable!();
         };
@@ -346,51 +370,52 @@ mod tests {
         assert_eq!(wake.waiter.request_id, request_id);
         assert_eq!(wake.waiter.responder, responder);
         assert_eq!(wake.channel.0, client.0 + 1);
+        assert_eq!(wake.peer_cred, cred);
         assert_eq!(table.waiting_accepts(listener), Some(0));
     }
 
     #[test]
     fn duplicate_bind_and_type_mismatch_errors() {
         let mut table = table();
-        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/a").unwrap();
-        assert_eq!(table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/a"), Err(EADDRINUSE));
+        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/a", PeerCred::default()).unwrap();
+        assert_eq!(table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/a", PeerCred::default()), Err(EADDRINUSE));
         // Abstract namespace can reuse the same bytes.
-        assert!(table.bind(SOCK_STREAM, ADDR_ABSTRACT, b"/tmp/a").is_ok());
+        assert!(table.bind(SOCK_STREAM, ADDR_ABSTRACT, b"/tmp/a", PeerCred::default()).is_ok());
         assert_eq!(
-            table.connect(SOCK_SEQPACKET, ADDR_PATH, b"/tmp/a"),
+            table.connect(SOCK_SEQPACKET, ADDR_PATH, b"/tmp/a", PeerCred::default()),
             Err(EPROTOTYPE)
         );
         assert_eq!(
-            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/missing"),
+            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/missing", PeerCred::default()),
             Err(ENOENT)
         );
         // Bound but not listening refuses.
         assert_eq!(
-            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/a"),
+            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/a", PeerCred::default()),
             Err(ECONNREFUSED)
         );
         table.listen(listener, 1).unwrap();
-        assert!(table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/a").is_ok());
+        assert!(table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/a", PeerCred::default()).is_ok());
     }
 
     #[test]
     fn backlog_bounds_unaccepted_connections() {
         let mut table = table();
-        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/q").unwrap();
+        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/q", PeerCred::default()).unwrap();
         table.listen(listener, 1).unwrap();
-        table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/q").unwrap();
+        table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/q", PeerCred::default()).unwrap();
         assert_eq!(
-            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/q").unwrap_err(),
+            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/q", PeerCred::default()).unwrap_err(),
             EAGAIN
         );
         let _ = table.accept(listener, true, 0, 0).unwrap();
-        assert!(table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/q").is_ok());
+        assert!(table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/q", PeerCred::default()).is_ok());
     }
 
     #[test]
     fn close_listener_releases_address_and_wakes_blocked_accepts() {
         let mut table = table();
-        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/close").unwrap();
+        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/close", PeerCred::default()).unwrap();
         table.listen(listener, 2).unwrap();
         let AcceptOutcome::Wait { request_id, .. } =
             table.accept(listener, false, 0, 3).unwrap()
@@ -401,17 +426,17 @@ mod tests {
         assert_eq!(waiters.len(), 1);
         assert_eq!(waiters[0].request_id, request_id);
         assert_eq!(
-            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/close"),
+            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/close", PeerCred::default()),
             Err(ENOENT)
         );
-        let fresh = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/close").unwrap();
+        let fresh = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/close", PeerCred::default()).unwrap();
         assert_ne!(fresh, listener);
     }
 
     #[test]
     fn nonblock_accept_returns_would_block_and_cancel_removes_waiter() {
         let mut table = table();
-        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/nb").unwrap();
+        let listener = table.bind(SOCK_STREAM, ADDR_PATH, b"/tmp/nb", PeerCred::default()).unwrap();
         table.listen(listener, 1).unwrap();
         assert!(matches!(
             table.accept(listener, true, 0, 0).unwrap(),
@@ -425,7 +450,7 @@ mod tests {
         assert!(table.cancel_accept(listener, request_id));
         assert_eq!(table.waiting_accepts(listener), Some(0));
         let ConnectOutcome::Connected { accepted, .. } =
-            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/nb").unwrap()
+            table.connect(SOCK_STREAM, ADDR_PATH, b"/tmp/nb", PeerCred::default()).unwrap()
         else {
             unreachable!();
         };

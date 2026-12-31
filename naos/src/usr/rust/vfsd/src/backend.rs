@@ -215,6 +215,14 @@ impl RamFs {
         })
     }
 
+    pub fn read_node_bytes(&self, id: NodeId) -> Option<&[u8]> {
+        let body = self.node(id).ok()?;
+        match &body.kind {
+            NodeKind::Regular(data) => Some(data.as_slice()),
+            _ => None,
+        }
+    }
+
     pub fn set_metadata(
         &mut self,
         id: NodeId,

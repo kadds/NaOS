@@ -491,17 +491,17 @@ bool try_dispatch_kernel_view_inline(capability::entry &target, invocation_state
     state.mark_dispatched();
     struct inline_dispatch_guard
     {
-        bool active;
+        task::thread_t *thread;
         inline_dispatch_guard()
-            : active(cpu::current_is_initialized())
+            : thread(task::current())
         {
-            if (active)
-                cpu::current().inline_dispatch_depth++;
+            if (thread != nullptr)
+                thread->inline_dispatch_depth++;
         }
         ~inline_dispatch_guard()
         {
-            if (active)
-                cpu::current().inline_dispatch_depth--;
+            if (thread != nullptr)
+                thread->inline_dispatch_depth--;
         }
     } forbid_sleep_guard;
     kernel_dispatch::kernel_view_context context{target,

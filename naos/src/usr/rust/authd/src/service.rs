@@ -754,11 +754,61 @@ fn spawn_with_credentials(
             argv_owned.push(path_c.clone());
         }
     }
+    // Ensure /run/user/<uid> exists with 0700 owned by target.uid:primary_gid.
+    let runtime_dir = format!("/run/user/{}", target.uid);
+    for dir_path in ["/run", "/run/user", runtime_dir.as_str()] {
+        let mut mk_wire = [0u8; 256];
+        if let Ok(mut mk_inv) = directory::submit_create(
+            &root_ep,
+            &directory::create_request {
+                mode: 0o755,
+                flags: 1, // CREATE_FLAG_DIRECTORY
+                path: dir_path.as_bytes(),
+            },
+            ResourceTransferBuilder::new(),
+            &mut mk_wire,
+            0,
+        ) {
+            servicekit::wait_for_completion(mk_inv.get(), 2_000_000);
+            let mut mk_resp = [0u8; 32];
+            let _ = directory::take_create(&mut mk_inv, &mut mk_resp);
+        }
+    }
+    {
+        let mut meta_wire = [0u8; 256];
+        if let Ok(mut meta_inv) = directory::submit_set_metadata(
+            &root_ep,
+            &directory::set_metadata_request {
+                flags: 0,
+                update: directory::MetadataUpdate {
+                    mask: (1 << 0) | (1 << 1) | (1 << 2), // mode | uid | gid
+                    mode: 0o700,
+                    uid: target.uid,
+                    gid: target.primary_gid,
+                    access_seconds: 0,
+                    access_nanoseconds: 0,
+                    modify_seconds: 0,
+                    modify_nanoseconds: 0,
+                },
+                path_size: runtime_dir.len() as u64,
+                path: runtime_dir.as_bytes(),
+            },
+            ResourceTransferBuilder::new(),
+            &mut meta_wire,
+            0,
+        ) {
+            servicekit::wait_for_completion(meta_inv.get(), 2_000_000);
+            let mut meta_resp = [0u8; 32];
+            let _ = directory::take_set_metadata(&mut meta_inv, &mut meta_resp);
+        }
+    }
+
     let env_owned = vec![
         std::ffi::CString::new(format!("USER={}", target.name)).unwrap(),
         std::ffi::CString::new(format!("LOGNAME={}", target.name)).unwrap(),
         std::ffi::CString::new(format!("HOME={}", target.home)).unwrap(),
         std::ffi::CString::new(format!("SHELL={}", target.shell)).unwrap(),
+        std::ffi::CString::new(format!("XDG_RUNTIME_DIR={runtime_dir}")).unwrap(),
         std::ffi::CString::new("PATH=/bin:/bin/sys").unwrap(),
         std::ffi::CString::new("TERM=xterm-256color").unwrap(),
     ];

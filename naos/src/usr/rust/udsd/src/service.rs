@@ -13,7 +13,7 @@ use servicekit::Context;
 use tokio::sync::oneshot;
 
 use crate::core::{
-    AcceptOutcome, AcceptWaiter, ChannelFactory, ConnectOutcome, UnixSocketTable, EAGAIN,
+    AcceptOutcome, AcceptWaiter, ChannelFactory, ConnectOutcome, PeerCred, UnixSocketTable, EAGAIN,
     ECONNABORTED, EIO, EINVAL,
 };
 
@@ -59,7 +59,7 @@ impl ChannelFactory for RawChannelFactory {
 }
 
 type PendingAccepts =
-    Arc<Mutex<BTreeMap<u64, oneshot::Sender<Result<OwnedHandle, i64>>>>>;
+    Arc<Mutex<BTreeMap<u64, oneshot::Sender<Result<(OwnedHandle, PeerCred), i64>>>>>;
 
 struct Shared {
     table: Mutex<UnixSocketTable<RawChannelFactory>>,
@@ -67,19 +67,22 @@ struct Shared {
     pending_accepts: PendingAccepts,
 }
 
-fn encode_accept_response_payload() -> Vec<u8> {
+fn encode_accept_response_payload(peer_cred: PeerCred) -> Vec<u8> {
     let response = unix_socket_listener::accept_response {
         peer_channel: naos_idl::ResourceSlot::new(0).expect("slot 0"),
+        peer_pid: peer_cred.pid,
+        peer_uid: peer_cred.uid,
+        peer_gid: peer_cred.gid,
     };
-    let mut wire = [0_u8; 16];
+    let mut wire = [0_u8; 32];
     match unix_socket_listener::encode_accept_response(&response, &mut wire) {
         Ok(length) => wire[..length].to_vec(),
         Err(_) => Vec::new(),
     }
 }
 
-async fn respond_accept(request: Request, channel: OwnedHandle) {
-    let payload = encode_accept_response_payload();
+async fn respond_accept(request: Request, channel: OwnedHandle, peer_cred: PeerCred) {
+    let payload = encode_accept_response_payload(peer_cred);
     let mut response = Response::success(&request, payload);
     match EndpointResource::from_raw_channel(channel) {
         Ok(resource) => response.push_resource(resource),
@@ -100,6 +103,7 @@ async fn respond_error(request: Request, code: i64) {
 struct UdsContext<'a> {
     server: &'a mut Server,
     listener_id: Option<u64>,
+    caller_cred: PeerCred,
 }
 
 struct UdsHandler {
@@ -107,7 +111,7 @@ struct UdsHandler {
 }
 
 impl UdsHandler {
-    fn deliver_accept(&self, waiter: AcceptWaiter, channel: OwnedHandle) {
+    fn deliver_accept(&self, waiter: AcceptWaiter, channel: OwnedHandle, peer_cred: PeerCred) {
         let sender = self
             .shared
             .pending_accepts
@@ -115,7 +119,7 @@ impl UdsHandler {
             .ok()
             .and_then(|mut pending| pending.remove(&waiter.request_id));
         if let Some(sender) = sender {
-            let _ = sender.send(Ok(channel));
+            let _ = sender.send(Ok((channel, peer_cred)));
         }
     }
 }
@@ -132,7 +136,12 @@ impl unix_socket_manager::UnixSocketManagerServiceKitHandler<UdsContext<'_>> for
         let listener_id = {
             let mut table = self.shared.table.lock().map_err(|_| failure(EIO))?;
             table
-                .bind(request.sock_type, request.addr_kind, request.address)
+                .bind(
+                    request.sock_type,
+                    request.addr_kind,
+                    request.address,
+                    context.caller_cred,
+                )
                 .map_err(failure)?
         };
         let endpoint = context
@@ -160,23 +169,35 @@ impl unix_socket_manager::UnixSocketManagerServiceKitHandler<UdsContext<'_>> for
 
     async fn connect<'s>(
         &'s mut self,
-        _context: &mut UdsContext<'_>,
+        context: &mut UdsContext<'_>,
         request: unix_socket_manager::connect_request<'_>,
     ) -> Result<RpcMethodReply<unix_socket_manager::connect_response, Self::Resource>, RpcOutcome>
     {
         let outcome = {
             let mut table = self.shared.table.lock().map_err(|_| failure(EIO))?;
             table
-                .connect(request.sock_type, request.addr_kind, request.address)
+                .connect(
+                    request.sock_type,
+                    request.addr_kind,
+                    request.address,
+                    context.caller_cred,
+                )
                 .map_err(failure)?
         };
-        let ConnectOutcome::Connected { client, accepted } = outcome;
+        let ConnectOutcome::Connected {
+            client,
+            peer_cred,
+            accepted,
+        } = outcome;
         if let Some(wake) = accepted {
-            self.deliver_accept(wake.waiter, wake.channel);
+            self.deliver_accept(wake.waiter, wake.channel, wake.peer_cred);
         }
         let resource = EndpointResource::from_raw_channel(client).map_err(|_| failure(EIO))?;
         let mut reply = RpcMethodReply::new(unix_socket_manager::connect_response {
             peer_channel: naos_idl::ResourceSlot::new(0).ok_or_else(|| failure(EIO))?,
+            peer_pid: peer_cred.pid,
+            peer_uid: peer_cred.uid,
+            peer_gid: peer_cred.gid,
         });
         reply.resources.push(resource);
         Ok(reply)
@@ -283,8 +304,8 @@ impl ServeHandler for UdsServer {
                 table.accept(listener_id, nonblock, 0, 0)
             };
             match action {
-                Ok(AcceptOutcome::Accepted(channel)) => {
-                    respond_accept(request, channel).await;
+                Ok(AcceptOutcome::Accepted(channel, peer_cred)) => {
+                    respond_accept(request, channel, peer_cred).await;
                 }
                 Ok(AcceptOutcome::WouldBlock) => {
                     respond_error(request, EAGAIN).await;
@@ -312,7 +333,7 @@ impl ServeHandler for UdsServer {
                             tokio::select! {
                                 result = &mut receiver => {
                                     match result {
-                                        Ok(Ok(channel)) => respond_accept(request, channel).await,
+                                        Ok(Ok((channel, peer_cred))) => respond_accept(request, channel, peer_cred).await,
                                         Ok(Err(code)) => respond_error(request, code).await,
                                         Err(_) => respond_error(request, ECONNABORTED).await,
                                     }
@@ -359,17 +380,24 @@ impl ServeHandler for UdsServer {
                 .ok()
                 .and_then(|listeners| listeners.get(&target.resource_id).copied())
         });
+        let caller_cred = PeerCred {
+            pid: request.caller_pid as u32,
+            uid: request.caller_euid,
+            gid: request.caller_egid,
+        };
         let rpc = request.rpc_request();
         let result = if request.protocol_uuid == unix_socket_manager::PROTOCOL_UUID {
             let mut context = UdsContext {
                 server,
                 listener_id,
+                caller_cred,
             };
             unix_socket_manager::dispatch_servicekit(&rpc, &mut context, &mut self.handler).await
         } else if request.protocol_uuid == unix_socket_listener::PROTOCOL_UUID {
             let mut context = UdsContext {
                 server,
                 listener_id,
+                caller_cred,
             };
             unix_socket_listener::dispatch_servicekit(&rpc, &mut context, &mut self.handler).await
         } else {

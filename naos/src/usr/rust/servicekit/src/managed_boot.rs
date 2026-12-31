@@ -495,6 +495,39 @@ pub async fn set_oom_score_adj(
     .map(|resp| resp.effective_score_adj)
 }
 
+pub async fn set_credentials(
+    endpoint: &ProtocolClientEndpoint,
+    uid: u32,
+    gid: u32,
+    deadline: Instant,
+) -> Result<(), CallError> {
+    managed_boot_call!(
+        process::submit_set_credentials,
+        process::take_set_credentials,
+        endpoint,
+        process::set_credentials_request {
+            mask: sys::PROCESS_CRED_MASK_RUID
+                | sys::PROCESS_CRED_MASK_EUID
+                | sys::PROCESS_CRED_MASK_SUID
+                | sys::PROCESS_CRED_MASK_RGID
+                | sys::PROCESS_CRED_MASK_EGID
+                | sys::PROCESS_CRED_MASK_SGID,
+            ruid: uid,
+            euid: uid,
+            suid: uid,
+            rgid: gid,
+            egid: gid,
+            sgid: gid,
+            flags: 0,
+            groups: Vec::new(),
+        },
+        deadline,
+        process::SET_CREDENTIALS_REQUEST_HEADER_BYTES,
+        process::SET_CREDENTIALS_RESPONSE_HEADER_BYTES
+    )
+    .map(|_| ())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryPressureLevel {
     Normal,

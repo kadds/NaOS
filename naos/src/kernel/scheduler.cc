@@ -1,6 +1,7 @@
 #include "kernel/scheduler.hpp"
 #include "freelibcxx/hash_map.hpp"
 #include "kernel/accounting.hpp"
+#include "kernel/arch/pmu.hpp"
 #include "kernel/cmdline.hpp"
 #include "kernel/cpu.hpp"
 #include "kernel/errno.hpp"
@@ -494,6 +495,7 @@ void schedule()
         const auto start = timer::get_high_resolution_time_ns();
         owner.edit_metrics().schedule_count.fetch_add(1, std::memory_order_relaxed);
         detail::account_current_execution(owner, start);
+        arch::pmu::sample_current_cpu();
         // Retain the existing preference for normal work after a blocking
         // operation; otherwise RT always precedes CFS.
         auto *handoff_hint = owner.ipc_handoff_hint;

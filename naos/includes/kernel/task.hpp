@@ -542,6 +542,7 @@ struct thread_t
     std::atomic<block_reason> wait_reason{block_reason::none};
     std::atomic_bool state_metrics_valid{true};
     preempt_t preempt_data;
+    u32 inline_dispatch_depth = 0;
     wait_queue_t wait_queue;
     std::atomic_int wait_counter;
     // Per-thread epoll syscall scratch keeps the common readiness buffer alive

@@ -6,9 +6,8 @@ use naos_idl::echo;
 use naos_idl::stream;
 use naos_sys as sys;
 use servicekit::Channel;
-use servicekit::naos_runtime::{ThreadLocal, spawn};
+use servicekit::naos_runtime::spawn;
 
-static THREAD_VALUE: ThreadLocal<u64> = ThreadLocal::new(0);
 static STDOUT_STREAM: AtomicU64 = AtomicU64::new(sys::HANDLE_INVALID);
 
 unsafe extern "C" {
@@ -265,10 +264,7 @@ extern "C" fn child_thread(_argument: *mut u8) -> i64 {
         return -2;
     }
     unsafe { core::ptr::write_volatile(&raw mut COMPILER_TLS_VALUE, 0x33) };
-    if unsafe { core::ptr::read_volatile(&raw const COMPILER_TLS_VALUE) } != 0x33
-        || THREAD_VALUE.get().is_some()
-        || !THREAD_VALUE.set(0x22)
-    {
+    if unsafe { core::ptr::read_volatile(&raw const COMPILER_TLS_VALUE) } != 0x33 {
         return -1;
     }
     0x22
@@ -281,7 +277,7 @@ extern "C" fn dropped_child(argument: *mut u8) -> i64 {
 }
 
 pub fn run(context: servicekit::Context) -> i64 {
-    if run_native_smoke(context) != 0 || !THREAD_VALUE.set(0x11) {
+    if run_native_smoke(context) != 0 {
         log(b"rust-smoke-suite: runtime or TLS setup failed\0");
         return 2;
     }
@@ -356,7 +352,6 @@ pub fn run(context: servicekit::Context) -> i64 {
             }
         };
         if child.join() != Ok(0x22)
-            || THREAD_VALUE.get() != Some(0x11)
             || unsafe { core::ptr::read_volatile(&raw const COMPILER_TLS_VALUE) } != 0x11
         {
             log(b"rust-smoke-suite: TLS isolation or join failed\0");

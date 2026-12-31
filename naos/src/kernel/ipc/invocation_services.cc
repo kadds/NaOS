@@ -7,6 +7,7 @@
 #include "kernel/arch/io_apic.hpp"
 #include "kernel/arch/klib.hpp"
 #include "kernel/arch/local_apic.hpp"
+#include "kernel/arch/pmu.hpp"
 #include "kernel/boot_elf_validation.hpp"
 #include "kernel/boot_launch_control.hpp"
 #include "kernel/boot_managed.hpp"
@@ -188,10 +189,18 @@ naos::system::SystemStatus::CpuStatus snapshot_cpu_status(u32 index, bool shared
         sample.validity |= NA_CPU_STATUS_VALIDITY_HAS_CPU_TIME;
     if (cpu_time_available && sample.schedule_count != 0 && sample.scheduler_time_ns <= sample.kernel_time_ns)
         sample.validity |= NA_CPU_STATUS_VALIDITY_HAS_SCHEDULER_TIME;
+    arch::pmu::snapshot pmu_snap{};
+    if (arch::pmu::read_cpu_snapshot(index, pmu_snap) && pmu_snap.valid)
+    {
+        sample.pmu_instructions_retired = pmu_snap.instructions_retired;
+        sample.pmu_cpu_cycles = pmu_snap.cpu_cycles;
+        sample.pmu_ref_cycles = pmu_snap.ref_cycles;
+        sample.validity |= NA_CPU_STATUS_VALIDITY_HAS_PMU_COUNTERS;
+    }
     return sample;
 }
 
-static_assert(sizeof(naos::system::SystemStatus::CpuStatus) == 37 * sizeof(u64));
+static_assert(sizeof(naos::system::SystemStatus::CpuStatus) == 40 * sizeof(u64));
 
 bool service_directory_mutation_allowed(const service::directory &directory, const char *data, u32 size,
                                         u64 protocol_rights)

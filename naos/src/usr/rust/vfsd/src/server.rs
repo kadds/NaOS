@@ -229,13 +229,130 @@ mod walk_flags {
     pub const DIRECTORY: u64 = 16;
     pub const FILE: u64 = 32;
     pub const TRUNC: u64 = 256;
+    /// Reject absolute paths and `..` traversal escaping the base directory.
+    pub const RESOLVE_BENEATH: u64 = 1 << 16;
+    /// Reject any symlink encountered during path resolution (`ELOOP`).
+    pub const RESOLVE_NO_SYMLINKS: u64 = 1 << 17;
 }
 
 mod open_mode {
     pub const READ: u64 = 1;
     pub const WRITE: u64 = 2;
+    pub const EXEC: u64 = 4;
     pub const APPEND: u64 = 8;
     pub const EXCL: u64 = 128;
+}
+
+/// Populate `cred.groups` from `/etc/passwd` and `/etc/group` text contents.
+pub(crate) fn populate_supplementary_groups_from_files(
+    cred: &mut naos_dac::Credentials,
+    passwd: &str,
+    group: &str,
+) {
+    let mut username: Option<&str> = None;
+    for line in passwd.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let _pw = fields.next();
+        let Some(uid_str) = fields.next() else {
+            continue;
+        };
+        if let Ok(uid) = uid_str.parse::<u32>() {
+            if uid == cred.euid {
+                username = Some(name);
+                break;
+            }
+        }
+    }
+    let Some(user) = username else {
+        return;
+    };
+    for line in group.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let _gname = fields.next();
+        let _gpw = fields.next();
+        let Some(gid_str) = fields.next() else {
+            continue;
+        };
+        let Some(members) = fields.next() else {
+            continue;
+        };
+        let Ok(gid) = gid_str.parse::<u32>() else {
+            continue;
+        };
+        if members.split(',').any(|m| m.trim() == user) {
+            if cred.group_count < naos_dac::MAX_GROUPS
+                && !cred.groups[..cred.group_count].contains(&gid)
+            {
+                cred.groups[cred.group_count] = gid;
+                cred.group_count += 1;
+            }
+        }
+    }
+}
+
+fn build_caller_credentials(
+    root_fs: &RamFs,
+    ruid: u32,
+    euid: u32,
+    rgid: u32,
+    egid: u32,
+) -> naos_dac::Credentials {
+    let mut cred = naos_dac::Credentials::from_ids(ruid, euid, rgid, egid);
+    if euid == 0 {
+        return cred;
+    }
+    let root = root_fs.root();
+    let Ok(passwd_node) = root_fs.lookup_scoped(root, root, b"/etc/passwd", true) else {
+        return cred;
+    };
+    let Ok(group_node) = root_fs.lookup_scoped(root, root, b"/etc/group", true) else {
+        return cred;
+    };
+    let (Some(passwd_bytes), Some(group_bytes)) = (
+        root_fs.read_node_bytes(passwd_node),
+        root_fs.read_node_bytes(group_node),
+    ) else {
+        return cred;
+    };
+    if let (Ok(passwd_str), Ok(group_str)) = (
+        core::str::from_utf8(passwd_bytes),
+        core::str::from_utf8(group_bytes),
+    ) {
+        populate_supplementary_groups_from_files(&mut cred, passwd_str, group_str);
+    }
+    cred
+}
+
+fn path_escapes_beneath(path: &[u8]) -> bool {
+    if path.starts_with(b"/") {
+        return true;
+    }
+    let mut depth: i32 = 0;
+    for comp in path.split(|&b| b == b'/') {
+        if comp.is_empty() || comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            depth -= 1;
+            if depth < 0 {
+                return true;
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    false
 }
 
 /// `NA_DIRECTORY_OPEN_FLAG_CHROOT` (abi.h): the opened directory becomes the
@@ -697,6 +814,13 @@ impl VfsServer {
                         }
                         _ => None,
                     };
+                    let caller_cred = build_caller_credentials(
+                        fs,
+                        incoming.caller_ruid,
+                        incoming.caller_euid,
+                        incoming.caller_rgid,
+                        incoming.caller_egid,
+                    );
                     let (backend, sub_backends) = match mount {
                         crate::mount::ROOT_MOUNT_ID => (fs, Some(backends)),
                         m => (
@@ -728,18 +852,20 @@ impl VfsServer {
                         },
                         error_metrics_enabled: Cell::new(true),
                         region,
-                        caller_cred: naos_dac::Credentials::from_ids(
-                            incoming.caller_ruid,
-                            incoming.caller_euid,
-                            incoming.caller_rgid,
-                            incoming.caller_egid,
-                        ),
+                        caller_cred,
                         scope_flags: 0,
                         scratch: Vec::new(),
                     };
                     directory::dispatch(&mut handler, incoming, reply_wire)
                 }
                 Binding::File { mount, fd, mode } => {
+                    let caller_cred = build_caller_credentials(
+                        fs,
+                        incoming.caller_ruid,
+                        incoming.caller_euid,
+                        incoming.caller_rgid,
+                        incoming.caller_egid,
+                    );
                     let backend = match mount {
                         crate::mount::ROOT_MOUNT_ID => fs,
                         m => backends
@@ -769,12 +895,7 @@ impl VfsServer {
                             regions,
                             region,
                             caller_pid: incoming.caller_pid,
-                            caller_cred: naos_dac::Credentials::from_ids(
-                                incoming.caller_ruid,
-                                incoming.caller_euid,
-                                incoming.caller_rgid,
-                                incoming.caller_egid,
-                            ),
+                            caller_cred,
                             process_io,
                             root_metrics: if mount == crate::mount::ROOT_MOUNT_ID {
                                 Some(root_metrics)
@@ -2602,6 +2723,12 @@ impl DirectoryHandler for DirectoryContext<'_> {
         let path = strip_nul(request.path);
         let flags = request.flags;
         let mode = request.mode;
+        if ((flags & walk_flags::RESOLVE_BENEATH) != 0
+            || (self.scope_flags & naos_dac::DIR_SCOPE_CONFINED) != 0)
+            && path_escapes_beneath(path)
+        {
+            return Err(fail(Errno::EXdev));
+        }
         let local_path = match self.resolve_path(path)? {
             ResolvedPath::External {
                 mount,
@@ -2613,12 +2740,33 @@ impl DirectoryHandler for DirectoryContext<'_> {
         if let Some(metrics) = self.root_metrics {
             metrics.record_open();
         }
-        let follow_final = flags & walk_flags::NOFOLLOW_FINAL == 0;
+        let no_symlinks = (flags & walk_flags::RESOLVE_NO_SYMLINKS) != 0;
+        let follow_final = !no_symlinks && (flags & walk_flags::NOFOLLOW_FINAL == 0);
         let base = if self.external_scope.is_some() {
             self.root
         } else {
             self.current
         };
+        if no_symlinks {
+            // Check every prefix component to ensure no symlink is traversed.
+            let mut prefix = Vec::new();
+            for comp in local_path.split(|&b| b == b'/') {
+                if comp.is_empty() || comp == b"." {
+                    continue;
+                }
+                if !prefix.is_empty() {
+                    prefix.push(b'/');
+                }
+                prefix.extend_from_slice(comp);
+                if let Ok(mid) = self.fs.lookup_scoped(self.root, base, &prefix, false) {
+                    if let Ok(mid_meta) = self.fs.metadata_of(mid) {
+                        if mid_meta.kind == FileKind::Symlink {
+                            return Err(fail(Errno::ELoop));
+                        }
+                    }
+                }
+            }
+        }
 
         let node = match self
             .fs
@@ -2653,12 +2801,13 @@ impl DirectoryHandler for DirectoryContext<'_> {
         );
         let want_read = (mode & open_mode::READ) != 0;
         let want_write = (mode & open_mode::WRITE) != 0 || (flags & walk_flags::TRUNC) != 0;
+        let want_exec = (mode & open_mode::EXEC) != 0;
         if let Err(err) = naos_dac::check_open(
             &self.caller_cred,
             &node_perms,
             want_read,
             want_write,
-            false,
+            want_exec,
             self.scope_flags,
         ) {
             return Err(FailInvocation::domain(-(err as i64)));

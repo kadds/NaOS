@@ -1,9 +1,13 @@
-//! Password hashing (PBKDF2-HMAC-SHA256) and constant-time verification
-//! with explicit buffer zeroization.
+//! Password hashing (Argon2id with PBKDF2-HMAC-SHA256 legacy verification)
+//! and constant-time verification with explicit buffer zeroization.
 
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
 use sha2::{Digest, Sha256};
 
-pub const DEFAULT_ITERATIONS: u32 = 10_000;
+pub const DEFAULT_ITERATIONS: u32 = 3;
+pub const DEFAULT_ARGON2_MEMORY_KIB: u32 = 4096;
+pub const DEFAULT_ARGON2_PARALLELISM: u32 = 1;
 const HASH_LEN: usize = 32;
 
 /// Zeroize sensitive byte slices using volatile writes so the compiler
@@ -110,8 +114,28 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Format: `$pbkdf2-sha256$i=<iters>$<salt_hex>$<hash_hex>`
+/// Hash a password using Argon2id (RFC 9106) and return a standard PHC string:
+/// `$argon2id$v=19$m=<kib>,t=<iters>,p=1$<salt_b64>$<hash_b64>`.
 pub fn hash_password(password: &[u8], salt: &[u8], iterations: u32) -> String {
+    let t_cost = iterations.clamp(1, 16);
+    let params = Params::new(
+        DEFAULT_ARGON2_MEMORY_KIB,
+        t_cost,
+        DEFAULT_ARGON2_PARALLELISM,
+        Some(HASH_LEN),
+    )
+    .expect("valid argon2id params");
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let salt_str = SaltString::encode_b64(salt).expect("valid argon2 salt");
+    argon2
+        .hash_password(password, &salt_str)
+        .expect("argon2id hash")
+        .to_string()
+}
+
+/// Legacy PBKDF2-HMAC-SHA256 encoder retained for migration tests.
+#[cfg(test)]
+pub fn hash_password_pbkdf2_legacy(password: &[u8], salt: &[u8], iterations: u32) -> String {
     let dk = pbkdf2_hmac_sha256(password, salt, iterations);
     format!(
         "$pbkdf2-sha256$i={}${}${}",
@@ -122,6 +146,12 @@ pub fn hash_password(password: &[u8], salt: &[u8], iterations: u32) -> String {
 }
 
 pub fn verify_password(password: &[u8], encoded: &str) -> bool {
+    if encoded.starts_with("$argon2id$") {
+        let Ok(parsed) = PasswordHash::new(encoded) else {
+            return false;
+        };
+        return Argon2::default().verify_password(password, &parsed).is_ok();
+    }
     let parts: Vec<&str> = encoded.split('$').collect();
     if parts.len() != 5 || !parts[0].is_empty() || parts[1] != "pbkdf2-sha256" {
         return false;
@@ -152,9 +182,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hash_and_verify_roundtrip() {
+    fn hash_and_verify_argon2id_roundtrip() {
         let salt = [0x42u8; 16];
-        let encoded = hash_password(b"naos-secret", &salt, 1000);
+        let encoded = hash_password(b"naos-secret", &salt, DEFAULT_ITERATIONS);
+        assert!(encoded.starts_with("$argon2id$v=19$"));
+        assert!(verify_password(b"naos-secret", &encoded));
+        assert!(!verify_password(b"wrong-secret", &encoded));
+    }
+
+    #[test]
+    fn verify_legacy_pbkdf2_hash_still_works() {
+        let salt = [0x42u8; 16];
+        let encoded = hash_password_pbkdf2_legacy(b"naos-secret", &salt, 1000);
         assert!(encoded.starts_with("$pbkdf2-sha256$i=1000$"));
         assert!(verify_password(b"naos-secret", &encoded));
         assert!(!verify_password(b"wrong-secret", &encoded));

@@ -107,6 +107,7 @@ dependencies = [
 name = "authd"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "log",
  "naos-dac",
  "naos-idl",

@@ -61,6 +61,48 @@ struct Service {
     restart: Restart,
     oom_protect: bool,
     uses_logd: bool,
+    credentials: Option<(u32, u32)>,
+}
+
+fn resolve_service_credentials(
+    user: Option<&str>,
+    group: Option<&str>,
+) -> Option<(u32, u32)> {
+    if user.is_none() && group.is_none() {
+        return None;
+    }
+    let resolve_id = |spec: &str, is_group: bool| -> u32 {
+        if let Ok(id) = spec.parse::<u32>() {
+            return id;
+        }
+        match spec {
+            "root" => return 0,
+            "nobody" | "nogroup" => return 65534,
+            _ => {}
+        }
+        let path = if is_group { "/etc/group" } else { "/etc/passwd" };
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines() {
+                let mut fields = line.trim().split(':');
+                let Some(name) = fields.next() else { continue };
+                let _pw = fields.next();
+                let Some(id_str) = fields.next() else { continue };
+                if name == spec {
+                    if let Ok(id) = id_str.parse::<u32>() {
+                        return id;
+                    }
+                }
+            }
+        }
+        65534
+    };
+    let uid = user.map(|u| resolve_id(u, false)).unwrap_or(0);
+    let gid = group.map(|g| resolve_id(g, true)).unwrap_or(uid);
+    if uid == 0 && gid == 0 {
+        None
+    } else {
+        Some((uid, gid))
+    }
 }
 
 struct Plan {
@@ -198,6 +240,7 @@ async fn run_service(
     deadline: Instant,
     grace: Duration,
     oom_protect: bool,
+    credentials: Option<(u32, u32)>,
     mut control: watch::Receiver<Control>,
     events: mpsc::Sender<ProcessEvent>,
     slot: usize,
@@ -239,6 +282,16 @@ async fn run_service(
     if oom_protect {
         if let Err(error) = boot::set_oom_score_adj(&process, -1000, deadline).await {
             log::warn!("service={name} pid={pid} failed to apply oom_protect: {error:?}");
+        }
+    }
+    if let Some((uid, gid)) = credentials {
+        if let Err(error) = boot::set_credentials(&process, uid, gid, deadline).await {
+            log::warn!(
+                "service={name} pid={pid} failed to drop privileges to {uid}:{gid}: {error:?}"
+            );
+            drop(process);
+            let _ = events.send(exit(Exit::Failed)).await;
+            return;
         }
     }
     let started = start_before_deadline(deadline, boot::start(&process, deadline)).await;
@@ -347,6 +400,10 @@ impl Plan {
                 restart: Restart::from_config(&service.restart),
                 oom_protect: service.oom_protect,
                 uses_logd,
+                credentials: resolve_service_credentials(
+                    service.user.as_deref(),
+                    service.group.as_deref(),
+                ),
             });
         }
         let session = manifest.session.as_ref().map(SessionPlan::from_config);
@@ -648,6 +705,7 @@ async fn supervise(
                 deadline,
                 service.grace,
                 service.oom_protect,
+                service.credentials,
                 receive,
                 process_tx.clone(),
                 index,

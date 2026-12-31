@@ -8,9 +8,6 @@ use naos_sys::MEMORY_MAP_MAX_BYTES;
 #[cfg(target_os = "naos")]
 use core::alloc::{AllocError, Allocator};
 
-#[cfg(not(test))]
-use crate::ThreadLocal;
-
 unsafe extern "C" {
     fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut u8;
     fn mi_zalloc_aligned(size: usize, alignment: usize) -> *mut u8;
@@ -18,10 +15,12 @@ unsafe extern "C" {
     fn mi_thread_done();
 }
 
-#[cfg(not(test))]
-static ACTIVE_HEAP_QUOTA: ThreadLocal<usize> = ThreadLocal::new(1);
-#[cfg(not(test))]
-static ACTIVE_HEAP_QUOTA_DEPTH: ThreadLocal<usize> = ThreadLocal::new(2);
+#[cfg(all(not(test), target_os = "naos"))]
+#[thread_local]
+static ACTIVE_HEAP_QUOTA: core::cell::Cell<usize> = core::cell::Cell::new(0);
+#[cfg(all(not(test), target_os = "naos"))]
+#[thread_local]
+static ACTIVE_HEAP_QUOTA_DEPTH: core::cell::Cell<usize> = core::cell::Cell::new(0);
 
 #[cfg(test)]
 std::thread_local! {
@@ -361,9 +360,13 @@ fn active_heap_quota_bits() -> usize {
     {
         return TEST_ACTIVE_HEAP_QUOTA.with(core::cell::Cell::get);
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), target_os = "naos"))]
     {
-        ACTIVE_HEAP_QUOTA.get().unwrap_or(0)
+        return ACTIVE_HEAP_QUOTA.get();
+    }
+    #[cfg(all(not(test), not(target_os = "naos")))]
+    {
+        0
     }
 }
 
@@ -371,11 +374,17 @@ fn set_active_heap_quota_bits(value: usize) -> bool {
     #[cfg(test)]
     {
         TEST_ACTIVE_HEAP_QUOTA.with(|active| active.set(value));
-        true
+        return true;
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), target_os = "naos"))]
     {
-        ACTIVE_HEAP_QUOTA.set(value)
+        ACTIVE_HEAP_QUOTA.set(value);
+        return true;
+    }
+    #[cfg(all(not(test), not(target_os = "naos")))]
+    {
+        let _ = value;
+        false
     }
 }
 
@@ -384,9 +393,13 @@ fn active_heap_quota_depth() -> usize {
     {
         return TEST_ACTIVE_HEAP_QUOTA_DEPTH.with(core::cell::Cell::get);
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), target_os = "naos"))]
     {
-        ACTIVE_HEAP_QUOTA_DEPTH.get().unwrap_or(0)
+        return ACTIVE_HEAP_QUOTA_DEPTH.get();
+    }
+    #[cfg(all(not(test), not(target_os = "naos")))]
+    {
+        0
     }
 }
 
@@ -394,11 +407,17 @@ fn set_active_heap_quota_depth(value: usize) -> bool {
     #[cfg(test)]
     {
         TEST_ACTIVE_HEAP_QUOTA_DEPTH.with(|depth| depth.set(value));
-        true
+        return true;
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), target_os = "naos"))]
     {
-        ACTIVE_HEAP_QUOTA_DEPTH.set(value)
+        ACTIVE_HEAP_QUOTA_DEPTH.set(value);
+        return true;
+    }
+    #[cfg(all(not(test), not(target_os = "naos")))]
+    {
+        let _ = value;
+        false
     }
 }
 

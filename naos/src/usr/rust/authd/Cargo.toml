@@ -64,6 +64,7 @@ naos-idl = { path = "../naos-idl", features = ["alloc"] }
 naos-dac = { path = "../naos-dac" }
 servicekit = { path = "../servicekit" }
 log = { version = "0.4.34", default-features = false }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 sha2 = { version = "0.10", default-features = false }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

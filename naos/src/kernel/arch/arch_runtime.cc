@@ -9,6 +9,7 @@
 #include "kernel/arch/io_apic.hpp"
 #include "kernel/arch/local_apic.hpp"
 #include "kernel/arch/paging.hpp"
+#include "kernel/arch/pmu.hpp"
 #include "kernel/arch/tss.hpp"
 #include "kernel/cmdline.hpp"
 #include "kernel/log.hpp"
@@ -38,6 +39,7 @@ void finish_init(const kernel_start_args *args)
         KLOG_INFO("APIC init");
         APIC::local_init();
         APIC::io_init();
+        pmu::init_cpu(0);
         KLOG_INFO("Arch init done");
         return;
     }
@@ -49,6 +51,7 @@ void finish_init(const kernel_start_args *args)
     cpu::init_data_runtime(cpuid);
     idt::init_after_paging();
     APIC::local_init();
+    pmu::init_cpu(cpuid);
     if (cmdline::get_bool("pcid", true))
     {
         const bool enabled = paging::enable_pcid();

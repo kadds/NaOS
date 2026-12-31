@@ -24,6 +24,7 @@ const FUTEX_WAKE: i32 = 1;
 const PT_LOAD: u32 = 1;
 const PT_TLS: u32 = 7;
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Elf64ProgramHeader {
@@ -63,6 +64,7 @@ impl TlsTemplate {
     }
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TlsTcbPrefix {
@@ -110,51 +112,6 @@ pub enum TlsError {
     InvalidLayout,
     AllocationFailed,
     SetFailed(i32),
-}
-
-#[derive(Clone, Copy)]
-pub struct ThreadLocal<T: Copy> {
-    slot: usize,
-    marker: core::marker::PhantomData<T>,
-}
-
-impl<T: Copy> ThreadLocal<T> {
-    pub const fn new(slot: usize) -> Self {
-        Self {
-            slot,
-            marker: core::marker::PhantomData,
-        }
-    }
-
-    pub fn get(&self) -> Option<T> {
-        let tcb = current_tcb()?;
-        if self.slot >= TLS_SLOT_COUNT {
-            return None;
-        }
-        let mask = 1_u64 << self.slot;
-        if unsafe { (*tcb).initialized_slots.load(Ordering::Acquire) & mask } == 0 {
-            return None;
-        }
-        let address = slot_address(tcb, self.slot, size_of::<T>(), core::mem::align_of::<T>())?;
-        Some(unsafe { ptr::read(address as *const T) })
-    }
-
-    pub fn set(&self, value: T) -> bool {
-        let Some(tcb) = current_tcb() else {
-            return false;
-        };
-        let Some(address) =
-            slot_address(tcb, self.slot, size_of::<T>(), core::mem::align_of::<T>())
-        else {
-            return false;
-        };
-        unsafe { ptr::write(address as *mut T, value) };
-        let mask = 1_u64 << self.slot;
-        unsafe {
-            (*tcb).initialized_slots.fetch_or(mask, Ordering::Release);
-        }
-        true
-    }
 }
 
 static MAIN_TCB: AtomicPtr<ThreadControlBlock> = AtomicPtr::new(ptr::null_mut());
@@ -642,6 +599,7 @@ pub unsafe extern "C" fn __naos_runtime_thread_detach(handle: *mut u8) {
     }
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 struct JoinState {
     refs: AtomicU32,

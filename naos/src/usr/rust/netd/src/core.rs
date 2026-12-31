@@ -190,6 +190,8 @@ pub struct StackMetrics {
     pub forwarded_packets: u64,
     pub fw_drops: u64,
     pub conntrack_evictions: u64,
+    pub sample_time_ns: u64,
+    pub generation: u64,
 }
 
 impl StackMetrics {
@@ -209,6 +211,8 @@ impl StackMetrics {
             forwarded_packets: self.forwarded_packets,
             fw_drops: self.fw_drops,
             conntrack_evictions: self.conntrack_evictions,
+            sample_time_ns: self.sample_time_ns,
+            generation: self.generation,
         }
     }
 }
@@ -1480,6 +1484,8 @@ impl NetCore {
             forwarded_packets: self.router.forwarded_packets,
             fw_drops: self.firewall.fw_drops,
             conntrack_evictions: self.firewall.conntrack.evictions,
+            sample_time_ns: self.last_now_ms.saturating_mul(1_000_000),
+            generation: 1,
         }
     }
 
