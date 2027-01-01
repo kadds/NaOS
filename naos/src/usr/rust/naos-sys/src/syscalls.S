@@ -79,3 +79,4 @@ naos_syscall _s_clock_set, 65
 naos_syscall _na_invoke_call, 66
 naos_syscall _na_client_take_completed, 67
 naos_syscall _na_client_cancel_token, 68
+naos_syscall _na_channel_reply_recv, 69

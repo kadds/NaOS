@@ -353,6 +353,7 @@ class protocol_state
     void endpoint_object_created(protocol_endpoint *endpoint);
     void endpoint_object_destroyed(protocol_endpoint *endpoint);
     void notify_readiness();
+    task::wait_queue_t &server_wait_queue() { return server_wait_queue_; }
     void begin_operation();
     void end_operation();
     void close_server_queue();
@@ -424,6 +425,7 @@ class protocol_state
     latency_histogram histograms_[NA_IPC_ENDPOINT_METRICS_HISTOGRAM_KIND_COUNT]{};
     freelibcxx::vector<completed_entry> completed_queue_;
     freelibcxx::vector<completed_entry> routed_in_flight_;
+    task::wait_queue_t server_wait_queue_;
 };
 
 na_status_t create_protocol_descriptor(task::resource_table_t &resources, const na_protocol_descriptor_t *input,
@@ -446,6 +448,7 @@ na_status_t client_take_completed(task::resource_table_t &resources, na_handle_t
 na_status_t client_cancel_token(task::resource_table_t &resources, na_handle_t client, u64 correlation_token);
 na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endpoint,
                              na_channel_receive_frame_t *frame);
+na_status_t reply_recv_protocol(task::resource_table_t &resources, na_handle_t endpoint, na_reply_recv_frame_t *frame);
 na_status_t invocation_cancel(task::resource_table_t &resources, na_handle_t invocation);
 na_status_t invocation_take_result(task::resource_table_t &resources, na_handle_t invocation, na_result_frame_t *frame);
 na_status_t responder_reply(task::resource_table_t &resources, na_handle_t responder, const na_reply_frame_t *frame);

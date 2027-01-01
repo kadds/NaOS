@@ -331,7 +331,7 @@ mod naos_bench {
                         Ok(req) => {
                             let payload = req.rpc_request().payload.to_vec();
                             let resp = Response::success(&req, payload);
-                            let _ = req.respond(resp).await;
+                            let _ = server.respond(req, resp).await;
                         }
                         Err(_) => break,
                     }
@@ -647,6 +647,116 @@ mod naos_bench {
         drop(client_h);
         drop(server_h);
         let _ = desc;
+    }
+
+    pub fn run_b1_sync(sd_raw: sys::Handle, iters: usize, warmup: usize) {
+        for &payload_size in &[0usize, 64] {
+            let (client_h, server_h) = create_bench_endpoint_pair();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let server_raw = server_h.get();
+            let srv = thread::spawn(move || {
+                let mut rx_buf = vec![0u8; 4096];
+                let mut rx_res = [sys::HANDLE_INVALID; 4];
+                let reply_buf = vec![0xA5u8; payload_size];
+                let mut pending_responder = sys::HANDLE_INVALID;
+                while !stop_srv.load(Ordering::Relaxed) {
+                    let mut frame = sys::ReplyRecvFrame {
+                        struct_size: core::mem::size_of::<sys::ReplyRecvFrame>() as u32,
+                        flags: sys::REPLY_RECV_FLAG_CLOSE_RESPONDER | sys::REPLY_RECV_FLAG_BLOCKING,
+                        reply_responder: pending_responder,
+                        reply_bytes: if reply_buf.is_empty() {
+                            0
+                        } else {
+                            reply_buf.as_ptr() as u64
+                        },
+                        reply_byte_count: reply_buf.len() as u64,
+                        recv_timeout_us: 20_000,
+                        recv_bytes: rx_buf.as_mut_ptr() as u64,
+                        recv_byte_capacity: rx_buf.len() as u64,
+                        recv_resources: rx_res.as_mut_ptr() as u64,
+                        recv_resource_capacity: rx_res.len() as u64,
+                        recv_responder: sys::HANDLE_INVALID,
+                        ..sys::ReplyRecvFrame::default()
+                    };
+                    let st = unsafe { sys::_na_channel_reply_recv(server_raw, &mut frame) };
+                    pending_responder = sys::HANDLE_INVALID;
+                    if st == sys::STATUS_OK {
+                        pending_responder = frame.recv_responder;
+                    } else if st == sys::STATUS_WAIT_TIMED_OUT || st == sys::STATUS_WOULD_BLOCK {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                if pending_responder != sys::HANDLE_INVALID {
+                    let rf = sys::ReplyFrame {
+                        struct_size: core::mem::size_of::<sys::ReplyFrame>() as u32,
+                        bytes: if reply_buf.is_empty() {
+                            0
+                        } else {
+                            reply_buf.as_ptr() as u64
+                        },
+                        byte_count: reply_buf.len() as u64,
+                        ..sys::ReplyFrame::default()
+                    };
+                    unsafe {
+                        let _ = sys::_na_responder_reply(pending_responder, &rf);
+                    }
+                }
+            });
+
+            let req_buf = vec![0x5Au8; payload_size];
+            let mut resp_buf = vec![0u8; 4096];
+            let client_raw = client_h.get();
+            let do_call = |resp_buf: &mut [u8]| {
+                let mut call = sys::InvokeCallFrame {
+                    struct_size: core::mem::size_of::<sys::InvokeCallFrame>() as u32,
+                    flags: 0,
+                    method_id: BENCH_METHOD_PING,
+                    request_bytes_ptr: if req_buf.is_empty() {
+                        0
+                    } else {
+                        req_buf.as_ptr() as u64
+                    },
+                    request_bytes_len: req_buf.len() as u64,
+                    response_bytes_ptr: resp_buf.as_mut_ptr() as u64,
+                    response_byte_capacity: resp_buf.len() as u64,
+                    ..sys::InvokeCallFrame::default()
+                };
+                let st = unsafe { sys::_na_invoke_call(client_raw, &mut call) };
+                assert_eq!(st, sys::STATUS_OK);
+                assert_eq!(call.actual_bytes as usize, payload_size);
+            };
+
+            for _ in 0..warmup {
+                do_call(&mut resp_buf);
+            }
+            let snap_before = take_kernel_snapshot(sd_raw);
+            let mut samples = Vec::with_capacity(iters);
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let s = Instant::now();
+                do_call(&mut resp_buf);
+                samples.push(s.elapsed().as_nanos() as u64);
+            }
+            let elapsed = t0.elapsed();
+            let snap_delta = take_kernel_snapshot(sd_raw).delta(snap_before);
+
+            stop.store(true, Ordering::Relaxed);
+            drop(client_h);
+            let _ = srv.join();
+            drop(server_h);
+
+            let (p50, p95, p99) = percentiles_us(&mut samples);
+            let calls_s = iters as f64 / elapsed.as_secs_f64();
+            let syscalls_call = snap_delta.syscalls as f64 / iters as f64;
+            let csw_call = snap_delta.context_switches as f64 / iters as f64;
+            println!(
+                "BENCH B1-SYNC payload={}B iters={} p50_us={:.2} p95_us={:.2} p99_us={:.2} calls_s={:.1} syscalls_call={:.2} csw_call={:.2}",
+                payload_size, iters, p50, p95, p99, calls_s, syscalls_call, csw_call
+            );
+        }
     }
 
     pub fn run_syscall_bench(iters: usize, warmup: usize) {
@@ -1143,8 +1253,10 @@ mod naos_bench {
             "b5" => run_b5(sd_raw, iters, warmup),
             "b6" => run_b6(sd_raw, iters),
             "syscall" => run_syscall_bench(iters, warmup),
+            "b1-sync" => run_b1_sync(sd_raw, iters, warmup),
             "patch-bench" => {
                 run_syscall_bench(200_000, 10_000);
+                run_b1_sync(sd_raw, 5000, 500);
                 run_b5(sd_raw, 5000, 500);
                 run_b2(sd_raw, 2000, 200);
                 run_fpu_stress();

@@ -1129,10 +1129,13 @@ void protocol_state::notify_readiness()
     // Endpoint destruction clears endpoints_ while holding lock_.  Hold that
     // lock across the notification so the raw endpoint pointers cannot outlive
     // the registration that pins them.
-    uctx::RawSpinLockUninterruptibleContext guard(lock_);
-    for (auto *endpoint : endpoints_)
-        if (endpoint != nullptr)
-            endpoint->notify_readiness();
+    {
+        uctx::RawSpinLockUninterruptibleContext guard(lock_);
+        for (auto *endpoint : endpoints_)
+            if (endpoint != nullptr)
+                endpoint->notify_readiness();
+    }
+    server_wait_queue_.do_wake_up();
 }
 
 na_status_t protocol_state::enqueue(invocation_request *request, bool *queued)
@@ -1957,6 +1960,181 @@ na_status_t invoke_submit(task::resource_table_t &resources, na_handle_t target_
     return invoke_submit_impl(resources, target_handle, frame, invocation, oneway, true);
 }
 
+na_status_t
+receive_protocol_once(task::resource_table_t &resources, protocol_endpoint *endpoint,
+                      na_channel_receive_frame_t &values, u64 user_frame_addr, u64 user_frame_size,
+                      const freelibcxx::function_ref<na_status_t(const na_channel_receive_frame_t &)> &write_out)
+{
+    for (;;)
+    {
+        invocation_request *request = nullptr;
+        auto status = endpoint->state()->claim(request);
+        if (status != NA_STATUS_OK)
+            return status;
+        if (request->state->deadline_expired(false) || request->state->signals() & NA_SIGNAL_COMPLETED)
+        {
+            endpoint->state()->commit_claim(request);
+            invocation_request::destroy(request);
+            continue;
+        }
+        const auto &descriptor = endpoint->state()->descriptor();
+        const u64 req_size = request->payload_size();
+        const bool method_valid = kernel_dispatch::descriptor_allows_method(descriptor, request->method_id);
+        const bool request_size_valid = descriptor.max_request_bytes == 0 || req_size <= descriptor.max_request_bytes;
+        const bool resource_count_valid =
+            descriptor.max_resources == 0 || request->resources.size() <= descriptor.max_resources;
+        const bool oneway = kernel_dispatch::descriptor_allows_oneway(descriptor, request->method_id);
+        const bool responder_valid = request->responder.valid();
+        if (!method_valid || !request_size_valid || !resource_count_valid || oneway == responder_valid)
+        {
+            request->state->complete_failure(NA_EXECUTION_NOT_DELIVERED, NA_OUTCOME_REASON_PROTOCOL_VIOLATION);
+            endpoint->state()->commit_claim(request);
+            invocation_request::destroy(request);
+            endpoint->state()->protocol_violation();
+            return NA_STATUS_INVALID_MESSAGE;
+        }
+        values.method_id = request->method_id;
+        values.required_bytes = req_size;
+        values.required_resources = request->resources.size();
+        values.actual_bytes = 0;
+        values.actual_resources = 0;
+        values.caller_pid = request->caller_pid;
+        values.caller_euid = request->caller_euid;
+        values.caller_egid = request->caller_egid;
+        values.caller_ruid = request->caller_ruid;
+        values.caller_rgid = request->caller_rgid;
+        values.caller_cred_generation = request->caller_cred_generation;
+        values.responder = NA_HANDLE_INVALID;
+        if (values.byte_capacity < req_size || values.resource_capacity < request->resources.size())
+        {
+            const auto write_status = write_out(values);
+            endpoint->state()->cancel_claim(request);
+            return write_status == NA_STATUS_OK ? NA_STATUS_BUFFER_TOO_SMALL : write_status;
+        }
+        if (!naos::usercopy::valid_output_range(values.bytes, values.byte_capacity) ||
+            !naos::usercopy::valid_output_range(values.resources, values.resource_capacity * sizeof(na_handle_t)))
+        {
+            endpoint->state()->cancel_claim(request);
+            return NA_STATUS_FAULT;
+        }
+        if (naos::usercopy::ranges_overlap(user_frame_addr, user_frame_size, values.bytes, req_size) ||
+            naos::usercopy::ranges_overlap(user_frame_addr, user_frame_size, values.resources,
+                                           request->resources.size() * sizeof(na_handle_t)) ||
+            naos::usercopy::ranges_overlap(values.bytes, req_size, values.resources,
+                                           request->resources.size() * sizeof(na_handle_t)))
+        {
+            endpoint->state()->cancel_claim(request);
+            return NA_STATUS_INVALID_ARGUMENT;
+        }
+
+        if (!request->state->begin_receive())
+        {
+            endpoint->state()->commit_claim(request);
+            invocation_request::destroy(request);
+            continue;
+        }
+        auto rollback_receive = [&] {
+            request->state->rollback_receive();
+            endpoint->state()->cancel_claim(request);
+        };
+
+        freelibcxx::vector<na_handle_t> reserved(memory::KernelAllocatorV);
+        status = resources.reserve_native(reserved, request->resources.size() + (request->responder.valid() ? 1 : 0));
+        if (status != NA_STATUS_OK)
+        {
+            rollback_receive();
+            return status;
+        }
+        const bool measure_message_copy = endpoint->state()->histograms_enabled() && req_size != 0;
+        const u64 message_copy_start_ns = latency_histogram_clock_if_enabled(
+            measure_message_copy, [] { return timer::get_high_resolution_time_ns(); });
+        status =
+            req_size == 0 ? NA_STATUS_OK : naos::usercopy::copy_to(values.bytes, request->payload_data(), req_size);
+        if (status == NA_STATUS_OK)
+        {
+            endpoint->state()->note_bytes_copied(req_size);
+            if (measure_message_copy)
+                endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_MESSAGE_COPY,
+                                                    timer::get_high_resolution_time_ns() - message_copy_start_ns);
+        }
+        if (status == NA_STATUS_OK && !request->resources.empty())
+            status = naos::usercopy::copy_to(values.resources, reserved.data(),
+                                             request->resources.size() * sizeof(na_handle_t));
+        if (status != NA_STATUS_OK)
+        {
+            resources.rollback_native(reserved);
+            rollback_receive();
+            return status;
+        }
+        values.actual_bytes = req_size;
+        values.actual_resources = request->resources.size();
+        values.required_bytes = 0;
+        values.required_resources = 0;
+        if (request->responder.valid())
+            values.responder = reserved[reserved.size() - 1];
+        status = write_out(values);
+        if (status != NA_STATUS_OK)
+        {
+            resources.rollback_native(reserved);
+            rollback_receive();
+            return status;
+        }
+        const u64 transfer_count = request->resources.size() + (request->responder.valid() ? 1 : 0);
+        const bool measure_capability_transfer = endpoint->state()->histograms_enabled() && transfer_count != 0;
+        const u64 capability_transfer_start_ns = latency_histogram_clock_if_enabled(
+            measure_capability_transfer, [] { return timer::get_high_resolution_time_ns(); });
+        for (u64 i = 0; i < request->resources.size(); i++)
+        {
+            status = resources.activate_native(reserved[i], std::move(request->resources[i].resource));
+            if (status != NA_STATUS_OK)
+                break;
+        }
+        if (status == NA_STATUS_OK && request->responder.valid())
+            status = resources.activate_native(reserved[reserved.size() - 1], std::move(request->responder));
+        if (status != NA_STATUS_OK)
+        {
+            for (auto handle : reserved)
+                resources.close_native(handle);
+            resources.rollback_native(reserved);
+            rollback_receive();
+            return status;
+        }
+        if (!request->state->finish_dispatch())
+        {
+            for (auto handle : reserved)
+                resources.close_native(handle);
+            endpoint->state()->abort_claim(request);
+            invocation_request::destroy(request);
+            return NA_STATUS_PEER_CLOSED;
+        }
+        if (!endpoint->state()->commit_claim(request))
+        {
+            for (auto handle : reserved)
+                resources.close_native(handle);
+            request->state->complete_failure(NA_EXECUTION_OUTCOME_UNKNOWN, NA_OUTCOME_REASON_BROKER_FAILURE);
+            endpoint->state()->abort_claim(request);
+            invocation_request::destroy(request);
+            return NA_STATUS_WOULD_BLOCK;
+        }
+        if (measure_capability_transfer)
+            endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_CAPABILITY_TRANSFER,
+                                                timer::get_high_resolution_time_ns() - capability_transfer_start_ns);
+        if (request->metrics_enqueued_at_ns != 0)
+        {
+            const u64 delivered_at_ns = timer::get_high_resolution_time_ns();
+            if (request->metrics_claimed_at_ns >= request->metrics_enqueued_at_ns)
+                endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_RECEIVER_WAKEUP,
+                                                    request->metrics_claimed_at_ns - request->metrics_enqueued_at_ns);
+            endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_QUEUE_WAIT,
+                                                delivered_at_ns - request->metrics_enqueued_at_ns);
+        }
+        endpoint->state()->record_receive(request->caller_cpu,
+                                          request->resources.size() + (request->responder.valid() ? 1 : 0));
+        invocation_request::destroy(request);
+        return NA_STATUS_OK;
+    }
+}
+
 na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endpoint_handle,
                              na_channel_receive_frame_t *frame)
 {
@@ -1978,183 +2156,11 @@ na_status_t receive_protocol(task::resource_table_t &resources, na_handle_t endp
     if (!endpoint_is_server(endpoint_entry, endpoint))
         return NA_STATUS_WRONG_BINDING;
     endpoint->begin_operation();
-    auto finish = [&](na_status_t result) {
-        endpoint->end_operation();
-        return result;
-    };
-
-    for (;;)
-    {
-        invocation_request *request = nullptr;
-        status = endpoint->state()->claim(request);
-        if (status != NA_STATUS_OK)
-            return finish(status);
-        if (request->state->deadline_expired(false) || request->state->signals() & NA_SIGNAL_COMPLETED)
-        {
-            endpoint->state()->commit_claim(request);
-            invocation_request::destroy(request);
-            continue;
-        }
-        const auto &descriptor = endpoint->state()->descriptor();
-        const u64 req_size = request->payload_size();
-        const bool method_valid = kernel_dispatch::descriptor_allows_method(descriptor, request->method_id);
-        const bool request_size_valid = descriptor.max_request_bytes == 0 || req_size <= descriptor.max_request_bytes;
-        const bool resource_count_valid =
-            descriptor.max_resources == 0 || request->resources.size() <= descriptor.max_resources;
-        const bool oneway = kernel_dispatch::descriptor_allows_oneway(descriptor, request->method_id);
-        const bool responder_valid = request->responder.valid();
-        if (!method_valid || !request_size_valid || !resource_count_valid || oneway == responder_valid)
-        {
-            request->state->complete_failure(NA_EXECUTION_NOT_DELIVERED, NA_OUTCOME_REASON_PROTOCOL_VIOLATION);
-            endpoint->state()->commit_claim(request);
-            invocation_request::destroy(request);
-            endpoint->state()->protocol_violation();
-            return finish(NA_STATUS_INVALID_MESSAGE);
-        }
-        values.method_id = request->method_id;
-        values.required_bytes = req_size;
-        values.required_resources = request->resources.size();
-        values.actual_bytes = 0;
-        values.actual_resources = 0;
-        values.caller_pid = request->caller_pid;
-        values.caller_euid = request->caller_euid;
-        values.caller_egid = request->caller_egid;
-        values.caller_ruid = request->caller_ruid;
-        values.caller_rgid = request->caller_rgid;
-        values.caller_cred_generation = request->caller_cred_generation;
-        values.responder = NA_HANDLE_INVALID;
-        if (values.byte_capacity < req_size || values.resource_capacity < request->resources.size())
-        {
-            const auto write_status = write_frame(frame, values);
-            endpoint->state()->cancel_claim(request);
-            return finish(write_status == NA_STATUS_OK ? NA_STATUS_BUFFER_TOO_SMALL : write_status);
-        }
-        if (!naos::usercopy::valid_output_range(values.bytes, values.byte_capacity) ||
-            !naos::usercopy::valid_output_range(values.resources, values.resource_capacity * sizeof(na_handle_t)))
-        {
-            endpoint->state()->cancel_claim(request);
-            return finish(NA_STATUS_FAULT);
-        }
-        if (naos::usercopy::ranges_overlap(reinterpret_cast<u64>(frame), sizeof(*frame), values.bytes, req_size) ||
-            naos::usercopy::ranges_overlap(reinterpret_cast<u64>(frame), sizeof(*frame), values.resources,
-                                           request->resources.size() * sizeof(na_handle_t)) ||
-            naos::usercopy::ranges_overlap(values.bytes, req_size, values.resources,
-                                           request->resources.size() * sizeof(na_handle_t)))
-        {
-            endpoint->state()->cancel_claim(request);
-            return finish(NA_STATUS_INVALID_ARGUMENT);
-        }
-
-        // Claiming the queue head is not itself the dispatch linearization
-        // point: a capacity/fault path must leave the request available. Once
-        // this transition succeeds, cancellation can only be observed by the
-        // handler and cannot publish NOT_DELIVERED behind the receiver's back.
-        if (!request->state->begin_receive())
-        {
-            endpoint->state()->commit_claim(request);
-            invocation_request::destroy(request);
-            continue;
-        }
-        auto rollback_receive = [&] {
-            request->state->rollback_receive();
-            endpoint->state()->cancel_claim(request);
-        };
-
-        freelibcxx::vector<na_handle_t> reserved(memory::KernelAllocatorV);
-        status = resources.reserve_native(reserved, request->resources.size() + (request->responder.valid() ? 1 : 0));
-        if (status != NA_STATUS_OK)
-        {
-            rollback_receive();
-            return finish(status);
-        }
-        const bool measure_message_copy = endpoint->state()->histograms_enabled() && req_size != 0;
-        const u64 message_copy_start_ns = latency_histogram_clock_if_enabled(
-            measure_message_copy, [] { return timer::get_high_resolution_time_ns(); });
-        status =
-            req_size == 0 ? NA_STATUS_OK : naos::usercopy::copy_to(values.bytes, request->payload_data(), req_size);
-        if (status == NA_STATUS_OK)
-        {
-            endpoint->state()->note_bytes_copied(req_size);
-            if (measure_message_copy)
-                endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_MESSAGE_COPY,
-                                                    timer::get_high_resolution_time_ns() - message_copy_start_ns);
-        }
-        if (status == NA_STATUS_OK && !request->resources.empty())
-            status = naos::usercopy::copy_to(values.resources, reserved.data(),
-                                             request->resources.size() * sizeof(na_handle_t));
-        if (status != NA_STATUS_OK)
-        {
-            resources.rollback_native(reserved);
-            rollback_receive();
-            return finish(status);
-        }
-        values.actual_bytes = req_size;
-        values.actual_resources = request->resources.size();
-        values.required_bytes = 0;
-        values.required_resources = 0;
-        if (request->responder.valid())
-            values.responder = reserved[reserved.size() - 1];
-        status = write_frame(frame, values);
-        if (status != NA_STATUS_OK)
-        {
-            resources.rollback_native(reserved);
-            rollback_receive();
-            return finish(status);
-        }
-        const u64 transfer_count = request->resources.size() + (request->responder.valid() ? 1 : 0);
-        const bool measure_capability_transfer = endpoint->state()->histograms_enabled() && transfer_count != 0;
-        const u64 capability_transfer_start_ns = latency_histogram_clock_if_enabled(
-            measure_capability_transfer, [] { return timer::get_high_resolution_time_ns(); });
-        for (u64 i = 0; i < request->resources.size(); i++)
-        {
-            status = resources.activate_native(reserved[i], std::move(request->resources[i].resource));
-            if (status != NA_STATUS_OK)
-                break;
-        }
-        if (status == NA_STATUS_OK && request->responder.valid())
-            status = resources.activate_native(reserved[reserved.size() - 1], std::move(request->responder));
-        if (status != NA_STATUS_OK)
-        {
-            for (auto handle : reserved)
-                resources.close_native(handle);
-            resources.rollback_native(reserved);
-            rollback_receive();
-            return finish(status);
-        }
-        if (!request->state->finish_dispatch())
-        {
-            for (auto handle : reserved)
-                resources.close_native(handle);
-            endpoint->state()->abort_claim(request);
-            invocation_request::destroy(request);
-            return finish(NA_STATUS_PEER_CLOSED);
-        }
-        if (!endpoint->state()->commit_claim(request))
-        {
-            for (auto handle : reserved)
-                resources.close_native(handle);
-            request->state->complete_failure(NA_EXECUTION_OUTCOME_UNKNOWN, NA_OUTCOME_REASON_BROKER_FAILURE);
-            endpoint->state()->abort_claim(request);
-            invocation_request::destroy(request);
-            return finish(NA_STATUS_WOULD_BLOCK);
-        }
-        if (measure_capability_transfer)
-            endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_CAPABILITY_TRANSFER,
-                                                timer::get_high_resolution_time_ns() - capability_transfer_start_ns);
-        if (request->metrics_enqueued_at_ns != 0)
-        {
-            const u64 delivered_at_ns = timer::get_high_resolution_time_ns();
-            if (request->metrics_claimed_at_ns >= request->metrics_enqueued_at_ns)
-                endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_RECEIVER_WAKEUP,
-                                                    request->metrics_claimed_at_ns - request->metrics_enqueued_at_ns);
-            endpoint->state()->record_histogram(NA_IPC_HISTOGRAM_QUEUE_WAIT,
-                                                delivered_at_ns - request->metrics_enqueued_at_ns);
-        }
-        endpoint->state()->record_receive(request->caller_cpu,
-                                          request->resources.size() + (request->responder.valid() ? 1 : 0));
-        invocation_request::destroy(request);
-        return finish(NA_STATUS_OK);
-    }
+    const auto result =
+        receive_protocol_once(resources, endpoint, values, reinterpret_cast<u64>(frame), sizeof(*frame),
+                              [&](const na_channel_receive_frame_t &out) { return write_frame(frame, out); });
+    endpoint->end_operation();
+    return result;
 }
 
 na_status_t invocation_cancel(task::resource_table_t &resources, na_handle_t invocation_handle)
@@ -2272,13 +2278,9 @@ na_status_t invocation_take_result(task::resource_table_t &resources, na_handle_
     return NA_STATUS_OK;
 }
 
-na_status_t responder_reply(task::resource_table_t &resources, na_handle_t responder_handle,
-                            const na_reply_frame_t *frame)
+na_status_t responder_reply_values(task::resource_table_t &resources, na_handle_t responder_handle,
+                                   const na_reply_frame_t &values, u64 user_frame_addr, u64 user_frame_size)
 {
-    na_reply_frame_t values{};
-    auto status = copy_frame(values, frame);
-    if (status != NA_STATUS_OK)
-        return status;
     if (!valid_frame_size(values.struct_size, sizeof(values)) || values.flags != 0 || values.reserved0 != 0 ||
         values.reserved1 != 0 || values.byte_count > max_kernel_payload ||
         values.resource_count > NA_CHANNEL_MAX_RESOURCES)
@@ -2288,15 +2290,15 @@ na_status_t responder_reply(task::resource_table_t &resources, na_handle_t respo
         !naos::usercopy::valid_range(values.bytes, values.byte_count) ||
         !naos::usercopy::valid_range(values.resources, resources_bytes))
         return NA_STATUS_FAULT;
-    if (naos::usercopy::ranges_overlap(reinterpret_cast<u64>(frame), sizeof(*frame), values.bytes, values.byte_count) ||
-        naos::usercopy::ranges_overlap(reinterpret_cast<u64>(frame), sizeof(*frame), values.resources,
-                                       resources_bytes) ||
+    if (naos::usercopy::ranges_overlap(user_frame_addr, user_frame_size, values.bytes, values.byte_count) ||
+        naos::usercopy::ranges_overlap(user_frame_addr, user_frame_size, values.resources, resources_bytes) ||
         naos::usercopy::ranges_overlap(values.bytes, values.byte_count, values.resources, resources_bytes))
         return NA_STATUS_INVALID_ARGUMENT;
     constexpr u64 inline_reply_bytes_cap = 256;
     constexpr u64 inline_disp_cap = 4;
     alignas(8) byte inline_bytes[inline_reply_bytes_cap];
     std::uint8_t *adopted_bytes = nullptr;
+    na_status_t status = NA_STATUS_OK;
     if (values.byte_count != 0)
     {
         if (values.byte_count <= inline_reply_bytes_cap)
@@ -2390,13 +2392,19 @@ na_status_t responder_reply(task::resource_table_t &resources, na_handle_t respo
     return NA_STATUS_OK;
 }
 
-na_status_t responder_fail(task::resource_table_t &resources, na_handle_t responder_handle,
-                           const na_fail_frame_t *frame)
+na_status_t responder_reply(task::resource_table_t &resources, na_handle_t responder_handle,
+                            const na_reply_frame_t *frame)
 {
-    na_fail_frame_t values{};
+    na_reply_frame_t values{};
     auto status = copy_frame(values, frame);
     if (status != NA_STATUS_OK)
         return status;
+    return responder_reply_values(resources, responder_handle, values, reinterpret_cast<u64>(frame), sizeof(*frame));
+}
+
+na_status_t responder_fail_values(task::resource_table_t &resources, na_handle_t responder_handle,
+                                  const na_fail_frame_t &values)
+{
     if (!valid_frame_size(values.struct_size, sizeof(values)) || values.flags != 0 ||
         naos_ipc_invocation_failure_valid(values.execution_outcome, values.outcome_reason, values.protocol_error) == 0)
         return NA_STATUS_INVALID_ARGUMENT;
@@ -2418,6 +2426,161 @@ na_status_t responder_fail(task::resource_table_t &resources, na_handle_t respon
     responder->consume();
     resources.close_native(responder_handle);
     return NA_STATUS_OK;
+}
+
+na_status_t responder_fail(task::resource_table_t &resources, na_handle_t responder_handle,
+                           const na_fail_frame_t *frame)
+{
+    na_fail_frame_t values{};
+    auto status = copy_frame(values, frame);
+    if (status != NA_STATUS_OK)
+        return status;
+    return responder_fail_values(resources, responder_handle, values);
+}
+
+na_status_t reply_recv_protocol(task::resource_table_t &resources, na_handle_t endpoint_handle,
+                                na_reply_recv_frame_t *frame)
+{
+    na_reply_recv_frame_t values{};
+    auto status = copy_frame(values, frame);
+    if (status != NA_STATUS_OK)
+        return status;
+    constexpr u32 allowed_flags =
+        NA_REPLY_RECV_FLAG_CLOSE_RESPONDER | NA_REPLY_RECV_FLAG_BLOCKING | NA_REPLY_RECV_FLAG_REPLY_FAIL;
+    if (!valid_frame_size(values.struct_size, sizeof(values)) || (values.flags & ~allowed_flags) != 0 ||
+        values.recv_caller_pid != 0 || values.recv_caller_euid != 0 || values.recv_caller_egid != 0 ||
+        values.recv_caller_ruid != 0 || values.recv_caller_rgid != 0 || values.recv_caller_cred_generation != 0)
+        return NA_STATUS_INVALID_ARGUMENT;
+    if (values.recv_byte_capacity > max_kernel_payload || values.recv_resource_capacity > NA_CHANNEL_MAX_RESOURCES)
+        return NA_STATUS_INVALID_ARGUMENT;
+
+    capability::entry endpoint_entry;
+    if (!resources.lookup_native(endpoint_handle, endpoint_entry) || !endpoint_entry.object)
+        return NA_STATUS_INVALID_HANDLE;
+    protocol_endpoint *endpoint = nullptr;
+    if (!endpoint_is_server(endpoint_entry, endpoint))
+        return NA_STATUS_WRONG_BINDING;
+
+    // Part 1: optional Reply / Fail phase (isolated from Receive phase).
+    na_status_t reply_status = NA_STATUS_OK;
+    if (values.reply_responder != NA_HANDLE_INVALID)
+    {
+        if ((values.flags & NA_REPLY_RECV_FLAG_REPLY_FAIL) != 0)
+        {
+            na_fail_frame_t fail_frame{};
+            fail_frame.struct_size = sizeof(fail_frame);
+            fail_frame.execution_outcome = values.reply_execution_outcome;
+            fail_frame.outcome_reason = values.reply_outcome_reason;
+            fail_frame.protocol_error = values.reply_protocol_error;
+            reply_status = responder_fail_values(resources, values.reply_responder, fail_frame);
+        }
+        else
+        {
+            na_reply_frame_t reply_frame{};
+            reply_frame.struct_size = sizeof(reply_frame);
+            reply_frame.bytes = values.reply_bytes;
+            reply_frame.byte_count = values.reply_byte_count;
+            reply_frame.resources = values.reply_resources;
+            reply_frame.resource_count = values.reply_resource_count;
+            reply_status = responder_reply_values(resources, values.reply_responder, reply_frame,
+                                                  reinterpret_cast<u64>(frame), sizeof(*frame));
+        }
+        if ((values.flags & NA_REPLY_RECV_FLAG_CLOSE_RESPONDER) != 0 && reply_status != NA_STATUS_OK &&
+            reply_status != NA_STATUS_PEER_CLOSED)
+            resources.close_native(values.reply_responder);
+    }
+    values.reply_status = reply_status;
+
+    // Part 2: Receive phase (with optional direct blocking on server_wait_queue).
+    na_channel_receive_frame_t rx{};
+    rx.struct_size = sizeof(rx);
+    rx.bytes = values.recv_bytes;
+    rx.byte_capacity = values.recv_byte_capacity;
+    rx.resources = values.recv_resources;
+    rx.resource_capacity = values.recv_resource_capacity;
+
+    auto sync_and_write = [&](const na_channel_receive_frame_t &out, na_status_t recv_st) -> na_status_t {
+        values.recv_method_id = out.method_id;
+        values.recv_responder = out.responder;
+        values.recv_actual_bytes = out.actual_bytes;
+        values.recv_actual_resources = out.actual_resources;
+        values.recv_required_bytes = out.required_bytes;
+        values.recv_required_resources = out.required_resources;
+        values.recv_caller_pid = out.caller_pid;
+        values.recv_caller_euid = out.caller_euid;
+        values.recv_caller_egid = out.caller_egid;
+        values.recv_caller_ruid = out.caller_ruid;
+        values.recv_caller_rgid = out.caller_rgid;
+        values.recv_caller_cred_generation = out.caller_cred_generation;
+        values.recv_status = recv_st;
+        return write_frame(frame, values);
+    };
+
+    endpoint->begin_operation();
+    const bool blocking = (values.flags & NA_REPLY_RECV_FLAG_BLOCKING) != 0;
+    const u64 deadline_us =
+        (blocking && values.recv_timeout_us != 0) ? timer::get_high_resolution_time() + values.recv_timeout_us : 0;
+    na_status_t recv_status = NA_STATUS_WOULD_BLOCK;
+    for (;;)
+    {
+        recv_status = receive_protocol_once(
+            resources, endpoint, rx, reinterpret_cast<u64>(frame), sizeof(*frame),
+            [&](const na_channel_receive_frame_t &out) { return sync_and_write(out, NA_STATUS_OK); });
+        if (recv_status != NA_STATUS_WOULD_BLOCK || !blocking)
+            break;
+
+        if (deadline_us != 0 && timer::get_high_resolution_time() >= deadline_us)
+        {
+            recv_status = NA_STATUS_WAIT_TIMED_OUT;
+            break;
+        }
+        auto *state = endpoint->state();
+        struct timeout_ctx
+        {
+            protocol_state *state;
+            std::atomic_bool timed_out{false};
+            void on_fire(timeclock::microsecond_t) noexcept
+            {
+                timed_out.store(true, std::memory_order_release);
+                state->server_wait_queue().do_wake_up();
+            }
+        } tctx{state};
+        timer::watcher_id watcher = timer::invalid_watcher_id;
+        if (deadline_us != 0)
+        {
+            const u64 now = timer::get_high_resolution_time();
+            const u64 delta = deadline_us > now ? (deadline_us - now) : 1;
+            watcher = timer::schedule_after(delta, timer::timer_handler::bind<&timeout_ctx::on_fire>(tctx));
+        }
+        const auto wait_res = state->server_wait_queue().do_wait_result(
+            [&]() -> bool {
+                if (tctx.timed_out.load(std::memory_order_acquire))
+                    return true;
+                return (state->signals(endpoint_role::server) & (NA_SIGNAL_READABLE | NA_SIGNAL_PEER_CLOSED)) != 0;
+            },
+            nullptr, nullptr, nullptr, false, nullptr, task::block_reason::ipc_receive);
+        if (watcher != timer::invalid_watcher_id)
+            timer::cancel(watcher);
+        if (wait_res == task::wait_result::interrupted || wait_res == task::wait_result::process_exit)
+        {
+            recv_status = NA_STATUS_INTERRUPTED;
+            break;
+        }
+        if (tctx.timed_out.load(std::memory_order_acquire))
+        {
+            recv_status = NA_STATUS_WAIT_TIMED_OUT;
+            break;
+        }
+    }
+    endpoint->end_operation();
+
+    if (recv_status != NA_STATUS_OK)
+    {
+        const auto write_st = sync_and_write(rx, recv_status);
+        if (write_st != NA_STATUS_OK)
+            return write_st;
+    }
+    return recv_status;
 }
 
 na_status_t invoke_call(task::resource_table_t &resources, na_handle_t target_handle, na_invoke_call_frame_t *frame)

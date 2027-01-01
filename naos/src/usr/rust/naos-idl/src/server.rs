@@ -182,6 +182,113 @@ impl ResponderHandle {
         }
         status_result(status)
     }
+
+    /// Extract the underlying responder handle, transferring close ownership to
+    /// the caller (e.g., `_na_channel_reply_recv` with `CLOSE_RESPONDER`).
+    pub fn take_raw(&mut self) -> sys::Handle {
+        core::mem::replace(&mut self.0, OwnedHandle::invalid()).into_raw()
+    }
+}
+
+/// Combined Reply + Receive on a protocol server endpoint (`_na_channel_reply_recv`).
+#[cfg(all(target_os = "naos", feature = "alloc"))]
+pub fn reply_recv_request<'w>(
+    endpoint: &ProtocolServerEndpoint,
+    reply_responder: Option<&mut ResponderHandle>,
+    reply_bytes: &[u8],
+    reply_dispositions: &[sys::ResourceDisposition],
+    reply_fail: Option<FailInvocation>,
+    blocking: bool,
+    timeout_us: u64,
+    wire: &'w mut alloc::vec::Vec<u8>,
+) -> (Result<(), sys::Status>, Result<IncomingRequest<'w>, CallError>) {
+    if wire.is_empty() {
+        wire.resize(256, 0);
+    }
+    let mut flags = sys::REPLY_RECV_FLAG_CLOSE_RESPONDER;
+    if blocking {
+        flags |= sys::REPLY_RECV_FLAG_BLOCKING;
+    }
+    if reply_fail.is_some() {
+        flags |= sys::REPLY_RECV_FLAG_REPLY_FAIL;
+    }
+    let reply_raw = reply_responder
+        .map(|r| r.take_raw())
+        .unwrap_or(sys::HANDLE_INVALID);
+    let mut raw_resources = [sys::HANDLE_INVALID; crate::MAX_RESOURCES];
+    let mut frame = sys::ReplyRecvFrame {
+        struct_size: core::mem::size_of::<sys::ReplyRecvFrame>() as u32,
+        flags,
+        reply_responder: reply_raw,
+        reply_execution_outcome: reply_fail.map(|f| f.execution).unwrap_or(0),
+        reply_outcome_reason: reply_fail.map(|f| f.reason).unwrap_or(0),
+        reply_protocol_error: reply_fail.map(|f| f.protocol_error).unwrap_or(0),
+        reply_bytes: if reply_bytes.is_empty() {
+            0
+        } else {
+            reply_bytes.as_ptr() as u64
+        },
+        reply_byte_count: reply_bytes.len() as u64,
+        reply_resources: if reply_dispositions.is_empty() {
+            0
+        } else {
+            reply_dispositions.as_ptr() as u64
+        },
+        reply_resource_count: reply_dispositions.len() as u64,
+        recv_timeout_us: timeout_us,
+        recv_bytes: wire.as_mut_ptr() as u64,
+        recv_byte_capacity: wire.len() as u64,
+        recv_resources: raw_resources.as_mut_ptr() as u64,
+        recv_resource_capacity: raw_resources.len() as u64,
+        recv_responder: sys::HANDLE_INVALID,
+        ..sys::ReplyRecvFrame::default()
+    };
+    let status = unsafe { sys::_na_channel_reply_recv(endpoint.get(), &mut frame) };
+    let reply_res = status_result(frame.reply_status);
+    if status == sys::STATUS_BUFFER_TOO_SMALL {
+        let needed = frame.recv_required_bytes as usize;
+        if needed > wire.len() {
+            wire.resize(needed, 0);
+        }
+        return (reply_res, receive_request(endpoint, wire));
+    }
+    if status != sys::STATUS_OK {
+        return (reply_res, Err(CallError::Status(status)));
+    }
+    let count = frame.recv_actual_resources as usize;
+    let resources = match unsafe { ReceivedResources::from_raw(&raw_resources[..count]) } {
+        Ok(res) => res,
+        Err(err) => {
+            if frame.recv_responder != sys::HANDLE_INVALID {
+                let _ = unsafe { sys::_na_handle_close(frame.recv_responder) };
+            }
+            return (reply_res, Err(CallError::Resource(err)));
+        }
+    };
+    let responder = if frame.recv_responder != sys::HANDLE_INVALID {
+        Some(ResponderHandle(unsafe {
+            OwnedHandle::from_raw(frame.recv_responder)
+        }))
+    } else {
+        None
+    };
+    let actual = frame.recv_actual_bytes as usize;
+    (
+        reply_res,
+        Ok(IncomingRequest {
+            method_id: frame.recv_method_id,
+            wire: &wire[..actual],
+            resources,
+            responder,
+            caller_instance: 0,
+            caller_pid: frame.recv_caller_pid,
+            caller_euid: frame.recv_caller_euid,
+            caller_egid: frame.recv_caller_egid,
+            caller_ruid: frame.recv_caller_ruid,
+            caller_rgid: frame.recv_caller_rgid,
+            caller_cred_generation: frame.recv_caller_cred_generation,
+        }),
+    )
 }
 
 impl ReplySink for ResponderHandle {

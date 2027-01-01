@@ -3969,13 +3969,19 @@ impl FileHandler for FileContext<'_> {
         if bytes == 0 {
             return Ok(MethodReply::new(file::pread_registered_response { count: 0 }));
         }
+        const FILE_REGISTERED_USE_CURSOR: u64 = 1 << 1;
+        let use_cursor = (request.flags & FILE_REGISTERED_USE_CURSOR) != 0;
         let region = self
             .regions
             .get(request.region_id)
             .map_err(|_| fail(Errno::ENoent))?;
         let count = region
             .with_write_slice(request.region_offset, bytes, |out| {
-                self.fs.pread(self.fd, request.offset.max(0) as u64, out)
+                if use_cursor {
+                    self.fs.read(self.fd, out)
+                } else {
+                    self.fs.pread(self.fd, request.offset.max(0) as u64, out)
+                }
             })
             .map_err(|err| {
                 use servicekit::session_region::RegionError;
@@ -4003,13 +4009,19 @@ impl FileHandler for FileContext<'_> {
         if bytes == 0 {
             return Ok(MethodReply::new(file::pwrite_registered_response { count: 0 }));
         }
+        const FILE_REGISTERED_USE_CURSOR: u64 = 1 << 1;
+        let use_cursor = (request.flags & FILE_REGISTERED_USE_CURSOR) != 0;
         let region = self
             .regions
             .get(request.region_id)
             .map_err(|_| fail(Errno::ENoent))?;
         let count = region
             .with_read_slice(request.region_offset, bytes, |data| {
-                self.fs.pwrite(self.fd, request.offset.max(0) as u64, data)
+                if use_cursor {
+                    self.fs.write(self.fd, data)
+                } else {
+                    self.fs.pwrite(self.fd, request.offset.max(0) as u64, data)
+                }
             })
             .map_err(|err| {
                 use servicekit::session_region::RegionError;

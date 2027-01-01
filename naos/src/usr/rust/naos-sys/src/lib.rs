@@ -171,6 +171,44 @@ pub struct InvokeCallFrame {
     pub protocol_error: i64,
     pub materialized_invocation: Handle,
 }
+
+pub const REPLY_RECV_FLAG_CLOSE_RESPONDER: u32 = 1 << 0;
+pub const REPLY_RECV_FLAG_BLOCKING: u32 = 1 << 1;
+pub const REPLY_RECV_FLAG_REPLY_FAIL: u32 = 1 << 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ReplyRecvFrame {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub reply_responder: Handle,
+    pub reply_execution_outcome: u32,
+    pub reply_outcome_reason: u32,
+    pub reply_protocol_error: i64,
+    pub reply_bytes: u64,
+    pub reply_byte_count: u64,
+    pub reply_resources: u64,
+    pub reply_resource_count: u64,
+    pub recv_timeout_us: u64,
+    pub recv_method_id: u64,
+    pub recv_bytes: u64,
+    pub recv_byte_capacity: u64,
+    pub recv_resources: u64,
+    pub recv_resource_capacity: u64,
+    pub recv_responder: Handle,
+    pub recv_actual_bytes: u64,
+    pub recv_actual_resources: u64,
+    pub recv_required_bytes: u64,
+    pub recv_required_resources: u64,
+    pub recv_caller_pid: u64,
+    pub recv_caller_euid: u32,
+    pub recv_caller_egid: u32,
+    pub recv_caller_ruid: u32,
+    pub recv_caller_rgid: u32,
+    pub recv_caller_cred_generation: u64,
+    pub reply_status: Status,
+    pub recv_status: Status,
+}
 /// `na_handle_restriction_t.flags`: attenuate protocol rights and MemoryObject
 /// view ranges.
 pub const RESTRICTION_META_RIGHTS: u32 = 1 << 3;
@@ -731,6 +769,7 @@ unsafe extern "C" {
         correlation_token: *mut u64,
     ) -> Status;
     pub fn _na_client_cancel_token(client: Handle, correlation_token: u64) -> Status;
+    pub fn _na_channel_reply_recv(endpoint: Handle, frame: *mut ReplyRecvFrame) -> Status;
     pub fn _na_invoke_oneway(target: Handle, frame: *const SubmitFrame) -> Status;
     pub fn _na_invocation_cancel(invocation: Handle) -> Status;
     pub fn _na_invocation_take_result(invocation: Handle, frame: *mut ResultFrame) -> Status;

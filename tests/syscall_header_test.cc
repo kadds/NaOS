@@ -39,6 +39,7 @@ static_assert(std::is_same_v<decltype(&_na_invocation_cancel), na_status_t (*)(n
 static_assert(std::is_same_v<decltype(&_na_invocation_take_result), na_status_t (*)(na_handle_t, na_result_frame_t *)>);
 static_assert(std::is_same_v<decltype(&_na_responder_reply), na_status_t (*)(na_handle_t, const na_reply_frame_t *)>);
 static_assert(std::is_same_v<decltype(&_na_responder_fail), na_status_t (*)(na_handle_t, const na_fail_frame_t *)>);
+static_assert(std::is_same_v<decltype(&_na_channel_reply_recv), na_status_t (*)(na_handle_t, na_reply_recv_frame_t *)>);
 static_assert(std::is_same_v<decltype(&_na_bootstrap), na_status_t (*)(na_bootstrap_frame_t *)>);
 static_assert(std::is_same_v<decltype(&_na_process_exec), na_status_t (*)(const na_process_exec_frame_t *)>);
 static_assert(std::is_same_v<decltype(&_na_process_handle_open), na_status_t (*)(int64_t, na_handle_t *)>);
@@ -77,7 +78,8 @@ static_assert(NA_SYSCALL_MEMORY_PROTECT == 46);
 static_assert(NA_SYSCALL_MEMORY_RESERVE == 47);
 static_assert(NA_SYSCALL_MEMORY_RELEASE_RESERVATION == 48);
 static_assert(NA_SYSCALL_SET_THREAD_NAME == 64);
-static_assert(NA_SYSCALL_COUNT == 69);
+static_assert(NA_SYSCALL_CHANNEL_REPLY_RECV == 69);
+static_assert(NA_SYSCALL_COUNT == 70);
 static_assert(NA_SYSCALL_IMAGE_ENTER == 49);
 static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET == 50);
 static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL == 51);

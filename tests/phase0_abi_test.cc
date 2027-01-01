@@ -14,7 +14,7 @@ namespace
 {
 constexpr bool syscall_numbers_are_dense()
 {
-    constexpr std::array<std::uint32_t, 68> numbers = {
+    constexpr std::array<std::uint32_t, 69> numbers = {
         NA_SYSCALL_LOG,
         NA_SYSCALL_CLOCK_GET,
         NA_SYSCALL_FUTEX,
@@ -83,6 +83,7 @@ constexpr bool syscall_numbers_are_dense()
         NA_SYSCALL_INVOKE_CALL,
         NA_SYSCALL_CLIENT_TAKE_COMPLETED,
         NA_SYSCALL_CLIENT_CANCEL_TOKEN,
+        NA_SYSCALL_CHANNEL_REPLY_RECV,
     };
     if (NA_SYSCALL_COUNT != numbers.size() + 1)
         return false;
@@ -139,7 +140,8 @@ void test_layouts()
     static_assert(NA_HANDLE_INVALID == 0);
     static_assert(NA_SYSCALL_NONE == 0);
     static_assert(NA_SYSCALL_SET_THREAD_NAME == 64);
-    static_assert(NA_SYSCALL_COUNT == 69);
+    static_assert(NA_SYSCALL_COUNT == 70);
+    static_assert(NA_SYSCALL_CHANNEL_REPLY_RECV == 69);
     static_assert(NA_SYSCALL_IMAGE_ENTER == 49);
     static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_GET == 50);
     static_assert(NA_SYSCALL_PROTOCOL_ENDPOINT_METRICS_CONTROL == 51);

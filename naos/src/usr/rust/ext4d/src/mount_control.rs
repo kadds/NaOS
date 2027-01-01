@@ -1921,12 +1921,19 @@ impl<D: BlockClient + 'static> FileHandler for FileContext<'_, D> {
         &'s mut self,
         r: file::pread_registered_request,
     ) -> Result<MethodReply<'s, file::pread_registered_response>, FailInvocation> {
-        if r.offset < 0 {
+        const FILE_REGISTERED_USE_CURSOR: u64 = 1 << 1;
+        let use_cursor = (r.flags & FILE_REGISTERED_USE_CURSOR) != 0;
+        if !use_cursor && r.offset < 0 {
             return Err(fail(FsError::new(Errno::EInval)));
         }
         let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Read);
         self.ensure_readable()?;
-        let (ino, _, _) = self.desc()?;
+        let (ino, desc_offset, _) = self.desc()?;
+        let read_offset = if use_cursor {
+            desc_offset.max(0) as u64
+        } else {
+            r.offset as u64
+        };
         let len = usize::try_from(r.size).map_err(|_| fail(FsError::new(Errno::EInval)))?;
         if len == 0 {
             operation.complete(0);
@@ -1938,7 +1945,7 @@ impl<D: BlockClient + 'static> FileHandler for FileContext<'_, D> {
             .map_err(|_| fail(FsError::new(Errno::ENoent)))?;
         let count = region
             .with_write_slice(r.region_offset, len, |out| {
-                self.service.worker().read_ino(ino, r.offset as u64, out)
+                self.service.worker().read_ino(ino, read_offset, out)
             })
             .map_err(|err| {
                 use servicekit::session_region::RegionError;
@@ -1948,6 +1955,11 @@ impl<D: BlockClient + 'static> FileHandler for FileContext<'_, D> {
                 }
             })?
             .map_err(fail)? as u64;
+        if use_cursor {
+            if let Some(d) = self.service.description_mut(self.description_id) {
+                d.offset = d.offset.saturating_add(count as i64);
+            }
+        }
         self.process_io.borrow_mut().record_read(self.caller_pid, count);
         operation.complete(count);
         Ok(MethodReply::new(file::pread_registered_response { count }))
@@ -1957,12 +1969,23 @@ impl<D: BlockClient + 'static> FileHandler for FileContext<'_, D> {
         &'s mut self,
         r: file::pwrite_registered_request,
     ) -> Result<MethodReply<'s, file::pwrite_registered_response>, FailInvocation> {
-        if r.offset < 0 {
+        const FILE_REGISTERED_USE_CURSOR: u64 = 1 << 1;
+        let use_cursor = (r.flags & FILE_REGISTERED_USE_CURSOR) != 0;
+        if !use_cursor && r.offset < 0 {
             return Err(fail(FsError::new(Errno::EInval)));
         }
         let operation = FsOperationGuard::new(Rc::clone(&self.metrics), FsOperation::Write);
         self.ensure_writable()?;
-        let (ino, _, _) = self.desc()?;
+        let (ino, desc_offset, desc_flags) = self.desc()?;
+        let write_offset = if use_cursor {
+            if (desc_flags & OPEN_APPEND) != 0 {
+                self.service.worker().stat_ino(ino).map_err(fail)?.size
+            } else {
+                desc_offset.max(0) as u64
+            }
+        } else {
+            r.offset as u64
+        };
         let len = usize::try_from(r.size).map_err(|_| fail(FsError::new(Errno::EInval)))?;
         if len == 0 {
             operation.complete(0);
@@ -1974,7 +1997,7 @@ impl<D: BlockClient + 'static> FileHandler for FileContext<'_, D> {
             .map_err(|_| fail(FsError::new(Errno::ENoent)))?;
         let count = region
             .with_read_slice(r.region_offset, len, |input| {
-                self.service.worker().pwrite_ino(ino, r.offset as u64, input)
+                self.service.worker().pwrite_ino(ino, write_offset, input)
             })
             .map_err(|err| {
                 use servicekit::session_region::RegionError;
@@ -1984,6 +2007,11 @@ impl<D: BlockClient + 'static> FileHandler for FileContext<'_, D> {
                 }
             })?
             .map_err(fail)?;
+        if use_cursor {
+            if let Some(d) = self.service.description_mut(self.description_id) {
+                d.offset = (write_offset as i64).saturating_add(count as i64);
+            }
+        }
         self.process_io
             .borrow_mut()
             .record_write(self.caller_pid, count);

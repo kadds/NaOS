@@ -969,6 +969,11 @@ na_status_t client_cancel_token(na_handle_t client, u64 correlation_token)
     return naos::ipc::client_cancel_token(task::current_process()->resource, client, correlation_token);
 }
 
+na_status_t channel_reply_recv(na_handle_t endpoint, na_reply_recv_frame_t *frame)
+{
+    return naos::ipc::reply_recv_protocol(task::current_process()->resource, endpoint, frame);
+}
+
 BEGIN_SYSCALL
 SYSCALL(NA_SYSCALL_HANDLE_CLOSE, handle_close)
 SYSCALL(NA_SYSCALL_CHANNEL_CREATE, channel_create)
@@ -995,5 +1000,6 @@ SYSCALL(NA_SYSCALL_BOOTSTRAP, bootstrap)
 SYSCALL(NA_SYSCALL_INVOKE_CALL, invoke_call)
 SYSCALL(NA_SYSCALL_CLIENT_TAKE_COMPLETED, client_take_completed)
 SYSCALL(NA_SYSCALL_CLIENT_CANCEL_TOKEN, client_cancel_token)
+SYSCALL(NA_SYSCALL_CHANNEL_REPLY_RECV, channel_reply_recv)
 END_SYSCALL
 } // namespace naos::syscall

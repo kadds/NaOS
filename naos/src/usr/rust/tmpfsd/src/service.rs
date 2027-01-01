@@ -1385,6 +1385,8 @@ impl file::FileHandler for FileContext<'_> {
         if size == 0 {
             return Ok(MethodReply::new(file::pread_registered_response { count: 0 }));
         }
+        const FILE_REGISTERED_USE_CURSOR: u64 = 1 << 1;
+        let use_cursor = (request.flags & FILE_REGISTERED_USE_CURSOR) != 0;
         let region = self
             .binding
             .regions
@@ -1392,7 +1394,11 @@ impl file::FileHandler for FileContext<'_> {
             .map_err(|_| fail(-2))?;
         let count = region
             .with_write_slice(request.region_offset, size, |out| {
-                self.fs.read_at(self.binding.session, request.offset, out)
+                if use_cursor {
+                    self.fs.read(self.binding.session, out)
+                } else {
+                    self.fs.read_at(self.binding.session, request.offset, out)
+                }
             })
             .map_err(|err| {
                 use servicekit::session_region::RegionError;
@@ -1415,6 +1421,8 @@ impl file::FileHandler for FileContext<'_> {
         if size == 0 {
             return Ok(MethodReply::new(file::pwrite_registered_response { count: 0 }));
         }
+        const FILE_REGISTERED_USE_CURSOR: u64 = 1 << 1;
+        let use_cursor = (request.flags & FILE_REGISTERED_USE_CURSOR) != 0;
         let region = self
             .binding
             .regions
@@ -1422,7 +1430,11 @@ impl file::FileHandler for FileContext<'_> {
             .map_err(|_| fail(-2))?;
         let count = region
             .with_read_slice(request.region_offset, size, |data| {
-                self.fs.write_at(self.binding.session, request.offset, data)
+                if use_cursor {
+                    self.fs.write(self.binding.session, data)
+                } else {
+                    self.fs.write_at(self.binding.session, request.offset, data)
+                }
             })
             .map_err(|err| {
                 use servicekit::session_region::RegionError;

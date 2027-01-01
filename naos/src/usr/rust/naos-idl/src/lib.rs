@@ -12,6 +12,8 @@ pub mod transport;
 use naos_sys as sys;
 #[cfg(feature = "naos")]
 use smallvec::SmallVec;
+#[cfg(all(feature = "naos", feature = "alloc", target_os = "naos"))]
+pub use server::reply_recv_request;
 #[cfg(feature = "naos")]
 pub use server::{
     DispatchOutcome, EXECUTION_NONE, EXECUTION_NOT_DELIVERED, EXECUTION_OUTCOME_UNKNOWN,

@@ -859,7 +859,12 @@ mod platform {
             request: Request,
             dispatched: RpcDispatchResult<EndpointResource>,
         ) -> Result<(), ServerError> {
-            request.respond_dispatch(dispatched).await
+            let mut response = Response::success(&request, dispatched.payload);
+            response.outcome = dispatched.outcome;
+            for resource in dispatched.resources {
+                response.push_resource(resource);
+            }
+            self.respond(request, response).await
         }
     }
 
@@ -2002,6 +2007,91 @@ mod platform {
             request: Request,
             response: Response,
         ) -> Result<(), ServerError> {
+            // Fast path: when no requests are queued locally and a single
+            // endpoint is active, use _na_channel_reply_recv to send the reply
+            // and piggyback receiving the next request in one syscall.
+            if self.pending_requests.is_empty() && self.endpoints.len() == 1 {
+                let Request { state, .. } = request;
+                let state = state.ok_or(ServerError::PeerClosed)?;
+                let Some(mut responder) = state.responder else {
+                    return Ok(());
+                };
+                let is_fail = response.outcome.protocol_error != 0
+                    || response.outcome.execution != 0
+                    || response.outcome.reason != 0;
+                let mut resources = ResourceTransferBuilder::new();
+                if !is_fail {
+                    for resource in response.resources {
+                        let handle = resource.handle.ok_or(ServerError::Protocol)?;
+                        resources
+                            .push_move(handle)
+                            .map_err(|_| ServerError::Status(sys::STATUS_RESOURCE_EXHAUSTED))?;
+                    }
+                }
+                let fail_opt = if is_fail {
+                    Some(FailInvocation {
+                        execution: response.outcome.execution,
+                        reason: response.outcome.reason,
+                        protocol_error: response.outcome.protocol_error,
+                    })
+                } else {
+                    None
+                };
+                let target = self.endpoints[0].target;
+                let protocol_uuid = self.endpoints[0].protocol_uuid;
+                let revision = self.endpoints[0].revision;
+                let (reply_res, recv_res) = naos_idl::reply_recv_request(
+                    &self.endpoints[0].endpoint,
+                    Some(&mut responder),
+                    if is_fail { &[] } else { &response.payload },
+                    if is_fail { &[] } else { resources.as_slice() },
+                    fail_opt,
+                    false,
+                    0,
+                    &mut self.request_wire,
+                );
+                if reply_res.is_ok() && !is_fail {
+                    resources.commit_move();
+                }
+                // Release this request's admission permit before admitting the
+                // piggybacked next request.
+                drop(state._admission);
+                match recv_res {
+                    Ok(incoming) => {
+                        let mut next_req =
+                            request_from_incoming(incoming, target, protocol_uuid, revision);
+                        match self.admission.try_admit() {
+                            Ok(permit) => {
+                                if let Some(next_state) = next_req.state.as_mut() {
+                                    next_state._admission = Some(permit);
+                                }
+                                self.pending_requests.push_back(next_req);
+                            }
+                            Err(refusal) => {
+                                if let Some(next_state) = next_req.state.as_mut() {
+                                    if let Some(mut next_resp) = next_state.responder.take() {
+                                        let _ = next_resp.fail(FailInvocation {
+                                            execution: 0,
+                                            reason: 0,
+                                            protocol_error: refusal.errno(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(CallError::Status(sys::STATUS_WOULD_BLOCK)) => {}
+                    Err(CallError::Status(sys::STATUS_PEER_CLOSED)) => {
+                        if let Some(t) = target {
+                            self.closed_endpoints.push(t);
+                        }
+                        self.endpoints.swap_remove(0);
+                        self.readiness_dirty = true;
+                    }
+                    Err(_) => {}
+                }
+                return reply_res.map_err(ServerError::Status);
+            }
             request.respond(response).await
         }
 
@@ -2010,7 +2100,12 @@ mod platform {
             request: Request,
             dispatched: RpcDispatchResult<EndpointResource>,
         ) -> Result<(), ServerError> {
-            request.respond_dispatch(dispatched).await
+            let mut response = Response::success(&request, dispatched.payload);
+            response.outcome = dispatched.outcome;
+            for resource in dispatched.resources {
+                response.push_resource(resource);
+            }
+            self.respond(request, response).await
         }
 
         /// Serve requests until the endpoint set fails.

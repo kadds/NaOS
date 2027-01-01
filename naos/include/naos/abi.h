@@ -991,6 +991,46 @@ typedef struct na_invoke_call_frame
     na_handle_t materialized_invocation;
 } na_invoke_call_frame_t;
 
+enum
+{
+    NA_REPLY_RECV_FLAG_CLOSE_RESPONDER = ((uint32_t)1 << 0),
+    NA_REPLY_RECV_FLAG_BLOCKING = ((uint32_t)1 << 1),
+    NA_REPLY_RECV_FLAG_REPLY_FAIL = ((uint32_t)1 << 2),
+};
+
+typedef struct na_reply_recv_frame
+{
+    uint32_t struct_size;
+    uint32_t flags;
+    na_handle_t reply_responder;
+    uint32_t reply_execution_outcome;
+    uint32_t reply_outcome_reason;
+    int64_t reply_protocol_error;
+    uint64_t reply_bytes;
+    uint64_t reply_byte_count;
+    uint64_t reply_resources;
+    uint64_t reply_resource_count;
+    uint64_t recv_timeout_us;
+    uint64_t recv_method_id;
+    uint64_t recv_bytes;
+    uint64_t recv_byte_capacity;
+    uint64_t recv_resources;
+    uint64_t recv_resource_capacity;
+    na_handle_t recv_responder;
+    uint64_t recv_actual_bytes;
+    uint64_t recv_actual_resources;
+    uint64_t recv_required_bytes;
+    uint64_t recv_required_resources;
+    uint64_t recv_caller_pid;
+    uint32_t recv_caller_euid;
+    uint32_t recv_caller_egid;
+    uint32_t recv_caller_ruid;
+    uint32_t recv_caller_rgid;
+    uint64_t recv_caller_cred_generation;
+    int32_t reply_status;
+    int32_t recv_status;
+} na_reply_recv_frame_t;
+
 /* Syscall numbers are compact v1 native ABI assignments. */
 enum
 {
@@ -1066,7 +1106,8 @@ enum
     NA_SYSCALL_INVOKE_CALL = 66,
     NA_SYSCALL_CLIENT_TAKE_COMPLETED = 67,
     NA_SYSCALL_CLIENT_CANCEL_TOKEN = 68,
-    NA_SYSCALL_COUNT = 69,
+    NA_SYSCALL_CHANNEL_REPLY_RECV = 69,
+    NA_SYSCALL_COUNT = 70,
 };
 
 #ifdef __cplusplus
